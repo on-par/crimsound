@@ -367,6 +367,10 @@ static void forget(MidiTrack *t, uint32_t track) {
 }
 
 void midi_reset(void) {
+    // The synth's steps are counted from here on, so what plays next does not depend on what did before.
+    block_clock = (block_clock + last_frames + SYNTH_STEP - 1) & ~(uint64_t)(SYNTH_STEP - 1);
+    chunk_clock = block_clock;
+    last_frames = 0;
     for (uint32_t i = 0; i < DAW_MAX_TRACKS; i++) {
         MidiTrack *t = &tracks[i];
         void *synth = atomic_load(&t->synth);

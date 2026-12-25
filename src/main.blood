@@ -2,7 +2,7 @@
 namespace daw
 
 priv fn draw(s: State, mut v: ui.View<Msg>) {
-    if s.picker.is_none() && s.targets.is_none() && !s.export.open { shortcuts(s, mut v) }
+    shortcuts(s, mut v)
     v.stack("root", ui.Box { h: .Fill }) { mut v =>
         v.col("panels", ui.Box { h: .Fill, gap: 1.0, style: v.style(filled(LINE)) }) { mut v =>
             draw_transport(s, mut v)
@@ -17,56 +17,16 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             }
             draw_status(s, mut v)
         }
+        draw_splitters(s, mut v)
         if s.show_hud { draw_hud(s, mut v) }
-        draw_picker(s, mut v)
-        draw_targets(s, mut v)
-        draw_export(s, mut v)
+        // A question about the project stands alone, or two dialogs would answer the same keys.
+        if s.ask.is_some() { draw_ask(s, mut v) } else {
+            draw_picker(s, mut v)
+            draw_targets(s, mut v)
+            draw_export(s, mut v)
+            draw_settings_panel(s, mut v)
+        }
     }
-}
-
-/// Off while a dialog is open, where letters are for its text field. Musical typing takes over
-/// the letters it plays.
-priv fn shortcuts(s: State, mut v: ui.View<Msg>) {
-    if s.rename.is_some() {
-        v.key(ui.KeyIn.Enter, ui.Mods {}, .EndRename { keep: true })
-        v.key(ui.KeyIn.Escape, ui.Mods {}, .EndRename { keep: false })
-        return
-    }
-    v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePlay)
-    v.key(ui.KeyIn.Enter, ui.Mods {}, .Rewind)
-    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .Record)
-    v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods {}, .ToggleTyping)
-    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .ToggleRoll)
-    if s.typing {
-        for i in 0..TYPED.len() { v.key(ui.KeyIn.Char { ch: TYPED.byte(i).to_u32() }, ui.Mods {}, .TypeKey { ix: i }) }
-        v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods {}, .Octave { by: -1 })
-        v.key(ui.KeyIn.Char { ch: 'x' }, ui.Mods {}, .Octave { by: 1 })
-    } else {
-        v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods {}, .ToggleLoop)
-        v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .ToggleMetronome)
-        v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleRack)
-        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .ZoomFit)
-    }
-    v.key(ui.KeyIn.Char { ch: 'i' }, ui.Mods {}, .ToggleInspector)
-    v.key(ui.KeyIn.Char { ch: 'm' }, ui.Mods {}, .ToggleMixer)
-    v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .OpenExport)
-    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
-    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
-    v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true }, .SplitClip)
-    v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true }, .LoopClip)
-    v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, .DuplicateClip)
-    v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyClips)
-    v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods { cmd: true }, .PasteClips)
-    v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .PickTool { tool: .Pointer })
-    v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .PickTool { tool: .Scissors })
-    v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .PickTool { tool: .Fade })
-    v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, .PickTool { tool: .Pencil })
-    v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true }, .SelectAllNotes)
-    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
-    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Load)
-    v.key(ui.KeyIn.Char { ch: '.' }, ui.Mods { cmd: true }, .Panic)
-    v.key(ui.KeyIn.Backspace, ui.Mods {}, .Delete)
-    if s.roll.open { roll_shortcuts(s, mut v) }
 }
 
 priv fn window() -> ui.app.WindowSpec {
@@ -94,34 +54,52 @@ pub fn main() -> u8 {
         s.plugins = scan_plugins()
         sync_engine(s)
         forget_history(mut s)
+        start_project(mut s)
+        update(mut s, .Resized { width: s.window_w, height: s.window_h })
         let wake = Audio.app_wake_fd()
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         let opened = false
+        let grip: Option<Pane> = .None
+        let moving = false
         while r.next(
             mut s,
             { s, mut sh =>
-                sh.window_with(ui.app.MAIN, "CrimSound", window())
+                sh.window_with(ui.app.MAIN, if s.placed_window { "${s.project_name()} - CrimSound" } else { "CrimSound" }, window())
+                sh.on_close(.Close)
                 sh.on_change { info => Msg.Resized { width: info.w, height: info.h } }
                 if wake >= 0 { sh.fd(wake, .Tick) }
-                // Fast while anything moves, otherwise just often enough to notice a lost device.
-                if s.animates() { sh.every("frame", std.time.millis(33), .Tick) } else { sh.every("idle", std.time.millis(500), .Tick) }
+                // With the display while anything moves, otherwise just often enough to notice a lost device.
+                // A window that cannot be seen gets no frames, so a slow timer keeps the transport going.
+                if s.animates() { sh.every("frame", std.time.millis(if s.by_frame { 250 } else { 33 }), .Tick) } else { sh.every("idle", std.time.millis(500), .Tick) }
             },
             { _, s, mut v => draw(s, mut v) },
             { mut s, move msg, mut cmds =>
                 let named = s.rename.is_some()
                 let shown = msg is .FocusName
                 update(mut s, move msg)
+                if s.quits { cmds.quit() }
                 // Only a field that has been drawn can be given the keyboard.
                 if s.rename is .Some(r) { if shown { cmds.focus(rename_id(r.track)) } else if !named { cmds.after(std.time.millis(30), .FocusName) } }
             },
         ) {
+            // The pointer shows which way a bar can be dragged.
+            if s.grip != grip {
+                grip = s.grip
+                Audio.app_cursor(r.window_handle(ui.app.MAIN), match grip { .None => 0, .Some(.Inspector) => 3, _ => 4 })
+            }
+            if s.placed_window && s.animates() != moving {
+                moving = !moving
+                s.by_frame = Audio.app_animate(if moving { 1 } else { 0 }) != 0
+            }
             if !opened && r.is_open(ui.app.MAIN) {
                 opened = true
+                if s.settings.frame.w > 0.0 { Audio.app_set_frame(s.settings.frame) }
+                s.placed_window = true
                 log("info", "window.open", "status=0 ${WINDOW_W}x${WINDOW_H}")
             }
         }
-        quit_take(mut s)
+        wind_up(mut s)
         if !opened {
             log("error", "window.open", "status=2 no window could be opened")
             return 2

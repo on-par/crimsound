@@ -15,12 +15,15 @@
 @implementation DroppedFile
 @end
 
+NSView *app_view(NSWindow *window); // both are for shell.m too
+void app_wake_ui(void);
+
 static NSMutableArray<DroppedFile *> *files; // not collected yet
 static NSOpenPanel *panel;
 static DawPinch pinch = {0, 0, 1};
 static int wake[2] = {-1, -1};
 
-static void wake_ui(void) {
+void app_wake_ui(void) {
     char byte = 0;
     if (wake[1] >= 0) (void)!write(wake[1], &byte, 1); // full means that it wakes anyway
 }
@@ -33,7 +36,7 @@ static void queue_files(NSArray<NSURL *> *urls, DawPlace place) {
         f->place = place;
         [files addObject:f];
     }
-    wake_ui();
+    app_wake_ui();
 }
 
 static DawPlace place_of(NSView *view, NSPoint in_window) {
@@ -68,7 +71,7 @@ static DawPlace place_of(NSView *view, NSPoint in_window) {
 }
 @end
 
-static NSView *app_view(NSWindow *window) {
+NSView *app_view(NSWindow *window) {
     Class shell = NSClassFromString(@"UiMetalView");
     if (!shell || !window) return nil;
     if ([window.contentView isKindOfClass:shell]) return window.contentView;
@@ -111,7 +114,7 @@ int32_t daw_app_wake_fd(void) {
             pinch.x = at.x;
             pinch.y = at.y;
             pinch.scale *= (float)fmax(1 + e.magnification, 0.1);
-            wake_ui();
+            app_wake_ui();
             return nil;
         }];
         return wake[0];

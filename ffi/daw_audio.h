@@ -252,6 +252,39 @@ void daw_app_choose_audio(void);
 // The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);
 
+// Folders: CrimSound's own in Application Support and in Music, the app bundle if there is one, and what
+// the command line names. They return the path's length, 0 if there is none.
+enum { DAW_PLACE_SUPPORT, DAW_PLACE_MUSIC, DAW_PLACE_BUNDLE, DAW_PLACE_ARGUMENT };
+int64_t daw_app_place(uint32_t which, uint8_t *out, size_t cap);
+int32_t daw_app_trash(const uint8_t *path, size_t path_len);
+int32_t daw_app_lock(const uint8_t *path, size_t path_len); // -1 if another process has it
+void daw_app_unlock(int32_t lock);
+
+// Panels for a project to open or a place to save one at. daw_app_next_answer hands over what was chosen,
+// or that nothing was, and projects opened from the Finder. For an existing item the save panel has asked.
+enum { DAW_ANSWER_NONE, DAW_ANSWER_CANCEL, DAW_ANSWER_OPEN, DAW_ANSWER_SAVE, DAW_ANSWER_FINDER };
+void daw_app_ask_open(const uint8_t *dir, size_t dir_len);
+void daw_app_ask_save(const uint8_t *dir, size_t dir_len, const uint8_t *name, size_t name_len);
+int64_t daw_app_next_answer(uint32_t *kind, uint8_t *out, size_t cap);
+
+// The window's mark for unsaved changes, and its place on the screen, which only this side understands.
+typedef struct {
+    float x, y, w, h;
+} DawFrame;
+void daw_app_mark(uint32_t edited);
+uint32_t daw_app_frame(DawFrame *out);
+void daw_app_set_frame(const DawFrame *frame);
+// The pointer's shape, in the UI package's numbers: 0 the arrow, 3 and 4 the ones for sizing.
+void daw_app_cursor(uint64_t window, uint32_t kind);
+// Wakes the UI for every frame of the display until it is switched off. 0 if this macOS cannot.
+uint32_t daw_app_animate(uint32_t on);
+
+// The menu bar as lines of fields between tabs: M title begins a menu, S title a submenu, E ends it, - is
+// a separator, and I number title key flags edit an item (see shell.m). Call it again when any changed.
+int32_t daw_app_set_menus(const uint8_t *spec, size_t spec_len);
+int32_t daw_app_next_command(void); // the number of an item that was chosen, or -1
+void daw_app_about(void);
+
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".
 enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND, DAW_PLUGIN_ROLE };

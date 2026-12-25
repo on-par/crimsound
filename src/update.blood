@@ -156,6 +156,7 @@ priv fn tick(mut s: State) needs { Audio } {
     Audio.poll(mut e)
     s.engine = e
     let ms = if was.now_ms == 0 { 0 } else { e.now_ms.saturating_sub(was.now_ms) }
+    s.glide(was, ms)
     if e.playing != 0 && was.playing == 0 { put_out_clips(mut s) }
     if s.loudness_auto && e.playing != 0 && was.playing == 0 { Audio.reset_loudness() }
     tick_autos(mut s, was)
@@ -190,13 +191,24 @@ priv fn tick(mut s: State) needs { Audio } {
     }
 }
 
+/// Moves the drawn playhead on by the time that has passed, and steers it towards the engine's, which
+/// jumps by a block. After a seek, a loop or a pause of the ticks it goes there at once.
+priv fn State.glide(mut s: State, was: EngineStatus, ms: u64) {
+    let at = s.engine.position
+    if s.engine.playing == 0 || was.playing == 0 || ms > 200 { s.playhead = at; return }
+    let next = s.playhead.to_i64() + (ms.to_f64() * SAMPLE_RATE / 1000.0).to_i64()
+    let off = at.to_i64() - next
+    let most = (s.engine.block * 2).to_i64() + (SAMPLE_RATE * 0.05).to_i64()
+    s.playhead = if off > most || off < -most { at } else { std.num.max(next + off / 8, 0).to_u64() }
+}
+
 priv fn read_diag(mut s: State) needs { Audio } {
     let d = EngineDiag {}
     Audio.diag(mut d)
     s.diag = d
 }
 
-/// Ticks come 33 ms apart while something moves, and later if a frame takes longer than that.
+/// Ticks come with every frame of the display while something moves, and later if drawing one takes longer.
 priv fn State.keep_pace(mut s: State, ticked: bool) {
     let now = s.engine.now_ms
     if ticked {
@@ -209,63 +221,6 @@ priv fn State.keep_pace(mut s: State, ticked: bool) {
 pub fn seek(mut s: State, frame: u64) needs { Audio } {
     if s.engine.recording != 0 { return }
     Audio.seek(std.num.min(frame, s.last_place()))
-}
-
-priv fn save_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    // Whatever is being recorded or held goes on, and becomes a step of its own when it ends.
-    let busy = s.writes_autos() || s.touch.is_some()
-    if !busy {
-        flush_inserts(mut s)
-        commit(mut s)
-    }
-    collect_states(mut s)
-    if !busy { rebase(mut s) }
-    if !s.storable() {
-        s.message = "Not saved: something lies too far to the right, or a value is out of range"
-        log("error", "project.save", "status=$ERR_LIMIT the session is beyond what a project can hold")
-        return
-    }
-    try {
-        save(s)?
-        mark_saved(mut s)
-        s.on_disk = true
-        s.message = "Saved $PROJECT_DIR"
-        log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()}")
-    } catch {
-        e => {
-            s.message = "Save failed: $e"
-            log("error", "project.save", "status=io $e")
-        }
-    }
-}
-
-priv fn silent_inserts(s: State) -> u64 {
-    let n: u64 = 0
-    for bus in s.buses() { for x in s.strip(bus).inserts { if x.status != 0 && x.status != PLUGIN_LOADING { n += 1 } } }
-    n
-}
-
-priv fn load_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    let problem = try {
-        let missing = load(mut s)?
-        s.on_disk = true
-        Audio.seek(0)
-        Audio.reset_loudness()
-        s.view_start = 0
-        s.lanes_top = 0.0
-        sync_engine(s)
-        forget_history(mut s)
-        let silent = silent_inserts(s)
-        log("info", "project.load", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()} missing=$missing silent_plugins=$silent")
-        s.message = if missing > 0 { "Loaded, but $missing clip(s) have no readable audio" } else if silent > 0 { "Loaded, but $silent plugin(s) did not start" } else { "Loaded $PROJECT_DIR" }
-        return
-    } catch {
-        std.sys.IoError { kind, .. } => "status=io $kind"
-        std.Malformed { .. } => "status=malformed unsupported or inconsistent project"
-        std.json.Bad { .. } => "status=json project.json is not valid"
-    }
-    log("error", "project.load", problem)
-    s.message = "Could not load $PROJECT_DIR"
 }
 
 /// Changes one strip and passes its fader, pan, mute and solo on to the engine.
@@ -342,7 +297,7 @@ priv fn step_name(s: State, msg: Msg) -> Option<str> {
         .TogglePlay | .Stop | .Record => if s.engine.recording != 0 { "Record" } else { return .None }
         .TakeLane { .. } | .UseTake { .. } => "Comp Takes", .Flatten => "Flatten Takes", .Pack => "Pack Takes", .PasteClips => "Paste Clips"
         .MidiTake { .. } => "Choose Take", .MidiFrom { .. } | .MidiChannel { .. } => "MIDI Input", .ChooseInput { .. } | .TrackInput { .. } => "Audio Input", .Monitoring { .. } => "Monitoring", .RecordOffset { .. } => "Record Offset", .ToggleLoopMerge => "Loop Recording"
-        .Head { .. } | .MoveTrack { .. } => "Move Track", .DeleteTrack => "Delete Track", .DuplicateTrack => "Duplicate Track", .EndRename { .. } => "Rename Track"
+        .Head { .. } | .MoveTrack { .. } => "Move Track", .DeleteTrack => "Delete Track", .CutClips => "Cut Clips", .DuplicateTrack => "Duplicate Track", .EndRename { .. } => "Rename Track"
         .Turn { bus, target, .. } => s.control_name(bus, target)
         .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => s.control_name(bus, Target.fx(param))
         .Curve { .. } => "EQ Curve", .MoveInsert { .. } => "Move Plugin"
@@ -368,8 +323,10 @@ priv fn aside(msg: Msg) -> bool {
         .RollTool { .. } | .RollSnap { .. } | .RollFit | .RollFollow | .RollMenu { .. } | .RollLane { .. } | .RollScale { .. } | .QuantizeBy { .. } => true
         .ResetLoudness | .AutoResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } | .ShowSynth { .. } => true
         .ResetClip { .. } | .ToggleHud | .ResetDiag | .ToggleCountIn => true
-        .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
+        .OpenExport | .CloseExport | .SetExport { .. } | .Preset { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
         .CarryInsert { .. } | .HoverPoint { .. } | .HoverTip { .. } | .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
+        .Do { .. } | .NewProject | .OpenProject { .. } | .ClearRecent | .SaveAs | .Close | .Answer { .. } | .ShowAbout => true
+        .ToggleSettings | .RecordKey { .. } | .PressKey { .. } | .ChooseKey { .. } | .ResetKeys | .ToggleReopen | .ResetPanes | .SizePane { .. } | .Grip { .. } => true
         _ => false
     }
 }
@@ -384,7 +341,7 @@ pub fn select_track(mut s: State, track: u64) {
 }
 
 priv fn lay_out(mut s: State) {
-    s.lane_w = lane_width(s.window_w, s.show_inspector)
+    s.lane_w = lane_width(s.window_w, if s.show_inspector { s.inspector_w() } else { 0.0 })
     clamp_roll(mut s)
     clamp_lanes(mut s)
 }
@@ -412,7 +369,14 @@ priv fn follow(mut s: State) {
 }
 
 pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    if waits_for_export(s, msg) { return }
+    if msg is .Do { act } {
+        if s.can(act) { update(mut s, s.message_for(act)) }
+        return
+    }
+    if waits_for_export(s, msg) {
+        if msg is .Close { s.export.quits = true }
+        return
+    }
     // Doing anything else gives a track the name typed so far.
     if s.rename.is_some() && !match msg { .Tick | .Resized { .. } | .FocusName | .TypeName { .. } | .EndRename { .. } | .Wheel { .. } => true, .Head { p, .. } => p.kind == .Up, _ => false } {
         end_rename(mut s, true)
@@ -463,10 +427,28 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             set_bpm(mut s, std.f32.round(s.dragged_bpm + by))
         }
         .Seek { frame } => seek(mut s, frame)
-        .Save => if recording { s.message = "Stop recording before saving" } else { save_project(mut s) }
-        .Load => {
-            if recording { s.message = "Stop recording before loading" } else { Audio.stop(); load_project(mut s) }
+        .Do { act } => {}
+        .NewProject => request(mut s, .New)
+        .OpenProject { dir } => if recording { s.message = "Stop recording first" } else if dir == "" { ask_project(s) } else { request(mut s, .Open { dir }) }
+        .ClearRecent => s.settings.recent.clear()
+        .Save => if recording { s.message = "Stop recording before saving" } else { save_project(mut s, false) }
+        .SaveAs => if recording { s.message = "Stop recording before saving" } else { ask_place(mut s) }
+        .Close => request(mut s, .Quit)
+        .Answer { reply } => answer(mut s, reply)
+        .ShowAbout => Audio.app_about()
+        .ToggleSettings => { s.show_settings = !s.show_settings; s.recording_key = .None; s.clash = .None }
+        .RecordKey { ix } => { s.recording_key = ix; if ix.is_some() { s.clash = .None } }
+        .PressKey { key } => if s.recording_key is .Some(ix) {
+            if is_reserved(key) || s.key_owner(key, ix).is_some() { s.clash = .Some((ix, key)) } else { choose_key(mut s, ix, key) }
+            s.recording_key = .None
         }
+        .ChooseKey { ix, key } => { choose_key(mut s, ix, key); s.recording_key = .None; s.clash = .None }
+        .ResetKeys => { s.settings.keys.clear(); s.bindings = bindings_of(s.settings.keys); s.recording_key = .None; s.clash = .None }
+        .ToggleReopen => s.settings.reopen = !s.settings.reopen
+        .SizePane { pane, at } => { size_pane(mut s, pane, at); lay_out(mut s) }
+        .Grip { pane, held } => { s.grip = pane; s.gripped = held }
+        .ResetPanes => { s.settings.inspector_w = 0.0; s.settings.rack_h = 0.0; s.settings.dock_h = 0.0; lay_out(mut s) }
+        .Load => request(mut s, .Revert)
         .AddTrack { kind } => {
             if s.tracks.len() < MAX_TRACKS {
                 let track = s.tracks.len()
@@ -485,6 +467,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .LoopClip => loop_clip(mut s)
         .DuplicateClip => duplicate_clips(mut s)
         .CopyClips => copy_selection(mut s)
+        .CutClips => { copy_selection(mut s); delete_clips(mut s) }
         .PasteClips => paste_clips(mut s)
         .PickTool { tool } => s.tool = tool
         .NextSnap => s.snap = next_snap(s.snap)
@@ -510,6 +493,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .DuplicateTrack => duplicate_track(mut s, s.selected_track)
         .MoveTrack { by } => move_track(mut s, s.selected_track, s.selected_track.to_i64() + by)
         .FocusName => {}
+        .BeginRename => { select_track(mut s, s.selected_track); begin_rename(mut s, s.selected_track) }
         .TypeName { text } => if std.mem.take(mut s.rename) is .Some(r) { s.rename = .Some(Rename { track: r.track, text }) }
         .EndRename { keep } => end_rename(mut s, keep)
         .Auto { track, lane, p } => auto_pointer(mut s, track, lane, p)
@@ -523,12 +507,13 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Undo => step(mut s, false)
         .Redo => step(mut s, true)
         .Delete => if !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clips(mut s) }
-        .ToggleRoll => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None); clamp_roll(mut s) }
+        .ToggleRoll => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None); lay_out(mut s) }
         .ToggleMixer => {
             s.show_mixer = s.roll.open || !s.show_mixer
             s.roll.open = false
             s.drag = .Nothing
             audition(mut s, .None)
+            lay_out(mut s)
         }
         .RollTool { tool } => s.roll.tool = tool
         .RollSnap { ticks } => s.roll.snap = ticks
@@ -605,6 +590,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .OpenExport => open_export(mut s)
         .CloseExport => { s.export.open = false; s.export.waits_ms = 0 }
         .SetExport { settings } => s.export.settings = settings
+        .Preset { step } => step_preset(mut s, step)
         .ChooseFolder => Audio.app_choose_folder()
         .StartExport => start_export(mut s)
         .CancelExport => cancel_export(mut s)
@@ -643,6 +629,13 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     follow_export(mut s)
     poll_folder(mut s)
     poll_window(mut s)
+    if s.export.quits && !s.export.running() {
+        s.export.quits = false
+        s.export.open = false
+        request(mut s, .Quit)
+    }
+    poll_files(mut s)
     watch_inserts(mut s)
     follow(mut s)
+    if ticked { if poll_menus(mut s) is .Some(chosen) { update(mut s, chosen) } }
 }

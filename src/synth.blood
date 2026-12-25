@@ -4,9 +4,13 @@
 /// no locks, no services, and no index that could be out of bounds.
 namespace daw
 
-pub const VOICES: u64 = 16
+pub const VOICES: u64 = 32
+/// More than there are voices, so that a stolen one can fade out beside its successor.
+priv const SLOTS: u64 = 40
 pub const MAX_UNISON: u64 = 7
 pub const WAVES: u32 = 4
+pub const FILTERS: u32 = 3
+pub const LFO_SHAPES: u32 = 5
 
 pub const UNISON: Range = Range { min: 1.0, max: 7.0 }
 pub const DETUNE: Range = Range { min: 0.0, max: 60.0 }
@@ -15,6 +19,33 @@ pub const ENV_OCTAVES: Range = Range { min: -5.0, max: 7.0 }
 pub const ENV_ATTACK: Range = Range { min: 1.0, max: 5000.0, log: true }
 pub const ENV_FALL: Range = Range { min: 5.0, max: 8000.0, log: true }
 pub const LEVEL_DB: Range = Range { min: -36.0, max: 12.0 }
+pub const POLYPHONY: Range = Range { min: 1.0, max: 32.0 }
+pub const SEMITONES: Range = Range { min: -24.0, max: 24.0 }
+pub const FINE: Range = Range { min: -100.0, max: 100.0 }
+pub const PULSE: Range = Range { min: 0.05, max: 0.95 }
+pub const LFO_HZ: Range = Range { min: 0.02, max: 30.0, log: true }
+pub const LFO_PITCH: Range = Range { min: 0.0, max: 12.0 }
+pub const LFO_OCTAVES: Range = Range { min: 0.0, max: 5.0 }
+
+/// The lengths of a synced LFO's cycle: `lfo_sync` is a place in here, and 0 a free rate.
+pub const DIVISIONS: u32 = 14
+
+/// In beats. Real-time safe.
+pub fn division_beats(sync: u32) -> f64 {
+    match sync {
+        1 => 0.125, 2 => 1.0 / 6.0, 3 => 0.25, 4 => 1.0 / 3.0, 5 => 0.5, 6 => 0.75, 7 => 2.0 / 3.0
+        8 => 1.0, 9 => 1.5, 10 => 2.0, 11 => 4.0, 12 => 8.0, 13 => 16.0
+        _ => 0.0
+    }
+}
+
+pub fn division_name(sync: u32) -> str {
+    match sync {
+        1 => "1/32", 2 => "1/16 T", 3 => "1/16", 4 => "1/8 T", 5 => "1/8", 6 => "1/8 .", 7 => "1/4 T"
+        8 => "1/4", 9 => "1/4 .", 10 => "1/2", 11 => "1 bar", 12 => "2 bars", 13 => "4 bars"
+        _ => "Free"
+    }
+}
 
 /// Decay and release are the time to fall by 40 dB of the distance.
 @repr(C) @derive(Copy, std.Json)
@@ -22,6 +53,13 @@ pub struct Envelope { attack_ms: f32 = 4.0, decay_ms: f32 = 700.0, sustain: f32 
 
 /// `wave` is saw, square, triangle or sine. `detune` is in cents at the outermost unison voices,
 /// `spread` their stereo width, and `filter_octaves` how far the filter envelope opens the filter.
+/// `mix` goes from the first oscillator to the second, which is `semitones` (rounded) and `fine` cents
+/// away. `width` and `width2` are the pulse widths of squares, `voices` how many may sound at once.
+/// `filter_mode` is low, band or high-pass, and `key_track` how far the cutoff follows the pitch.
+/// The LFO is a sine, triangle, saw, square or random steps. `lfo_wheel` is how much of its depth the
+/// mod wheel controls: with all of it and half a semitone, the defaults are a wheel's vibrato.
+///
+/// Automation knows these by their place, counted in 32-bit words, so new ones go to the end.
 @repr(C) @derive(Copy, std.Json)
 pub struct SynthParams {
     wave: u32 = 0
@@ -35,6 +73,23 @@ pub struct SynthParams {
     filter_octaves: f32 = 3.0
     amp: Envelope = Envelope {}
     filter: Envelope = Envelope { attack_ms: 3.0, decay_ms: 900.0, sustain: 0.25, release_ms: 500.0 }
+    wave2: u32 = 0
+    semitones: f32 = 0.0
+    fine: f32 = 0.0
+    mix: f32 = 0.0
+    width: f32 = 0.5
+    width2: f32 = 0.5
+    noise: f32 = 0.0
+    voices: u32 = 16
+    filter_mode: u32 = 0
+    key_track: f32 = 0.5
+    lfo_shape: u32 = 0
+    lfo_sync: u32 = 0
+    lfo_hz: f32 = 5.5
+    lfo_pitch: f32 = 0.5
+    lfo_octaves: f32 = 0.0
+    lfo_amp: f32 = 0.0
+    lfo_wheel: f32 = 1.0
 }
 
 priv fn Envelope.clamped(e: Envelope) -> Envelope {
@@ -55,6 +110,23 @@ pub fn SynthParams.clamped(p: SynthParams) -> SynthParams {
         filter_octaves: ENV_OCTAVES.clamp(p.filter_octaves)
         amp: p.amp.clamped()
         filter: p.filter.clamped()
+        wave2: std.num.min(p.wave2, WAVES - 1)
+        semitones: std.f32.round(SEMITONES.clamp(p.semitones))
+        fine: FINE.clamp(p.fine)
+        mix: UNIT.clamp(p.mix)
+        width: PULSE.clamp(p.width)
+        width2: PULSE.clamp(p.width2)
+        noise: UNIT.clamp(p.noise)
+        voices: std.num.clamp(p.voices, 1, VOICES.to_u32())
+        filter_mode: std.num.min(p.filter_mode, FILTERS - 1)
+        key_track: UNIT.clamp(p.key_track)
+        lfo_shape: std.num.min(p.lfo_shape, LFO_SHAPES - 1)
+        lfo_sync: std.num.min(p.lfo_sync, DIVISIONS - 1)
+        lfo_hz: LFO_HZ.clamp(p.lfo_hz)
+        lfo_pitch: LFO_PITCH.clamp(p.lfo_pitch)
+        lfo_octaves: LFO_OCTAVES.clamp(p.lfo_octaves)
+        lfo_amp: UNIT.clamp(p.lfo_amp)
+        lfo_wheel: UNIT.clamp(p.lfo_wheel)
     }
 }
 
@@ -66,43 +138,84 @@ priv const IDLE: u32 = 0
 priv const ATTACK: u32 = 1
 priv const DECAY: u32 = 2
 priv const RELEASE: u32 = 3
+/// Fading out in a few milliseconds, to make room.
+priv const CUT: u32 = 4
 
+/// `fall` is what a cut takes off the level per frame.
 @repr(C) @derive(Copy)
-priv struct Env { level: f32 = 0.0, stage: u32 = 0 }
+priv struct Env { level: f32 = 0.0, stage: u32 = 0, fall: f32 = 0.0 }
 
 @repr(C) @derive(Copy)
 priv struct Pole { a: f32 = 0.0, b: f32 = 0.0 }
 
 /// `key` is 1 while its key is down. A voice whose key is up may still be held by the pedal.
-/// `order` rises with every note, so the lowest is the oldest.
+/// `order` rises with every note, so the lowest is the oldest. `force` slides to `velocity`, and
+/// `gain` is what the last step ended with, or below 0 before the first.
 @repr(C) @derive(Copy)
 pub struct Voice {
     phase: [f32; 7] = [0.0; 7]
+    phase2: [f32; 7] = [0.0; 7]
     sub: f32 = 0.0
+    noise: u32 = 0
     pitch: u32 = 0
     key: u32 = 0
     velocity: f32 = 0.0
+    force: f32 = 0.0
+    gain: f32 = 0.0
     amp: Env = Env {}
     filter: Env = Env {}
     poles: [Pole; 4] = [Pole {}; 4]
     order: u64 = 0
 }
 
+/// Every setting that must not jump, in the form the voices use it. `cutoff` is in octaves above 1 Hz,
+/// `interval` in semitones. `first` and `second` are the oscillators' gains, `left` and `right` those
+/// of the unison voices, `low`, `band` and `high` the shares of the filter's outputs.
+@repr(C) @derive(Copy)
+priv struct Glides {
+    cutoff: f32 = 0.0
+    level: f32 = 0.0
+    damping: f32 = 0.0
+    octaves: f32 = 0.0
+    keys: f32 = 0.0
+    low: f32 = 0.0
+    band: f32 = 0.0
+    high: f32 = 0.0
+    first: f32 = 0.0
+    second: f32 = 0.0
+    sub: f32 = 0.0
+    noise: f32 = 0.0
+    width: f32 = 0.0
+    width2: f32 = 0.0
+    interval: f32 = 0.0
+    lfo_pitch: f32 = 0.0
+    lfo_octaves: f32 = 0.0
+    lfo_amp: f32 = 0.0
+    by_wheel: f32 = 0.0
+    wheel: f32 = 0.0
+    bend: f32 = 0.0
+    tune: [f32; 7] = [0.0; 7]
+    left: [f32; 7] = [0.0; 7]
+    right: [f32; 7] = [0.0; 7]
+}
+
 /// A synth's running state. The shim allocates it zeroed, so every default must be zero.
-/// `cutoff` (in octaves above 1 Hz) and `level` glide to their settings, and are 0 before first use.
+/// `now` glides to the settings; its cutoff is 0 before first use. `phase`, `cycle` and `swing` are
+/// the LFO's place in its cycle, the number of that cycle, and its output.
 @repr(C) @derive(Copy)
 pub struct SynthState {
-    voices: [Voice; 16] = [Voice {}; 16]
+    voices: [Voice; 40] = [Voice {}; 40]
     played: u64 = 0
     pedal: u32 = 0
     bend: f32 = 0.0
     wheel: f32 = 0.0
-    vibrato: f32 = 0.0
-    cutoff: f32 = 0.0
-    level: f32 = 0.0
+    phase: f32 = 0.0
+    cycle: u32 = 0
+    swing: f32 = 0.0
+    now: Glides = Glides {}
 }
 
-/// Filter and pitch move once per this many frames.
+/// Everything that glides moves once per this many frames; gains are drawn out over them.
 priv const STEP: u64 = 16
 /// Attacks aim past full level, so they arrive instead of approaching it forever.
 priv const OVERSHOOT: f32 = 1.25
@@ -112,22 +225,26 @@ priv const FALL_SPAN: f32 = 4.605
 priv const SILENT: f32 = 0.0001
 /// Headroom for a handful of full-velocity voices.
 priv const VOICE_GAIN: f32 = 0.24
+/// Five milliseconds: how long a cut, a full change of velocity or a jump of the LFO takes.
+priv const FADE: f32 = 240.0
 
-/// Plays a block, adding to `l` and `r`. False after silencing the synth because it had made
-/// audio that was not finite; then nothing is added.
+/// Plays a block, adding to `l` and `r`. `beat` is the transport's place at its start, below 0 while it
+/// stands still. False after silencing the synth because it had made audio that was not finite; then
+/// nothing is added.
 @export("daw_synth_render")
-pub fn synth_render(mut st: SynthState, p: SynthParams, events: [MidiEvent], mut l: [f32], mut r: [f32]) -> bool {
+pub fn synth_render(mut st: SynthState, p: SynthParams, tempo: f64, beat: f64, events: [MidiEvent], mut l: [f32], mut r: [f32]) -> bool {
     let n = l.len()
+    let time = Tempo { beat, per_frame: tempo / 60.0 / SAMPLE_RATE }
     let at: u64 = 0
     for e in events {
         let to = std.num.min(e.offset.to_u64(), n)
         if to > at {
-            run_voices(mut st, p, at, to, mut l, mut r)
+            run_voices(mut st, p, time, at, to, mut l, mut r)
             at = to
         }
         st.take(e, p)
     }
-    if at < n { run_voices(mut st, p, at, n, mut l, mut r) }
+    if at < n { run_voices(mut st, p, time, at, n, mut l, mut r) }
     let sum: f32 = 0.0
     for i in 0..n { sum += l[i] + r[i] }
     if std.f32.is_finite(sum) { return true }
@@ -159,24 +276,42 @@ priv fn SynthState.control(mut st: SynthState, number: u8, value: u8) {
         st.pedal = if value >= 64 { 1 } else { 0 }
         if st.pedal == 0 { st.release_unheld() }
     }
-    if number == 120 { for i in 0..VOICES { st.voices[i] = Voice {} } }
-    if number == 123 {
-        for i in 0..VOICES { st.voices[i].key = 0 }
+    if number == 120 { for i in 0..SLOTS { st.voices[i].cut() } }
+    if number == 121 {
+        st.bend = 0.0
+        st.wheel = 0.0
+        st.pedal = 0
+        st.release_unheld()
+    }
+    // The mode messages from 124 on end all notes as well.
+    if number >= 123 {
+        for i in 0..SLOTS { st.voices[i].key = 0 }
         if st.pedal == 0 { st.release_unheld() }
     }
 }
 
 priv fn SynthState.release_unheld(mut st: SynthState) {
-    for i in 0..VOICES { if st.voices[i].key == 0 { st.voices[i].release() } }
+    for i in 0..SLOTS { if st.voices[i].key == 0 { st.voices[i].release() } }
 }
 
 priv fn Voice.release(mut v: Voice) {
-    if v.amp.stage != IDLE { v.amp.stage = RELEASE }
+    if v.plays() { v.amp.stage = RELEASE }
     if v.filter.stage != IDLE { v.filter.stage = RELEASE }
 }
 
+priv fn Voice.cut(mut v: Voice) {
+    if !v.plays() { return }
+    v.key = 0
+    v.amp.fall = v.amp.level / FADE
+    v.amp.stage = CUT
+}
+
+/// True for a voice that counts: neither silent nor on its way out.
+@inline
+priv fn Voice.plays(v: Voice) -> bool { v.amp.stage != IDLE && v.amp.stage != CUT }
+
 priv fn SynthState.note_off(mut st: SynthState, pitch: u32) {
-    for i in 0..VOICES {
+    for i in 0..SLOTS {
         if st.voices[i].pitch == pitch && st.voices[i].key != 0 {
             st.voices[i].key = 0
             if st.pedal == 0 { st.voices[i].release() }
@@ -184,42 +319,83 @@ priv fn SynthState.note_off(mut st: SynthState, pitch: u32) {
     }
 }
 
-/// The voice for a new note: the one already playing this pitch, else a silent one, else the
-/// oldest of those let go, else the oldest of all.
-priv fn SynthState.pick(st: SynthState, pitch: u32) -> u64 {
+/// The voice to give up: the quietest of those let go, else the oldest.
+priv fn SynthState.victim(st: SynthState) -> u64 {
+    let quietest = SLOTS
+    let oldest: u64 = 0
+    let least = std.f32.INFINITY
+    let first: u64 = std.u64.MAX
+    for i in 0..SLOTS {
+        if !st.voices[i].plays() { continue }
+        let loud = st.voices[i].amp.level * st.voices[i].force
+        if st.voices[i].amp.stage == RELEASE && loud < least {
+            quietest = i
+            least = loud
+        }
+        if st.voices[i].order < first {
+            oldest = i
+            first = st.voices[i].order
+        }
+    }
+    if quietest < SLOTS { quietest } else { oldest }
+}
+
+/// Where a new note goes: the voice already playing its pitch, else a silent slot once there are fewer
+/// than `limit` voices, else, if many were stolen at the same time, the one that has faded the most.
+priv fn SynthState.place(mut st: SynthState, pitch: u32, limit: u64) -> u64 {
+    for i in 0..SLOTS { if st.voices[i].pitch == pitch && st.voices[i].plays() { return i } }
+    let playing: u64 = 0
+    for i in 0..SLOTS { if st.voices[i].plays() { playing += 1 } }
+    while playing >= limit && playing > 0 {
+        st.voices[st.victim()].cut()
+        playing -= 1
+    }
     let best: u64 = 0
-    let best_rank: u64 = std.u64.MAX
-    for i in 0..VOICES {
-        let v = st.voices[i]
-        if v.amp.stage != IDLE && v.pitch == pitch { return i }
-        // Orders stay below 2^62, so each class ranks after the one before it.
-        let class: u64 = if v.amp.stage == IDLE { 0 } else if v.amp.stage == RELEASE { 1 } else { 2 }
-        let rank = (class << 62) | (v.order & 0x3fff_ffff_ffff_ffff)
-        if rank < best_rank {
+    let least = std.f32.INFINITY
+    for i in 0..SLOTS {
+        if st.voices[i].amp.stage == IDLE { return i }
+        if st.voices[i].amp.stage == CUT && st.voices[i].amp.level < least {
             best = i
-            best_rank = rank
+            least = st.voices[i].amp.level
         }
     }
     best
 }
 
-/// A stolen or repeated voice keeps its phases, filters and envelope levels, so it never clicks.
+/// A voice that still sounds keeps its phases, filters and envelope levels and slides to the new
+/// velocity, so it never clicks.
 priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: SynthParams) {
-    let i = st.pick(pitch) & (VOICES - 1)
-    if st.voices[i].amp.stage == IDLE {
-        st.voices[i] = Voice {}
-        // Spread out, or the unison voices would all start as one loud peak.
-        for u in 0..MAX_UNISON { st.voices[i].phase[u] = std.f32.fract(u.to_f32() * 0.381966) }
-    }
+    let i = st.place(pitch, std.num.clamp(p.voices.to_u64(), 1, VOICES))
     st.played = (st.played + 1) & 0x3fff_ffff_ffff_ffff
+    let force = velocity.to_f32() / 127.0
+    let loud = force * (0.4 + 0.6 * force)
+    if st.voices[i].amp.stage == IDLE {
+        st.voices[i] = Voice { force: loud, gain: -1.0, noise: scatter((st.played & 0xffff_ffff).to_u32()) }
+        // Spread out, or the unison voices would all start as one loud peak.
+        for u in 0..MAX_UNISON {
+            st.voices[i].phase[u] = std.f32.fract(u.to_f32() * 0.381966)
+            st.voices[i].phase2[u] = std.f32.fract(u.to_f32() * 0.381966 + 0.19)
+        }
+    }
     st.voices[i].order = st.played
     st.voices[i].pitch = pitch
     st.voices[i].key = 1
-    let force = velocity.to_f32() / 127.0
-    st.voices[i].velocity = force * (0.4 + 0.6 * force)
+    st.voices[i].velocity = loud
     st.voices[i].amp.stage = ATTACK
     st.voices[i].filter.stage = ATTACK
 }
+
+/// A number that looks random, always the same for the same `x`.
+@inline
+priv fn scatter(x: u32) -> u32 {
+    let a = (x.to_u64() + 1) * 2654435761 & 0xffff_ffff
+    let b = (a ^ (a >> 15)) * 2246822519 & 0xffff_ffff
+    (b ^ (b >> 13)).to_u32()
+}
+
+/// The same between -1 and 1.
+@inline
+priv fn bipolar(x: u32) -> f32 { x.to_f32() / 2147483648.0 - 1.0 }
 
 @derive(Copy)
 priv struct Rates { attack: f32, decay: f32, sustain: f32, release: f32 }
@@ -244,26 +420,26 @@ priv fn Env.next(mut e: Env, r: Rates) -> f32 {
             e.level = 0.0
             e.stage = IDLE
         }
+    } else if e.stage == CUT {
+        e.level -= e.fall
+        if e.level < SILENT {
+            e.level = 0.0
+            e.stage = IDLE
+        }
     }
     e.level
 }
 
-/// What every voice shares for one stretch of a block.
+/// Where the transport is and how fast, in beats.
 @derive(Copy)
-priv struct Patch {
-    wave: u32
-    unison: u64
-    tune: [f32; 7]
-    left: [f32; 7]
-    right: [f32; 7]
-    sub: f32
-    damping: f32
-    octaves: f32
-    amp: Rates
-    filter: Rates
-}
+priv struct Tempo { beat: f64, per_frame: f64 }
 
-priv fn Patch.of(p: SynthParams) -> Patch {
+/// What every voice shares for one stretch of a block. The envelopes are not smoothed: their levels
+/// only ever move at their own pace, so new times or sustain cannot make them jump.
+@derive(Copy)
+priv struct Patch { wave: u32, wave2: u32, amp: Rates, filter: Rates, to: Glides }
+
+priv fn Patch.of(p: SynthParams, bend: f32, wheel: f32) -> Patch {
     let unison = std.num.clamp(p.unison.to_u64(), 1, MAX_UNISON)
     let tune: [f32; 7] = [1.0; 7]
     let left: [f32; 7] = [0.0; 7]
@@ -276,12 +452,84 @@ priv fn Patch.of(p: SynthParams) -> Patch {
         left[u] = gain * std.f32.sqrt(1.0 - place * p.spread)
         right[u] = gain * std.f32.sqrt(1.0 + place * p.spread)
     }
-    Patch {
-        wave: p.wave, unison, tune, left, right, sub: p.sub
+    let turn = std.f32.PI * 0.5 * p.mix
+    let to = Glides {
+        cutoff: std.f32.log2(std.f32.max(p.cutoff_hz, 1.0)), level: VOICE_GAIN * std.f32.pow(10.0, p.level_db / 20.0)
         // Full resonance stays just short of ringing by itself.
         damping: 1.85 * (1.0 - p.resonance) + 0.08
-        octaves: p.filter_octaves, amp: Rates.of(p.amp), filter: Rates.of(p.filter)
+        octaves: p.filter_octaves, keys: p.key_track
+        low: if p.filter_mode == 0 { 1.0 } else { 0.0 }, band: if p.filter_mode == 1 { 1.0 } else { 0.0 }, high: if p.filter_mode == 2 { 1.0 } else { 0.0 }
+        // Equal power, and exactly 0 at either end.
+        first: std.f32.max(std.f32.cos(turn), 0.0), second: std.f32.sin(turn), sub: p.sub, noise: p.noise
+        width: p.width, width2: p.width2, interval: std.f32.round(p.semitones) + p.fine / 100.0
+        lfo_pitch: p.lfo_pitch, lfo_octaves: p.lfo_octaves, lfo_amp: p.lfo_amp, by_wheel: p.lfo_wheel, wheel, bend
+        tune, left, right
     }
+    Patch { wave: p.wave, wave2: p.wave2, amp: Rates.of(p.amp), filter: Rates.of(p.filter), to }
+}
+
+/// Covers `share` of the way to `to`, and all of what cannot be heard any more.
+@inline
+priv fn ease(x: f32, to: f32, share: f32) -> f32 {
+    let gap = to - x
+    if gap.abs() < 0.00001 { to } else { x + gap * share }
+}
+
+/// Goes towards `to` by at most `most`.
+@inline
+priv fn slew(x: f32, to: f32, most: f32) -> f32 {
+    if (to - x).abs() <= most { to } else if to > x { x + most } else { x - most }
+}
+
+priv fn Glides.toward(a: Glides, to: Glides, share: f32) -> Glides {
+    let tune = a.tune
+    let left = a.left
+    let right = a.right
+    for u in 0..MAX_UNISON {
+        tune[u] = ease(a.tune[u], to.tune[u], share)
+        left[u] = ease(a.left[u], to.left[u], share)
+        right[u] = ease(a.right[u], to.right[u], share)
+    }
+    Glides {
+        cutoff: ease(a.cutoff, to.cutoff, share), level: ease(a.level, to.level, share), damping: ease(a.damping, to.damping, share)
+        octaves: ease(a.octaves, to.octaves, share), keys: ease(a.keys, to.keys, share)
+        low: ease(a.low, to.low, share), band: ease(a.band, to.band, share), high: ease(a.high, to.high, share)
+        first: ease(a.first, to.first, share), second: ease(a.second, to.second, share), sub: ease(a.sub, to.sub, share), noise: ease(a.noise, to.noise, share)
+        width: ease(a.width, to.width, share), width2: ease(a.width2, to.width2, share), interval: ease(a.interval, to.interval, share)
+        lfo_pitch: ease(a.lfo_pitch, to.lfo_pitch, share), lfo_octaves: ease(a.lfo_octaves, to.lfo_octaves, share), lfo_amp: ease(a.lfo_amp, to.lfo_amp, share)
+        by_wheel: ease(a.by_wheel, to.by_wheel, share), wheel: ease(a.wheel, to.wheel, share), bend: ease(a.bend, to.bend, share)
+        tune, left, right
+    }
+}
+
+/// The LFO's output from -1 to 1. `phase` runs from 0 to 1, and `cycle` numbers the random steps.
+pub fn lfo_at(shape: u32, phase: f32, cycle: u32) -> f32 {
+    match shape {
+        0 => std.f32.sin(std.f32.TAU * phase)
+        1 => 1.0 - 4.0 * (std.f32.fract(phase + 0.25) - 0.5).abs()
+        2 => 2.0 * phase - 1.0
+        3 => if phase < 0.5 { 1.0 } else { -1.0 }
+        _ => bipolar(scatter(cycle))
+    }
+}
+
+/// Moves the LFO on by `frames`, to `beat`. While the transport runs, a synced one takes its place in
+/// the cycle from it, so that a passage always sounds the same.
+priv fn SynthState.move_lfo(mut st: SynthState, p: SynthParams, beat: f64, per_frame: f64, frames: f32) {
+    let beats = division_beats(p.lfo_sync)
+    if beats > 0.0 && beat >= 0.0 {
+        let cycles = beat / beats
+        let whole = std.f64.floor(cycles)
+        st.phase = (cycles - whole).to_f32()
+        st.cycle = std.f64.min(whole, 4294967295.0).to_u32()
+    } else {
+        let step = if beats > 0.0 { (per_frame / beats).to_f32() * frames } else { p.lfo_hz * frames / SAMPLE_RATE.to_f32() }
+        let next = st.phase + step
+        if next >= 1.0 { st.cycle = (st.cycle + 1) & 0xffff }
+        st.phase = std.f32.fract(next)
+    }
+    // Fast enough for any sine or triangle, while the jumps of the others are drawn out.
+    st.swing = slew(st.swing, lfo_at(p.lfo_shape, st.phase, st.cycle), 2.0 * frames / FADE)
 }
 
 /// Rounds off a step of 2 at phase 0 over the sample on either side of it (polyBLEP).
@@ -298,14 +546,25 @@ priv fn blep(t: f32, dt: f32) -> f32 {
     0.0
 }
 
+/// What a bend by one per frame at phase 0 lacks in the frame on either side of it (polyBLAMP).
 @inline
-priv fn oscillate(wave: u32, t: f32, dt: f32) -> f32 {
+priv fn blamp(t: f32, dt: f32) -> f32 {
+    let x = if t < dt { 1.0 - t / dt } else if t > 1.0 - dt { 1.0 - (1.0 - t) / dt } else { return 0.0 }
+    x * x * x / 6.0
+}
+
+/// `width` only matters to the square, whose mean is taken off so that no width thumps.
+@inline
+priv fn oscillate(wave: u32, t: f32, dt: f32, width: f32) -> f32 {
     if wave == 0 { return 2.0 * t - 1.0 - blep(t, dt) }
     if wave == 1 {
-        let half = if t >= 0.5 { t - 0.5 } else { t + 0.5 }
-        return (if t < 0.5 { 0.8 } else { -0.8 }) + 0.8 * (blep(t, dt) - blep(half, dt))
+        let late = if t >= width { t - width } else { t - width + 1.0 }
+        return (if t < width { 0.8 } else { -0.8 }) + 0.8 * (blep(t, dt) - blep(late, dt)) - 0.8 * (2.0 * width - 1.0)
     }
-    if wave == 2 { return 1.4 * (1.0 - 4.0 * (t - 0.5).abs()) }
+    if wave == 2 {
+        let half = if t >= 0.5 { t - 0.5 } else { t + 0.5 }
+        return 1.4 * (1.0 - 4.0 * (t - 0.5).abs() + 8.0 * dt * (blamp(t, dt) - blamp(half, dt)))
+    }
     1.2 * std.f32.sin(std.f32.TAU * t)
 }
 
@@ -315,80 +574,136 @@ priv fn step_phase(t: f32, dt: f32) -> f32 {
     if next >= 1.0 { next - 1.0 } else { next }
 }
 
-/// The filter's gains for one control step (Simper's trapezoidal state variable filter).
+/// The filter's gains for one control step (Simper's trapezoidal state variable filter), and the
+/// shares of its outputs.
 @derive(Copy)
-priv struct Gains { a1: f32, a2: f32, a3: f32 }
+priv struct Gains { a1: f32, a2: f32, a3: f32, damping: f32, low: f32, band: f32, high: f32 }
 
-priv fn Gains.of(g: f32, damping: f32) -> Gains {
+priv fn Gains.of(g: f32, damping: f32, m: Glides, band: f32) -> Gains {
     let a1 = 1.0 / (1.0 + g * (g + damping))
-    Gains { a1, a2: g * a1, a3: g * g * a1 }
+    Gains { a1, a2: g * a1, a3: g * g * a1, damping, low: m.low, band: m.band * band, high: m.high }
 }
 
 @inline
-priv fn Pole.low(mut s: Pole, g: Gains, x: f32) -> f32 {
+priv fn Pole.run(mut s: Pole, g: Gains, x: f32) -> f32 {
     let v3 = x - s.b
     let v1 = g.a1 * s.a + g.a2 * v3
     let v2 = s.b + g.a2 * s.a + g.a3 * v3
     s.a = 2.0 * v1 - s.a
     s.b = 2.0 * v2 - s.b
-    v2
+    g.low * v2 + g.band * v1 + g.high * (x - g.damping * v1 - v2)
 }
 
 /// Adds frames `from..to` of every sounding voice.
-priv fn run_voices(mut st: SynthState, p: SynthParams, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
-    let cutoff = std.f32.log2(std.f32.max(p.cutoff_hz, 1.0))
-    let level = VOICE_GAIN * std.f32.pow(10.0, p.level_db / 20.0)
-    if st.cutoff == 0.0 {
-        st.cutoff = cutoff
-        st.level = level
-    }
-    let patch = Patch.of(p)
+priv fn run_voices(mut st: SynthState, p: SynthParams, time: Tempo, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
+    let patch = Patch.of(p, st.bend, st.wheel)
+    let sounds = false
+    for i in 0..SLOTS { if st.voices[i].amp.stage != IDLE { sounds = true } }
+    // Nothing has to glide in silence.
+    if !sounds || st.now.cutoff == 0.0 { st.now = patch.to }
     let at = from
     while at < to {
-        let end = std.num.min(at + STEP, to)
-        // About 10 ms, whatever the length of the step.
-        let ease = (end - at).to_f32() * 0.002
-        st.cutoff += (cutoff - st.cutoff) * ease
-        st.level += (level - st.level) * ease
-        st.vibrato = std.f32.fract(st.vibrato + 5.5 * (end - at).to_f32() / SAMPLE_RATE.to_f32())
-        let bend = st.bend + st.wheel * 0.5 * std.f32.sin(std.f32.TAU * st.vibrato)
-        for i in 0..VOICES {
-            if st.voices[i].amp.stage != IDLE { st.voices[i].run(patch, bend, st.cutoff, st.level, at, end, mut l, mut r) }
+        let end = if sounds { std.num.min(at + STEP, to) } else { to }
+        let frames = (end - at).to_f32()
+        st.move_lfo(p, if time.beat < 0.0 { -1.0 } else { time.beat + time.per_frame * end.to_f64() }, time.per_frame, frames)
+        if sounds {
+            let was = st.now
+            // About 10 ms, whatever the length of the step.
+            st.now = was.toward(patch.to, frames * 0.002)
+            let swing = st.swing * (1.0 - st.now.by_wheel + st.now.by_wheel * st.now.wheel)
+            let step = Step {
+                was, now: st.now, bend: st.now.bend + swing * st.now.lfo_pitch, octaves: swing * st.now.lfo_octaves
+                level: st.now.level * (1.0 - st.now.lfo_amp * tremolo(st.now, st.swing))
+                share: 1.0 / frames, frames
+            }
+            for i in 0..SLOTS { if st.voices[i].amp.stage != IDLE { st.voices[i].run(patch, step, at, end, mut l, mut r) } }
         }
         at = end
     }
 }
 
-priv fn Voice.run(mut v: Voice, p: Patch, bend: f32, cutoff: f32, level: f32, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
+/// How far the LFO has turned the level down, from 0 to 1. It never turns it up.
+priv fn tremolo(g: Glides, swing: f32) -> f32 { (1.0 - g.by_wheel + g.by_wheel * g.wheel) * (0.5 - 0.5 * swing) }
+
+/// The settings at the start and the end of one control step, and what the LFO makes of them.
+@derive(Copy)
+priv struct Step { was: Glides, now: Glides, bend: f32, octaves: f32, level: f32, share: f32, frames: f32 }
+
+/// Adds `n` frames of an oscillator to `x` and `y`, while its gain goes from `was` to `now`. Returns
+/// its phase after them.
+@inline
+priv fn add_wave(wave: u32, phase: f32, dt: f32, width: f32, was: f32, now: f32, share: f32, left: f32, right: f32, n: u64, mut x: [f32; 16], mut y: [f32; 16]) -> f32 {
+    let t = phase
+    let gain = was
+    let rise = (now - was) * share
+    for i in 0..n {
+        gain += rise
+        let z = oscillate(wave, t, dt, width) * gain
+        t = step_phase(t, dt)
+        x[i & 15] += z * left
+        y[i & 15] += z * right
+    }
+    t
+}
+
+priv fn Voice.run(mut v: Voice, p: Patch, s: Step, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
     let rate = SAMPLE_RATE.to_f32()
-    let pitch = v.pitch.to_f32() + bend
+    let n = to - from
+    let g = s.now
+    v.force = slew(v.force, v.velocity, s.frames / FADE)
+    let pitch = v.pitch.to_f32() + s.bend
     let dt = 440.0 * std.f32.exp2((pitch - 69.0) / 12.0) / rate
-    // The filter opens with its envelope, harder notes, and half as fast as the pitch.
-    let octave = cutoff + v.filter.level * p.octaves + (v.velocity - 0.6) * 0.8 + (pitch - 60.0) / 24.0
-    let hz = std.f32.clamp(std.f32.exp2(std.f32.min(octave, 15.0)), 20.0, 20000.0)
-    let g = std.f32.tan(std.f32.PI * hz / rate)
-    let first = Gains.of(g, p.damping)
-    let second = Gains.of(g, 1.2)
-    let steps: [f32; 7] = [0.0; 7]
-    for u in 0..p.unison { steps[u] = std.f32.min(dt * p.tune[u], 0.45) }
-    let gain = level * v.velocity
-    for i in from..to {
-        let a: f32 = 0.0
-        let b: f32 = 0.0
-        for u in 0..p.unison {
-            let x = oscillate(p.wave, v.phase[u], steps[u])
-            v.phase[u] = step_phase(v.phase[u], steps[u])
-            a += x * p.left[u]
-            b += x * p.right[u]
+    let x: [f32; 16] = [0.0; 16]
+    let y: [f32; 16] = [0.0; 16]
+    let one = s.was.first != 0.0 || g.first != 0.0
+    let two = s.was.second != 0.0 || g.second != 0.0
+    let dt2 = if two { dt * std.f32.exp2(g.interval / 12.0) } else { 0.0 }
+    for u in 0..MAX_UNISON {
+        if g.left[u] == 0.0 && g.right[u] == 0.0 { continue }
+        if one { v.phase[u] = add_wave(p.wave, v.phase[u], std.f32.min(dt * g.tune[u], 0.45), g.width, s.was.first, g.first, s.share, g.left[u], g.right[u], n, mut x, mut y) }
+        if two { v.phase2[u] = add_wave(p.wave2, v.phase2[u], std.f32.min(dt2 * g.tune[u], 0.45), g.width2, s.was.second, g.second, s.share, g.left[u], g.right[u], n, mut x, mut y) }
+    }
+    if s.was.sub != 0.0 || g.sub != 0.0 {
+        let gain = s.was.sub
+        let rise = (g.sub - gain) * s.share
+        let step = std.f32.min(dt * 0.5, 0.45)
+        for i in 0..n {
+            gain += rise
+            let z = std.f32.sin(std.f32.TAU * v.sub) * gain * 1.4
+            v.sub = step_phase(v.sub, step)
+            x[i & 15] += z
+            y[i & 15] += z
         }
-        let sub = std.f32.sin(std.f32.TAU * v.sub) * p.sub * 1.4
-        v.sub = step_phase(v.sub, std.f32.min(dt * 0.5, 0.45))
+    }
+    if s.was.noise != 0.0 || g.noise != 0.0 {
+        let gain = s.was.noise
+        let rise = (g.noise - gain) * s.share
+        for i in 0..n {
+            gain += rise
+            v.noise = (v.noise.to_u64() * 1664525 + 1013904223 & 0xffff_ffff).to_u32()
+            let z = bipolar(v.noise) * gain
+            x[i & 15] += z
+            y[i & 15] += z
+        }
+    }
+    // The filter opens with its envelope, harder notes, higher ones and the LFO.
+    let octave = g.cutoff + v.filter.level * g.octaves + (v.force - 0.6) * 0.8 + (pitch - 60.0) / 12.0 * g.keys + s.octaves
+    let hz = std.f32.clamp(std.f32.exp2(std.f32.min(octave, 15.0)), 20.0, 20000.0)
+    let warped = std.f32.tan(std.f32.PI * hz / rate)
+    let first = Gains.of(warped, g.damping, g, 1.0)
+    let second = Gains.of(warped, 1.2, g, 1.2)
+    let level = s.level * v.force
+    let gain = if v.gain < 0.0 { level } else { v.gain }
+    let rise = (level - gain) * s.share
+    v.gain = level
+    for i in 0..n {
         let _ = v.filter.next(p.filter)
+        gain += rise
         let loud = v.amp.next(p.amp) * gain
-        let x = v.poles[0].low(first, a + sub)
-        let y = v.poles[1].low(first, b + sub)
-        l[i] += v.poles[2].low(second, x) * loud
-        r[i] += v.poles[3].low(second, y) * loud
+        let a = v.poles[0].run(first, x[i & 15])
+        let b = v.poles[1].run(first, y[i & 15])
+        l[from + i] += v.poles[2].run(second, a) * loud
+        r[from + i] += v.poles[3].run(second, b) * loud
         if v.amp.stage == IDLE { return }
     }
 }

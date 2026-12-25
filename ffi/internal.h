@@ -25,7 +25,8 @@ typedef struct {
 } DawMidi;
 
 // src/synth.blood, called on the audio thread. Adds to `l` and `r`. False if it had to be reset.
-bool daw_synth_render(void *state, const void *params, const DawMidi *events, size_t count, float *l, size_t l_len, float *r, size_t r_len);
+// `beat` is where the transport is at the first frame, or below 0 while it stands still.
+bool daw_synth_render(void *state, const void *params, double tempo, double beat, const DawMidi *events, size_t count, float *l, size_t l_len, float *r, size_t r_len);
 
 // src/params.blood, called on the audio thread: a lane's height at a frame, from 0 to 1 (just before
 // that frame if `before`), and what such a height means to its target.

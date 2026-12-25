@@ -280,7 +280,8 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
         }
         uint32_t first = next;
         for (; next < batch->count && (batch->events[next].offset < to || to == n); next++) batch->events[next].offset -= from;
-        if (!daw_synth_render(synth, params, batch->events + first, next - first, l + from, to - from, r + from, to - from))
+        double beat = now->rolling ? (double)(now->pos + from) * now->tempo / 60 / DAW_SAMPLE_RATE : -1;
+        if (!daw_synth_render(synth, params, now->tempo, beat, batch->events + first, next - first, l + from, to - from, r + from, to - from))
             atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
     }
 }
@@ -301,6 +302,8 @@ void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint
         add(&out, 0, 0xb0, CC_SOUND_OFF, 0);
         if (t->pedal) add(&out, 0, 0xb0, CC_PEDAL, 0);
         t->pedal = false;
+        // Not just let go: what it played when it was last heard must not fade out now.
+        if (synth) memset(synth, 0, synth_bytes);
         if (instrument == DAW_NO_INSTRUMENT) return;
     }
     if (now->rolling) play_notes(t, &out, now->pos, n);

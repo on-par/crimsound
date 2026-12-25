@@ -1,46 +1,82 @@
-# Blood DAW
+# CrimSound
 
-A native macOS multitrack recorder written in Blood 0.0.22, with a small CoreAudio shim in C and Objective-C.
+A native macOS multitrack recorder and MIDI sequencer, written in Blood 0.0.22 with a small CoreAudio shim in C and Objective-C.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood check
-blood build -o build/blood-daw
-./build/blood-daw
+blood check                          # the Blood code only
+blood build -o build/blood-daw       # and the C code
+./build/blood-daw                    # or ./build/blood-daw path/to/project
+scripts/bundle.sh                    # builds build/CrimSound.app
 ```
 
-Run it from the repository root: projects are read from and written to `projects/default/` in the current directory (`project.json`, and WAV takes in `audio/`).
+`scripts/bundle.sh` compiles the program and puts it into an app with its icon, signed ad hoc for this Mac (macOS 15 or later). If Homebrew has LAME (`brew install lame`), it goes into the app with its licences, so that MP3 export no longer needs Homebrew. Homebrew's build of LAME may ask for a newer macOS than the app does.
+
+## Projects
+
+A project is a folder with `project.json` and the WAV files it uses in `audio/`. Which one opens at launch:
+
+1. The one given on the command line, or opened with CrimSound in the Finder.
+2. Started from the repository, or any other folder with `projects/` in it: `projects/default` there. If it does not exist yet, the first save makes it.
+3. Otherwise the last project, if it still exists and **Open the last project** is on in the settings (Cmd+,), or else an empty one.
+
+**File** has New, Open, Open Recent, Save, Save As and Revert to Saved. New projects go to `~/Music/CrimSound/`, or to `projects/` when run from the repository.
+
+- Saving replaces `project.json` in one step and keeps the one before as `project.json.bak`. If the file there is not the one you opened or saved last, CrimSound asks before it replaces it.
+- **Save As** makes a complete new project with copies of all its audio, and goes on there. A project it replaces goes to the Trash.
+- A project that is damaged or comes from a newer CrimSound is refused with the reason, and the open one stays.
+- The title and the bar beside the logo show the name and whether there are unsaved changes. New, Open and Quit ask about them.
+- 20 seconds after a change, unsaved work is written to a recovery file in `~/Library/Application Support/CrimSound/Sessions/`, never into the project. After a crash the next launch offers it.
+
+## Shortcuts
+
+Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a key and press the new one; if another command has it, you are told and can take it over. The menus show the keys as they are set.
 
 | Key | Does |
 |---|---|
-| Space | Play or stop |
-| Cmd+Z, Shift+Cmd+Z | Undo, redo |
+| Space, Enter | Play or stop; go to the start |
 | R | Start or finish a take on every armed track (or the selected one) |
-| Enter | Go to the start |
 | C, K | Loop, metronome |
-| E | Open or close the rack |
-| N | Switch between piano roll and mixer |
-| Q | Musical typing on or off |
+| M, S, A | Mute, solo and show the automation of the selected track |
+| I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
+| Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
-| F | Fit all clips into the view |
-| Cmd+T, Cmd+D | Split the selected clips at the playhead, duplicate them |
-| Cmd+C, Cmd+V | Copy the selected clips, paste them at the playhead |
-| Cmd+L | Loop the selected MIDI clip |
-| Cmd+A | Select all notes of the clip in the piano roll |
-| Left, Right | Move the selected notes by the grid, with Shift by a bar (piano roll open) |
+| Cmd+N, Cmd+O, Cmd+S, Shift+Cmd+S | New, Open, Save, Save As |
+| Shift+Cmd+I, Cmd+B | Import audio, export |
+| Cmd+Z, Shift+Cmd+Z | Undo, redo |
+| Cmd+X, Cmd+C, Cmd+V, Cmd+D | Cut, copy, paste at the playhead, duplicate |
+| Cmd+A | Select all clips, or all notes with the piano roll open |
+| Backspace, Delete | Delete the selected breakpoints or notes, or else the selected clips |
+| Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
+| Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
+| Cmd+K | Musical typing on or off |
+| Cmd+. | Panic: silence every note and controller |
+| Cmd+, | Settings |
+
+With the piano roll open:
+
+| Key | Does |
+|---|---|
+| Left, Right | Move the selected notes by the grid, with Shift by a bar |
 | Up, Down | Transpose them by a semitone or a note of the scale, with Shift by an octave |
 | Cmd+U, Ctrl+M | Quantize; mute or unmute the selected notes |
-| Backspace | Delete the selected breakpoint or notes, or else the selected clips |
-| Cmd+S, Cmd+O | Save, load |
-| Cmd+. | Panic: silence every note and controller |
+| Cmd+Up, Cmd+Down, Shift+Z | Taller notes, lower notes, fit the clip |
 
-Every strip has an effects rack (its **FX** button): EQ, compressor, stereo delay and reverb, in that order. Each track has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
+In a text field the keys edit the text. While a plugin's window is in front it gets the plain keys, and shortcuts with Cmd still reach CrimSound.
+
+## The window
+
+Drag the bars between the inspector, the arrange view, the rack and the bottom panel to resize them; a double click, or **View > Automatic Panel Sizes** for all, goes back to the automatic size. Sizes, open panels, the window's place, shortcuts, export presets and recent projects belong to you, not to a project, and are kept in `~/Library/Application Support/CrimSound/settings.json`.
+
+## Racks and plugins
+
+Every strip has an effects rack, shown for the selected one: EQ, compressor, stereo delay and reverb, in that order. Each track has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
 
 - **EQ**: low shelf, mid bell, high shelf and a high-pass (**HPF**) of 12 or 24 dB per octave. Drag the nodes on the curve for frequency and gain, with Shift or the wheel for Q. Double-click a node to flatten its band, or to switch the high-pass.
 - **Delay**: **Link L+R** off gives each side its own time, and the note button beside a time makes it follow the tempo, from 1/32 to 1/2 with dotted and triplet lengths. **Hi Cut** darkens the repeats.
 - **Reverb**: Room, Hall or Plate. **Decay** is the time to fall by 60 dB, **Size** the length of the reflections. In projects from before Decay existed, Size and its automation are turned into the decay they stood for.
 
-Below the rack are four plugin slots per strip, processed after it. **+ Insert** lists the installed Audio Unit and VST3 effects. A click on a plugin opens its own window, the dot bypasses it, and **x** removes it. Drag it to another slot of the strip, or in the mixer to a free one of another strip; Option+Up and Option+Down move it by one. It keeps its settings, and its automation where the new strip can have it. VST3 bundles are read from `~/Library/Audio/Plug-Ins/VST3` and `/Library/Audio/Plug-Ins/VST3`. Plugins run inside this process, so one that crashes takes the DAW with it; the last `vst3.load` or `plugin.insert` line on stderr names it. Their latency is compensated. An export waits for plugins that are still loading, and tells them that it runs offline; if one then sounds wrong, switch **Offline plugin mode** off in the export dialog.
+Every strip has four plugin slots, in the inspector and the mixer, processed after the rack. **+ Insert** lists the installed Audio Unit and VST3 effects. A click on a plugin opens its own window, the dot bypasses it, and **x** removes it. Drag it to another slot of the strip, or in the mixer to a free one of another strip; Option+Up and Option+Down move it by one. It keeps its settings, and its automation where the new strip can have it. VST3 bundles are read from `~/Library/Audio/Plug-Ins/VST3` and `/Library/Audio/Plug-Ins/VST3`. Plugins run inside this process, so one that crashes takes the DAW with it; the last `vst3.load` or `plugin.insert` line on stderr names it. Their latency is compensated. An export waits for plugins that are still loading, and tells them that it runs offline; if one then sounds wrong, switch **Offline plugin mode** off in the export dialog.
 
 ## Clips, fades and takes
 
@@ -72,7 +108,7 @@ Arm as many audio tracks as you like, and one MIDI track with them: each gets a 
 - **Channel** is the input or, with **Stereo**, the pair this track records. Its meter shows that input while the track is armed.
 - **Monitor** plays the input through the track's rack, plugins and fader. **Auto** does so while the track is armed, except during playback without recording. Use headphones: through speakers it can howl. It is off at first. What you hear is late by the blocks and latencies of both devices plus about 2 ms, roughly 30 ms with an output block of 512 samples, so use the direct monitoring of your interface if that is in the way.
 
-A take has no length limit but the disk. It is written as 32-bit float WAV while you play, and the file can be opened at any time: after a crash all but about the last second is in `audio/`, without a clip. When the disk is full, the device is unplugged or the Mac goes to sleep, the take ends there and what was recorded becomes a clip. Quitting during a take saves it with the project, or to `recovered-1.json` beside `project.json` when that holds a project you have not opened.
+A take has no length limit but the disk. It is written as 32-bit float WAV while you play, and the file can be opened at any time: after a crash all but about the last second is in `audio/`, without a clip. When the disk is full, the device is unplugged or the Mac goes to sleep, the take ends there and what was recorded becomes a clip. Quitting during a take ends and keeps it, and then asks whether to save.
 
 Takes are placed by the devices' time stamps and reported latencies, so they line up with what you heard; **Record offset** makes up for gear that reports them wrongly. The input can be another device than the output, at any sample rate: it is converted to 48 kHz and follows the drift between the two clocks (within 0.3 ms in a test with clocks 350 ppm apart).
 
@@ -108,11 +144,13 @@ The loudness panel shows momentary, short-term and integrated loudness (ITU-R BS
 
 Stems are taken before the master, as far as mute and solo let them be heard, so they sum to what goes into it. With a return soloed, its tracks feed it but get no files unless they are soloed too. A track without clips gets none either.
 
+**Save As Preset...** keeps the settings under a name, for every project. The folder and the file's name are not part of it.
+
 MP3 needs `libmp3lame`, looked for in the app's `Contents/Frameworks`, beside the program, and where Homebrew puts it (`brew install lame`).
 
 ## MIDI
 
-**+ MIDI Track** adds a track, and **+ Clip** or a double click in its lane adds a clip. A clip also moves to another track of its kind. A looped clip repeats as far as its right edge is dragged. Notes follow the tempo, audio does not.
+**+ MIDI** adds a track, and **+ MIDI Clip** or a double click in its lane adds a clip. A clip also moves to another track of its kind. A looped clip repeats as far as its right edge is dragged. Notes follow the tempo, audio does not.
 
 In the piano roll, **Draw** adds a note of the last used length where you click and stretches it as you drag, **Select** draws a box, with Shift adding to the selection. Drag a note to move it, with Option to copy it, either end to resize it, and double-click to delete it. All selected notes follow. Drag in the ruler to move the playhead.
 
@@ -123,7 +161,7 @@ In the piano roll, **Draw** adds a note of the last used length where you click 
 - Scroll with the wheel or two fingers, zoom in time with Command and in pitch with Option held. **View** has the same as buttons, and **Fit clip**.
 - **Follow** pages along with the playhead. It rests while you drag, and once you scroll away from the playhead until you click it or start playback again.
 
-Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave; C, K and E then lose their shortcuts. Recording adds what you play to the clip under the playhead, or makes one.
+Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave. Of the shortcuts, only those on these letters are off then; space, R, C, M and the rest go on working. Recording adds what you play to the clip under the playhead, or makes one.
 
 **Input** in the inspector chooses what a MIDI track listens to: all sources or one, all channels or one. A click takes the next. It counts for playing live and for recording. Unplugging a keyboard lets go of the keys and pedal it held.
 
@@ -137,8 +175,10 @@ CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators 
 
 Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
 
-- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `params` (every setting by number, for controls and automation), `clip` (audio clips, takes, and the regions the engine plays), `automation` (lanes and recording them), `history` (undo), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog), `inserts` (picking, moving, removing and undoing plugins), `diag_view` (the diagnostics panel), `synth` and `synth_presets` (the built-in instrument), `record` (inputs, arming and takes), `midi` (clips, notes, controllers and takes), `arrange`, `clip_edit`, `track_edit`, `takes` and `import` (editing on the timeline), `roll_edit` (the piano roll's grid, scales, view, notes and controllers), `midi_edit` (MIDI takes, musical typing), `*_view` and `theme` (drawing).
-- `ffi/`: `engine.c` (transport), `buses.c` (strips, sends, solo logic, meters), `clips.c` (sources, regions, crossfades, WAV files), `stream.c` (long files, read ahead on a thread of its own), `diag.c` (counters, and the hook that notices allocations on the audio thread), `automation.c` (lanes on the audio thread), `window.m` (pinches and dropped files), `output.c` (device or software clock, and getting the device back), `input.m` (the input device), `record.c` (takes, written on a thread of their own), `monitor.c` (hearing the input), `resample.c` (other sample rates and drifting clocks), `midi.c` (note playback and live MIDI on the audio thread), `midi_input.m` (CoreMIDI and typed keys), `plugins.m` (insert and instrument slots), `plugin_au.m` and `plugin_vst3.m` (the two formats), `vst3_abi.h` and `vst3_host.m` (the VST3 interface and the host's side of it), `plugin_window.m` (editors).
+## The code
+
+- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (a project as text), `files` (open, save, recovery), `settings` (what belongs to the user), `commands` (every command with its key and menu), `panes` (panel sizes), `presets` (for export), `export`, `limiter`, `loudness`, `audio` (C ABI), `fx` (effect settings and ranges), `params` (every setting by number, for controls and automation), `clip` (audio clips, takes, and the regions the engine plays), `automation` (lanes and recording them), `history` (undo), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog), `inserts` (picking, moving, removing and undoing plugins), `diag_view` (the diagnostics panel), `synth` and `synth_presets` (the built-in instrument), `record` (inputs, arming and takes), `midi` (clips, notes, controllers and takes), `arrange`, `clip_edit`, `track_edit`, `takes` and `import` (editing on the timeline), `roll_edit` (the piano roll's grid, scales, view, notes and controllers), `midi_edit` (MIDI takes, musical typing), `*_view` and `theme` (drawing).
+- `ffi/`: `engine.c` (transport), `buses.c` (strips, sends, solo logic, meters), `clips.c` (sources, regions, crossfades, WAV files), `stream.c` (long files, read ahead on a thread of its own), `diag.c` (counters, and the hook that notices allocations on the audio thread), `automation.c` (lanes on the audio thread), `shell.m` (menus, file panels, folders, the window's frame, the display's ticks), `app.m` (icon, Finder, staying awake), `window.m` (pinches and dropped files), `master.c` and `delays.c` (limiter, loudness, latency compensation), `bounce.m` and `sink.c` (export), `output.c` (device or software clock, and getting the device back), `input.m` (the input device), `record.c` (takes, written on a thread of their own), `monitor.c` (hearing the input), `resample.c` (other sample rates and drifting clocks), `midi.c` (note playback and live MIDI on the audio thread), `midi_input.m` (CoreMIDI and typed keys), `plugins.m` (insert and instrument slots), `plugin_au.m` and `plugin_vst3.m` (the two formats), `vst3_abi.h` and `vst3_host.m` (the VST3 interface and the host's side of it), `plugin_window.m` (editors).
 
 A plugin leaves its slot through one atomic pointer and is destroyed only after the audio thread has finished a block begun without it. A plugin that is missing or refuses its saved state keeps its slot and that state, so saving again loses nothing.
 

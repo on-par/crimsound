@@ -218,7 +218,12 @@ pub fn autosave(mut s: State, now: bool) needs { Audio, std.sys.Fs, std.sys.Stdi
         if s.engine.now_ms < s.scratch.since_ms + AUTOSAVE_MS || s.engine.recording != 0 { return }
         if s.history.open.is_some() || s.touch.is_some() || s.writes_autos() || s.engine.mouse_down != 0 || !(s.drag is .Nothing) { return }
     }
-    let text = whole_text(mut s)
+    let .Some(text) = whole_text(mut s) else {
+        s.message = "Not kept for recovery: something lies too far to the right, or a value is out of range"
+        s.scratch.kept_id = .Some(s.history.now_id)
+        s.scratch.since_ms = 0
+        return
+    }
     let f = RecoveryFile { dir: s.project.dir.clone(), untitled: s.project.untitled, seen: s.project.seen, project: text }
     try {
         std.sys.Fs.write_atomic("${s.scratch.dir}/recovery.json", std.bytes.of_str(std.json.encode(f)))?
@@ -367,8 +372,11 @@ pub fn ask_project(s: State) needs { Audio } { Audio.app_ask_open(std.bytes.of_s
 
 // Save
 
+priv const TOO_FAR: str = "Something lies too far to the right, or a value is out of range"
+
 /// The whole session as a project's text, with what is still held or recorded as far as it has come.
-priv fn whole_text(mut s: State) -> str needs { Audio, std.sys.Stdio } {
+/// None if that text could not be opened again.
+priv fn whole_text(mut s: State) -> Option<str> needs { Audio, std.sys.Stdio } {
     // Whatever is being recorded or held goes on, and becomes a step of its own when it ends.
     let busy = s.writes_autos() || s.touch.is_some()
     if !busy {
@@ -377,7 +385,11 @@ priv fn whole_text(mut s: State) -> str needs { Audio, std.sys.Stdio } {
     }
     collect_states(mut s)
     if !busy { rebase(mut s) }
-    project_text(s)
+    if !s.storable() {
+        log("error", "project.save", "status=$ERR_LIMIT the session is beyond what a project can hold")
+        return .None
+    }
+    .Some(project_text(s))
 }
 
 /// The contents of a file, or none if there is no such file.
@@ -394,7 +406,7 @@ pub fn save_project(mut s: State, replace: bool) needs { Audio, std.sys.Fs, std.
         return
     }
     let path = "${s.project.dir}/project.json"
-    let text = whole_text(mut s)
+    let .Some(text) = whole_text(mut s) else { refuse_save(mut s); return }
     try {
         let there = bytes_at(path)?
         if there is .Some(old) {
@@ -411,6 +423,11 @@ pub fn save_project(mut s: State, replace: bool) needs { Audio, std.sys.Fs, std.
     s.message = "Saved ${s.project_name()}"
     log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()} ${s.project.dir}")
     saved(mut s)
+}
+
+priv fn refuse_save(mut s: State) {
+    s.after_save = .None
+    notice(mut s, "The project was not saved", "$TOO_FAR. Saved like this, it could not be opened again. What was saved before is as it was. Undo the last steps and save again.")
 }
 
 priv fn save_failed(mut s: State, folder: str, detail: str, why: str) needs { std.sys.Stdio } {
@@ -442,7 +459,7 @@ priv fn save_as(mut s: State, dir: str) needs { Audio, std.sys.Fs, std.sys.Stdio
         return
     }
     let build = "${folder_of(dir)}/.$title.saving"
-    let text = whole_text(mut s)
+    let .Some(text) = whole_text(mut s) else { refuse_save(mut s); return }
     let missing: u64 = 0
     let moved = ""
     try {

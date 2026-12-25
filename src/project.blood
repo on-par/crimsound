@@ -7,7 +7,7 @@ namespace daw
 /// and window layout. Every field they added has a default, so older projects still load.
 pub const PROJECT_VERSION: u64 = 7
 /// A day at 48 kHz.
-priv const MAX_FRAMES: u64 = 4_147_200_000
+pub const MAX_FRAMES: u64 = 4_147_200_000
 
 @derive(Copy, std.Json)
 priv struct SendFile { db: f32, pre: bool = false }
@@ -378,6 +378,10 @@ pub fn session_text(s: State) -> str {
 /// Puts marks in the place of plugins' states.
 priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in 0..files.len() { files[i].state = inserts[i].mark() } }
 
+/// Whether the session could be opened again. Nothing is known to lead beyond the limits, but a file that
+/// cannot be read must never take the place of one that can.
+pub fn State.storable(s: State) -> bool { ProjectFile.of(s).valid() }
+
 /// The session as `project.json` holds it.
 pub fn project_text(s: State) -> str {
     let p = ProjectFile.of(s)
@@ -439,7 +443,7 @@ pub fn start_empty(mut s: State, move place: Project) needs { Audio } {
 priv fn take_project(mut s: State, p: ProjectFile, move place: Project) -> u64 needs { Audio } {
     s.project = place
     for bus in s.buses() { for x in s.strip(bus).inserts { Audio.plugin_remove(bus.to_u32(), x.slot.to_u32()) } }
-    s.arriving.clear()
+    cancel_arrivals(mut s)
     s.carry = .None
     Audio.sources_clear()
     s.sources.clear()
@@ -469,7 +473,7 @@ priv fn take_project(mut s: State, p: ProjectFile, move place: Project) -> u64 n
 
 /// Goes back to a state `session_text` described. Plugins that stay run on, even in another slot, and
 /// nothing that text leaves out changes. True if a track or a plugin came, went or moved.
-pub fn restore(mut s: State, text: str) -> bool needs { Audio } fails { std.json.Bad } {
+pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } fails { std.json.Bad } {
     let p = std.json.decode<ProjectFile>(text)?
     let seats: Vec<Seat> = []
     cancel_arrivals(mut s)
@@ -502,8 +506,10 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio } fails { std.json
     s.master.keep_levels(master)
     s.master.show_auto = master.show_auto
     take_seats(mut seats, master, MASTER_BUS)
-    moved = reseat(mut s, seats) || moved
     let _ = take_clips(mut s, p)
+    // Before plugins are started, which takes a while: until then the others would play their old tracks.
+    if moved { sync_engine(s) }
+    moved = reseat(mut s, seats) || moved
 
     s.selected_track = std.num.min(s.selected_track, s.tracks.len() - 1)
     if s.focus < AUX_BUS && s.focus >= s.tracks.len() { s.focus = s.selected_track }

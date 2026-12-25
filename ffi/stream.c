@@ -25,6 +25,7 @@ typedef struct Page {
     uint64_t retired_at;
     _Atomic uint64_t used; // the epoch in which it was last played or wanted
     _Atomic(struct Page *) *home;
+    int32_t failed; // why it is silent, or 0
     float samples[PAGE_FLOATS];
 } Page;
 
@@ -143,6 +144,12 @@ static bool remember(Page *p) {
     return true;
 }
 
+static int32_t read_page(Stream *s, uint32_t ix, float *to) {
+    uint64_t at = (uint64_t)ix * s->page_frames;
+    uint32_t n = s->frames - at < s->page_frames ? (uint32_t)(s->frames - at) : s->page_frames;
+    return s->file ? read_file(s, at, to, n) : read_copy(s, at, to, n);
+}
+
 static void bring(Stream *s, uint32_t ix) {
     Page *p = atomic_load(&s->pages[ix]);
     if (p) {
@@ -155,9 +162,7 @@ static void bring(Stream *s, uint32_t ix) {
         free(p);
         return;
     }
-    uint64_t at = (uint64_t)ix * s->page_frames;
-    uint32_t n = s->frames - at < s->page_frames ? (uint32_t)(s->frames - at) : s->page_frames;
-    int32_t st = s->file ? read_file(s, at, p->samples, n) : read_copy(s, at, p->samples, n);
+    int32_t st = p->failed = read_page(s, ix, p->samples);
     if (st != 0) {
         // Kept as silence, or it would be tried again every few milliseconds.
         memset(p->samples, 0, sizeof p->samples);
@@ -227,7 +232,13 @@ const float *stream_frames(Stream *s, uint64_t at, uint32_t *n, bool offline) {
             stream_release();
             p = atomic_load(&s->pages[ix]);
         }
-        int32_t st = atomic_load(&s->failed);
+        if (p && p->failed) { // once more: a file may only have been away for a moment
+            stream_hold();
+            p->failed = read_page(s, ix, p->samples);
+            if (p->failed) memset(p->samples, 0, sizeof p->samples);
+            stream_release();
+        }
+        int32_t st = p ? p->failed : DAW_ERR_NO_MEMORY;
         if (st != 0) atomic_store(&offline_error, st);
     }
     if (!p) return NULL;

@@ -368,10 +368,10 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time) {
 
 void midi_begin_chunk(uint32_t from) { chunk_clock = block_clock + from; }
 
-void midi_begin_offline(void) {
-    chunk_clock += CHUNK;
-    block_clock = chunk_clock;
-    last_frames = CHUNK;
+void midi_begin_offline(uint32_t n) {
+    block_clock += last_frames;
+    chunk_clock = block_clock;
+    last_frames = n;
 }
 
 // Forgets what is down. The instrument is to be silenced some other way.

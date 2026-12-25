@@ -270,7 +270,7 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         done += n
         passes += 1
     }
-    s.selected = .Some(.Audio { ix })
+    select_clip(mut s, .Some(.Audio { ix }))
     if s.clips[ix].takes.len() > 1 { s.tracks[track].show_takes = true }
     sync_regions(s, track)
     s.message = if status != 0 { "Take kept in memory, but $name was not written (status $status)" } else if passes > 1 { "Recorded $passes takes in $name" } else { "Recorded $name" }
@@ -279,27 +279,6 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 pub fn seek(mut s: State, frame: u64) needs { Audio } {
     if s.engine.recording != 0 { return }
     Audio.seek(frame)
-}
-
-priv fn delete_clip(mut s: State) needs { Audio, std.sys.Stdio } {
-    let .Some(clip) = std.mem.take(mut s.selected) else { return }
-    s.drag = .Nothing
-    try {
-        match clip {
-            .Audio { ix } => {
-                let c = s.clips.remove(ix)?
-                sync_regions(s, c.track)
-                s.message = "Removed ${s.sources[c.takes[0].source].file} from the timeline (its WAV stays on disk)"
-            }
-            .Midi { ix } => {
-                let c = s.midi_clips.remove(ix)?
-                sync_notes(s, c.track)
-                s.message = "Removed a clip from ${s.tracks[c.track].name}"
-            }
-        }
-    } catch {
-        std.NotFound {} => log("warn", "clip.delete", "status=not_found")
-    }
 }
 
 priv fn save_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -333,6 +312,7 @@ priv fn load_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         Audio.seek(0)
         Audio.reset_loudness()
         s.view_start = 0
+        s.lanes_top = 0.0
         sync_engine(s)
         forget_history(mut s)
         let silent = silent_inserts(s)
@@ -388,7 +368,7 @@ priv fn gesture_of(msg: Msg) -> Option<Gesture> {
         .ClipFade { out, .. } => .Some(.ClipFade { out })
         .Synth { track, .. } => .Some(.Synth { track })
         .RecordOffset { .. } => .Some(.RecordOffset)
-        .Lane { p, .. } | .TakeLane { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } | .Curve { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
+        .Lane { p, .. } | .TakeLane { p, .. } | .Head { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } | .Curve { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
         _ => .None
     }
 }
@@ -396,7 +376,7 @@ priv fn gesture_of(msg: Msg) -> Option<Gesture> {
 /// True for messages that change nothing undo covers, or see to it themselves.
 priv fn aside(msg: Msg) -> bool {
     match msg {
-        .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } | .Panic => true
+        .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .ZoomFit | .Wheel { .. } | .PickTool { .. } | .NextSnap | .CopyClips | .Import | .FocusName | .TypeName { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } | .Panic => true
         .ResetLoudness | .AutoResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } | .ShowSynth { .. } => true
         .ResetClip { .. } | .ToggleHud | .ResetDiag | .ToggleCountIn => true
         .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
@@ -410,12 +390,14 @@ pub fn select_track(mut s: State, track: u64) {
     s.selected_track = track
     s.focus = track
     let shown = s.strips_shown()
+    reveal_track(mut s, track)
     if track < s.first_strip { s.first_strip = track } else if track >= s.first_strip + shown { s.first_strip = track + 1 - shown }
 }
 
 priv fn lay_out(mut s: State) {
     s.lane_w = lane_width(s.window_w, s.show_inspector)
     clamp_roll(mut s)
+    clamp_lanes(mut s)
 }
 
 priv fn set_bpm(mut s: State, value: f32) needs { Audio, std.sys.Stdio } {
@@ -436,7 +418,7 @@ priv fn waits_for_export(s: State, msg: Msg) -> bool {
 priv fn follow(mut s: State) {
     if s.engine.playing == 0 { return }
     let x = s.x_of(s.engine.position)
-    if x < 0.0 || x > s.lane_w { s.view_start = s.engine.position }
+    if x >= 0.0 && x <= s.lane_w { s.follows = true } else if s.follows { s.view_start = s.engine.position }
     if !s.roll.open { return }
     let .Some(ix) = s.roll_clip() else { return }
     let .Some(at) = s.midi_clips[ix].content_at(s.ticks_at(s.engine.position)) else { return }
@@ -446,11 +428,16 @@ priv fn follow(mut s: State) {
 
 pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if waits_for_export(s, msg) { return }
+    // Doing anything else gives a track the name typed so far.
+    if s.rename.is_some() && !match msg { .Tick | .Resized { .. } | .FocusName | .TypeName { .. } | .EndRename { .. } | .Wheel { .. } => true, .Head { p, .. } => p.kind == .Up, _ => false } {
+        end_rename(mut s, true)
+        commit(mut s)
+    }
     let recording = s.engine.recording != 0
     let gesture = gesture_of(msg)
     let records = !aside(msg)
     let ticked = msg is .Tick
-    let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } | .Curve { .. } => gesture.is_none(), _ => false }
+    let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Head { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } | .Curve { .. } => gesture.is_none(), _ => false }
     if records && !ends && s.history.open.is_some() && s.history.open != gesture { commit(mut s) }
     match msg {
         .Tick => {}
@@ -460,7 +447,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             lay_out(mut s)
         }
         .TogglePlay => {
-            if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { Audio.play() }
+            if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { s.follows = true; Audio.play() }
         }
         .Stop => {
             // A second Stop returns to the start, as in Logic.
@@ -490,6 +477,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             if s.tracks.len() < MAX_TRACKS {
                 let track = s.tracks.len()
                 s.tracks.push(new_track(kind, s.next_number(kind), s.auxes.len()))
+                number_tracks(mut s)
                 select_track(mut s, track)
                 sync_track(s.tracks[track], track, s.bpm)
                 for a in 0..s.auxes.len() { sync_send(s, track, a) }
@@ -499,14 +487,17 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .SelectTrack { track } => select_track(mut s, track)
         .Lane { track, p } => lane_pointer(mut s, track, p)
         .NewClip => if s.tracks[s.selected_track].is_midi() { new_clip(mut s, s.selected_track, s.engine.position) } else { s.message = "Select a MIDI track to add a clip" }
-        .SplitClip => split_clip(mut s)
+        .SplitClip => split_clips(mut s)
         .LoopClip => loop_clip(mut s)
-        .DuplicateClip => duplicate_clip(mut s)
+        .DuplicateClip => duplicate_clips(mut s)
+        .CopyClips => copy_selection(mut s)
+        .PasteClips => paste_clips(mut s)
+        .PickTool { tool } => s.tool = tool
+        .NextSnap => s.snap = next_snap(s.snap)
+        .Flatten => flatten_clips(mut s)
+        .Pack => pack_clips(mut s)
         .ClipGain { db } => edit_clip(mut s) { mut c => c.gain_db = db }
-        .ClipFade { out, frames } => edit_clip(mut s) { mut c =>
-            if out { c.fade_out = std.num.min(frames, c.frames); c.fade_in = std.num.min(c.fade_in, c.frames - c.fade_out) }
-            else { c.fade_in = std.num.min(frames, c.frames); c.fit_fades() }
-        }
+        .ClipFade { out, frames } => edit_clip(mut s) { mut c => c.set_fade(out, frames) }
         .ClipCurve { edge } => edit_clip(mut s) { mut c =>
             match edge {
                 .In => c.in_curve = EQUAL_POWER - c.in_curve
@@ -515,9 +506,18 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             }
         }
         .Crossfade => cycle_crossfade(mut s)
-        .ToggleTakes { track } => s.tracks[track].show_takes = !s.tracks[track].show_takes
+        .ToggleTakes { track } => { s.tracks[track].show_takes = !s.tracks[track].show_takes; reveal_track(mut s, track) }
         .ToggleAuto { track } => toggle_auto(mut s, track)
-        .TakeLane { track, row, p } => take_pointer(mut s, track, row, p)
+        .TakeLane { track, take, p } => take_pointer(mut s, track, take, p)
+        .UseTake { track, take } => use_take(mut s, track, take)
+        .Head { track, p } => head_pointer(mut s, track, p)
+        .Import => Audio.app_choose_audio()
+        .DeleteTrack => delete_track(mut s, s.selected_track)
+        .DuplicateTrack => duplicate_track(mut s, s.selected_track)
+        .MoveTrack { by } => move_track(mut s, s.selected_track, s.selected_track.to_i64() + by)
+        .FocusName => {}
+        .TypeName { text } => if std.mem.take(mut s.rename) is .Some(r) { s.rename = .Some(Rename { track: r.track, text }) }
+        .EndRename { keep } => end_rename(mut s, keep)
         .Auto { track, lane, p } => auto_pointer(mut s, track, lane, p)
         .NextAutoMode { track } => next_mode(mut s, track)
         .PickTarget { track } => open_targets(mut s, track)
@@ -526,7 +526,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .RemoveLane { track, lane } => remove_lane(mut s, track, lane)
         .Undo => step(mut s, false)
         .Redo => step(mut s, true)
-        .Delete => if !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clip(mut s) }
+        .Delete => if !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clips(mut s) }
         .ToggleRoll => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None); clamp_roll(mut s) }
         .ToggleMixer => {
             s.show_mixer = s.roll.open || !s.show_mixer
@@ -544,7 +544,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         }
         .Grid { p } => grid_pointer(mut s, p)
         .Velocity { p } => velocity_pointer(mut s, p)
-        .SelectAllNotes => select_all_notes(mut s)
+        .SelectAllNotes => if s.roll.open && s.roll_clip().is_some() { select_all_notes(mut s) } else { select_all_clips(mut s) }
         .PianoKey { pitch } => audition(mut s, pitch)
         .ToggleTyping => toggle_typing(mut s)
         .MidiTake { take } => choose_midi_take(mut s, take)
@@ -614,11 +614,12 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .CarryInsert { carry } => s.carry = carry
         .MoveInsert { bus, slot, to_bus, to_slot } => move_insert(mut s, bus, slot, to_bus, to_slot)
         .EditInsert { bus, slot } => edit_insert(mut s, bus, slot)
-        .Zoom { factor } => s.pps = std.f32.clamp(s.pps * factor, 6.0, 200.0)
-        .Scroll { seconds } => {
-            s.view_start = std.f64.max(0.0, s.view_start.to_f64() + seconds * SAMPLE_RATE).to_u64()
-        }
+        .Zoom { factor } => zoom_by(mut s, factor)
+        .ZoomFit => zoom_fit(mut s)
+        .Wheel { x, dx, dy, zoom } => wheel(mut s, x, dx, dy, zoom)
+        .Scroll { seconds } => scroll_by(mut s, (seconds * s.pps.to_f64()).to_f32())
     }
+    clamp_lanes(mut s)
     if records {
         if gesture.is_some() {
             s.history.open = gesture
@@ -635,6 +636,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     }
     follow_export(mut s)
     poll_folder(mut s)
+    poll_window(mut s)
     watch_inserts(mut s)
     follow(mut s)
 }

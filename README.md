@@ -21,10 +21,13 @@ Run it from the repository root: projects are read from and written to `projects
 | E | Open or close the rack |
 | N | Switch between piano roll and mixer |
 | Q | Musical typing on or off |
-| Cmd+T, Cmd+D | Split the selected clip at the playhead, duplicate it |
+| 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
+| F | Fit all clips into the view |
+| Cmd+T, Cmd+D | Split the selected clips at the playhead, duplicate them |
+| Cmd+C, Cmd+V | Copy the selected clips, paste them at the playhead |
 | Cmd+L | Loop the selected MIDI clip |
 | Cmd+A | Select all notes of the clip in the piano roll |
-| Backspace | Delete the selected breakpoint or notes, or else the selected clip |
+| Backspace | Delete the selected breakpoint or notes, or else the selected clips |
 | Cmd+S, Cmd+O | Save, load |
 | Cmd+. | Panic: silence every note and controller |
 
@@ -38,9 +41,19 @@ Below the rack are four plugin slots per strip, processed after it. **+ Insert**
 
 ## Clips, fades and takes
 
-Drag a clip to move it, or either edge to trim it; nothing in the file is lost. Dragging keeps to the grid unless Shift is held. The two handles at the top of a selected audio clip set its fades, and the bar under the transport has its gain, fades and their curves (linear or equal power). Two clips that overlap crossfade over the overlap; **Crossfade** gives the selected clip and the one that follows it an overlap of 10, 50 or 200 ms, or none.
+With the pointer, drag a clip to move it, or either edge to trim it; nothing in the file is lost. Hold Option to drag a copy. Edges and cuts land on the grid that **Snap** sets, unless Shift is held. Shift-click or a box drawn over empty lane space selects several clips, which then move, copy, duplicate and delete together. The scissors split where you click, the fade tool drags the fade of the nearer edge, and the pencil draws MIDI clips. A split never changes the sound: fades and crossfades run on across the cut.
 
-Recording over an audio clip adds a take to it, and recording with the loop on adds one per round. **Takes** unfolds them: swipe over a take to hear it there, double-click it to use all of it. Where the comp changes takes it crossfades over 10 ms.
+The two handles at the top of a selected audio clip set its fades, and the bar under the transport has its gain (from silence to +24 dB), fades and their curves (linear or equal power). Two clips that overlap crossfade over the overlap; **Crossfade** gives the selected clip and the one that follows it an overlap of 10, 50 or 200 ms, or none.
+
+Recording over an audio clip adds a take to it, and recording with the loop on adds one per round. **Takes** unfolds them under the **COMP** row, which shows what is heard: swipe over a take to hear it there, click it to switch the stretch between two changes to it, drag a change to move it, and click a take's name to use all of it. Where the comp changes takes it crossfades over 10 ms. **Flatten** replaces the clip by plain clips that sound the same, **Pack** turns the selected overlapping clips of a track into takes of one clip.
+
+**Import...** puts audio files (WAV, AIFF, MP3, M4A, FLAC) on the selected track at the playhead, and files dropped on a lane land where you drop them. They are copied into the project as 48 kHz WAV.
+
+Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). Pinch or Cmd+wheel zooms around the pointer.
+
+## Tracks
+
+Double-click a track's name to rename it, and drag its header to another place. The buttons in the header of the selected track move, duplicate and delete it, together with its clips, sends, automation and plugins; each is one undo step. The last track cannot be deleted.
 
 A clip of more than 10 seconds is played from its file, read ahead of the playhead, so its length costs no memory; shorter ones are held in memory. Keep the files where they are while the project is open.
 

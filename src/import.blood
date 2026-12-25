@@ -1,0 +1,100 @@
+/// Audio files from elsewhere: dropped on the window or chosen, copied into the project as WAV and put
+/// on a track.
+namespace daw
+
+/// Where files were dropped, in points from the window's top left; `dropped` is 0 for chosen ones.
+@repr(C) @derive(Copy)
+pub struct Place { x: f32 = 0.0, y: f32 = 0.0, dropped: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Pinch { x: f32 = 0.0, y: f32 = 0.0, scale: f32 = 1.0 }
+
+priv const MAX_PATH: u64 = 4096
+
+/// Collects what has happened to the window that the UI package does not tell of.
+pub fn poll_window(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let pinch = Pinch {}
+    if Audio.app_take_pinch(mut pinch) != 0 {
+        let x = pinch.x - (s.window_w - s.lane_w)
+        if x >= 0.0 { zoom_at(mut s, pinch.scale, x) }
+    }
+    if s.engine.recording != 0 || s.export.running() { return }
+    let place = Place {}
+    let bytes = Vec.filled<u8>(MAX_PATH, 0)
+    let n = Audio.app_next_file(mut place, mut bytes.items.slice_mut(0, MAX_PATH))
+    if n <= 0 { return }
+    commit(mut s)
+    let (track, at) = landing(s, place)
+    let done: u64 = 0
+    while n > 0 {
+        let path = std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? ""
+        if import_file(mut s, path, mut track, at) is .Some(end) {
+            at = end
+            done += 1
+        }
+        n = Audio.app_next_file(mut place, mut bytes.items.slice_mut(0, MAX_PATH))
+    }
+    if done > 1 { s.message = "Imported $done files" }
+    commit(mut s)
+}
+
+/// The track and frame that files go to. The track is past the last one where they need a new one.
+priv fn landing(s: State, place: Place) -> (u64, u64) {
+    let x = place.x - (s.window_w - s.lane_w)
+    let y = place.y - (TOP_H + EDIT_H + RULER_H + 2.0)
+    if place.dropped == 0 || y < 0.0 || y >= s.lanes_h() || x < -HEAD_W { return (s.selected_track, s.engine.position) }
+    let track = s.track_at(0, y + s.lanes_top)
+    (track.to_u64(), if x < 0.0 { 0 } else { s.snapped(s.frame_at(x), false) })
+}
+
+/// Puts a file on a track of audio, or on a new one if `track` is none, and returns where it ends.
+priv fn import_file(mut s: State, path: str, mut track: u64, at: u64) -> Option<u64> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47 { from = i + 1 } }
+    let title = path[from..path.len()].clone()
+    let needs_track = track >= s.tracks.len() || s.tracks[track].is_midi()
+    if needs_track && s.tracks.len() >= MAX_TRACKS {
+        s.message = "$MAX_TRACKS tracks is the limit"
+        return .None
+    }
+    let got = EngineClip {}
+    let status = Audio.source_load(std.bytes.of_str(path), mut got)
+    if status != 0 || got.id < 0 {
+        log("warn", "import.read", "status=$status $title")
+        s.message = "$title could not be read as audio (status $status)"
+        return .None
+    }
+    let file = new_file_name(s, title)
+    let kept = Audio.source_save(got.id, std.bytes.of_str(audio_path(file)))
+    let source = add_source(mut s, file.clone(), got)
+    if needs_track {
+        track = s.tracks.len()
+        s.tracks.push(new_track(.Audio, s.next_number(.Audio), s.auxes.len()))
+        number_tracks(mut s)
+        sync_engine(s)
+    }
+    s.clips.push(Clip.of(track, at, source, 0, got.frames))
+    select_track(mut s, track)
+    select_clip(mut s, .Some(.Audio { ix: s.clips.len() - 1 }))
+    sync_regions(s, track)
+    log("info", "import", "status=$kept frames=${got.frames} $title as $file")
+    s.message = if kept == 0 { "Imported $title" } else { "$title is on the track, but its copy was not written (status $kept)" }
+    .Some(at + got.frames)
+}
+
+/// A name in the project's audio folder that no file and no source has.
+priv fn new_file_name(s: State, title: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let stem = title.clone()
+    for i in 1..title.len() { if title.byte(i) == 46 { stem = title[0..i].clone() } }
+    stem = file_name(stem, "import")
+    let name = "$stem.wav"
+    let n: u64 = 1
+    try {
+        std.sys.Fs.make_dir_all("$PROJECT_DIR/audio")?
+        while s.source_named(name).is_some() || std.sys.Fs.exists(audio_path(name))? {
+            n += 1
+            name = "$stem-$n.wav"
+        }
+    } catch { std.sys.IoError { .. } => log("error", "import.name", "status=io cannot create $PROJECT_DIR/audio") }
+    name
+}

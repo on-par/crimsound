@@ -3,6 +3,9 @@
 /// A clip holds one or more takes in a content timeline of its own, which it enters at `offset`. Its
 /// comp says which take is heard when. `track_pieces` turns a track's clips into what the engine
 /// plays: runs of sources with a gain and ramps, crossfaded wherever two of them meet.
+///
+/// A cut is never heard. The clips it leaves share a `link`, and while they lie as they were cut they
+/// play and meet other clips as the one clip they came from; a fade cut in two goes on in both.
 namespace daw
 
 pub const LINEAR: u32 = 0
@@ -32,6 +35,11 @@ pub struct Clip {
     fade_out: u64 = 0
     in_curve: u32 = LINEAR
     out_curve: u32 = LINEAR
+    /// How much of the fades lies outside the clip: before its start, and after its end.
+    in_skip: u64 = 0
+    out_skip: u64 = 0
+    /// The same number above 0 for clips cut from one.
+    link: u64 = 0
     /// For the crossfade with the clip it starts in.
     cross_curve: u32 = EQUAL_POWER
     takes: Vec<Take>
@@ -46,7 +54,10 @@ pub const COMP_FADE: u64 = 480
 /// What rounds off an edge that cuts into sound: 2 ms.
 priv const EDGE_FADE: u64 = 96
 pub const MAX_TAKES: u64 = 64
-pub const CLIP_DB_MIN: f32 = -36.0
+/// The bottom of a clip's gain is silence.
+pub const CLIP_DB_MIN: f32 = -60.0
+/// Of a take that is never heard.
+priv const TAKE_DB_MIN: f32 = -120.0
 pub const CLIP_DB_MAX: f32 = 24.0
 
 pub fn Clip.of(track: u64, start: u64, source: u64, src: u64, frames: u64) -> Clip {
@@ -112,6 +123,7 @@ pub fn Clip.choose(mut c: Clip, from: u64, to: u64, take: u64) {
 priv fn Clip.widen(mut c: Clip, start: u64, end: u64) {
     if start < c.start {
         let by = c.start - start
+        c.in_skip = c.in_skip.saturating_sub(by)
         if by > c.offset {
             // The content has to begin earlier.
             let shift = by - c.offset
@@ -128,6 +140,7 @@ priv fn Clip.widen(mut c: Clip, start: u64, end: u64) {
     }
     if end > c.end() {
         let was = c.offset + c.frames
+        c.out_skip = c.out_skip.saturating_sub(end - c.end())
         c.frames = end - c.start
         c.paint(was, c.offset + c.frames, SILENCE)
     }
@@ -159,52 +172,158 @@ pub fn Clip.add_take(mut c: Clip, source: u64, src: u64, start: u64, frames: u64
 pub fn Clip.absorb(mut c: Clip, o: Clip) -> bool {
     for r in o.runs() {
         let t = o.takes[r.take]
-        if !c.add_take(t.source, t.src + r.from - t.at, o.start + r.from - o.offset, r.to - r.from, t.gain_db + o.gain_db - c.gain_db) { return false }
+        let gain = if o.gain_db <= CLIP_DB_MIN { TAKE_DB_MIN } else { std.f32.max(t.gain_db + o.gain_db - c.gain_db, TAKE_DB_MIN) }
+        if !c.add_take(t.source, t.src + r.from - t.at, o.start + r.from - o.offset, r.to - r.from, gain) { return false }
     }
     true
 }
 
-/// Moves the left edge to `start` as far as there is content, leaving the sound where it is.
+/// Moves a silent clip's silence into its takes, so that a take added to it can be heard.
+pub fn Clip.unmute(mut c: Clip) {
+    if c.gain_db > CLIP_DB_MIN { return }
+    c.gain_db = 0.0
+    for t in mut c.takes { t.gain_db = TAKE_DB_MIN }
+}
+
+/// Moves the left edge to `start` as far as there is content, leaving the sound where it is. So is a
+/// fade that began before the clip.
 pub fn Clip.trim_start(mut c: Clip, start: u64) {
     let first = c.start.saturating_sub(c.offset)
     let to = std.num.clamp(start, first, c.end() - std.num.min(MIN_FRAMES, c.frames))
+    let past = c.fade_out - c.out_skip > c.frames
+    if c.in_skip > 0 { c.in_skip = if to > c.start { c.in_skip + to - c.start } else { c.in_skip.saturating_sub(c.start - to) } }
     c.offset = c.offset + to - c.start
     c.frames = c.end() - to
     c.start = to
-    c.fit_fades()
+    c.fit_fades(c.in_skip > 0, past || c.out_skip > 0)
 }
 
 pub fn Clip.trim_end(mut c: Clip, end: u64) {
     let most = c.length().saturating_sub(c.offset)
+    let past = c.fade_in - c.in_skip > c.frames
+    let was = c.end()
     c.frames = std.num.min(std.num.max(end.saturating_sub(c.start), MIN_FRAMES), std.num.max(most, 1))
-    c.fit_fades()
+    if c.out_skip > 0 { c.out_skip = if c.end() < was { c.out_skip + was - c.end() } else { c.out_skip.saturating_sub(c.end() - was) } }
+    c.fit_fades(past || c.in_skip > 0, c.out_skip > 0)
 }
 
-pub fn Clip.fit_fades(mut c: Clip) {
-    c.fade_in = std.num.min(c.fade_in, c.frames)
-    c.fade_out = std.num.min(c.fade_out, c.frames - c.fade_in)
+/// Drops fades that have passed, and shortens the others to what the clip has room for. One that goes
+/// on outside the clip keeps its course.
+pub fn Clip.fit_fades(mut c: Clip, keep_in: bool, keep_out: bool) {
+    if c.in_skip >= c.fade_in { c.set_fade(false, 0) }
+    if c.out_skip >= c.fade_out { c.set_fade(true, 0) }
+    if !keep_in { c.fade_in = std.num.min(c.fade_in, c.frames) }
+    if !keep_out { c.fade_out = std.num.min(c.fade_out, if keep_in { c.frames } else { c.frames - c.fade_in }) }
+}
+
+/// Gives a clip a new fade that starts or ends at its edge, and the other fade what is left.
+pub fn Clip.set_fade(mut c: Clip, out: bool, frames: u64) {
+    let len = std.num.min(frames, c.frames)
+    if out {
+        c.fade_out = len
+        c.out_skip = 0
+        if c.in_skip == 0 && c.fade_in <= c.frames { c.fade_in = std.num.min(c.fade_in, c.frames - len) }
+    } else {
+        c.fade_in = len
+        c.in_skip = 0
+        if c.out_skip == 0 && c.fade_out <= c.frames { c.fade_out = std.num.min(c.fade_out, c.frames - len) }
+    }
+}
+
+/// How far a fade reaches into the clip.
+pub fn Clip.fade_shown(c: Clip, out: bool) -> u64 { std.num.min(if out { c.fade_out - c.out_skip } else { c.fade_in - c.in_skip }, c.frames) }
+
+/// Gives this part of `whole` the parts of its fades that reach it.
+priv fn Clip.share_fades(mut c: Clip, whole: Clip) {
+    let after = c.start - whole.start + whole.in_skip
+    let before = whole.end() - c.end() + whole.out_skip
+    c.fade_in = if after < whole.fade_in { whole.fade_in } else { 0 }
+    c.in_skip = if c.fade_in > 0 { after } else { 0 }
+    c.fade_out = if before < whole.fade_out { whole.fade_out } else { 0 }
+    c.out_skip = if c.fade_out > 0 { before } else { 0 }
 }
 
 /// Cuts the clip at `at`, which must lie inside it, and returns the right half. Both keep every take,
-/// and the cut itself cannot be heard.
+/// and with a common `link` above 0 the cut itself cannot be heard.
 pub fn Clip.split(mut c: Clip, at: u64) -> Clip {
+    let whole = c.clone()
     let left = at - c.start
     let right = c.clone()
     right.start = at
     right.offset += left
     right.frames -= left
-    right.fade_in = 0
-    right.fit_fades()
+    right.share_fades(whole)
     c.frames = left
-    c.fade_out = 0
-    c.fit_fades()
+    c.share_fades(whole)
     right
+}
+
+/// A link that no clip has yet.
+pub fn State.fresh_link(s: State) -> u64 {
+    let link: u64 = 0
+    for c in s.clips { link = std.num.max(link, c.link) }
+    link + 1
+}
+
+/// Takes all takes of another clip into this one's, as far as they reach, and plays what that one
+/// does where that one is. Its fades are lost, its gain is not.
+pub fn Clip.adopt(mut c: Clip, o: Clip) -> bool {
+    c.widen(o.start, o.end())
+    // Both contents begin at the same frame then.
+    let mine = c.start.to_i64() - c.offset.to_i64()
+    let first = o.start.to_i64() - o.offset.to_i64()
+    if first < mine {
+        let by = (mine - first).to_u64()
+        for t in mut c.takes { t.at += by }
+        for g in mut c.comp { g.from += by }
+        c.paint(0, by, SILENCE)
+        if c.comp[0].from > 0 {
+            let segs: Vec<Seg> = [Seg { from: 0, take: SILENCE }]
+            for g in c.comp { segs.push(g) }
+            c.comp = segs
+        }
+        c.offset += by
+        mine = first
+    }
+    let shift = (first - mine).to_u64()
+    let places: Vec<u64> = []
+    for t in o.takes {
+        let gain = if o.gain_db <= CLIP_DB_MIN { TAKE_DB_MIN } else { std.f32.max(t.gain_db + o.gain_db - c.gain_db, TAKE_DB_MIN) }
+        let take = Take { at: t.at + shift, gain_db: gain, ..t }
+        let place = c.takes.len()
+        // What was cut from one clip has the same takes.
+        for i in 0..c.takes.len() { if c.takes[i].source == take.source && c.takes[i].src == take.src && c.takes[i].at == take.at && c.takes[i].frames == take.frames && c.takes[i].gain_db == gain { place = i } }
+        if place == c.takes.len() {
+            if place >= MAX_TAKES { return false }
+            c.takes.push(take)
+        }
+        places.push(place)
+    }
+    for r in o.runs() { c.paint(r.from + shift, r.to + shift, places[r.take]) }
+    true
 }
 
 /// A run of one source on the timeline, before it goes to the engine.
 pub struct Piece { start: u64, end: u64, src: u64, source: u64, gain: f32, ramps: Vec<EngineRamp> }
 
-priv struct Span { clip: u64, start: u64, end: u64, pieces: Vec<Piece>, crossed_in: bool = false, crossed_out: bool = false }
+/// A clip on its track. `joined` says that the sound runs on over that edge, `crossed` that a
+/// crossfade has taken the place of its fade.
+priv struct Part { clip: u64, start: u64, end: u64, pieces: Vec<Piece>, joined_in: bool = false, joined_out: bool = false, crossed_in: bool = false, crossed_out: bool = false }
+
+/// Clips that meet others as one: a clip, or all that were cut from it and still touch.
+priv struct Span { start: u64, end: u64, parts: Vec<Part> }
+
+/// `a - b`, which below 0 wraps around. The engine reads the start of a ramp that way.
+@overflow(wrap)
+priv fn below(a: u64, b: u64) -> u64 { a - b }
+
+/// What a ramp makes of the gain at `frame`.
+pub fn EngineRamp.gain_at(r: EngineRamp, frame: u64) -> f32 {
+    let t: f32 = 1.0
+    if frame < r.to { t = std.f32.max(0.0, 1.0 - ((r.to - frame).to_f64() / below(r.to, r.from).to_f64()).to_f32()) }
+    if r.up == 0 { t = 1.0 - t }
+    if r.curve == EQUAL_POWER { std.f32.sin(t * std.f32.PI * 0.5) } else { t }
+}
 
 /// The crossfade between two runs that meet at `at`: centred there as far as both takes reach.
 priv fn meeting(at: u64, left: Run, right: Run, left_end: u64, right_start: u64) -> (u64, u64) {
@@ -248,123 +367,313 @@ priv fn Clip.pieces(c: Clip) -> Vec<Piece> {
         if next.is_empty() && r.to < last && r.to < t.at + t.frames {
             ramps.push(EngineRamp { from: c.time_of(std.num.max(r.to.saturating_sub(EDGE_FADE), r.from)), to: c.time_of(r.to), up: 0 })
         }
-        out.push(Piece { start: c.time_of(from), end: c.time_of(to), src: t.src + from - t.at, source: t.source, gain: gain_of_clip(c.gain_db + t.gain_db), ramps })
+        out.push(Piece { start: c.time_of(from), end: c.time_of(to), src: t.src + from - t.at, source: t.source, gain: gain_of_clip(c.gain_db, t.gain_db), ramps })
         ramps = next
         from = next_from
     }
     out
 }
 
-/// Unlike a fader's, a clip's gain has no floor that means silence.
-pub fn gain_of_clip(db: f32) -> f32 { std.f32.pow(10.0, db / 20.0) }
+/// The gain of a take in a clip.
+pub fn gain_of_clip(clip_db: f32, take_db: f32) -> f32 { if clip_db <= CLIP_DB_MIN || take_db <= TAKE_DB_MIN { 0.0 } else { std.f32.pow(10.0, (clip_db + take_db) / 20.0) } }
 
-priv fn ramp_all(mut pieces: Vec<Piece>, ramp: EngineRamp) {
-    for p in mut pieces { if p.start < ramp.to && p.end > ramp.from { p.ramps.push(ramp) } }
+/// Fades `pieces` over `len` frames up to `to`. The fade may begin before the timeline does.
+priv fn ramp_all(mut pieces: Vec<Piece>, to: u64, len: u64, up: u32, curve: u32) {
+    let from = to.saturating_sub(len)
+    for p in mut pieces { if p.start < to && p.end > from { p.ramps.push(EngineRamp { from: below(to, len), to, up, curve }) } }
 }
 
-/// True if the sound runs on from the end of `a` into the start of `b`, as after a split.
-priv fn runs_on(a: Span, b: Span) -> bool {
+/// True if the sound runs on from the end of `a` into the start of `b`, as after a cut.
+priv fn runs_on(a: Part, b: Part) -> bool {
     if a.end != b.start || a.pieces.is_empty() || b.pieces.is_empty() { return false }
     let x = a.pieces[a.pieces.len() - 1]
     let y = b.pieces[0]
-    x.end == y.start && x.source == y.source && x.src + (x.end - x.start) == y.src && x.gain == y.gain
+    x.end == y.start && x.end == a.end && x.source == y.source && x.src + (x.end - x.start) == y.src && (x.gain - y.gain).abs() <= x.gain * 0.00001
+}
+
+/// True if `b` still lies behind `a` as when they were cut from one clip.
+priv fn follows(a: Clip, b: Clip) -> bool {
+    a.link > 0 && a.link == b.link && a.start + b.offset == b.start + a.offset && a.start < b.start && b.start <= a.end()
+}
+
+priv fn same_takes(a: Clip, b: Clip) -> bool {
+    if a.takes.len() != b.takes.len() { return false }
+    for i in 0..a.takes.len() {
+        let (x, y) = (a.takes[i], b.takes[i])
+        if x.source != y.source || x.src != y.src || x.frames != y.frames || x.at != y.at || x.gain_db != y.gain_db { return false }
+    }
+    true
+}
+
+/// True if neither clip has a fade of its own where `b` follows `a`.
+priv fn seamless(a: Clip, b: Clip) -> bool { (a.fade_out == 0 || a.out_skip > 0) && (b.fade_in == 0 || b.in_skip > 0) }
+
+/// The clip that `b` and `a` before it were cut from.
+priv fn rejoined(a: Clip, b: Clip) -> Clip {
+    let whole = a.clone()
+    let cut = b.offset
+    whole.frames += b.frames
+    whole.comp = [g for g in a.comp if g.from < cut]
+    // A cut is a take change only if the comp has been changed beside it.
+    let to = b.take_at(cut)
+    if whole.take_at(cut) != to { whole.comp.push(Seg { from: cut, take: to }) }
+    for g in b.comp { if g.from > cut { whole.comp.push(g) } }
+    whole
+}
+
+/// The part of `pieces` between two frames, with the gains `c` gives them.
+priv fn cut_pieces(pieces: Vec<Piece>, c: Clip) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in pieces {
+        let start = std.num.max(p.start, c.start)
+        let end = std.num.min(p.end, c.end())
+        if start < end { out.push(Piece { start, end, src: p.src + start - p.start, source: p.source, gain: p.gain * gain_of_clip(c.gain_db, 0.0), ramps: p.ramps.clone() }) }
+    }
+    out
+}
+
+/// The clips of a track by start, of those that start together the longest first, and joined to
+/// spans. Nothing is faded yet but what their comps need.
+priv fn track_spans(s: State, track: u64) -> Vec<Span> {
+    let order = [i for i in 0..s.clips.len() if s.clips[i].track == track && s.clips[i].frames > 0]
+    order.sort_by { a, b =>
+        let x = s.clips[a]
+        let y = s.clips[b]
+        if x.start != y.start { x.start.cmp(y.start) } else if x.end() != y.end() { y.end().cmp(x.end()) } else { a.cmp(b) }
+    }
+    let groups: Vec<Vec<u64>> = []
+    for i in order {
+        let into = groups.len()
+        for g in 0..groups.len() { if follows(s.clips[groups[g][groups[g].len() - 1]], s.clips[i]) { into = g } }
+        if into < groups.len() { groups[into].push(i) } else { groups.push([i]) }
+    }
+    let spans = [span_of(s, g) for g in groups]
+    spans.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else if a.end != b.end { b.end.cmp(a.end) } else { a.parts[0].clip.cmp(b.parts[0].clip) } }
+    spans
+}
+
+priv fn span_of(s: State, clips: Vec<u64>) -> Span {
+    let first = s.clips[clips[0]]
+    let span = Span { start: first.start, end: first.end(), parts: [] }
+    let k: u64 = 0
+    while k < clips.len() {
+        // Neighbours that differ in no take are played as the one clip they were, so that a take
+        // change beside a cut keeps its crossfade.
+        let whole = s.clips[clips[k]].clone()
+        let n = k + 1
+        while n < clips.len() && s.clips[clips[n]].start == whole.end() && same_takes(whole, s.clips[clips[n]]) {
+            whole = rejoined(whole, s.clips[clips[n]])
+            n += 1
+        }
+        let alone = n == k + 1
+        if !alone { whole.gain_db = 0.0 }
+        let pieces = whole.pieces()
+        for i in k..n {
+            let c = s.clips[clips[i]]
+            let part = Part { clip: clips[i], start: c.start, end: c.end(), pieces: if alone { std.mem.take(mut pieces) } else { cut_pieces(pieces, c) } }
+            part.joined_in = i > k && s.clips[clips[i - 1]].gain_db == c.gain_db && seamless(s.clips[clips[i - 1]], c)
+            part.joined_out = i + 1 < n && s.clips[clips[i + 1]].gain_db == c.gain_db && seamless(c, s.clips[clips[i + 1]])
+            span.end = std.num.max(span.end, part.end)
+            span.parts.push(part)
+        }
+        k = n
+    }
+    span
 }
 
 /// What a track plays. Of two clips that overlap the one that starts later is on top: it crossfades
 /// with one that ends inside it over the whole overlap, and opens a gap in one that goes on after it.
 pub fn track_pieces(s: State, track: u64) -> Vec<Piece> {
-    let spans: Vec<Span> = []
-    for i in 0..s.clips.len() {
-        let c = s.clips[i]
-        if c.track == track && c.frames > 0 { spans.push(Span { clip: i, start: c.start, end: c.end(), pieces: c.pieces() }) }
-    }
-    spans.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) } }
-    for i in 0..spans.len() { for j in 0..i { lay_over(mut spans, j, i, s.clips[spans[i].clip].cross_curve) } }
-    let joined_in = Vec.filled<bool>(spans.len(), false)
-    let joined_out = Vec.filled<bool>(spans.len(), false)
-    for i in 0..spans.len() {
-        for j in 0..spans.len() {
-            if i != j && runs_on(spans[i], spans[j]) && s.clips[spans[i].clip].fade_out == 0 && s.clips[spans[j].clip].fade_in == 0 {
-                joined_out[i] = true
-                joined_in[j] = true
+    let spans = track_spans(s, track)
+    for span in mut spans {
+        for i in 0..span.parts.len() {
+            for j in 0..i {
+                let curve = s.clips[span.parts[i].clip].cross_curve
+                let top = Span { start: span.parts[i].start, end: span.parts[i].end, parts: [std.mem.replace(mut span.parts[i], Part { clip: 0, start: 0, end: 0, pieces: [] })] }
+                let under = Span { start: span.parts[j].start, end: span.parts[j].end, parts: [std.mem.replace(mut span.parts[j], Part { clip: 0, start: 0, end: 0, pieces: [] })] }
+                lay_over(mut under, mut top, curve)
+                span.parts[i] = top.parts.pop() ?? Part { clip: 0, start: 0, end: 0, pieces: [] }
+                span.parts[j] = under.parts.pop() ?? Part { clip: 0, start: 0, end: 0, pieces: [] }
             }
         }
     }
-    let all: Vec<Piece> = []
+    let none = Span { start: 0, end: 0, parts: [] }
     for i in 0..spans.len() {
-        let c = s.clips[spans[i].clip]
-        let (from, to) = (c.start, c.end())
-        let cut_in = c.offset > 0
-        let cut_out = c.offset + c.frames < c.length()
-        if !spans[i].crossed_in && !joined_in[i] && (c.fade_in > 0 || cut_in) {
-            let len = if c.fade_in > 0 { c.fade_in } else { std.num.min(EDGE_FADE, c.frames / 2) }
-            ramp_all(mut spans[i].pieces, EngineRamp { from, to: from + len, up: 1, curve: if c.fade_in > 0 { c.in_curve } else { LINEAR } })
-        }
-        if !spans[i].crossed_out && !joined_out[i] && (c.fade_out > 0 || cut_out) {
-            let len = if c.fade_out > 0 { c.fade_out } else { std.num.min(EDGE_FADE, c.frames / 2) }
-            ramp_all(mut spans[i].pieces, EngineRamp { from: to - len, to, up: 0, curve: if c.fade_out > 0 { c.out_curve } else { LINEAR } })
+        for j in 0..i {
+            let top = std.mem.replace(mut spans[i], none.clone())
+            lay_over(mut spans[j], mut top, s.clips[top.parts[0].clip].cross_curve)
+            spans[i] = top
         }
     }
-    for n in move spans { for p in move n.pieces { if p.end > p.start { all.push(p) } } }
-    all.sort_by { a, b => a.start.cmp(b.start) }
+    let parts: Vec<Part> = []
+    for n in move spans { for p in move n.parts { parts.push(p) } }
+    for i in 0..parts.len() {
+        for j in 0..parts.len() {
+            if i == j || !runs_on(parts[i], parts[j]) || !seamless(s.clips[parts[i].clip], s.clips[parts[j].clip]) { continue }
+            parts[i].joined_out = true
+            parts[j].joined_in = true
+        }
+    }
+    let all: Vec<Piece> = []
+    for i in 0..parts.len() {
+        let c = s.clips[parts[i].clip]
+        let (cut_in, cut_out) = c.cuts()
+        let from = below(c.start, c.in_skip)
+        let to = c.end() + c.out_skip
+        // A fade that began in an earlier part gives way together with that part's.
+        let crossed_in = parts[i].crossed_in
+        let crossed_out = parts[i].crossed_out
+        if c.in_skip > 0 { for p in parts { if p.start == from && related(c, s.clips[p.clip]) { crossed_in = p.crossed_in } } }
+        if c.out_skip > 0 { for p in parts { if p.end == to && related(c, s.clips[p.clip]) { crossed_out = p.crossed_out } } }
+        if c.fade_in > 0 && !crossed_in { ramp_all(mut parts[i].pieces, c.start + c.fade_in - c.in_skip, c.fade_in, 1, c.in_curve) }
+        if c.fade_out > 0 && !crossed_out { ramp_all(mut parts[i].pieces, to, c.fade_out, 0, c.out_curve) }
+        if cut_in && (c.fade_in == 0 || c.in_skip > 0) && !parts[i].crossed_in && !parts[i].joined_in { ramp_all(mut parts[i].pieces, c.start + EDGE_FADE, EDGE_FADE, 1, LINEAR) }
+        if cut_out && (c.fade_out == 0 || c.out_skip > 0) && !parts[i].crossed_out && !parts[i].joined_out { ramp_all(mut parts[i].pieces, c.end(), EDGE_FADE, 0, LINEAR) }
+    }
+    for n in move parts { for p in move n.pieces { if p.end > p.start { all.push(p) } } }
+    all.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { a.src.cmp(b.src) } }
     all
 }
 
-/// Settles the overlap of `spans[j]` with `spans[i]`, which starts later or is shorter.
-priv fn lay_over(mut spans: Vec<Span>, j: u64, i: u64, curve: u32) {
-    let (from, to) = (spans[i].start, spans[i].end)
-    let (under, end) = (spans[j].start, spans[j].end)
+priv fn related(a: Clip, b: Clip) -> bool { a.link > 0 && a.link == b.link && a.start + b.offset == b.start + a.offset }
+
+/// Whether the clip's edges cut into the sound of a take.
+priv fn Clip.cuts(c: Clip) -> (bool, bool) {
+    let runs = c.runs()
+    if runs.is_empty() { return (false, false) }
+    let (a, b) = (runs[0], runs[runs.len() - 1])
+    let last = c.takes[b.take]
+    (a.from == c.offset && a.from > c.takes[a.take].at, b.to == c.offset + c.frames && b.to < last.at + last.frames)
+}
+
+priv fn Span.ramp(mut n: Span, from: u64, to: u64, up: u32, curve: u32) { for p in mut n.parts { ramp_all(mut p.pieces, to, to - from, up, curve) } }
+priv fn Span.cross_in(mut n: Span) { for p in mut n.parts { if p.start == n.start { p.crossed_in = true } } }
+priv fn Span.cross_out(mut n: Span) { for p in mut n.parts { if p.end == n.end { p.crossed_out = true } } }
+
+/// Settles the overlap of `low` with `top`, which starts later or is shorter.
+priv fn lay_over(mut low: Span, mut top: Span, curve: u32) {
+    let (from, to) = (top.start, top.end)
+    let (under, end) = (low.start, low.end)
     if end <= from { return }
     if under == from && end == to {
-        spans[j].pieces.clear()
+        for p in mut low.parts { p.pieces.clear() }
         return
     }
     if end < to {
-        ramp_all(mut spans[j].pieces, EngineRamp { from, to: end, up: 0, curve })
-        ramp_all(mut spans[i].pieces, EngineRamp { from, to: end, up: 1, curve })
-        spans[j].crossed_out = true
-        spans[i].crossed_in = true
+        low.ramp(from, end, 0, curve)
+        top.ramp(from, end, 1, curve)
+        low.cross_out()
+        top.cross_in()
         return
     }
     let fade = std.num.min(COMP_FADE, (to - from) / 2)
-    let kept: Vec<Piece> = []
     let down = EngineRamp { from, to: from + fade, up: 0, curve }
     let up = EngineRamp { from: to - fade, to, up: 1, curve }
-    for p in std.mem.take(mut spans[j].pieces) {
-        if under < from && p.start < down.to {
-            let before = p.clone()
-            before.end = std.num.min(p.end, down.to)
-            if before.end > down.from { before.ramps.push(down) }
-            kept.push(before)
+    for part in mut low.parts {
+        let kept: Vec<Piece> = []
+        for p in std.mem.take(mut part.pieces) {
+            if under < from && p.start < down.to {
+                let before = p.clone()
+                before.end = std.num.min(p.end, down.to)
+                if before.end > down.from { before.ramps.push(down) }
+                kept.push(before)
+            }
+            if p.end > up.from && end > to {
+                let after = p.clone()
+                after.start = std.num.max(p.start, up.from)
+                after.src += after.start - p.start
+                if after.start < up.to { after.ramps.push(up) }
+                kept.push(after)
+            }
         }
-        if p.end > up.from && end > to {
-            let after = p.clone()
-            after.start = std.num.max(p.start, up.from)
-            after.src += after.start - p.start
-            if after.start < up.to { after.ramps.push(up) }
-            kept.push(after)
-        }
+        part.pieces = kept
     }
-    spans[j].pieces = kept
     if under < from {
-        ramp_all(mut spans[i].pieces, EngineRamp { from, to: down.to, up: 1, curve })
-        spans[i].crossed_in = true
+        top.ramp(from, down.to, 1, curve)
+        top.cross_in()
     }
     if end > to {
-        ramp_all(mut spans[i].pieces, EngineRamp { from: up.from, to, up: 0, curve })
-        spans[i].crossed_out = true
-    } else { spans[j].crossed_out = true }
+        top.ramp(up.from, to, 0, curve)
+        top.cross_out()
+    } else { low.cross_out() }
 }
 
-/// The overlap of a clip with the next one that starts inside it, if it ends in that one.
-pub fn State.crossfade_after(s: State, ix: u64) -> Option<(u64, u64)> {
-    let c = s.clips[ix]
-    let found: Option<(u64, u64)> = .None
-    for i in 0..s.clips.len() {
-        let o = s.clips[i]
-        if i != ix && o.track == c.track && o.start >= c.start && o.start < c.end() && o.end() > c.end() { found = .Some((o.start, c.end())) }
+/// Where two clips of a track sound together, and how one gives way to the other.
+@derive(Copy)
+pub struct Crossing { from: u64, to: u64, curve: u32 }
+
+pub fn track_crossings(s: State, track: u64) -> Vec<Crossing> {
+    let out: Vec<Crossing> = []
+    let spans = track_spans(s, track)
+    for i in 0..spans.len() {
+        let top = spans[i]
+        for j in 0..i { if spans[j].end > top.start && spans[j].end < top.end { out.push(Crossing { from: top.start, to: spans[j].end, curve: s.clips[top.parts[0].clip].cross_curve }) } }
+        for k in 1..top.parts.len() {
+            let a = top.parts[k - 1]
+            let b = top.parts[k]
+            if a.end > b.start && a.end < b.end { out.push(Crossing { from: b.start, to: a.end, curve: s.clips[b.clip].cross_curve }) }
+        }
     }
-    found
+    out
+}
+
+/// Cuts a clip at a frame inside it. The right half goes to the end of the list, whose place is returned.
+pub fn State.cut_clip(mut s: State, ix: u64, at: u64) -> u64 {
+    if s.clips[ix].link == 0 { s.clips[ix].link = s.fresh_link() }
+    let right = s.clips[ix].split(at)
+    s.clips.push(right)
+    s.clips.len() - 1
+}
+
+/// The clips that play what one clip with several takes does, each with one take. They stay linked, so
+/// they meet the clips around them as that one did. Nothing if a cut runs through one of its take
+/// changes, or if it uses scraps of a millisecond or two: such clips could not sound the same.
+pub fn State.flattened(s: State, ix: u64) -> Option<Vec<Clip>> {
+    let c = s.clips[ix]
+    let link = if c.link > 0 { c.link } else { s.fresh_link() }
+    let alone = c.pieces()
+    for n in track_spans(s, c.track) {
+        for p in n.parts {
+            // The clips around it have to sound the same without it, too.
+            if p.start > c.end() || p.end < c.start || !related(c, s.clips[p.clip]) { continue }
+            if p.clip == ix || same_takes(c, s.clips[p.clip]) { if !same_pieces(p.pieces, s.clips[p.clip].pieces()) { return .None } }
+        }
+    }
+    // Neither can they keep the edge of a scrap that is shorter than the fade it needs.
+    for p in alone { for r in p.ramps { if r.curve == LINEAR && r.to - r.from < EDGE_FADE { return .None } } }
+    let runs = c.runs()
+    let out: Vec<Clip> = []
+    for i in 0..alone.len() {
+        let p = alone[i]
+        let part = c.clone()
+        part.link = link
+        if i > 0 {
+            part.start = p.start
+            part.cross_curve = EQUAL_POWER
+        }
+        let end = if i + 1 < alone.len() { std.num.max(p.end, alone[i + 1].start) } else { c.end() }
+        part.frames = end - part.start
+        part.offset = c.offset + part.start - c.start
+        part.takes = [c.takes[runs[i].take]]
+        let from = c.offset + p.start - c.start
+        let to = c.offset + p.end - c.start
+        part.comp = if from > 0 { [Seg { from: 0, take: SILENCE }, Seg { from, take: 0 }] } else { [Seg { from: 0, take: 0 }] }
+        if p.end < end { part.comp.push(Seg { from: to, take: SILENCE }) }
+        part.share_fades(c)
+        out.push(part)
+    }
+    .Some(out)
+}
+
+priv fn same_pieces(a: Vec<Piece>, b: Vec<Piece>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.start != y.start || x.end != y.end || x.src != y.src || x.source != y.source || x.ramps.len() != y.ramps.len() { return false }
+        for k in 0..x.ramps.len() { if x.ramps[k].from != y.ramps[k].from || x.ramps[k].to != y.ramps[k].to || x.ramps[k].up != y.ramps[k].up { return false } }
+    }
+    true
 }
 
 /// Passes what a track plays on to the engine.
@@ -396,6 +705,7 @@ pub fn record_pass(mut s: State, track: u64, source: u64, src: u64, start: u64, 
         return s.clips.len() - 1
     }
     let folder = s.clips[ix].clone()
+    folder.unmute()
     let fits = true
     for i in rest { fits = fits && folder.absorb(s.clips[i]) }
     fits = fits && folder.add_take(source, src, start, frames, -folder.gain_db)

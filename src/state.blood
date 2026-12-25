@@ -16,6 +16,8 @@ pub enum TrackKind { Audio, Midi }
 /// A mixer strip. The aux returns and the master are strips too: they never arm and have no sends.
 pub struct Track {
     name: str
+    /// Tells tracks apart whatever their order.
+    uid: u64 = 0
     kind: TrackKind = .Audio
     db: f32 = 0.0
     pan: f32 = 0.0
@@ -69,6 +71,17 @@ pub struct State {
     first_strip: u64 = 0
     selected_track: u64 = 0
     selected: Option<ClipRef> = .None
+    /// The other selected clips.
+    also: Vec<ClipRef> = []
+    board: Board = Board {}
+    /// The selected clips as they were when a drag began, and those a swipe adds to.
+    held: Vec<Held> = []
+    kept: Vec<ClipRef> = []
+    tool: ArrangeTool = .Pointer
+    snap: Snap = .Adaptive
+    rename: Option<Rename> = .None
+    /// For the next track.
+    next_uid: u64 = 1
     /// For a MIDI track's rack: its effects instead of its instrument.
     show_fx: bool = false
     synth_page: SynthPage = .Sound
@@ -103,6 +116,10 @@ pub struct State {
     /// Left edge of the arrange view in frames, its zoom in points per second, and its width.
     view_start: u64 = 0
     pps: f32 = 48.0
+    /// How far the tracks are scrolled up, in points.
+    lanes_top: f32 = 0.0
+    /// Whether the view goes along with the playhead. Scrolling away from it stops that.
+    follows: bool = true
     window_w: f32 = WINDOW_W
     lane_w: f32 = lane_width(WINDOW_W, true)
     window_h: f32 = WINDOW_H
@@ -163,11 +180,19 @@ pub enum Msg {
     Save
     Load
     AddTrack { kind: TrackKind }
+    /// Asks for audio files to put on the selected track.
+    Import
     Lane { track: u64, p: Pointer }
     NewClip
     SplitClip
     LoopClip
     DuplicateClip
+    CopyClips
+    PasteClips
+    PickTool { tool: ArrangeTool }
+    NextSnap
+    Flatten
+    Pack
     /// For the selected audio clip.
     ClipGain { db: f32 }
     ClipFade { out: bool, frames: u64 }
@@ -176,7 +201,18 @@ pub enum Msg {
     /// Unfolds or folds a track's lanes.
     ToggleTakes { track: u64 }
     ToggleAuto { track: u64 }
-    TakeLane { track: u64, row: u64, p: Pointer }
+    /// The comp's row without a `take`.
+    TakeLane { track: u64, take: Option<u64>, p: Pointer }
+    UseTake { track: u64, take: u64 }
+    Head { track: u64, p: Pointer }
+    DeleteTrack
+    DuplicateTrack
+    /// Moves the selected track by this many places.
+    MoveTrack { by: i64 }
+    /// The field for the name is there now and can take the keyboard.
+    FocusName
+    TypeName { text: str }
+    EndRename { keep: bool }
     Auto { track: u64, lane: u64, p: Pointer }
     NextAutoMode { track: u64 }
     PickTarget { track: u64 }
@@ -269,7 +305,10 @@ pub enum Msg {
     MoveInsert { bus: u64, slot: u64, to_bus: u64, to_slot: u64 }
     EditInsert { bus: u64, slot: u64 }
     Zoom { factor: f32 }
+    ZoomFit
     Scroll { seconds: f64 }
+    /// In points; `x` is where in the lanes.
+    Wheel { x: f32, dx: f32, dy: f32, zoom: bool }
 }
 
 pub fn State.new() -> State {
@@ -277,7 +316,9 @@ pub fn State.new() -> State {
     let auxes = default_auxes()
     for i in 1..=2u64 { tracks.push(new_track(.Audio, i, auxes.len())) }
     tracks.push(new_track(.Midi, 1, auxes.len()))
-    State { tracks, auxes, master: Track { name: "Master" }, message: "Ready" }
+    let s = State { tracks, auxes, master: Track { name: "Master" }, message: "Ready" }
+    number_tracks(mut s)
+    s
 }
 
 /// Adding a return here, up to `MAX_AUXES`, gives it a strip and every track a send to it.

@@ -231,6 +231,22 @@ void daw_app_choose_folder(void);
 int64_t daw_app_chosen_folder(uint8_t *out, size_t cap);
 void daw_app_reveal(const uint8_t *path, size_t path_len);
 
+// In points from the top left of the window; `dropped` is 0 for a file from the chooser.
+typedef struct {
+    float x, y;
+    uint32_t dropped;
+} DawPlace;
+typedef struct {
+    float x, y, scale;
+} DawPinch;
+// Readable when the two functions below have something new, or -1.
+int32_t daw_app_wake_fd(void);
+// How far fingers were spread since the last call, and where. False if they were not.
+uint32_t daw_app_take_pinch(DawPinch *out);
+void daw_app_choose_audio(void);
+// The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
+int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);
+
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".
 enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND, DAW_PLUGIN_ROLE };
@@ -250,6 +266,10 @@ void daw_plugin_cancel(uint32_t bus, uint32_t slot);
 // Moves a running plugin, editor and all, to another slot of its kind, whose plugin takes its place. With
 // `shift`, on one bus, the plugins between move up instead. It fades out and in again over a chunk.
 int32_t daw_plugin_move(uint32_t bus, uint32_t slot, uint32_t to_bus, uint32_t to_slot, uint32_t shift);
+// Puts the plugins of all tracks in a new order: track `i` gets those of track `from[i]`, or none if
+// that is UINT32_MAX. Plugins of tracks that are not in `from` are removed. One that was still loading
+// is given up and has to be inserted again.
+void daw_plugin_order(const uint32_t *from, size_t count);
 void daw_plugin_set_bypass(uint32_t bus, uint32_t slot, uint32_t on);
 // The state as text. Returns its length, having written it only if it fits in `cap`, or an error.
 int64_t daw_plugin_state(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap);
@@ -294,6 +314,8 @@ int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t c
 // Both write one absolute peak per DAW_PEAK_FRAMES frames and return how many were written.
 uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap);
 uint64_t daw_audio_take_peaks(uint64_t first_bin, float *out, size_t cap);
+// Writes a whole source as a 48 kHz float WAV.
+int32_t daw_audio_source_save(int32_t id, const uint8_t *path, size_t path_len);
 
 int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);
 void daw_midi_set_synth(uint32_t track, const void *params);

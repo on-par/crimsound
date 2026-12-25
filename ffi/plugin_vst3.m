@@ -6,8 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_BUSES 8
+#define MAX_BUSES 64
 #define MAX_SLIDERS 200
+#define PARAM_STEP 32 // moving automation is told at least this often
 
 enum { kRealtime = 0, kOffline = 2 }; // ProcessModes
 
@@ -15,10 +16,11 @@ enum { kRealtime = 0, kOffline = 2 }; // ProcessModes
 typedef struct {
     TUID cid;
     IPluginFactory *factory;
-} Effect;
+    bool instrument, effect; // or both
+} Found;
 
-static Effect *effects;
-static size_t effect_count;
+static Found *classes;
+static size_t class_count;
 static CFMutableArrayRef modules;   // CFBundleRef
 static CFMutableArrayRef factories; // IPluginFactory *, one reference each
 
@@ -34,6 +36,7 @@ typedef struct {
 
 typedef struct Vst3 {
     Plugin base;
+    struct Vst3 *next;
     IComponent *component;
     IAudioProcessor *processor;
     IEditController *controller; // may be NULL
@@ -41,16 +44,25 @@ typedef struct Vst3 {
     bool active;
     IConnectionPoint *component_end, *controller_end;
     IPlugView *view;
+    __unsafe_unretained NSView *sliders; // instead of a view of its own
     __unsafe_unretained NSView *view_parent;
     Handler handler;
     Frame frame;
-    // Audio thread only.
+    _Atomic int32_t restarts; // what it asked for with restartComponent, on any thread
     int32_t buses[2];
+    int32_t channels; // of its main output: 2, or 1, which is heard on both sides
+    // Which parameter a channel's controller moves. Written by the main thread.
+    _Atomic uint32_t mapping[16][kCountCtrlNumber];
+    Events *events; // of instruments
+    // Audio thread only.
     AudioBusBuffers io[2][MAX_BUSES];
     float input[2][CHUNK];
     ParamChanges in_changes, out_changes;
     ProcessContext context;
 } Vst3;
+
+static Vst3 *running;           // main thread: every one there is
+static _Atomic bool restarted;  // some of them has `restarts`
 
 static void let_go(void *object) {
     if (object) ((FUnknown *)object)->v->release(object);
@@ -76,25 +88,25 @@ static NSString *text_of(const char *s, size_t cap) {
         ?: [[NSString alloc] initWithData:bytes encoding:NSISOLatin1StringEncoding];
 }
 
-static void add_effects(IPluginFactory *factory, NSString *fallback_maker, PluginFound found) {
+static void add_classes(IPluginFactory *factory, NSString *fallback_maker, PluginFound found) {
     IPluginFactory *second = face_of(factory, IID_IPluginFactory2);
     PFactoryInfo info = {0};
     if (factory->v->get_factory_info(factory, &info) == kResultOk && info.vendor[0]) fallback_maker = text_of(info.vendor, sizeof info.vendor);
-    int32_t classes = factory->v->count_classes(factory);
-    for (int32_t i = 0; i < classes; i++) {
+    int32_t count = factory->v->count_classes(factory);
+    for (int32_t i = 0; i < count; i++) {
         PClassInfo2 c = {0};
         tresult r = second ? second->v->get_class_info2(second, i, &c) : factory->v->get_class_info(factory, i, (PClassInfo *)&c);
         if (r != kResultOk || strncmp(c.category, "Audio Module Class", sizeof c.category) != 0) continue;
         NSString *kinds = text_of(c.sub_categories, sizeof c.sub_categories);
-        if ([kinds containsString:@"Instrument"] && ![kinds containsString:@"Fx"]) continue;
-        Effect *more = realloc(effects, (effect_count + 1) * sizeof *effects);
+        bool instrument = [kinds containsString:@"Instrument"], effect = !instrument || [kinds containsString:@"Fx"];
+        Found *more = realloc(classes, (class_count + 1) * sizeof *classes);
         if (!more) {
             daw_log("error", "vst3.scan", DAW_ERR_NO_MEMORY, "");
             break;
         }
-        effects = more;
-        memcpy(effects[effect_count].cid, c.cid, sizeof(TUID));
-        effects[effect_count++].factory = factory;
+        classes = more;
+        classes[class_count] = (Found){.factory = factory, .instrument = instrument, .effect = effect};
+        memcpy(classes[class_count++].cid, c.cid, sizeof(TUID));
         NSMutableString *id = [NSMutableString stringWithString:@"vst3:"];
         for (size_t b = 0; b < sizeof(TUID); b++) [id appendFormat:@"%02x", (uint8_t)c.cid[b]];
         found((PluginEntry){
@@ -102,6 +114,7 @@ static void add_effects(IPluginFactory *factory, NSString *fallback_maker, Plugi
             .name = text_of(c.name, sizeof c.name),
             .maker = c.vendor[0] ? text_of(c.vendor, sizeof c.vendor) : fallback_maker,
             .kind = kinds.length ? [@"VST3 " stringByAppendingString:[kinds stringByReplacingOccurrencesOfString:@"|" withString:@" "]] : @"VST3 effect",
+            .role = instrument && effect ? @"both" : instrument ? @"instrument" : @"effect",
         });
     }
     let_go(second);
@@ -136,13 +149,14 @@ static bool load_bundle(NSURL *url, PluginFound found) {
         if (!fine(r)) daw_log("warn", "vst3.host_context", r, url.path.UTF8String);
         let_go(third);
     }
-    add_effects(factory, url.lastPathComponent.stringByDeletingPathExtension, found);
+    add_classes(factory, url.lastPathComponent.stringByDeletingPathExtension, found);
     return true;
 }
 
 uint32_t vst3_scan(PluginFound found) {
     modules = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
     factories = CFArrayCreateMutable(NULL, 0, NULL);
+    vst3_warm_pool();
     uint32_t loaded = 0;
     NSArray<NSString *> *roots = @[[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Audio/Plug-Ins/VST3"], @"/Library/Audio/Plug-Ins/VST3"];
     for (NSString *root in roots) {
@@ -178,9 +192,9 @@ void vst3_unload(void) {
     if (factories) CFRelease(factories);
     if (modules) CFRelease(modules);
     factories = modules = NULL;
-    free(effects);
-    effects = NULL;
-    effect_count = 0;
+    free(classes);
+    classes = NULL;
+    class_count = 0;
 }
 
 // What the plugin calls back
@@ -198,33 +212,33 @@ static tresult handler_query(void *self, const TUID iid, void **out) {
 
 static Vst3 *owner_of_handler(void *self) { return ((Handler *)self)->owner; }
 
+// Plugins are to call these on the main thread, but some do it while they render or from a thread of
+// their own. So they only leave a message.
+
 static tresult begin_edit(void *self, uint32_t id) {
-    Plugin *p = &owner_of_handler(self)->base;
-    const PluginParam *param = plugin_param(p, id);
-    if (param) plugin_edited(p, id, DAW_EDIT_BEGIN, p->kind->get(p, param));
+    plugin_edited(&owner_of_handler(self)->base, id, DAW_EDIT_BEGIN, 0);
     return kResultOk;
 }
 
 static tresult perform_edit(void *self, uint32_t id, double value) {
     Plugin *p = &owner_of_handler(self)->base;
-    if (!plugin_push_edit(p, id, value)) return kResultFalse;
-    if (plugin_param(p, id)) plugin_edited(p, id, DAW_EDIT_CHANGE, value);
-    return kResultOk;
+    bool taken = plugin_push_edit(p, id, value);
+    plugin_edited(p, id, DAW_EDIT_CHANGE, value);
+    return taken ? kResultOk : kResultFalse;
 }
 
 static tresult end_edit(void *self, uint32_t id) {
-    Plugin *p = &owner_of_handler(self)->base;
-    const PluginParam *param = plugin_param(p, id);
-    if (param) plugin_edited(p, id, DAW_EDIT_END, p->kind->get(p, param));
+    plugin_edited(&owner_of_handler(self)->base, id, DAW_EDIT_END, 0);
     return kResultOk;
 }
 
 static tresult restart_component(void *self, int32_t flags) {
-    enum { kReloadComponent = 1, kIoChanged = 2, kLatencyChanged = 8 };
-    if (flags & kLatencyChanged) atomic_store(&owner_of_handler(self)->base.latency_changed, true);
-    if (!(flags & (kReloadComponent | kIoChanged))) return kResultOk;
-    plugin_log("warn", "vst3.restart", flags, owner_of_handler(self)->base.id, @"reload and bus changes are not supported");
-    return kNotImplemented;
+    Vst3 *p = owner_of_handler(self);
+    if (flags & kLatencyChanged) atomic_store(&p->base.latency_changed, true);
+    if (flags & kParamValuesChanged) atomic_store(&p->base.changed, true);
+    atomic_fetch_or(&p->restarts, flags & (kReloadComponent | kIoChanged | kMidiCCAssignmentChanged));
+    if (flags & (kReloadComponent | kIoChanged | kMidiCCAssignmentChanged)) atomic_store(&restarted, true);
+    return flags & (kReloadComponent | kIoChanged) ? kNotImplemented : kResultOk;
 }
 
 static const struct IComponentHandlerTable HANDLER = {handler_query, kept, kept, begin_edit, perform_edit, end_edit, restart_component};
@@ -246,55 +260,161 @@ static const struct IPlugFrameTable FRAME = {frame_query, kept, kept, resize_vie
 
 // Rendering
 
-// One value per parameter and block. Lanes come first, so a flood of edits cannot crowd them out.
+// The points of one lane in a block. A plugin draws straight lines between points, from the last of
+// the block before on, so a jump takes two of them on neighbouring frames.
+static void follow_lane(ParamQueue *q, const Autos *a, const DawLane *lane, const PluginTime *now, uint32_t n) {
+    if (!now->rolling) {
+        param_queue_put(q, 0, lane_height(a, lane, now->pos, false));
+        return;
+    }
+    float last = -1;
+    bool flat = false; // `last` still held where the stretch before this one began
+    for (uint32_t from = 0, to; from < n; from = to) {
+        to = autos_step(a, now->pos, true, from, n);
+        if (to > from + PARAM_STEP) to = from + PARAM_STEP;
+        float value = lane_height(a, lane, now->pos + from, false);
+        if (from > 0) {
+            float before = lane_height(a, lane, now->pos + from, true);
+            if (before != value) param_queue_put(q, (int32_t)from - 1, lane_height(a, lane, now->pos + from - 1, false));
+        }
+        // Where the lane stands still its first and last point will do.
+        float next = lane_height(a, lane, now->pos + to, true);
+        if (value != last || !flat || next != value) param_queue_put(q, (int32_t)from, value);
+        flat = value == last && next == value;
+        last = value;
+    }
+    if (n > 1) param_queue_put(q, (int32_t)n - 1, lane_height(a, lane, now->pos + n - 1, false));
+}
+
 static void move_params(Vst3 *p, const PluginTime *now, uint32_t n) {
-    const Autos *a = now->autos && now->autos->slots & 1u << p->base.slot ? now->autos : NULL;
+    uint32_t automated = 0;
+    const Autos *a = plugin_lanes(&p->base, now);
+    uint32_t slot = atomic_load_explicit(&p->base.slot, memory_order_relaxed);
     for (uint32_t i = 0; a && i < a->count; i++) {
         const DawLane *lane = &a->lanes[i];
-        if (lane->kind != DAW_AUTO_PLUGIN || lane->slot != p->base.slot || !plugin_param(&p->base, lane->param)) continue;
-        param_changes_put(&p->in_changes, lane->param, lane_height(a, lane, now->rolling ? now->pos + n : now->pos, now->rolling));
+        if (lane->kind != DAW_AUTO_PLUGIN || lane->slot != slot || !plugin_param(&p->base, lane->param)) continue;
+        ParamQueue *q = param_changes_queue(&p->in_changes, lane->param);
+        if (!q) break;
+        q->count = 0; // the lane decides, not a controller
+        follow_lane(q, a, lane, now, n);
+        automated |= 1u << i % 32;
     }
     PluginEdit edit;
-    while (p->in_changes.count < PARAM_QUEUES && plugin_next_edit(&p->base, &edit)) param_changes_put(&p->in_changes, edit.id, edit.value);
+    while (p->in_changes.count < PARAM_QUEUES && plugin_next_edit(&p->base, &edit)) {
+        bool led = false;
+        for (uint32_t i = 0; automated && i < a->count && !led; i++) led = a->lanes[i].kind == DAW_AUTO_PLUGIN && a->lanes[i].slot == slot && a->lanes[i].param == edit.id;
+        ParamQueue *q = led ? NULL : param_changes_queue(&p->in_changes, edit.id);
+        if (q) param_queue_put(q, 0, edit.value);
+    }
+}
+
+// Notes are events. What else a keyboard sends moves the parameter that the plugin has chosen for it, if
+// any. Offsets are those of the next `render`.
+static OSStatus vst3_midi(Plugin *base, const DawMidi *e) {
+    Vst3 *p = (Vst3 *)base;
+    int16_t channel = e->status & 0xf, controller = -1;
+    double value = 0;
+    Event event = {.offset = (int32_t)e->offset};
+    switch (e->status & 0xf0) {
+    case 0x90:
+        if (e->b > 0) {
+            event.type = kNoteOnEvent;
+            event.on.channel = channel;
+            event.on.pitch = e->a;
+            event.on.velocity = (float)e->b / 127;
+            event.on.note_id = -1;
+            return events_add(p->events, &event) ? noErr : DAW_ERR_LIMIT;
+        } // fall through: a start without velocity is an end
+    case 0x80:
+        event.type = kNoteOffEvent;
+        event.off.channel = channel;
+        event.off.pitch = e->a;
+        event.off.velocity = (e->status & 0xf0) == 0x80 ? (float)e->b / 127 : 0;
+        event.off.note_id = -1;
+        return events_add(p->events, &event) ? noErr : DAW_ERR_LIMIT;
+    case 0xa0:
+        event.type = kPolyPressureEvent;
+        event.poly_pressure.channel = channel;
+        event.poly_pressure.pitch = e->a;
+        event.poly_pressure.pressure = (float)e->b / 127;
+        event.poly_pressure.note_id = -1;
+        return events_add(p->events, &event) ? noErr : DAW_ERR_LIMIT;
+    case 0xb0:
+        controller = e->a & 127;
+        value = (double)e->b / 127;
+        break;
+    case 0xd0:
+        controller = kAfterTouch;
+        value = (double)e->a / 127;
+        break;
+    case 0xe0:
+        controller = kPitchBend;
+        value = (double)((e->b & 127) << 7 | (e->a & 127)) / 16383;
+        break;
+    default:
+        return noErr;
+    }
+    uint32_t id = atomic_load_explicit(&p->mapping[channel][controller], memory_order_relaxed);
+    if (id == kNoParamId) return noErr;
+    ParamQueue *q = param_changes_queue(&p->in_changes, id);
+    if (q) param_queue_put(q, (int32_t)e->offset, value);
+    return q ? noErr : DAW_ERR_LIMIT;
+}
+
+static double beats_at(uint64_t frame, double tempo) { return (double)frame / DAW_SAMPLE_RATE * tempo / 60; }
+
+static void tell_time(Vst3 *p, const PluginTime *now) {
+    ProcessContext *c = &p->context;
+    uint64_t from = 0, to = 0;
+    bool cycling = !now->offline && engine_cycle(&from, &to), recording = now->rolling && !now->offline && engine_recording();
+    double beats = beats_at(now->pos, now->tempo);
+    c->state = kProjectTimeMusicValid | kBarPositionValid | kTempoValid | kTimeSigValid | kContTimeValid | (now->rolling ? kPlaying : 0)
+             | (cycling ? kCycleActive | kCycleValid : 0) | (recording ? kRecording : 0) | (p->base.offline ? 0 : kSystemTimeValid);
+    c->sample_rate = DAW_SAMPLE_RATE;
+    c->project_samples = (int64_t)now->pos;
+    c->system_time = p->base.offline ? 0 : (int64_t)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
+    c->project_beats = beats;
+    c->bar_beats = floor(beats / 4) * 4;
+    c->cycle_start_beats = cycling ? beats_at(from, now->tempo) : 0;
+    c->cycle_end_beats = cycling ? beats_at(to, now->tempo) : 0;
+    c->tempo = now->tempo;
+    c->time_sig_num = c->time_sig_den = 4;
 }
 
 static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n) {
     Vst3 *p = (Vst3 *)base;
-    if (!p->active) return DAW_ERR_VST3; // it did not come back from a reset
     // Copied, because the interface lets a plugin write to its input.
     for (int s = 0; s < 2; s++) memcpy(p->input[s], in[s], n * sizeof(float));
-    p->io[kInput][0] = (AudioBusBuffers){2, 0, (float *[2]){p->input[0], p->input[1]}};
-    p->io[kOutput][0] = (AudioBusBuffers){2, 0, (float *[2]){out[0], out[1]}};
-
-    param_changes_init(&p->in_changes);
-    param_changes_init(&p->out_changes);
+    // An instrument's inputs are side chains, if it has any.
+    float *from[2] = {p->input[0], p->input[1]}, *to[2] = {out[0], out[1]};
+    if (!base->instrument) p->io[kInput][0] = (AudioBusBuffers){2, 0, from};
+    p->io[kOutput][0] = (AudioBusBuffers){p->channels, 0, to};
     move_params(p, now, n);
-
-    double beats = (double)now->pos / DAW_SAMPLE_RATE * now->tempo / 60;
-    ProcessContext *c = &p->context;
-    c->state = kProjectTimeMusicValid | kTempoValid | kTimeSigValid | kContTimeValid | (now->rolling ? kPlaying : 0);
-    c->sample_rate = DAW_SAMPLE_RATE;
-    c->project_samples = (int64_t)now->pos;
-    c->project_beats = beats;
-    c->bar_beats = (double)((int64_t)(beats / 4) * 4);
-    c->tempo = now->tempo;
-    c->time_sig_num = c->time_sig_den = 4;
+    tell_time(p, now);
+    for (int32_t i = 0; p->events && i < p->events->count; i++) p->events->events[i].beats = beats_at(now->pos + (now->rolling ? (uint32_t)p->events->events[i].offset : 0), now->tempo);
     ProcessData data = {
-        .process_mode = now->offline ? kOffline : kRealtime,
+        .process_mode = base->offline ? kOffline : kRealtime,
         .samples = (int32_t)n,
         .num_inputs = p->buses[kInput],
         .num_outputs = p->buses[kOutput],
-        .inputs = p->io[kInput],
+        .inputs = p->buses[kInput] ? p->io[kInput] : NULL,
         .outputs = p->io[kOutput],
         .in_params = &p->in_changes,
         .out_params = &p->out_changes,
-        .in_events = vst3_no_events(),
+        .in_events = p->events ? &p->events->iface : vst3_no_events(),
         .out_events = vst3_no_events(),
-        .context = c,
+        .context = &p->context,
     };
-    tresult r = p->processor->v->process(p->processor, &data);
-    c->continuous_samples += n;
-    return r == kResultOk ? noErr : DAW_ERR_VST3;
+    vst3_rendering(true);
+    tresult r = p->active ? p->processor->v->process(p->processor, &data) : kResultFalse; // it may not have come back from a reset
+    vst3_rendering(false);
+    p->context.continuous_samples += n;
+    param_changes_init(&p->in_changes);
+    param_changes_init(&p->out_changes);
+    if (p->events) p->events->count = 0;
+    if (r != kResultOk) return DAW_ERR_VST3;
+    if (p->channels == 1) memcpy(out[1], out[0], n * sizeof(float));
+    return noErr;
 }
 
 // Latency, tail and reset, on the main thread
@@ -332,11 +452,24 @@ static void stop(Vst3 *p) {
     if (!fine(r)) failed(p->base.id, @"IComponent.setActive", r);
 }
 
+// Meant for just this, and lighter than taking its memory away and giving it back.
+static void vst3_silence(Plugin *base) {
+    Vst3 *p = (Vst3 *)base;
+    if (!p->active) return;
+    p->processor->v->set_processing(p->processor, 0);
+    tresult r = p->processor->v->set_processing(p->processor, 1);
+    if (!fine(r)) failed(base->id, @"IAudioProcessor.setProcessing", r);
+}
+
 static void vst3_reset(Plugin *base, bool offline) {
+    param_changes_init(&((Vst3 *)base)->in_changes);
+    if (((Vst3 *)base)->events) ((Vst3 *)base)->events->count = 0;
     stop((Vst3 *)base);
     // If it fails it has logged why. The plugin then refuses to process, and the dry signal passes.
     start((Vst3 *)base, offline);
 }
+
+static void refresh_sliders(Vst3 *p);
 
 // State: what the component and the controller each wrote, kept apart.
 
@@ -384,6 +517,7 @@ static OSStatus vst3_restore(Plugin *base, NSDictionary *state) {
     if (!fine(r)) failed(base->id, @"IEditController.setComponentState", r);
     r = controller ? read_by(p->controller->v->set_state, p->controller, controller) : kResultOk;
     if (!fine(r)) failed(base->id, @"IEditController.setState", r);
+    refresh_sliders(p);
     return noErr;
 }
 
@@ -392,7 +526,10 @@ static OSStatus vst3_restore(Plugin *base, NSDictionary *state) {
 // A slider per parameter, for plugins without a view of their own.
 @interface Vst3Sliders : NSView
 - (instancetype)initWithPlugin:(Vst3 *)plugin;
+- (void)refresh;
 @end
+
+static void refresh_sliders(Vst3 *p) { [(Vst3Sliders *)p->sliders refresh]; }
 
 static NSString *wide_text(const uint16_t *s) {
     NSUInteger n = 0;
@@ -403,6 +540,7 @@ static NSString *wide_text(const uint16_t *s) {
 @implementation Vst3Sliders {
     Vst3 *_plugin;
     NSMutableDictionary<NSNumber *, NSTextField *> *_values;
+    NSMutableDictionary<NSNumber *, NSSlider *> *_sliders;
 }
 
 - (BOOL)isFlipped { return YES; }
@@ -411,6 +549,7 @@ static NSString *wide_text(const uint16_t *s) {
     if (!(self = [super initWithFrame:NSMakeRect(0, 0, 440, 40)])) return nil;
     _plugin = plugin;
     _values = [NSMutableDictionary dictionary];
+    _sliders = [NSMutableDictionary dictionary];
     IEditController *c = plugin->controller;
     int32_t count = c ? c->v->get_parameter_count(c) : 0;
     CGFloat y = 10;
@@ -429,6 +568,7 @@ static NSString *wide_text(const uint16_t *s) {
         NSTextField *value = [NSTextField labelWithString:@""];
         value.frame = NSMakeRect(340, y, 90, 18);
         _values[@(info.id)] = value;
+        _sliders[@(info.id)] = slider;
         for (NSView *v in @[title, slider, value]) [self addSubview:v];
         [self show:info.id];
         y += 24;
@@ -451,12 +591,24 @@ static NSString *wide_text(const uint16_t *s) {
     _values[@(param)].stringValue = r == kResultOk ? wide_text(text) : [NSString stringWithFormat:@"%.3f", at];
 }
 
+// The values were changed elsewhere.
+- (void)refresh {
+    IEditController *c = _plugin->controller;
+    for (NSNumber *id in _sliders) {
+        NSSlider *slider = _sliders[id];
+        double at = c->v->get_normalized(c, id.unsignedIntValue);
+        if (slider.doubleValue == at) continue;
+        slider.doubleValue = at;
+        [self show:id.unsignedIntValue];
+    }
+}
+
 - (void)moved:(NSSlider *)slider {
     IEditController *c = _plugin->controller;
     uint32_t param = (uint32_t)slider.tag;
     tresult r = c->v->set_normalized(c, param, slider.doubleValue);
     if (!fine(r)) failed(_plugin->base.id, @"IEditController.setParamNormalized", r);
-    if (plugin_push_edit(&_plugin->base, param, slider.doubleValue) && plugin_param(&_plugin->base, param))
+    if (plugin_push_edit(&_plugin->base, param, slider.doubleValue))
         plugin_edited(&_plugin->base, param, DAW_EDIT_CHANGE, slider.doubleValue);
     [self show:param];
 }
@@ -464,6 +616,7 @@ static NSString *wide_text(const uint16_t *s) {
 
 static void vst3_close_view(Plugin *base) {
     Vst3 *p = (Vst3 *)base;
+    p->sliders = nil;
     if (!p->view) return;
     if (p->view_parent) p->view->v->removed(p->view);
     p->view->v->set_frame(p->view, NULL);
@@ -491,13 +644,20 @@ static void vst3_open_view(Plugin *base, PluginShowView show) {
     }
     vst3_close_view(base);
     plugin_log("info", "vst3.view", 0, base->id, @"sliders");
-    show([[Vst3Sliders alloc] initWithPlugin:p], nil, true);
+    Vst3Sliders *sliders = [[Vst3Sliders alloc] initWithPlugin:p];
+    p->sliders = sliders; // the window keeps it until vst3_close_view
+    show(sliders, nil, true);
 }
 
 // Life cycle
 
 static void vst3_destroy(Plugin *base) {
     Vst3 *p = (Vst3 *)base;
+    for (Vst3 **at = &running; *at; at = &(*at)->next) {
+        if (*at != p) continue;
+        *at = p->next;
+        break;
+    }
     stop(p);
     if (p->component_end && p->controller_end) {
         p->component_end->v->disconnect(p->component_end, p->controller_end);
@@ -515,6 +675,7 @@ static void vst3_destroy(Plugin *base) {
         p->component->v->terminate(p->component);
         let_go(p->component);
     }
+    free(p->events);
     plugin_free(base);
 }
 
@@ -529,6 +690,7 @@ static void vst3_show(Plugin *base, const PluginParam *param, double value) {
     IEditController *c = ((Vst3 *)base)->controller;
     tresult r = c ? c->v->set_normalized(c, param->id, value) : kResultOk;
     if (!fine(r)) failed(base->id, @"IEditController.setParamNormalized", r);
+    refresh_sliders((Vst3 *)base);
 }
 
 static void describe_params(Vst3 *p) {
@@ -546,8 +708,33 @@ static void describe_params(Vst3 *p) {
     }
 }
 
+// Asks which parameters MIDI controllers move.
+static void read_mapping(Vst3 *p) {
+    IMidiMapping *m = p->events ? face_of(p->controller, IID_IMidiMapping) : NULL;
+    uint32_t found = 0;
+    for (int16_t ch = 0; ch < 16; ch++)
+        for (int16_t c = 0; c < kCountCtrlNumber; c++) {
+            uint32_t id = kNoParamId;
+            if (!m || m->v->get_assignment(m, 0, ch, c, &id) != kResultOk) id = kNoParamId;
+            found += id != kNoParamId;
+            atomic_store_explicit(&p->mapping[ch][c], id, memory_order_relaxed);
+        }
+    if (p->events) plugin_log("info", "vst3.mapping", (OSStatus)found, p->base.id, m ? @"controllers move its parameters" : @"it takes notes only");
+    let_go(m);
+}
+
+void vst3_poll(void) {
+    vst3_host_poll();
+    if (!atomic_exchange(&restarted, false)) return;
+    for (Vst3 *p = running; p; p = p->next) {
+        int32_t flags = atomic_exchange(&p->restarts, 0);
+        if (flags & kMidiCCAssignmentChanged) read_mapping(p);
+        if (flags & (kReloadComponent | kIoChanged)) plugin_log("warn", "vst3.restart", flags, p->base.id, @"reload and bus changes are not supported");
+    }
+}
+
 static const PluginKind VST3_KIND = {
-    .render = vst3_render, .save = vst3_save, .restore = vst3_restore, .get = vst3_get, .show = vst3_show,
+    .render = vst3_render, .midi = vst3_midi, .silence = vst3_silence, .save = vst3_save, .restore = vst3_restore, .get = vst3_get, .show = vst3_show,
     .latency = vst3_latency, .tail = vst3_tail, .reset = vst3_reset, .rests = true,
     .open_view = vst3_open_view, .close_view = vst3_close_view, .destroy = vst3_destroy,
 };
@@ -590,37 +777,58 @@ static void set_up_controller(Vst3 *p, IPluginFactory *factory) {
 
 static OSStatus set_up_audio(Vst3 *p) {
     const char *id = p->base.id;
+    bool instrument = p->base.instrument;
     SpeakerArrangement wanted[2][MAX_BUSES] = {{0}};
     for (int dir = kInput; dir <= kOutput; dir++) {
         int32_t count = p->component->v->get_bus_count(p->component, kAudio, dir);
-        if (count < 1 || count > MAX_BUSES) return DAW_ERR_LAYOUT;
+        bool needed = !instrument || dir == kOutput;
+        if (count < needed || count > MAX_BUSES) return DAW_ERR_LAYOUT;
         p->buses[dir] = count;
         for (int32_t b = 0; b < count; b++) p->processor->v->get_bus_arrangement(p->processor, dir, b, &wanted[dir][b]);
-        wanted[dir][0] = kStereo;
+        if (needed) wanted[dir][0] = kStereo;
     }
     // Its answer does not matter, only which layout the plugin has afterwards.
     p->processor->v->set_bus_arrangements(p->processor, wanted[kInput], p->buses[kInput], wanted[kOutput], p->buses[kOutput]);
+    p->channels = 2;
     for (int dir = kInput; dir <= kOutput; dir++) {
+        bool needed = !instrument || dir == kOutput;
         SpeakerArrangement now = 0;
-        tresult r = p->processor->v->get_bus_arrangement(p->processor, dir, 0, &now);
-        if (r != kResultOk || now != kStereo) return DAW_ERR_LAYOUT;
+        tresult r = needed ? p->processor->v->get_bus_arrangement(p->processor, dir, 0, &now) : kResultOk;
+        bool mono = instrument && __builtin_popcountll(now) == 1;
+        if (needed && (r != kResultOk || (now != kStereo && !mono))) return DAW_ERR_LAYOUT;
+        if (needed && mono) p->channels = 1;
         // Side buses stay inactive and are offered without channels.
         for (int32_t b = 0; b < p->buses[dir]; b++) {
-            r = p->component->v->activate_bus(p->component, kAudio, dir, b, b == 0);
-            if (!fine(r) && b == 0) return failed(id, @"IComponent.activateBus", r);
+            bool on = needed && b == 0;
+            r = p->component->v->activate_bus(p->component, kAudio, dir, b, on);
+            if (!fine(r) && on) return failed(id, @"IComponent.activateBus", r);
         }
+    }
+    if (instrument) {
+        if (p->component->v->get_bus_count(p->component, kEvent, kInput) < 1) return failed(id, @"no event input, so it cannot be played", kResultFalse);
+        tresult r = p->component->v->activate_bus(p->component, kEvent, kInput, 0, 1);
+        if (!fine(r)) return failed(id, @"IComponent.activateBus for events", r);
     }
     return start(p, false);
 }
 
-void vst3_create(const char *id, PluginCreated created) {
-    Effect *effect = NULL;
-    for (size_t i = 0; i < effect_count && !effect; i++) {
+static Found *class_of(const char *id) {
+    for (size_t i = 0; i < class_count; i++) {
         char hex[2 * sizeof(TUID) + 1];
-        for (size_t b = 0; b < sizeof(TUID); b++) snprintf(hex + 2 * b, 3, "%02x", (uint8_t)effects[i].cid[b]);
-        if (strcmp(id + strlen("vst3:"), hex) == 0) effect = &effects[i];
+        for (size_t b = 0; b < sizeof(TUID); b++) snprintf(hex + 2 * b, 3, "%02x", (uint8_t)classes[i].cid[b]);
+        if (strcmp(id + strlen("vst3:"), hex) == 0) return &classes[i];
     }
-    if (!effect) {
+    return NULL;
+}
+
+bool vst3_plays(const char *id, bool instrument) {
+    const Found *c = class_of(id);
+    return !c || (instrument ? c->instrument : c->effect);
+}
+
+void vst3_create(const char *id, bool instrument, PluginCreated created) {
+    Found *class = class_of(id);
+    if (!class) {
         created(NULL, DAW_ERR_NO_PLUGIN);
         return;
     }
@@ -629,16 +837,27 @@ void vst3_create(const char *id, PluginCreated created) {
         created(NULL, DAW_ERR_NO_MEMORY);
         return;
     }
-    p->base.kind = &VST3_KIND;
-    strlcpy(p->base.id, id, sizeof p->base.id);
+    plugin_init(&p->base, &VST3_KIND, id, instrument);
+    param_changes_init(&p->in_changes);
+    param_changes_init(&p->out_changes);
+    if (instrument) {
+        p->events = calloc(1, sizeof *p->events);
+        if (!p->events) {
+            plugin_free(&p->base);
+            created(NULL, DAW_ERR_NO_MEMORY);
+            return;
+        }
+        events_init(p->events);
+    }
     p->handler.iface.v = &HANDLER;
     p->handler.owner = p;
     p->frame.iface.v = &FRAME;
     p->frame.owner = p;
     void *made = NULL;
     OSStatus st = noErr;
-    tresult r = effect->factory->v->create_instance(effect->factory, effect->cid, IID_IComponent, &made);
+    tresult r = class->factory->v->create_instance(class->factory, class->cid, IID_IComponent, &made);
     if (r != kResultOk || !made) {
+        free(p->events);
         plugin_free(&p->base);
         created(NULL, failed(id, @"IPluginFactory.createInstance", r));
         return;
@@ -647,17 +866,21 @@ void vst3_create(const char *id, PluginCreated created) {
     r = component->v->initialize(component, vst3_host());
     if (r != kResultOk) {
         let_go(component);
+        free(p->events);
         plugin_free(&p->base);
         created(NULL, failed(id, @"IComponent.initialize", r));
         return;
     }
     p->component = component;
+    p->next = running;
+    running = p;
     p->processor = face_of(component, IID_IAudioProcessor);
     if (!p->processor) st = failed(id, @"no IAudioProcessor", kNoInterface);
     if (st == noErr) {
-        set_up_controller(p, effect->factory);
+        set_up_controller(p, class->factory);
         st = set_up_audio(p);
         describe_params(p);
+        read_mapping(p);
     }
     if (st != noErr) {
         vst3_destroy(&p->base);

@@ -250,11 +250,11 @@ priv fn delete_clip(mut s: State) needs { Audio, std.sys.Stdio } {
 }
 
 priv fn save_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    flush_inserts(mut s)
     release(mut s)
     finish_passes(mut s)
     commit(mut s)
     collect_states(mut s)
-    rebase(mut s)
     try {
         save(s)?
         s.message = "Saved $PROJECT_DIR"
@@ -324,85 +324,6 @@ pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { 
     else { sync_strip(s.strip(bus), bus) }
 }
 
-/// Puts the picked plugin into the picker's slot and opens its editor.
-priv fn add_insert(mut s: State, plugin: u64) needs { Audio, std.sys.Stdio } {
-    let .Some(to) = std.mem.take(mut s.picker) else { return }
-    if plugin >= s.plugins.len() { return }
-    keep_state(mut s, to.bus, to.slot)
-    let info = s.plugins[plugin].clone()
-    let instrument = to.slot == INSTRUMENT_SLOT
-    let fresh = Insert { slot: to.slot, id: info.id, name: info.name }
-    fresh.status = start_insert(to.bus, fresh)
-    let status = fresh.status
-    drop_insert(mut s, to.bus, to.slot)
-    if instrument { let _ = sync_instrument(s.tracks[to.bus], to.bus) }
-    if status != 0 && status != PLUGIN_LOADING {
-        s.message = "${fresh.name}: ${status_text(status)}"
-        return
-    }
-    s.message = "${fresh.name} added to ${s.strip(to.bus).name}"
-    change_strip(mut s, to.bus) { mut t => t.inserts.push(fresh.clone()) }
-    if instrument { let _ = sync_instrument(s.tracks[to.bus], to.bus) }
-    if status == 0 { edit_insert(mut s, to.bus, to.slot) }
-}
-
-priv fn drop_insert(mut s: State, bus: u64, slot: u64) {
-    change_strip(mut s, bus) { mut t => t.inserts = [x.clone() for x in t.inserts if x.slot != slot] }
-}
-
-priv fn edit_insert(mut s: State, bus: u64, slot: u64) needs { Audio } {
-    let title = {
-        let t = s.strip(bus)
-        let .Some(ix) = t.insert_in(slot) else { return }
-        "${t.inserts[ix].name} - ${t.name}"
-    }
-    let status = Audio.plugin_edit(bus.to_u32(), slot.to_u32(), std.bytes.of_str(title))
-    if status != 0 { s.message = "This plugin has no editor to open: ${status_text(status)}" }
-}
-
-priv fn bypass_insert(mut s: State, bus: u64, slot: u64) needs { Audio } {
-    let .Some(ix) = s.strip(bus).insert_in(slot) else { return }
-    let on = !s.strip(bus).inserts[ix].bypass
-    change_strip(mut s, bus) { mut t => t.inserts[ix].bypass = on }
-    Audio.plugin_set_bypass(bus.to_u32(), slot.to_u32(), flag(on))
-}
-
-/// Learns how plugins that start in the background turned out.
-priv fn poll_inserts(mut s: State) needs { Audio } {
-    for bus in s.buses() {
-        for ix in 0..s.strip(bus).inserts.len() {
-            if s.strip(bus).inserts[ix].status != PLUGIN_LOADING { continue }
-            let status = Audio.plugin_status(bus.to_u32(), s.strip(bus).inserts[ix].slot.to_u32())
-            if status == PLUGIN_LOADING { continue }
-            change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
-            // What its lanes drive exists only now.
-            if status == 0 && bus < AUX_BUS { sync_autos(s, bus) }
-            if status != 0 { s.message = "${s.strip(bus).inserts[ix].name}: ${status_text(status)}" }
-        }
-    }
-}
-
-/// Refreshes the stored state of every running plugin; one that gives none keeps its last.
-priv fn collect_states(mut s: State) needs { Audio, std.sys.Stdio } {
-    for bus in s.buses() { for ix in 0..s.strip(bus).inserts.len() { collect_state(mut s, bus, ix) } }
-}
-
-priv fn collect_state(mut s: State, bus: u64, ix: u64) needs { Audio, std.sys.Stdio } {
-    if s.strip(bus).inserts[ix].status != 0 { return }
-    let slot = s.strip(bus).inserts[ix].slot
-    match insert_state(bus, slot) {
-        .Ok(text) => change_strip(mut s, bus) { mut t => t.inserts[ix].state = text.clone() }
-        .Err(status) => log("warn", "insert.state", "status=$status bus=$bus slot=$slot keeps its last saved state")
-    }
-}
-
-/// Before a plugin goes: takes its state, so that undo brings it back as it was.
-priv fn keep_state(mut s: State, bus: u64, slot: u64) needs { Audio, std.sys.Stdio } {
-    let .Some(ix) = s.strip(bus).insert_in(slot) else { return }
-    collect_state(mut s, bus, ix)
-    rebase(mut s)
-}
-
 /// The gesture a message is part of, if it comes in streams.
 priv fn gesture_of(msg: Msg) -> Option<Gesture> {
     match msg {
@@ -423,7 +344,7 @@ priv fn aside(msg: Msg) -> bool {
         .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } => true
         .ResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } => true
         .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
-        .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
+        .CarryInsert { .. } | .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
         _ => false
     }
 }
@@ -571,9 +492,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         }
         .Synth { track, synth } => { s.tracks[track].synth = synth; Audio.midi_set_synth(track.to_u32(), synth) }
         .UseSynth { track } => {
-            keep_state(mut s, track, INSTRUMENT_SLOT)
-            Audio.plugin_remove(track.to_u32(), INSTRUMENT_SLOT.to_u32())
-            drop_insert(mut s, track, INSTRUMENT_SLOT)
+            remove_insert(mut s, track, INSTRUMENT_SLOT)
             let status = sync_instrument(s.tracks[track], track)
             s.message = if status == 0 { "${s.tracks[track].name} plays CrimSound Poly16" } else { "No memory for a synth (status $status)" }
         }
@@ -595,18 +514,20 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             s.first_strip = std.num.clamp(s.first_strip.to_i64() + by, 0, most).to_u64()
         }
         .OpenExport => open_export(mut s)
-        .CloseExport => s.export.open = false
+        .CloseExport => { s.export.open = false; s.export.waits_ms = 0 }
         .SetExport { settings } => s.export.settings = settings
         .ChooseFolder => Audio.app_choose_folder()
         .StartExport => start_export(mut s)
-        .CancelExport => Audio.bounce_cancel()
+        .CancelExport => cancel_export(mut s)
         .RevealExport => reveal_export(s)
         .PickPlugin { bus, slot } => s.picker = .Some(Picker { bus, slot })
         .SearchPlugins { query } => if s.picker is .Some(at) { s.picker = .Some(Picker { bus: at.bus, slot: at.slot, query }) }
         .ClosePicker => { s.picker = .None; s.targets = .None }
         .AddInsert { plugin } => add_insert(mut s, plugin)
-        .RemoveInsert { bus, slot } => { keep_state(mut s, bus, slot); Audio.plugin_remove(bus.to_u32(), slot.to_u32()); drop_insert(mut s, bus, slot) }
+        .RemoveInsert { bus, slot } => remove_insert(mut s, bus, slot)
         .BypassInsert { bus, slot } => bypass_insert(mut s, bus, slot)
+        .CarryInsert { carry } => s.carry = carry
+        .MoveInsert { bus, slot, to_bus, to_slot } => move_insert(mut s, bus, slot, to_bus, to_slot)
         .EditInsert { bus, slot } => edit_insert(mut s, bus, slot)
         .Zoom { factor } => s.pps = std.f32.clamp(s.pps * factor, 6.0, 200.0)
         .Scroll { seconds } => {
@@ -622,6 +543,6 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     tick(mut s)
     follow_export(mut s)
     poll_folder(mut s)
-    poll_inserts(mut s)
+    watch_inserts(mut s)
     follow(mut s)
 }

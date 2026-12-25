@@ -1,15 +1,36 @@
 /// Hosted plugins: the catalog of installed effects and instruments, and each strip's insert slots.
 namespace daw
 
-/// An installed effect or instrument. `id` is the shim's, and the same on every Mac that has the plugin.
-pub struct PluginInfo { id: str, name: str, maker: str, kind: str }
+/// An installed plugin. `id` is the shim's, and the same on every Mac that has the plugin. Some can be
+/// an instrument or an effect.
+pub struct PluginInfo { id: str, name: str, maker: str, kind: str, plays: bool = false, processes: bool = true }
 
-/// True for one that plays MIDI, and so belongs in `INSTRUMENT_SLOT`.
-pub fn PluginInfo.instrument(p: PluginInfo) -> bool { p.id.starts_with("au:61756d75:") }
+/// True if it belongs in this slot.
+pub fn PluginInfo.fits(p: PluginInfo, slot: u64) -> bool { if slot == INSTRUMENT_SLOT { p.plays } else { p.processes } }
+
+/// The format of a plugin, short enough for a badge.
+pub fn State.badge_of(s: State, id: str) -> str {
+    for p in s.plugins { if p.id == id { return p.kind[0..std.num.min(4, p.kind.len())].clone() } }
+    if id.starts_with("vst3:") { "VST3" } else { "AU" }
+}
 
 /// A filled insert slot. `status` is 0 while the plugin runs, `PLUGIN_LOADING`, or why it does not
 /// run; then it keeps its place and its `state`, so saving again never drops either.
-pub struct Insert { slot: u64, id: str, name: str, bypass: bool = false, status: i32 = 0, state: str = "" }
+pub struct Insert {
+    slot: u64
+    id: str
+    name: str
+    bypass: bool = false
+    status: i32 = 0
+    state: str = ""
+    /// Who it is, wherever it moves, and where undo keeps its state. See `History.states`.
+    uid: u64 = 0
+    key: u64 = 0
+    /// Its own editor is open.
+    editing: bool = false
+    /// What it reports before this time is an echo of undoing.
+    calm_ms: u64 = 0
+}
 
 /// The open plugin picker: where the plugin will go, and what the list is narrowed to.
 pub struct Picker { bus: u64, slot: u64, query: str = "" }
@@ -21,12 +42,15 @@ priv fn plugin_text(ix: u64, field: u32) -> str needs { Audio } {
     std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? ""
 }
 
-/// Finds every installed effect. It loads VST3 bundles, so it runs once, at startup.
+/// Finds every installed effect and instrument. It loads VST3 bundles, so it runs once, at startup.
 pub fn scan_plugins() -> Vec<PluginInfo> needs { Audio } {
     let found: Vec<PluginInfo> = []
     for i in 0..Audio.plugin_scan().to_u64() {
         let id = plugin_text(i, 0)
-        if id != "" { found.push(PluginInfo { id, name: plugin_text(i, 1), maker: plugin_text(i, 2), kind: plugin_text(i, 3) }) }
+        if id != "" {
+            let role = plugin_text(i, 4)
+            found.push(PluginInfo { id, name: plugin_text(i, 1), maker: plugin_text(i, 2), kind: plugin_text(i, 3), plays: role != "effect", processes: role != "instrument" })
+        }
     }
     found
 }

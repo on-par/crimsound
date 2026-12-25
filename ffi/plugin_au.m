@@ -14,8 +14,16 @@ typedef struct {
     // Audio thread only, valid while the unit renders.
     const float *const *in;
     uint32_t in_frames;
-    PluginTime now;
     double sample_time;
+    uint32_t channels; // it gives: 2, or 1, which is heard on both sides
+    // What the host callbacks tell. A unit may ask on any thread, so each is an atomic of its own.
+    struct {
+        _Atomic uint64_t pos, cycle_from, cycle_to;
+        _Atomic double tempo;
+        _Atomic bool rolling, changed, cycling, recording;
+    } host;
+    uint64_t next_pos;
+    bool was_rolling, was_cycling;
     bool refuses_events; // has said so once
     AUEventListenerRef listener; // main thread
     float spare[2][CHUNK]; // input for units that bring no buffers of their own
@@ -27,6 +35,13 @@ static NSString *component_name(AudioComponent c) {
     if (st != noErr) daw_log("warn", "au.name", st, "");
     return CFBridgingRelease(name) ?: @"Unnamed";
 }
+
+static NSString *au_format(UInt32 flags) { return flags & kAudioComponentFlag_IsV3AudioUnit ? @"AUv3" : @"AUv2"; }
+
+// How the ids of instruments begin.
+#define INSTRUMENT_ID "au:61756d75:"
+
+bool au_plays(const char *id, bool instrument) { return (strncmp(id, INSTRUMENT_ID, strlen(INSTRUMENT_ID)) == 0) == instrument; }
 
 uint32_t au_scan(PluginFound found) {
     uint32_t count = 0;
@@ -50,7 +65,8 @@ uint32_t au_scan(PluginFound found) {
             .id = [NSString stringWithFormat:@"au:%08x:%08x:%08x", d.componentType, d.componentSubType, d.componentManufacturer],
             .name = has_maker ? [full substringFromIndex:NSMaxRange(split)] : full,
             .maker = has_maker ? [full substringToIndex:split.location] : @"Other",
-            .kind = instrument ? @"AU instrument" : music ? @"AU music effect" : @"AU effect",
+            .kind = [NSString stringWithFormat:@"%@ %@", au_format(d.componentFlags), instrument ? @"instrument" : music ? @"music effect" : @"effect"],
+            .role = instrument ? @"instrument" : @"effect",
         });
     }
     return count;
@@ -72,22 +88,60 @@ static OSStatus feed(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
     return noErr;
 }
 
+#define TOLD(x) atomic_load_explicit(&((AuPlugin *)ctx)->host.x, memory_order_relaxed)
+#define BEATS_PER_BAR 4
+
+static double beats_at(double frame, double tempo) { return frame / DAW_SAMPLE_RATE * tempo / 60; }
+
 static OSStatus beat_and_tempo(void *ctx, Float64 *beat, Float64 *tempo) {
-    const PluginTime *now = &((AuPlugin *)ctx)->now;
-    if (beat) *beat = (double)now->pos / DAW_SAMPLE_RATE * now->tempo / 60;
-    if (tempo) *tempo = now->tempo;
+    if (beat) *beat = beats_at((double)TOLD(pos), TOLD(tempo));
+    if (tempo) *tempo = TOLD(tempo);
+    return noErr;
+}
+
+static OSStatus musical_time(void *ctx, UInt32 *to_next_beat, Float32 *beats, UInt32 *unit, Float64 *downbeat) {
+    double tempo = TOLD(tempo), beat = beats_at((double)TOLD(pos), tempo);
+    if (to_next_beat) *to_next_beat = (UInt32)llround((ceil(beat) - beat) * 60 / tempo * DAW_SAMPLE_RATE);
+    if (beats) *beats = BEATS_PER_BAR;
+    if (unit) *unit = 4;
+    if (downbeat) *downbeat = floor(beat / BEATS_PER_BAR) * BEATS_PER_BAR;
     return noErr;
 }
 
 static OSStatus transport_state(void *ctx, Boolean *playing, Boolean *changed, Float64 *sample, Boolean *cycling, Float64 *from, Float64 *to) {
-    const PluginTime *now = &((AuPlugin *)ctx)->now;
-    if (playing) *playing = now->rolling;
-    if (changed) *changed = false;
-    if (sample) *sample = (double)now->pos;
-    if (cycling) *cycling = false;
-    if (from) *from = 0;
-    if (to) *to = 0;
+    double tempo = TOLD(tempo);
+    if (playing) *playing = TOLD(rolling);
+    if (changed) *changed = TOLD(changed);
+    if (sample) *sample = (double)TOLD(pos);
+    if (cycling) *cycling = TOLD(cycling);
+    if (from) *from = beats_at((double)TOLD(cycle_from), tempo);
+    if (to) *to = beats_at((double)TOLD(cycle_to), tempo);
     return noErr;
+}
+
+static OSStatus transport_state_2(void *ctx, Boolean *playing, Boolean *recording, Boolean *changed, Float64 *sample, Boolean *cycling, Float64 *from, Float64 *to) {
+    if (recording) *recording = TOLD(recording);
+    return transport_state(ctx, playing, changed, sample, cycling, from, to);
+}
+
+// Notes for the host callbacks where the block about to be rendered lies.
+static void tell_time(AuPlugin *au, const PluginTime *now, uint32_t n) {
+    uint64_t from = 0, to = 0;
+    bool cycling = !now->offline && engine_cycle(&from, &to);
+    bool changed = now->rolling != au->was_rolling || cycling != au->was_cycling || now->pos != au->next_pos;
+#define TELL(x, value) atomic_store_explicit(&au->host.x, value, memory_order_relaxed)
+    TELL(pos, now->pos);
+    TELL(tempo, now->tempo);
+    TELL(rolling, now->rolling);
+    TELL(recording, now->rolling && !now->offline && engine_recording());
+    TELL(cycling, cycling);
+    TELL(cycle_from, cycling ? from : 0);
+    TELL(cycle_to, cycling ? to : 0);
+    TELL(changed, changed);
+#undef TELL
+    au->was_rolling = now->rolling;
+    au->was_cycling = cycling;
+    au->next_pos = now->rolling ? now->pos + n : now->pos;
 }
 
 #define MOST_EVENTS 32
@@ -126,11 +180,12 @@ static void move_params(AuPlugin *au, const PluginTime *now, uint32_t n) {
         if (param) events[count++] = event_at(param, 0, n, edit.value, edit.value);
     }
     schedule(au, events, count);
-    const Autos *a = now->autos;
-    if (!a || !(a->slots & 1u << au->base.slot)) return;
+    const Autos *a = plugin_lanes(&au->base, now);
+    if (!a) return;
+    uint32_t slot = atomic_load_explicit(&au->base.slot, memory_order_relaxed);
     for (uint32_t i = 0; i < a->count; i++) {
         const DawLane *lane = &a->lanes[i];
-        if (lane->kind != DAW_AUTO_PLUGIN || lane->slot != au->base.slot) continue;
+        if (lane->kind != DAW_AUTO_PLUGIN || lane->slot != slot) continue;
         const PluginParam *param = plugin_param(&au->base, lane->param);
         if (!param) continue;
         count = 0;
@@ -156,20 +211,21 @@ static OSStatus au_render(Plugin *p, const PluginTime *now, const float *const i
     move_params(au, now, n);
     au->in = in;
     au->in_frames = n;
-    au->now = *now;
+    tell_time(au, now, n);
     struct {
         UInt32 count;
         AudioBuffer bufs[2];
-    } list = {2, {{1, n * sizeof(float), out[0]}, {1, n * sizeof(float), out[1]}}};
+    } list = {au->channels, {{1, n * sizeof(float), out[0]}, {1, n * sizeof(float), out[1]}}};
     // A bounce has no place in real time.
-    AudioTimeStamp ts = {.mSampleTime = au->sample_time, .mHostTime = now->offline ? 0 : AudioGetCurrentHostTime(),
-                         .mFlags = kAudioTimeStampSampleTimeValid | (now->offline ? 0 : kAudioTimeStampHostTimeValid)};
+    AudioTimeStamp ts = {.mSampleTime = au->sample_time, .mHostTime = p->offline ? 0 : AudioGetCurrentHostTime(),
+                         .mFlags = kAudioTimeStampSampleTimeValid | (p->offline ? 0 : kAudioTimeStampHostTimeValid)};
     AudioUnitRenderActionFlags flags = 0;
     OSStatus st = AudioUnitRender(au->unit, &flags, &ts, 0, n, (AudioBufferList *)&list);
     au->sample_time += n;
     // A unit may answer with buffers of its own instead of filling ours.
-    for (int s = 0; st == noErr && s < 2; s++)
+    for (uint32_t s = 0; st == noErr && s < au->channels; s++)
         if (list.bufs[s].mData != out[s]) memcpy(out[s], list.bufs[s].mData, n * sizeof(float));
+    if (st == noErr && au->channels == 1) memcpy(out[1], out[0], n * sizeof(float));
     return st;
 }
 
@@ -194,14 +250,18 @@ static uint32_t au_latency(Plugin *p) {
 
 static double au_tail(Plugin *p) { return seconds_of((AuPlugin *)p, kAudioUnitProperty_TailTime, "au.tail"); }
 
+static void au_silence(Plugin *p) {
+    OSStatus st = AudioUnitReset(((AuPlugin *)p)->unit, kAudioUnitScope_Global, 0);
+    if (st != noErr) plugin_log("warn", "au.reset", st, p->id, @"may carry sound over");
+}
+
 static void au_reset(Plugin *p, bool offline) {
     AuPlugin *au = (AuPlugin *)p;
     UInt32 on = offline;
     OSStatus st = AudioUnitSetProperty(au->unit, kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global, 0, &on, sizeof on);
     // Many units have no such property, because they render the same either way.
     if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.offline", st, p->id, offline ? @"renders as in real time" : @"may still render as offline");
-    st = AudioUnitReset(au->unit, kAudioUnitScope_Global, 0);
-    if (st != noErr) plugin_log("warn", "au.reset", st, p->id, @"may carry sound over");
+    au_silence(p);
     au->sample_time = 0;
 }
 
@@ -209,6 +269,11 @@ static void au_reset(Plugin *p, bool offline) {
 static void latency_changed(void *ctx, AudioUnit unit, AudioUnitPropertyID property, AudioUnitScope scope, AudioUnitElement element) {
     (void)unit, (void)property, (void)scope, (void)element;
     atomic_store(&((AuPlugin *)ctx)->base.latency_changed, true);
+}
+
+static void preset_changed(void *ctx, AudioUnit unit, AudioUnitPropertyID property, AudioUnitScope scope, AudioUnitElement element) {
+    (void)unit, (void)property, (void)scope, (void)element;
+    atomic_store(&((AuPlugin *)ctx)->base.changed, true);
 }
 
 // Parameters, on the main thread
@@ -285,7 +350,7 @@ static void watch_params(AuPlugin *au) {
         if (!param) return;
         uint32_t phase = e->mEventType == kAudioUnitEvent_BeginParameterChangeGesture ? DAW_EDIT_BEGIN
                        : e->mEventType == kAudioUnitEvent_EndParameterChangeGesture ? DAW_EDIT_END : DAW_EDIT_CHANGE;
-        plugin_edited(base, param->id, phase, phase == DAW_EDIT_CHANGE ? height_of(param, value) : au_get(base, param));
+        plugin_edited(base, param->id, phase, height_of(param, value));
     });
     for (uint32_t i = 0; st == noErr && i < base->param_count && i < MOST_WATCHED; i++)
         for (size_t k = 0; st == noErr && k < sizeof WATCHED / sizeof *WATCHED; k++) {
@@ -305,7 +370,12 @@ static NSDictionary *au_save(Plugin *p, OSStatus *status) {
 
 static OSStatus au_restore(Plugin *p, NSDictionary *state) {
     CFPropertyListRef info = (__bridge CFPropertyListRef)state;
-    return AudioUnitSetProperty(((AuPlugin *)p)->unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &info, sizeof info);
+    AudioUnit unit = ((AuPlugin *)p)->unit;
+    OSStatus st = AudioUnitSetProperty(unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &info, sizeof info);
+    // An open editor shows the new values only if somebody tells it to.
+    AudioUnitParameter any = {unit, kAUParameterListener_AnyParameter, kAudioUnitScope_Global, 0};
+    if (st == noErr) AUParameterListenerNotify(NULL, NULL, &any);
+    return st;
 }
 
 // The view a version 2 unit ships in a bundle of its own.
@@ -372,6 +442,8 @@ static void au_destroy(Plugin *p) {
     if (st != noErr) plugin_log("warn", "au.unlisten", st, p->id, @"");
     st = AudioUnitRemovePropertyListenerWithUserData(au->unit, kAudioUnitProperty_Latency, latency_changed, au);
     if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.unlisten", st, p->id, @"latency");
+    st = AudioUnitRemovePropertyListenerWithUserData(au->unit, kAudioUnitProperty_PresentPreset, preset_changed, au);
+    if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.unlisten", st, p->id, @"preset");
     st = AudioUnitUninitialize(au->unit);
     if (st != noErr) plugin_log("warn", "au.uninitialize", st, p->id, @"");
     st = AudioComponentInstanceDispose(au->unit);
@@ -381,7 +453,7 @@ static void au_destroy(Plugin *p) {
 
 static const PluginKind AU_KIND = {
     .render = au_render, .midi = au_midi, .save = au_save, .restore = au_restore, .get = au_get, .show = au_show,
-    .latency = au_latency, .tail = au_tail, .reset = au_reset,
+    .latency = au_latency, .tail = au_tail, .reset = au_reset, .silence = au_silence,
     .open_view = au_open_view, .close_view = au_close_view, .destroy = au_destroy,
 };
 
@@ -392,13 +464,24 @@ static OSStatus set_up(AuPlugin *au) {
     UInt32 most = CHUNK;
     AURenderCallbackStruct input = {feed, au};
     // An instrument is played, not fed. Any inputs it has are optional and stay unconnected.
-    bool fed = strncmp(au->base.id, INSTRUMENT_ID, strlen(INSTRUMENT_ID)) != 0;
+    bool fed = !au->base.instrument;
     OSStatus st = fed ? AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt) : noErr;
+    au->channels = 2;
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &fmt, sizeof fmt);
+    if (st != noErr && !fed) { // some give one channel only
+        AudioStreamBasicDescription mono = fmt;
+        mono.mChannelsPerFrame = au->channels = 1;
+        if (AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &mono, sizeof mono) == noErr) {
+            st = noErr;
+            plugin_log("info", "au.layout", 1, au->base.id, @"gives one channel, which is heard on both sides");
+        }
+    }
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &most, sizeof most);
     if (st == noErr && fed) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &input, sizeof input);
     if (st != noErr) return st;
-    HostCallbackInfo host = {.hostUserData = au, .beatAndTempoProc = beat_and_tempo, .transportStateProc = transport_state};
+    atomic_store(&au->host.tempo, engine_tempo()); // it may ask before the first block
+    HostCallbackInfo host = {.hostUserData = au, .beatAndTempoProc = beat_and_tempo, .musicalTimeLocationProc = musical_time,
+                             .transportStateProc = transport_state, .transportStateProc2 = transport_state_2};
     OSStatus told = AudioUnitSetProperty(unit, kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global, 0, &host, sizeof host);
     if (told != noErr && told != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.host_callbacks", told, au->base.id, @"runs without tempo");
     return AudioUnitInitialize(unit);
@@ -415,8 +498,7 @@ static void finish(AudioUnit unit, OSStatus st, const char *id, PluginCreated cr
         created(NULL, DAW_ERR_NO_MEMORY);
         return;
     }
-    au->base.kind = &AU_KIND;
-    strlcpy(au->base.id, id, sizeof au->base.id);
+    plugin_init(&au->base, &AU_KIND, id, au_plays(id, true));
     au->unit = unit;
     st = set_up(au);
     if (st != noErr) {
@@ -428,6 +510,8 @@ static void finish(AudioUnit unit, OSStatus st, const char *id, PluginCreated cr
     watch_params(au);
     st = AudioUnitAddPropertyListener(unit, kAudioUnitProperty_Latency, latency_changed, au);
     if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.listen", st, id, @"a change of its latency goes unnoticed");
+    st = AudioUnitAddPropertyListener(unit, kAudioUnitProperty_PresentPreset, preset_changed, au);
+    if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.listen", st, id, @"presets loaded in its editor may go unnoticed");
     created(&au->base, noErr);
 }
 

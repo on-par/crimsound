@@ -13,7 +13,7 @@
 #define DAW_BUSES (DAW_BUS_MASTER + 1)
 #define DAW_METER_INPUT DAW_BUSES
 #define DAW_INSERTS 4 // effect plugin slots per bus
-#define DAW_INSTRUMENT_SLOT DAW_INSERTS // one more slot, for the Audio Unit instrument of a MIDI track
+#define DAW_INSTRUMENT_SLOT DAW_INSERTS // one more slot, for the plugin instrument of a MIDI track
 #define DAW_LIVE UINT32_MAX // as a track number: the one live input goes to, or none
 #define DAW_PEAK_FRAMES 512 // frames summarised by one waveform bin
 
@@ -172,6 +172,7 @@ typedef struct {
     float tail_seconds;
     uint32_t normalize;
     float target_db;   // the highest peak of all files together
+    uint32_t live_plugins; // for plugins that misbehave offline: they are told it is real time
 } DawBounceSpec;
 
 typedef struct {
@@ -202,22 +203,38 @@ int64_t daw_app_chosen_folder(uint8_t *out, size_t cap);
 void daw_app_reveal(const uint8_t *path, size_t path_len);
 
 // Text fields of a catalog entry.
-enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND };
+// DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".
+enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND, DAW_PLUGIN_ROLE };
 
-// Finds the installed Audio Unit and VST3 effects and Audio Unit instruments, and returns how many there are. Call it once.
+// Finds the installed Audio Unit and VST3 effects and instruments, and returns how many there are. Call it once.
 uint32_t daw_plugin_scan(void);
 // Returns the text's length, having written it only if it fits in `cap`.
 int64_t daw_plugin_text(uint32_t ix, uint32_t field, uint8_t *out, size_t cap);
-// Replaces what is in the slot. Returns 0, an error, or DAW_PLUGIN_LOADING until daw_plugin_status
-// says otherwise. `state` is what daw_plugin_state gave, or empty.
+// Puts a plugin into the slot. What is there runs on until the new one is ready, and stays if that
+// fails. Returns 0, an error, or DAW_PLUGIN_LOADING until daw_plugin_status says otherwise. `state` is
+// what daw_plugin_state gave, or empty. A new plugin follows only automation that is set after it.
 int32_t daw_plugin_insert(uint32_t bus, uint32_t slot, const uint8_t *id, size_t id_len, const uint8_t *state, size_t state_len);
 int32_t daw_plugin_status(uint32_t bus, uint32_t slot);
 void daw_plugin_remove(uint32_t bus, uint32_t slot);
+// Forgets a plugin that is still loading. What it was to replace stays.
+void daw_plugin_cancel(uint32_t bus, uint32_t slot);
+// Moves a running plugin, editor and all, to another slot of its kind, whose plugin takes its place. With
+// `shift`, on one bus, the plugins between move up instead. It fades out and in again over a chunk.
+int32_t daw_plugin_move(uint32_t bus, uint32_t slot, uint32_t to_bus, uint32_t to_slot, uint32_t shift);
 void daw_plugin_set_bypass(uint32_t bus, uint32_t slot, uint32_t on);
 // The state as text. Returns its length, having written it only if it fits in `cap`, or an error.
 int64_t daw_plugin_state(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap);
+// Gives a running plugin a state that daw_plugin_state returned earlier.
+int32_t daw_plugin_restore(uint32_t bus, uint32_t slot, const uint8_t *state, size_t state_len);
+// True once after somebody did something to the plugin that may have changed its state, and has let
+// go of it. With `now`, without waiting for that.
+uint32_t daw_plugin_settled(uint32_t bus, uint32_t slot, uint32_t now);
+// Whether its state is another one than daw_plugin_state returned last.
+uint32_t daw_plugin_changed(uint32_t bus, uint32_t slot);
 // Opens the plugin's own editor in a floating window, or brings it to the front.
 int32_t daw_plugin_edit(uint32_t bus, uint32_t slot, const uint8_t *title, size_t title_len);
+uint32_t daw_plugin_editing(uint32_t bus, uint32_t slot); // whether that window is open
+void daw_plugin_retitle(uint32_t bus, uint32_t slot, const uint8_t *title, size_t title_len);
 
 // The parameters automation can drive, by index, and their values from 0 to 1 by id.
 uint32_t daw_plugin_param_count(uint32_t bus, uint32_t slot);

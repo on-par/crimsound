@@ -20,6 +20,8 @@ pub struct ExportSettings {
     target_db: f32 = -1.0
     folder: str = ""
     name: str = "CrimSound Mix"
+    /// Plugins are told that it is no real time. Some misbehave then.
+    offline_plugins: bool = true
 }
 
 pub const TAIL_SECONDS: Range = Range { min: 0.5, max: 30.0, log: true }
@@ -38,7 +40,12 @@ pub struct Export {
     stems_dir: str = ""
     /// Why it could not begin, or how it ended.
     note: str = ""
+    /// Since when it waits for plugins to load, or 0.
+    waits_ms: u64 = 0
 }
+
+/// How long an export waits for them.
+priv const PATIENCE_MS: u64 = 15000
 
 pub fn ExportSettings.clamped(p: ExportSettings) -> ExportSettings {
     let q = p.clone()
@@ -156,12 +163,35 @@ priv fn State.export_problem(s: State, to: u64) -> str {
     ""
 }
 
+/// Gives up on a running export, or on one that waits.
+pub fn cancel_export(mut s: State) needs { Audio } {
+    if s.export.waits_ms == 0 { Audio.bounce_cancel() } else { s.export.note = "Export cancelled, nothing was written" }
+    s.export.waits_ms = 0
+}
+
+/// Starts an export that waited, once every plugin is there. One that was missing would not be heard in it.
+priv fn await_plugins(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !s.loads_plugins() {
+        s.export.waits_ms = 0
+        start_export(mut s)
+    } else if s.engine.now_ms > s.export.waits_ms + PATIENCE_MS {
+        s.export.waits_ms = 0
+        s.export.note = "A plugin is still loading: try again later, or remove it"
+        log("warn", "export.start", "status=2 ${s.export.note}")
+    }
+}
+
 pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let p = s.export.settings.clamped()
     let (from, to) = if p.loop_only { (s.bar_start(s.loop_from), s.bar_start(s.loop_to)) } else { (0u64, s.last_frame()) }
     s.export.note = s.export_problem(to)
     if s.export.note != "" {
         log("warn", "export.start", "status=2 ${s.export.note}")
+        return
+    }
+    if s.loads_plugins() {
+        s.export.waits_ms = std.num.max(s.engine.now_ms, 1)
+        s.export.note = "Waiting for plugins to load"
         return
     }
     release(mut s)
@@ -181,7 +211,7 @@ pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if files.len() > 0 { s.export.file = files[0].1.clone() }
     let _ = Audio.bounce_start(BounceSpec {
         from, to, format: p.format, bits: p.bits, kbps: p.kbps, dither: if p.dither && p.bits == 16 { 1 } else { 0 }
-        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db
+        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db, live_plugins: if p.offline_plugins { 0 } else { 1 }
     })
     log("info", "export.start", "files=${files.len()} from=$from to=$to ${s.export.file}")
     s.export.status = BounceStatus { state: BOUNCE_RUNNING }
@@ -190,6 +220,7 @@ pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 
 /// Learns how far a running export is, and tidies up after it.
 pub fn follow_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.export.waits_ms > 0 { await_plugins(mut s) }
     if !s.export.running() { return }
     let now = BounceStatus {}
     Audio.bounce_status(mut now)

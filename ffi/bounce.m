@@ -343,7 +343,8 @@ int32_t daw_bounce_start(const DawBounceSpec *wanted) {
         result = (DawBounce){.state = DAW_BOUNCE_FAILED, .status = st};
         return st;
     }
-    silence_graph(true);
+    if (spec.live_plugins) daw_log("info", "bounce.start", 0, "plugins are left in real-time mode");
+    silence_graph(!spec.live_plugins);
     atomic_store(&cancelled, false);
     atomic_store(&finished, false);
     atomic_store(&progress, 0);

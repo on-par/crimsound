@@ -161,6 +161,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     float l[CHUNK], r[CHUNK], aux_l[DAW_MAX_AUX][CHUNK] = {{0}}, aux_r[DAW_MAX_AUX][CHUNK] = {{0}};
     memset(mix_l, 0, n * sizeof *mix_l);
     memset(mix_r, 0, n * sizeof *mix_r);
+    plugins_begin_chunk();
     const Plan *plan = plan_now();
     double tempo = engine_tempo();
     // A soloed track keeps its returns audible. A soloed return keeps its tracks feeding it, but

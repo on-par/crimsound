@@ -69,6 +69,7 @@ Clock clock_behind(const Clock *c, uint32_t lag);
 typedef struct Autos {
     struct Autos *next_retired;
     uint64_t retired_at;
+    uint64_t serial;  // rises with every list
     uint32_t kinds;   // a bit per DAW_AUTO_* that some lane drives
     uint32_t slots;   // a bit per plugin slot that some lane drives
     uint32_t count;
@@ -76,6 +77,7 @@ typedef struct Autos {
     DawPoint points[];
 } Autos;
 const Autos *autos_of(uint32_t track); // valid until the end of the block, or NULL
+uint64_t autos_serial(void); // main thread: that of the newest list
 // The end of the stretch that begins `from` frames into a chunk of `n` at `pos`.
 uint32_t autos_step(const Autos *a, uint64_t pos, bool rolling, uint32_t from, uint32_t n);
 static inline float lane_height(const Autos *a, const DawLane *lane, uint64_t at, bool before) {
@@ -158,6 +160,7 @@ static inline PluginTime time_behind(const Clock *c, uint32_t lag, double tempo,
     Clock then = clock_behind(c, lag);
     return (PluginTime){then.pos, then.rolling, c->offline, tempo, autos};
 }
+void plugins_begin_chunk(void); // audio thread, before each chunk
 // Runs a bus's inserts in place on audio that is `lag` frames late. Real-time safe as far as the
 // plugins are.
 void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const Autos *autos, float *l, float *r, uint32_t n);
@@ -165,7 +168,7 @@ uint32_t plugins_latency(uint32_t bus, uint32_t slot);
 // Both while nothing renders: puts every plugin back to silence, and says for what it renders next.
 void plugins_reset(bool offline);
 double plugins_tail(void);   // the longest that any plugin rings on, in seconds
-// Plays a track's Audio Unit instrument, adding to `l` and `r`.
+// Plays a track's plugin instrument, adding to `l` and `r`.
 void plugins_play(uint32_t track, const PluginTime *now, const DawMidi *events, uint32_t count, float *l, float *r, uint32_t n);
 void plugins_poll(void); // destroys plugins the renderer has let go of, and logs render failures
 void plugins_free(void); // once nothing renders any more
@@ -204,6 +207,8 @@ uint64_t engine_epoch(void);     // how many blocks of the graph were rendered
 // stuck: that state must then be left alone.
 bool engine_wait_quiescent(void);
 uint64_t engine_position(void);
+// Any thread: what playback repeats now. False if nothing.
+bool engine_cycle(uint64_t *from, uint64_t *to);
 bool engine_recording(void);
 uint64_t engine_roll_host_time(void); // host time at which the take's first frame is heard, 0 until then
 uint64_t engine_roll_frame(void);

@@ -193,6 +193,13 @@ uint64_t engine_epoch(void) { return atomic_load(&epoch); }
 
 uint64_t engine_position(void) { return atomic_load(&position); }
 
+bool engine_cycle(uint64_t *from, uint64_t *to) {
+    bool rec = atomic_load(&recording);
+    *from = atomic_load(rec ? &cycle_start : &loop_start);
+    *to = atomic_load(rec ? &cycle_end : &loop_end);
+    return (rec || atomic_load(&loop_on)) && *to > *from;
+}
+
 bool engine_wait_quiescent(void) {
     uint64_t start = engine_epoch();
     for (int i = 0; i < 500; i++) {

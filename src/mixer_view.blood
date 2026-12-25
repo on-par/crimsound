@@ -40,12 +40,39 @@ pub fn State.strips_shown(s: State) -> u64 {
     std.num.max(((room - PAGER_W - STRIP_GAP) / (LEAST_W + STRIP_GAP)).to_u64(), 1)
 }
 
+/// The width of a track's strip.
+priv fn State.track_strip_w(s: State) -> f32 {
+    let shown = s.strips_shown()
+    let room = s.tracks_room() - if shown < s.tracks.len() { PAGER_W + STRIP_GAP } else { 0.0 }
+    std.f32.floor(std.f32.clamp(room / shown.to_f32() - STRIP_GAP, LEAST_W, 96.0))
+}
+
+/// Where a strip begins in the mixer, if it is shown: tracks from the left, the others from the right.
+priv fn State.strip_x(s: State, bus: u64) -> Option<f32> {
+    let shown = s.strips_shown()
+    let first = std.num.min(s.first_strip, s.tracks.len() - shown)
+    if bus < AUX_BUS { return if bus >= first && bus < first + shown { .Some((bus - first).to_f32() * (s.track_strip_w() + STRIP_GAP)) } else { .None } }
+    let master = s.lane_w + HEAD_W - 12.0 - MASTERING_W - STRIP_GAP - MASTER_W
+    if bus == MASTER_BUS { return .Some(master) }
+    .Some(master - (s.auxes.len() - (bus - AUX_BUS)).to_f32() * (AUX_W + STRIP_GAP))
+}
+
+/// The strip `dx` to the right of where `bus` begins.
+pub fn State.strip_beside(s: State, bus: u64, dx: f32) -> Option<u64> {
+    let x = (s.strip_x(bus) ?? 0.0) + dx
+    for b in s.buses() {
+        let .Some(from) = s.strip_x(b) else { continue }
+        let w = if b < AUX_BUS { s.track_strip_w() } else if b == MASTER_BUS { MASTER_W } else { AUX_W }
+        if x >= from && x < from + w { return .Some(b) }
+    }
+    .None
+}
+
 pub fn draw_mixer(s: State, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 6.0), bg: .Some(rgb(LINE)) })
     let shown = s.strips_shown()
     let paged = shown < s.tracks.len()
-    let room = s.tracks_room() - if paged { PAGER_W + STRIP_GAP } else { 0.0 }
-    let strip_w = std.f32.floor(std.f32.clamp(room / shown.to_f32() - STRIP_GAP, LEAST_W, 96.0))
+    let strip_w = s.track_strip_w()
     let first = std.num.min(s.first_strip, s.tracks.len() - shown)
     v.row("mixer", ui.Box { h: .Fixed { pt: s.dock_height() }, gap: STRIP_GAP, style: st }) { mut v =>
         for i in first..first + shown { draw_strip(s, i, strip_w, mut v) }
@@ -76,7 +103,7 @@ priv fn draw_strip(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let levels_h = s.dock_height() - 12.0 - slots_height(SLOT_H) - sends_h - 64.0 - 30.0 - 12.0
     v.col_ix(bus, ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 5.0, align: .Center, style: st }) { mut v =>
         v.on_click(if bus < AUX_BUS { Msg.SelectTrack { track: bus } } else { Msg.Inspect { bus } })
-        draw_slots(t, bus, inner, SLOT_H, mut v)
+        draw_slots(s, bus, inner, SLOT_H, true, mut v)
         v.col("sends", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: sends_h }, gap: SEND_GAP }) { mut v =>
             if bus >= AUX_BUS { v.text_box("kind", if bus == MASTER_BUS { "OUTPUT" } else { "RETURN" }, .Fill, .Fixed { pt: 12.0 }, v.style(ink(8.5, ui.FACE_SEMIBOLD, FAINT, .Center))) }
             draw_sends(s, bus, inner, SEND_H, mut v)

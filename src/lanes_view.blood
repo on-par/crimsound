@@ -1,0 +1,166 @@
+/// What unfolds under a track: its takes, and its automation lanes with their breakpoints.
+namespace daw
+
+priv const CURVE_STEP: f32 = 4.0
+priv const CURVE_TILE: f32 = 480.0
+priv const CHOICES_H: f32 = 380.0
+/// The dialog shows no more at once; searching narrows a plugin's thousands.
+priv const MAX_CHOICES: u64 = 150
+
+priv fn row_head(mut v: ui.View<Msg>, i: u64, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0x252528)), pad: ui.Insets { left: 14.0, right: 8.0 } })
+    v.row("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, align: .Center, style: st }) { mut v =>
+        fill(mut v, 0.0, 0.0, 5.0, h, rgb(track_color(i)).with_alpha(0.6))
+        fill(mut v, 0.0, h - 1.0, HEAD_W, 1.0, rgb(LINE))
+        body(mut v)
+    }
+}
+
+/// Take `row` of every clip on the track. What the comp uses is bright.
+pub fn draw_take_row(s: State, i: u64, row: u64, mut v: ui.View<Msg>) {
+    v.row_at("take", row, ui.Box { h: .Fixed { pt: TAKE_H } }) { mut v =>
+        row_head(mut v, i, TAKE_H) { mut v => v.text("name", "Take ${row + 1}", v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left))) }
+        let st = v.style(ui.Style { clip_children: true, ..filled(0x1d1d20) })
+        v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
+            for c in s.clips { if c.track == i && row < c.takes.len() { draw_take(s, c, row, mut v) } }
+            fill(mut v, 0.0, TAKE_H - 1.0, s.lane_w, 1.0, rgb(LINE))
+            v.row("waves", ui.Box { h: .Fill }) { mut v =>
+                v.decorative()
+                for n in 0..tile_count(s, TILE_W) {
+                    let x = n.to_f32() * TILE_W
+                    let w = std.f32.min(TILE_W, s.lane_w - x)
+                    v.canvas_static("tile$n", ui.Size { w, h: TAKE_H }) { mut g =>
+                        let room = MAX_STROKES
+                        for c in s.clips {
+                            if c.track != i || row >= c.takes.len() { continue }
+                            let t = c.takes[row]
+                            let from = std.num.max(t.at, c.offset)
+                            let to = std.num.min(t.at + t.frames, c.offset + c.frames)
+                            if from >= to { continue }
+                            let wave = Wave { start: c.time_of(from), frames: to - from, src: t.src + from - t.at, gain: gain_of_clip(c.gain_db + t.gain_db) }
+                            paint_wave(s, wave, s.sources[t.source].peaks.view_of(), Tile { x, w, h: TAKE_H, top: 2.0 }, mut room, mut g)
+                        }
+                    }
+                }
+            }
+            playhead(s, TAKE_H, mut v)
+        }
+        v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.TakeLane { track: i, row, p }) } else { .Pass } }
+    }
+}
+
+priv fn draw_take(s: State, c: Clip, row: u64, mut v: ui.View<Msg>) {
+    let t = c.takes[row]
+    let from = std.num.max(t.at, c.offset)
+    let to = std.num.min(t.at + t.frames, c.offset + c.frames)
+    if from >= to { return }
+    span_fill(s, c.time_of(from), c.time_of(to), 1.0, TAKE_H - 3.0, rgb(track_color(c.track)).with_alpha(0.16), mut v)
+    for r in c.runs() { if r.take == row { span_fill(s, c.time_of(r.from), c.time_of(r.to), 1.0, TAKE_H - 3.0, rgb(track_color(c.track)).with_alpha(0.6), mut v) } }
+}
+
+/// Fills part of a lane between two frames.
+pub fn span_fill(s: State, start: u64, end: u64, y: f32, h: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let x0 = std.f32.max(s.x_of(start), -8.0)
+    let x1 = std.f32.min(s.x_of(end), s.lane_w + 8.0)
+    fill(mut v, x0, y, x1 - x0, h, color, 2.0)
+}
+
+pub fn playhead(s: State, h: f32, mut v: ui.View<Msg>) {
+    v.col("playhead", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        fill(mut v, s.x_of(s.engine.position), 0.0, 1.0, h, rgb(TEXT))
+    }
+}
+
+pub fn draw_auto_row(s: State, i: u64, lane: u64, mut v: ui.View<Msg>) {
+    let l = s.tracks[i].autos[lane]
+    v.row_at("auto", lane, ui.Box { h: .Fixed { pt: AUTO_H } }) { mut v =>
+        row_head(mut v, i, AUTO_H) { mut v =>
+            let height = s.lane_shown(i, lane)
+            let bar = Bar { ratio: height, w: HEAD_W - 48.0, h: 22.0, color: if l.writing { RED } else { track_color(i) } }
+            let target = l.target
+            value_bar(mut v, "value", l.name, l.name, target_text(target, height), bar) { h => Msg.Set { bus: i, target, height: h } }
+            small_chip(mut v, "remove", "x", false, RED, 18.0, 18.0, .RemoveLane { track: i, lane })
+        }
+        let st = v.style(ui.Style { clip_children: true, ..filled(0x1d1d20) })
+        v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
+            for b in bar_lines(s, 24.0) { fill(mut v, b.x, 0.0, 1.0, AUTO_H, rgb(0x2a2a2e)) }
+            fill(mut v, 0.0, AUTO_H - 1.0, s.lane_w, 1.0, rgb(LINE))
+            let color = rgb(if l.writing { RED } else { track_color(i) })
+            draw_curve(s, i, lane, color, mut v)
+            // A group of its own, so the dots lie over the line.
+            v.stack("points", ui.Box { h: .Fill }) { mut v =>
+                v.decorative()
+                for k in 0..l.points.len() {
+                    let x = s.x_of(s.frames_of(l.points[k].at))
+                    if x < -5.0 { continue }
+                    if x > s.lane_w + 5.0 { break }
+                    let chosen = s.point == .Some(PointRef { track: i, lane, ix: k })
+                    fill(mut v, x - 4.0, auto_y(l.points[k].value) - 4.0, 8.0, 8.0, rgb(0x101012), 4.0)
+                    fill(mut v, x - 3.0, auto_y(l.points[k].value) - 3.0, 6.0, 6.0, if chosen { rgb(0xffffff) } else { color }, 3.0)
+                }
+            }
+            playhead(s, AUTO_H, mut v)
+        }
+        v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.Auto { track: i, lane, p }) } else { .Pass } }
+    }
+}
+
+/// The lane's line, or a faint one where the control stands while the lane has no points. A pass
+/// being recorded is drawn over it.
+priv fn draw_curve(s: State, i: u64, lane: u64, color: ui.Color, mut v: ui.View<Msg>) {
+    let l = s.tracks[i].autos[lane]
+    let still = s.lane_shown(i, lane)
+    v.row("curve", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        for n in 0..tile_count(s, CURVE_TILE) {
+            let left = n.to_f32() * CURVE_TILE
+            let w = std.f32.min(CURVE_TILE, s.lane_w - left)
+            v.canvas_static("tile$n", ui.Size { w, h: AUTO_H }) { mut g =>
+                let line = ui.canvas.StrokeStyle { width: 1.5, ink: if l.points.is_empty() { color.with_alpha(0.4) } else { color }, caps: 1u32 }
+                let x: f32 = 0.0
+                let y = auto_y(curve_height(s, l, left, still))
+                while x < w {
+                    let to = std.f32.min(x + CURVE_STEP, w)
+                    let next = auto_y(curve_height(s, l, left + to, still))
+                    g.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(to, next), line)
+                    x = to
+                    y = next
+                }
+            }
+        }
+    }
+}
+
+priv fn curve_height(s: State, l: AutoLane, x: f32, still: f32) -> f32 {
+    let at = s.ticks_at(s.frame_at(x))
+    if l.writing && at >= l.pass_from && at <= l.pass_last && !l.pass.is_empty() { return auto_at(l.pass.view_of(), at, 0) }
+    if l.points.is_empty() { still } else { auto_at(l.points.view_of(), at, 0) }
+}
+
+/// The dialog that adds a lane.
+pub fn draw_targets(s: State, mut v: ui.View<Msg>) {
+    let .Some(at) = s.targets else { return }
+    ui.kit.dialog(mut v, "targets", true, "Automate on ${s.tracks[at.track].name}", .Dark, Msg.ClosePicker, |mut v| { draw_choices(at, s.tracks[at.track], mut v) })
+}
+
+priv fn draw_choices(at: TargetPicker, t: Track, mut v: ui.View<Msg>) {
+    v.field("search", "Search parameters", at.query, ui.FieldSpec { h: .Fixed { pt: 30.0 } }) { move text => Msg.SearchTargets { query: text } }
+    let found = [i for i in 0..at.choices.len() if t.lane_of(at.choices[i].target).is_none() && has_words(at.choices[i].name, at.query)]
+    v.scroll("list", ui.Box { h: .Fixed { pt: CHOICES_H }, gap: 2.0 }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), hover_bg: .Some(rgb(0x3f5f8a)), pressed_bg: .Some(rgb(BLUE)), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
+        for n in 0..std.num.min(found.len(), MAX_CHOICES) {
+            let i = found[n]
+            v.row_ix(i, ui.Box { w: .Fixed { pt: 368.0 }, h: .Fixed { pt: 24.0 }, align: .Center, style: st }) { mut v =>
+                v.on_click(.AddLane { choice: i })
+                v.text_box("name", at.choices[i].name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_MEDIUM, TEXT, .Left)))
+            }
+        }
+    }
+    v.row("foot", ui.Box { align: .Center }) { mut v =>
+        let more = if found.len() > MAX_CHOICES { ", first $MAX_CHOICES shown" } else { "" }
+        v.text("count", "${found.len()} parameters$more", v.style(ink(10.0, ui.FACE_REGULAR, MUTED, .Left)))
+        v.space()
+        chip(mut v, "cancel", "Cancel", false, BLUE, 64.0, .ClosePicker)
+    }
+}

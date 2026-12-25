@@ -1,79 +1,178 @@
-// The clip store the mixer reads, waveform peaks, and WAV files through ExtAudioFile.
+// Audio sources, the regions of them each track plays, waveform peaks, and WAV files through
+// ExtAudioFile.
+//
+// A source never changes once added. What a track plays is an immutable list of regions behind one
+// atomic pointer. When the list changes, or the playhead jumps, the old sound fades out while the
+// new one fades in, so an edit made during playback does not click.
 #include "internal.h"
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
-#define MAX_CLIPS 512
+#define MAX_SOURCES 4096
+#define SPLICE 256 // frames over which one state of a track gives way to the next
 
 typedef struct {
-    _Atomic bool active; // published last, cleared first: the audio thread reads the rest only while set
+    float *samples; // interleaved; NULL while the place is free
+    uint64_t frames;
     uint32_t channels;
-    uint64_t loaded;                 // frames in `samples`
-    _Atomic uint32_t track;
-    _Atomic uint64_t start, frames;  // `frames` <= `loaded`. They change one by one while a clip is dragged.
-    float *samples; // interleaved
-} Clip;
+} Source;
 
-static Clip clips[MAX_CLIPS];
+typedef struct Regions {
+    struct Regions *next_retired;
+    uint64_t retired_at, count;
+    const DawRamp *ramps; // behind the regions
+    DawRegion regions[];
+} Regions;
 
-void clips_mix(uint32_t track, uint64_t pos, float *l, float *r, uint32_t frames) {
-    for (int c = 0; c < MAX_CLIPS; c++) {
-        Clip *k = &clips[c];
-        if (!atomic_load(&k->active) || atomic_load(&k->track) != track) continue;
-        uint64_t start = atomic_load(&k->start), end = start + atomic_load(&k->frames);
-        if (pos >= end || pos + frames <= start) continue;
-        uint64_t from = pos > start ? pos : start;
-        uint64_t to = pos + frames < end ? pos + frames : end;
-        for (uint64_t f = from; f < to; f++) {
-            const float *s = k->samples + (f - start) * k->channels;
-            l[f - pos] += s[0];
-            r[f - pos] += s[k->channels - 1];
+typedef struct {
+    _Atomic(Regions *) live;
+    // Audio thread only: what was played last, and the frame that would follow.
+    const Regions *seen;
+    uint64_t next;
+    bool rolling;
+} Player;
+
+typedef enum { STEADY, ENTER, LEAVE } Splice;
+
+static Source sources[MAX_SOURCES];
+static Player players[DAW_MAX_TRACKS];
+static Regions *retired;
+
+// Multiplies `g`, the gains of `n` frames from `at` on, by a ramp.
+static void apply_ramp(const DawRamp *ramp, uint64_t at, float *g, uint32_t n) {
+    if (ramp->up ? at >= ramp->to : at + n <= ramp->from) return;
+    float per_frame = ramp->to > ramp->from ? 1.0f / (float)(ramp->to - ramp->from) : 1.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t f = at + i;
+        float t = f < ramp->from ? 0 : f >= ramp->to ? 1 : ((float)(f - ramp->from) + 0.5f) * per_frame;
+        if (!ramp->up) t = 1 - t;
+        g[i] *= ramp->curve == DAW_EQUAL_POWER ? sinf(t * (float)M_PI_2) : t;
+    }
+}
+
+// Entering, a region that is already under way fades in; one that begins here keeps its attack.
+static void mix(const Regions *list, uint64_t pos, Splice splice, float *l, float *r, uint32_t n) {
+    if (!list) return;
+    for (uint64_t i = 0; i < list->count && list->regions[i].start < pos + n; i++) { // by start
+        const DawRegion *k = &list->regions[i];
+        if (pos >= k->end) continue;
+        const Source *s = &sources[k->source];
+        uint64_t from = pos > k->start ? pos : k->start, to = pos + n < k->end ? pos + n : k->end;
+        uint32_t count = (uint32_t)(to - from), skip = (uint32_t)(from - pos);
+        float g[CHUNK];
+        for (uint32_t f = 0; f < count; f++) g[f] = k->gain;
+        for (uint32_t m = 0; m < k->count; m++) apply_ramp(&list->ramps[k->first + m], from, g, count);
+        if (splice == LEAVE || (splice == ENTER && k->start < pos))
+            for (uint32_t f = 0; f < count; f++) {
+                float t = fminf(1, (float)(skip + f + 1) / (n < SPLICE ? (float)n : SPLICE));
+                g[f] *= splice == ENTER ? t : 1 - t;
+            }
+        const float *in = s->samples + (k->src + (from - k->start)) * s->channels;
+        for (uint32_t f = 0; f < count; f++) {
+            l[skip + f] += in[f * s->channels] * g[f];
+            r[skip + f] += in[f * s->channels + s->channels - 1] * g[f];
         }
     }
 }
 
-int32_t clips_add(uint32_t track, uint64_t start, float *samples, uint64_t frames, uint32_t channels, DawClip *out) {
-    for (int c = 0; c < MAX_CLIPS; c++) {
-        Clip *k = &clips[c];
-        if (atomic_load(&k->active)) continue;
-        atomic_store(&k->track, track);
-        k->channels = channels;
-        k->loaded = frames;
-        atomic_store(&k->start, start);
-        atomic_store(&k->frames, frames);
-        k->samples = samples;
-        atomic_store(&k->active, true);
-        *out = (DawClip){.start = start, .frames = frames, .id = c};
+void clips_mix(uint32_t track, uint64_t pos, bool rolling, float *l, float *r, uint32_t frames) {
+    Player *p = &players[track];
+    const Regions *list = atomic_load_explicit(&p->live, memory_order_acquire);
+    bool same = rolling == p->rolling && list == p->seen && pos == p->next;
+    // `seen` outlives the exchange that replaced it by a whole block, so it can still be heard out.
+    if (p->rolling && !same) mix(p->seen, p->next, LEAVE, l, r, frames);
+    if (rolling) mix(list, pos, same ? STEADY : ENTER, l, r, frames);
+    p->seen = list;
+    p->rolling = rolling;
+    p->next = pos + frames;
+}
+
+int32_t clips_add(uint64_t start, float *samples, uint64_t frames, uint32_t channels, DawClip *out) {
+    for (int s = 0; s < MAX_SOURCES; s++) {
+        if (sources[s].samples) continue;
+        sources[s] = (Source){samples, frames, channels};
+        *out = (DawClip){.start = start, .frames = frames, .id = s};
         return 0;
     }
-    daw_log("error", "clip.add", DAW_ERR_LIMIT, "clip store is full");
+    daw_log("error", "source.add", DAW_ERR_LIMIT, "there is no place for another source");
     return DAW_ERR_LIMIT;
 }
 
-void daw_audio_clip_remove(int32_t id) {
-    if (id < 0 || id >= MAX_CLIPS || !atomic_load(&clips[id].active))
-        return daw_log("warn", "clip.remove", DAW_ERR_LIMIT, "no such clip");
-    atomic_store(&clips[id].active, false);
-    engine_wait_quiescent();
-    free(clips[id].samples);
-    clips[id].samples = NULL;
+static void retire(Regions *old) {
+    if (!old) return;
+    old->retired_at = engine_epoch();
+    old->next_retired = retired;
+    retired = old;
 }
 
-void daw_audio_clip_place(int32_t id, uint32_t track, uint64_t start, uint64_t frames) {
-    if (id < 0 || id >= MAX_CLIPS || track >= DAW_MAX_TRACKS || !atomic_load(&clips[id].active))
-        return daw_log("warn", "clip.place", DAW_ERR_LIMIT, "no such clip or track");
-    Clip *k = &clips[id];
-    atomic_store(&k->track, track);
-    atomic_store(&k->start, start);
-    atomic_store(&k->frames, frames < k->loaded ? frames : k->loaded);
+int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count) {
+    if (track >= DAW_MAX_TRACKS) {
+        daw_log("warn", "regions.set", DAW_ERR_LIMIT, "no such track");
+        return DAW_ERR_LIMIT;
+    }
+    Regions *fresh = NULL;
+    if (count) {
+        fresh = malloc(sizeof *fresh + count * sizeof *regions + ramp_count * sizeof *ramps);
+        if (!fresh) {
+            daw_log("error", "regions.set", DAW_ERR_NO_MEMORY, "no room for a track's regions: it keeps its previous ones");
+            return DAW_ERR_NO_MEMORY;
+        }
+        fresh->count = 0;
+        fresh->ramps = memcpy(fresh->regions + count, ramps, ramp_count * sizeof *ramps);
+        // Checked here, so that the audio thread may trust every index.
+        for (size_t i = 0; i < count; i++) {
+            const DawRegion *k = &regions[i];
+            bool known = k->source >= 0 && k->source < MAX_SOURCES && sources[k->source].samples;
+            if (!known || k->end <= k->start || k->src > sources[k->source].frames || k->end - k->start > sources[k->source].frames - k->src ||
+                (uint64_t)k->first + k->count > ramp_count || (i && k->start < regions[i - 1].start)) {
+                daw_log("warn", "regions.set", (int32_t)i, "a region outside its source, or out of order, was left out");
+                continue;
+            }
+            fresh->regions[fresh->count++] = *k;
+        }
+    }
+    retire(atomic_exchange(&players[track].live, fresh));
+    return 0;
+}
+
+void clips_poll(void) {
+    uint64_t epoch = engine_epoch();
+    for (Regions **at = &retired; *at;) {
+        Regions *old = *at;
+        if (epoch < old->retired_at + 2) {
+            at = &old->next_retired;
+            continue;
+        }
+        *at = old->next_retired;
+        free(old);
+    }
+}
+
+void daw_audio_sources_clear(void) {
+    bool any = false;
+    for (int s = 0; s < MAX_SOURCES; s++) any = any || sources[s].samples;
+    if (!any) return;
+    for (int t = 0; t < DAW_MAX_TRACKS; t++) retire(atomic_exchange(&players[t].live, NULL));
+    bool quiet = engine_wait_quiescent();
+    if (!quiet) daw_log("warn", "sources.clear", DAW_ERR_BUSY, "the renderer may still read them: their memory is kept");
+    for (int s = 0; s < MAX_SOURCES; s++) {
+        if (quiet) free(sources[s].samples);
+        sources[s] = (Source){0};
+    }
 }
 
 // Only for shutdown, once nothing renders any more.
-void clips_clear(void) {
-    for (int c = 0; c < MAX_CLIPS; c++) {
-        if (!atomic_exchange(&clips[c].active, false)) continue;
-        free(clips[c].samples);
-        clips[c].samples = NULL;
+void clips_free(void) {
+    for (int t = 0; t < DAW_MAX_TRACKS; t++) free(atomic_exchange(&players[t].live, NULL));
+    while (retired) {
+        Regions *old = retired;
+        retired = old->next_retired;
+        free(old);
+    }
+    for (int s = 0; s < MAX_SOURCES; s++) {
+        free(sources[s].samples);
+        sources[s] = (Source){0};
     }
 }
 
@@ -83,16 +182,16 @@ float clips_abs_peak(const float *samples, uint64_t count) {
     return peak;
 }
 
-uint64_t daw_audio_clip_peaks(int32_t id, float *out, size_t cap) {
-    if (id < 0 || id >= MAX_CLIPS || !atomic_load(&clips[id].active)) {
-        daw_log("warn", "clip.peaks", DAW_ERR_LIMIT, "no such clip");
+uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap) {
+    if (id < 0 || id >= MAX_SOURCES || !sources[id].samples) {
+        daw_log("warn", "source.peaks", DAW_ERR_LIMIT, "no such source");
         return 0;
     }
-    const Clip *k = &clips[id];
+    const Source *s = &sources[id];
     uint64_t n = 0;
-    for (uint64_t f = 0; f < k->loaded && n < cap; f += DAW_PEAK_FRAMES, n++) {
-        uint64_t span = k->loaded - f < DAW_PEAK_FRAMES ? k->loaded - f : DAW_PEAK_FRAMES;
-        out[n] = clips_abs_peak(k->samples + f * k->channels, span * k->channels);
+    for (uint64_t f = 0; f < s->frames && n < cap; f += DAW_PEAK_FRAMES, n++) {
+        uint64_t span = s->frames - f < DAW_PEAK_FRAMES ? s->frames - f : DAW_PEAK_FRAMES;
+        out[n] = clips_abs_peak(s->samples + f * s->channels, span * s->channels);
     }
     return n;
 }
@@ -134,11 +233,7 @@ int32_t wav_write(const uint8_t *path, size_t path_len, const float *samples, ui
     return st;
 }
 
-int32_t daw_audio_clip_load(uint32_t track, uint64_t start, const uint8_t *path, size_t path_len, DawClip *out) {
-    if (track >= DAW_MAX_TRACKS) {
-        daw_log("error", "clip.load", DAW_ERR_LIMIT, "no such track");
-        return DAW_ERR_LIMIT;
-    }
+int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)path_len, false);
     if (!url) {
         daw_log("error", "wav.read.url", kAudio_ParamError, "path is not usable");
@@ -169,10 +264,13 @@ int32_t daw_audio_clip_load(uint32_t track, uint64_t start, const uint8_t *path,
         if (st != noErr || n == 0) break;
         frames += n;
     }
-    if (file) ExtAudioFileDispose(file);
+    if (file) {
+        OSStatus closed = ExtAudioFileDispose(file);
+        if (closed != noErr) daw_log("warn", "wav.read.close", closed, "");
+    }
     if (st == noErr && frames == 0) st = DAW_ERR_EMPTY_TAKE;
-    if (st != noErr) daw_log("error", "wav.read", st, "clip was not loaded");
-    else st = clips_add(track, start, samples, frames, channels, out);
+    if (st != noErr) daw_log("error", "wav.read", st, "source was not loaded");
+    else st = clips_add(0, samples, frames, channels, out);
     if (st != noErr) free(samples);
     return st;
 }

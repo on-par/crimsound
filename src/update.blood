@@ -37,10 +37,14 @@ priv fn sync_track(t: Track, track: u64) needs { Audio, std.sys.Stdio } {
     if status != 0 { log("warn", "instrument.sync", "status=$status track=$track has no instrument") }
 }
 
+priv fn sync_loop(s: State) needs { Audio } { Audio.set_loop(flag(s.loop_on), s.bar_start(s.loop_from), s.bar_start(s.loop_to)) }
+
 priv fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
     Audio.set_tempo(s.bpm)
-    Audio.set_loop(flag(s.loop_on), s.bar_start(s.loop_from), s.bar_start(s.loop_to))
+    sync_loop(s)
     sync_all_notes(s)
+    // Clips keep their place in time, automation its place in the music.
+    sync_all_autos(s)
 }
 
 pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
@@ -50,6 +54,10 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
         let used = i < s.tracks.len()
         sync_track(if used { s.tracks[i] } else { unused }, i)
         if !used || !s.tracks[i].is_midi() { let _ = Audio.midi_set_notes(i.to_u32(), []) }
+        if used { sync_regions(s, i) } else {
+            let _ = Audio.set_regions(i.to_u32(), [], [])
+            let _ = Audio.set_autos(i.to_u32(), [], [])
+        }
         for a in 0..MAX_AUXES {
             if used && a < s.auxes.len() { sync_send(s, i, a) } else { Audio.set_send(i.to_u32(), a.to_u32(), 0.0, 0) }
         }
@@ -80,9 +88,13 @@ priv fn levels_of(meter: u64) -> Levels needs { Audio } {
 }
 
 priv fn tick(mut s: State) needs { Audio } {
+    let was = s.engine
     let e = EngineStatus {}
     Audio.poll(mut e)
     s.engine = e
+    tick_autos(mut s, was)
+    read_plugin_edits(mut s)
+    settle(mut s)
     let input = if e.input_open != 0 { levels_of(METER_INPUT) } else { Levels {} }
     for i in 0..s.tracks.len() {
         let now = levels_of(i)
@@ -153,33 +165,50 @@ priv fn start_take(mut s: State) needs { Audio } {
     s.message = if status == 0 { "Recording" } else { input_problem(status) }
 }
 
-/// Stops the transport, writes the take and puts it on the armed track.
+/// Stops the transport, writes the take and puts it on the armed track. What a loop recorded becomes
+/// a take per pass, the last one heard.
 pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let track = s.armed() ?? s.selected_track
     if s.tracks[track].is_midi() {
         finish_midi_take(mut s, track)
         return
     }
-    let file = try { next_take()? } catch {
+    let file = try { next_take(s)? } catch {
         std.sys.IoError { .. } => {
             log("error", "take.name", "status=io cannot create $PROJECT_DIR/audio")
-            "take-unsaved.wav"
+            "take-unsaved-${s.sources.len()}.wav"
         }
     }
+    let (from, to) = (s.engine.cycle_from, s.engine.cycle_to)
     let got = EngineClip {}
     let path = audio_path(file)
-    let status = Audio.record_stop(track.to_u32(), std.bytes.of_str(path), mut got)
+    let status = Audio.record_stop(std.bytes.of_str(path), mut got)
     s.take_peaks.clear()
     if got.id < 0 {
         s.message = "Nothing was recorded (status $status)"
         return
     }
-    s.message = if status == 0 { "Recorded $file" } else { "Take kept in memory, but $file was not written (status $status)" }
-    s.clips.push(Clip { track, file, start: got.start, frames: got.frames, loaded: got.frames, id: got.id, peaks: clip_peaks(got) })
-    s.selected = .Some(.Audio { ix: s.clips.len() - 1 })
+    let name = file.clone()
+    let source = add_source(mut s, file, got)
+    let looped = to > from && got.start < to && got.frames > to - got.start
+    let done = if looped { to - got.start } else { got.frames }
+    let ix = record_pass(mut s, track, source, 0, got.start, done)
+    let passes: u64 = 1
+    while done < got.frames {
+        let n = std.num.min(to - from, got.frames - done)
+        // Stopping just after the loop's end is no take.
+        if n < SAMPLE_RATE.to_u64() / 10 { break }
+        ix = record_pass(mut s, track, source, done, from, n)
+        done += n
+        passes += 1
+    }
+    s.selected = .Some(.Audio { ix })
+    if s.clips[ix].takes.len() > 1 { s.tracks[track].show_takes = true }
+    sync_regions(s, track)
+    s.message = if status != 0 { "Take kept in memory, but $name was not written (status $status)" } else if passes > 1 { "Recorded $passes takes in $name" } else { "Recorded $name" }
 }
 
-priv fn seek(mut s: State, frame: u64) needs { Audio } {
+pub fn seek(mut s: State, frame: u64) needs { Audio } {
     if s.engine.recording != 0 { return }
     Audio.seek(frame)
 }
@@ -187,32 +216,30 @@ priv fn seek(mut s: State, frame: u64) needs { Audio } {
 priv fn delete_clip(mut s: State) needs { Audio, std.sys.Stdio } {
     let .Some(clip) = std.mem.take(mut s.selected) else { return }
     s.drag = .Nothing
-    let .Audio { ix } = clip else {
-        delete_midi_clip(mut s, clip)
-        return
-    }
     try {
-        let c = s.clips.remove(ix)?
-        if c.id >= 0 { Audio.clip_remove(c.id) }
-        s.message = "Removed ${c.file} from the timeline (its WAV stays on disk)"
+        match clip {
+            .Audio { ix } => {
+                let c = s.clips.remove(ix)?
+                sync_regions(s, c.track)
+                s.message = "Removed ${s.sources[c.takes[0].source].file} from the timeline (its WAV stays on disk)"
+            }
+            .Midi { ix } => {
+                let c = s.midi_clips.remove(ix)?
+                sync_notes(s, c.track)
+                s.message = "Removed a clip from ${s.tracks[c.track].name}"
+            }
+        }
     } catch {
-        std.NotFound {} => log("warn", "clip.delete", "status=not_found index=$ix")
-    }
-}
-
-priv fn delete_midi_clip(mut s: State, clip: ClipRef) needs { Audio, std.sys.Stdio } {
-    let .Midi { ix } = clip else { return }
-    try {
-        let c = s.midi_clips.remove(ix)?
-        sync_notes(s, c.track)
-        s.message = "Removed a clip from ${s.tracks[c.track].name}"
-    } catch {
-        std.NotFound {} => log("warn", "clip.delete", "status=not_found midi index=$ix")
+        std.NotFound {} => log("warn", "clip.delete", "status=not_found")
     }
 }
 
 priv fn save_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    release(mut s)
+    finish_passes(mut s)
+    commit(mut s)
     collect_states(mut s)
+    rebase(mut s)
     try {
         save(s)?
         s.message = "Saved $PROJECT_DIR"
@@ -238,6 +265,7 @@ priv fn load_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         Audio.seek(0)
         s.view_start = 0
         sync_engine(s)
+        forget_history(mut s)
         let silent = silent_inserts(s)
         log("info", "project.load", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()} missing=$missing silent_plugins=$silent")
         s.message = if missing > 0 { "Loaded, but $missing clip(s) have no readable audio" } else if silent > 0 { "Loaded, but $silent plugin(s) did not start" } else { "Loaded $PROJECT_DIR" }
@@ -263,10 +291,28 @@ priv fn set_fx(mut s: State, bus: u64, fx: FxParams) needs { Audio } {
     if status != 0 { s.message = "No memory for this delay or reverb (status $status)" }
 }
 
+/// Puts a control at a height, in the session and in the engine.
+pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { Audio } {
+    if target.kind == PLUGIN {
+        if s.tracks[bus].lane_of(target) is .Some(ix) { s.tracks[bus].autos[ix].hand = height }
+        Audio.plugin_param_set(bus.to_u32(), target.slot, target.param, height)
+        return
+    }
+    change_strip(mut s, bus) { mut t => t.set_height(target, height) }
+    if target.kind == SEND { sync_send(s, bus, target.param.to_u64()) }
+    else if target.kind == FX {
+        let fx = s.strip(bus).fx
+        set_fx(mut s, bus, fx)
+    }
+    else if target.kind == SYNTH { Audio.midi_set_synth(bus.to_u32(), s.tracks[bus].synth) }
+    else { sync_strip(s.strip(bus), bus) }
+}
+
 /// Puts the picked plugin into the picker's slot and opens its editor.
-priv fn add_insert(mut s: State, plugin: u64) needs { Audio } {
+priv fn add_insert(mut s: State, plugin: u64) needs { Audio, std.sys.Stdio } {
     let .Some(to) = std.mem.take(mut s.picker) else { return }
     if plugin >= s.plugins.len() { return }
+    keep_state(mut s, to.bus, to.slot)
     let info = s.plugins[plugin].clone()
     let instrument = to.slot == INSTRUMENT_SLOT
     let fresh = Insert { slot: to.slot, id: info.id, name: info.name }
@@ -313,6 +359,8 @@ priv fn poll_inserts(mut s: State) needs { Audio } {
             let status = Audio.plugin_status(bus.to_u32(), s.strip(bus).inserts[ix].slot.to_u32())
             if status == PLUGIN_LOADING { continue }
             change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
+            // What its lanes drive exists only now.
+            if status == 0 && bus < AUX_BUS { sync_autos(s, bus) }
             if status != 0 { s.message = "${s.strip(bus).inserts[ix].name}: ${status_text(status)}" }
         }
     }
@@ -320,15 +368,44 @@ priv fn poll_inserts(mut s: State) needs { Audio } {
 
 /// Refreshes the stored state of every running plugin; one that gives none keeps its last.
 priv fn collect_states(mut s: State) needs { Audio, std.sys.Stdio } {
-    for bus in s.buses() {
-        for ix in 0..s.strip(bus).inserts.len() {
-            if s.strip(bus).inserts[ix].status != 0 { continue }
-            let slot = s.strip(bus).inserts[ix].slot
-            match insert_state(bus, slot) {
-                .Ok(text) => change_strip(mut s, bus) { mut t => t.inserts[ix].state = text.clone() }
-                .Err(status) => log("warn", "insert.state", "status=$status bus=$bus slot=$slot keeps its last saved state")
-            }
-        }
+    for bus in s.buses() { for ix in 0..s.strip(bus).inserts.len() { collect_state(mut s, bus, ix) } }
+}
+
+priv fn collect_state(mut s: State, bus: u64, ix: u64) needs { Audio, std.sys.Stdio } {
+    if s.strip(bus).inserts[ix].status != 0 { return }
+    let slot = s.strip(bus).inserts[ix].slot
+    match insert_state(bus, slot) {
+        .Ok(text) => change_strip(mut s, bus) { mut t => t.inserts[ix].state = text.clone() }
+        .Err(status) => log("warn", "insert.state", "status=$status bus=$bus slot=$slot keeps its last saved state")
+    }
+}
+
+/// Before a plugin goes: takes its state, so that undo brings it back as it was.
+priv fn keep_state(mut s: State, bus: u64, slot: u64) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.strip(bus).insert_in(slot) else { return }
+    collect_state(mut s, bus, ix)
+    rebase(mut s)
+}
+
+/// The gesture a message is part of, if it comes in streams.
+priv fn gesture_of(msg: Msg) -> Option<Gesture> {
+    match msg {
+        .Set { bus, target, .. } => .Some(.Control { bus, target })
+        .Bpm { .. } => .Some(.Tempo)
+        .ClipGain { .. } => .Some(.ClipGain)
+        .ClipFade { out, .. } => .Some(.ClipFade { out })
+        .Synth { track, .. } => .Some(.Synth { track })
+        .Lane { p, .. } | .TakeLane { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } => if p.kind == .Up { .None } else { .Some(.Pointer) }
+        _ => .None
+    }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+priv fn aside(msg: Msg) -> bool {
+    match msg {
+        .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } => true
+        .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
+        _ => false
     }
 }
 
@@ -352,6 +429,10 @@ priv fn follow(mut s: State) {
 
 pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let recording = s.engine.recording != 0
+    let gesture = gesture_of(msg)
+    let records = !aside(msg)
+    let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } => gesture.is_none(), _ => false }
+    if records && !ends && s.history.open.is_some() && s.history.open != gesture { commit(mut s) }
     match msg {
         .Tick => {}
         .Resized { width, height } => {
@@ -368,10 +449,10 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         }
         .Record => if recording { finish_take(mut s) } else { start_take(mut s) }
         .Rewind => { seek(mut s, 0); if !recording { s.view_start = 0 } }
-        .ToggleLoop => { s.loop_on = !s.loop_on; sync_tempo(s) }
-        .LoopBars { from, to } => { s.loop_from = from; s.loop_to = to; s.loop_on = true; sync_tempo(s) }
+        .ToggleLoop => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_on = !s.loop_on; sync_loop(s) }
+        .LoopBars { from, to } => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_from = from; s.loop_to = to; s.loop_on = true; sync_loop(s) }
         .ToggleMetronome => { s.metronome = !s.metronome; Audio.set_metronome(flag(s.metronome)) }
-        .Bpm { value } => { s.bpm = value; sync_tempo(s) }
+        .Bpm { value } => if recording { s.message = "Stop recording before changing the tempo" } else { s.bpm = value; sync_tempo(s) }
         .Seek { frame } => seek(mut s, frame)
         .Save => if recording { s.message = "Stop recording before saving" } else { save_project(mut s) }
         .Load => {
@@ -393,7 +474,31 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .SplitClip => split_clip(mut s)
         .LoopClip => loop_clip(mut s)
         .DuplicateClip => duplicate_clip(mut s)
-        .Delete => if !delete_notes(mut s) { delete_clip(mut s) }
+        .ClipGain { db } => edit_clip(mut s) { mut c => c.gain_db = db }
+        .ClipFade { out, frames } => edit_clip(mut s) { mut c =>
+            if out { c.fade_out = std.num.min(frames, c.frames); c.fade_in = std.num.min(c.fade_in, c.frames - c.fade_out) }
+            else { c.fade_in = std.num.min(frames, c.frames); c.fit_fades() }
+        }
+        .ClipCurve { edge } => edit_clip(mut s) { mut c =>
+            match edge {
+                .In => c.in_curve = EQUAL_POWER - c.in_curve
+                .Out => c.out_curve = EQUAL_POWER - c.out_curve
+                .Cross => c.cross_curve = EQUAL_POWER - c.cross_curve
+            }
+        }
+        .Crossfade => cycle_crossfade(mut s)
+        .ToggleTakes { track } => s.tracks[track].show_takes = !s.tracks[track].show_takes
+        .ToggleAuto { track } => toggle_auto(mut s, track)
+        .TakeLane { track, row, p } => take_pointer(mut s, track, row, p)
+        .Auto { track, lane, p } => auto_pointer(mut s, track, lane, p)
+        .NextAutoMode { track } => next_mode(mut s, track)
+        .PickTarget { track } => open_targets(mut s, track)
+        .SearchTargets { query } => if std.mem.take(mut s.targets) is .Some(at) { s.targets = .Some(TargetPicker { query, ..at }) }
+        .AddLane { choice } => add_lane(mut s, choice)
+        .RemoveLane { track, lane } => remove_lane(mut s, track, lane)
+        .Undo => step(mut s, false)
+        .Redo => step(mut s, true)
+        .Delete => if !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clip(mut s) }
         .ToggleRoll => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None) }
         .RollTool { tool } => s.roll.tool = tool
         .RollSnap { ticks } => s.roll.snap = ticks
@@ -415,6 +520,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         }
         .Synth { track, synth } => { s.tracks[track].synth = synth; Audio.midi_set_synth(track.to_u32(), synth) }
         .UseSynth { track } => {
+            keep_state(mut s, track, INSTRUMENT_SLOT)
             Audio.plugin_remove(track.to_u32(), INSTRUMENT_SLOT.to_u32())
             drop_insert(mut s, track, INSTRUMENT_SLOT)
             let status = sync_instrument(s.tracks[track], track)
@@ -424,24 +530,29 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Arm { track } => if recording { s.message = "Stop recording before changing the armed track" } else { arm_track(mut s, track, !s.tracks[track].arm) }
         .Mute { bus } => edit_strip(mut s, bus) { mut t => t.mute = !t.mute }
         .Solo { bus } => edit_strip(mut s, bus) { mut t => t.solo = !t.solo }
-        .Fader { bus, db } => edit_strip(mut s, bus) { mut t => t.db = db }
-        .Pan { bus, value } => edit_strip(mut s, bus) { mut t => t.pan = value }
-        .SendLevel { track, aux, db } => { s.tracks[track].sends[aux].db = db; sync_send(s, track, aux) }
+        .Set { bus, target, height } => move_control(mut s, bus, target, height)
+        .Release => release(mut s)
         .SendPre { track, aux } => { s.tracks[track].sends[aux].pre = !s.tracks[track].sends[aux].pre; sync_send(s, track, aux) }
         .Fx { bus, fx } => set_fx(mut s, bus, fx)
         .ToggleRack { bus } => s.rack = if s.rack == .Some(bus) { .None } else { .Some(bus) }
         .Inspect { bus } => if s.rack.is_some() { s.rack = .Some(bus) }
         .PickPlugin { bus, slot } => s.picker = .Some(Picker { bus, slot })
         .SearchPlugins { query } => if s.picker is .Some(at) { s.picker = .Some(Picker { bus: at.bus, slot: at.slot, query }) }
-        .ClosePicker => s.picker = .None
+        .ClosePicker => { s.picker = .None; s.targets = .None }
         .AddInsert { plugin } => add_insert(mut s, plugin)
-        .RemoveInsert { bus, slot } => { Audio.plugin_remove(bus.to_u32(), slot.to_u32()); drop_insert(mut s, bus, slot) }
+        .RemoveInsert { bus, slot } => { keep_state(mut s, bus, slot); Audio.plugin_remove(bus.to_u32(), slot.to_u32()); drop_insert(mut s, bus, slot) }
         .BypassInsert { bus, slot } => bypass_insert(mut s, bus, slot)
         .EditInsert { bus, slot } => edit_insert(mut s, bus, slot)
         .Zoom { factor } => s.pps = std.f32.clamp(s.pps * factor, 6.0, 200.0)
         .Scroll { seconds } => {
             s.view_start = std.f64.max(0.0, s.view_start.to_f64() + seconds * SAMPLE_RATE).to_u64()
         }
+    }
+    if records {
+        if gesture.is_some() {
+            s.history.open = gesture
+            s.history.last_ms = s.engine.now_ms
+        } else { commit(mut s) }
     }
     tick(mut s)
     poll_inserts(mut s)

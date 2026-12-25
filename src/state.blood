@@ -30,26 +30,19 @@ pub struct Track {
     synth: SynthParams = SynthParams {}
     /// Plugins that follow the rack, and a MIDI track's Audio Unit instrument.
     inserts: Vec<Insert> = []
+    autos: Vec<AutoLane> = []
+    auto_mode: AutoMode = .Read
+    /// Whether the track's automation and take lanes are unfolded.
+    show_auto: bool = false
+    show_takes: bool = false
     meter: Levels = Levels {}
-}
-
-/// `file` is relative to the project's audio folder. A clip whose file could not be read keeps
-/// its place with `id` -1, so saving again never drops it.
-pub struct Clip {
-    track: u64
-    file: str
-    start: u64
-    frames: u64
-    /// Frames in the file, all of which `peaks` covers; the clip shows the first `frames`.
-    loaded: u64
-    id: i32
-    peaks: Vec<f32>
 }
 
 pub struct State {
     tracks: Vec<Track>
     auxes: Vec<Track>
     master: Track
+    sources: Vec<Source> = []
     clips: Vec<Clip> = []
     midi_clips: Vec<MidiClip> = []
     /// The bus whose rack is open.
@@ -60,6 +53,15 @@ pub struct State {
     show_fx: bool = false
     roll: Roll = Roll {}
     drag: Drag = .Nothing
+    /// The audio clip being dragged as it was at first.
+    base: Option<Clip> = .None
+    /// The control being held, and when it last moved.
+    touch: Option<Touch> = .None
+    touched_ms: u64 = 0
+    /// The selected breakpoint.
+    point: Option<PointRef> = .None
+    targets: Option<TargetPicker> = .None
+    history: History = History {}
     audition: Option<Audition> = .None
     /// Musical typing, and the MIDI octave its A key plays in.
     typing: bool = false
@@ -105,6 +107,23 @@ pub enum Msg {
     SplitClip
     LoopClip
     DuplicateClip
+    /// For the selected audio clip.
+    ClipGain { db: f32 }
+    ClipFade { out: bool, frames: u64 }
+    ClipCurve { edge: Edge }
+    Crossfade
+    /// Unfolds or folds a track's lanes.
+    ToggleTakes { track: u64 }
+    ToggleAuto { track: u64 }
+    TakeLane { track: u64, row: u64, p: Pointer }
+    Auto { track: u64, lane: u64, p: Pointer }
+    NextAutoMode { track: u64 }
+    PickTarget { track: u64 }
+    SearchTargets { query: str }
+    AddLane { choice: u64 }
+    RemoveLane { track: u64, lane: u64 }
+    Undo
+    Redo
     ToggleRoll
     RollTool { tool: Tool }
     RollSnap { ticks: u64 }
@@ -129,9 +148,10 @@ pub enum Msg {
     Arm { track: u64 }
     Mute { bus: u64 }
     Solo { bus: u64 }
-    Fader { bus: u64, db: f32 }
-    Pan { bus: u64, value: f32 }
-    SendLevel { track: u64, aux: u64, db: f32 }
+    /// Moves a control to a height from 0 to 1.
+    Set { bus: u64, target: Target, height: f32 }
+    /// A control was let go.
+    Release
     SendPre { track: u64, aux: u64 }
     Fx { bus: u64, fx: FxParams }
     /// Opens a bus's rack, or closes it if it is the one showing.
@@ -206,7 +226,7 @@ pub fn State.bar_start(s: State, bar: u64) -> u64 { std.f64.round(s.bar_frames()
 /// What the scrubber spans: at least 32 bars, and always past the last clip and the playhead.
 pub fn State.song_frames(s: State) -> u64 {
     let end = std.num.max(s.bar_start(32), s.engine.position)
-    for c in s.clips { end = std.num.max(end, c.start + c.frames) }
+    for c in s.clips { end = std.num.max(end, c.end()) }
     for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
     end
 }
@@ -221,7 +241,7 @@ pub fn State.frame_at(s: State, x: f32) -> u64 {
 
 /// True while something on screen moves between user actions.
 pub fn State.animates(s: State) -> bool {
-    if s.engine.playing != 0 || s.engine.input_open != 0 || s.master.meter.moves() { return true }
+    if s.engine.playing != 0 || s.engine.input_open != 0 || s.touch.is_some() || s.history.open.is_some() || s.master.meter.moves() { return true }
     for t in s.tracks { if t.meter.moves() { return true } }
     for t in s.auxes { if t.meter.moves() { return true } }
     false

@@ -6,7 +6,6 @@
 #include <string.h>
 
 #define MAX_BUSES 8
-#define EDIT_RING 1024
 #define MAX_SLIDERS 200
 
 // A class found while scanning. Its bundle stays loaded until shutdown.
@@ -19,11 +18,6 @@ static Effect *effects;
 static size_t effect_count;
 static CFMutableArrayRef modules;   // CFBundleRef
 static CFMutableArrayRef factories; // IPluginFactory *, one reference each
-
-typedef struct {
-    uint32_t id;
-    double value;
-} Edit;
 
 struct Vst3;
 typedef struct {
@@ -47,9 +41,6 @@ typedef struct Vst3 {
     __unsafe_unretained NSView *view_parent;
     Handler handler;
     Frame frame;
-    // Edits on their way from the main thread to the audio thread.
-    Edit ring[EDIT_RING];
-    _Atomic uint32_t ring_head, ring_tail;
     // Audio thread only.
     int32_t buses[2];
     AudioBusBuffers io[2][MAX_BUSES];
@@ -204,24 +195,26 @@ static tresult handler_query(void *self, const TUID iid, void **out) {
 
 static Vst3 *owner_of_handler(void *self) { return ((Handler *)self)->owner; }
 
-static tresult push_edit(Vst3 *p, uint32_t id, double value) {
-    if (!NSThread.isMainThread) { // the ring has room for one writer only, and VST3 asks for this too
-        plugin_log("warn", "vst3.edit", DAW_ERR_VST3, p->base.id, @"parameter edited off the main thread was ignored");
-        return kResultFalse;
-    }
-    uint32_t head = atomic_load_explicit(&p->ring_head, memory_order_relaxed);
-    if (head - atomic_load_explicit(&p->ring_tail, memory_order_acquire) == EDIT_RING) {
-        plugin_log("warn", "vst3.edit", DAW_ERR_LIMIT, p->base.id, @"parameter edits arrive faster than they are rendered");
-        return kResultFalse;
-    }
-    p->ring[head % EDIT_RING] = (Edit){id, value};
-    atomic_store_explicit(&p->ring_head, head + 1, memory_order_release);
+static tresult begin_edit(void *self, uint32_t id) {
+    Plugin *p = &owner_of_handler(self)->base;
+    const PluginParam *param = plugin_param(p, id);
+    if (param) plugin_edited(p, id, DAW_EDIT_BEGIN, p->kind->get(p, param));
     return kResultOk;
 }
 
-static tresult begin_edit(void *self, uint32_t id) { (void)self, (void)id; return kResultOk; }
-static tresult perform_edit(void *self, uint32_t id, double value) { return push_edit(owner_of_handler(self), id, value); }
-static tresult end_edit(void *self, uint32_t id) { (void)self, (void)id; return kResultOk; }
+static tresult perform_edit(void *self, uint32_t id, double value) {
+    Plugin *p = &owner_of_handler(self)->base;
+    if (!plugin_push_edit(p, id, value)) return kResultFalse;
+    if (plugin_param(p, id)) plugin_edited(p, id, DAW_EDIT_CHANGE, value);
+    return kResultOk;
+}
+
+static tresult end_edit(void *self, uint32_t id) {
+    Plugin *p = &owner_of_handler(self)->base;
+    const PluginParam *param = plugin_param(p, id);
+    if (param) plugin_edited(p, id, DAW_EDIT_END, p->kind->get(p, param));
+    return kResultOk;
+}
 
 static tresult restart_component(void *self, int32_t flags) {
     enum { kReloadComponent = 1, kIoChanged = 2 };
@@ -249,6 +242,18 @@ static const struct IPlugFrameTable FRAME = {frame_query, kept, kept, resize_vie
 
 // Rendering
 
+// One value per parameter and block. Lanes come first, so a flood of edits cannot crowd them out.
+static void move_params(Vst3 *p, const PluginTime *now, uint32_t n) {
+    const Autos *a = now->autos && now->autos->slots & 1u << p->base.slot ? now->autos : NULL;
+    for (uint32_t i = 0; a && i < a->count; i++) {
+        const DawLane *lane = &a->lanes[i];
+        if (lane->kind != DAW_AUTO_PLUGIN || lane->slot != p->base.slot || !plugin_param(&p->base, lane->param)) continue;
+        param_changes_put(&p->in_changes, lane->param, lane_height(a, lane, now->rolling ? now->pos + n : now->pos, now->rolling));
+    }
+    PluginEdit edit;
+    while (p->in_changes.count < PARAM_QUEUES && plugin_next_edit(&p->base, &edit)) param_changes_put(&p->in_changes, edit.id, edit.value);
+}
+
 static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n) {
     Vst3 *p = (Vst3 *)base;
     // Copied, because the interface lets a plugin write to its input.
@@ -258,9 +263,7 @@ static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *co
 
     param_changes_init(&p->in_changes);
     param_changes_init(&p->out_changes);
-    uint32_t tail = atomic_load_explicit(&p->ring_tail, memory_order_relaxed), head = atomic_load_explicit(&p->ring_head, memory_order_acquire);
-    while (tail != head && param_changes_put(&p->in_changes, p->ring[tail % EDIT_RING].id, p->ring[tail % EDIT_RING].value)) tail++;
-    atomic_store_explicit(&p->ring_tail, tail, memory_order_release);
+    move_params(p, now, n);
 
     double beats = (double)now->pos / DAW_SAMPLE_RATE * now->tempo / 60;
     ProcessContext *c = &p->context;
@@ -406,7 +409,8 @@ static NSString *wide_text(const uint16_t *s) {
     uint32_t param = (uint32_t)slider.tag;
     tresult r = c->v->set_normalized(c, param, slider.doubleValue);
     if (!fine(r)) failed(_plugin->base.id, @"IEditController.setParamNormalized", r);
-    push_edit(_plugin, param, slider.doubleValue);
+    if (plugin_push_edit(&_plugin->base, param, slider.doubleValue) && plugin_param(&_plugin->base, param))
+        plugin_edited(&_plugin->base, param, DAW_EDIT_CHANGE, slider.doubleValue);
     [self show:param];
 }
 @end
@@ -468,10 +472,41 @@ static void vst3_destroy(Plugin *base) {
         p->component->v->terminate(p->component);
         let_go(p->component);
     }
-    free(p);
+    plugin_free(base);
 }
 
-static const PluginKind VST3_KIND = {vst3_render, vst3_save, vst3_restore, vst3_open_view, vst3_close_view, vst3_destroy, NULL};
+// Parameters
+
+static double vst3_get(Plugin *base, const PluginParam *param) {
+    IEditController *c = ((Vst3 *)base)->controller;
+    return c ? c->v->get_normalized(c, param->id) : 0;
+}
+
+static void vst3_show(Plugin *base, const PluginParam *param, double value) {
+    IEditController *c = ((Vst3 *)base)->controller;
+    tresult r = c ? c->v->set_normalized(c, param->id, value) : kResultOk;
+    if (!fine(r)) failed(base->id, @"IEditController.setParamNormalized", r);
+}
+
+static void describe_params(Vst3 *p) {
+    IEditController *c = p->controller;
+    int32_t count = c ? c->v->get_parameter_count(c) : 0;
+    if (count <= 0 || !plugin_reserve_params(&p->base, (uint32_t)count)) return;
+    for (int32_t i = 0; i < count && p->base.param_count < MAX_PARAMS; i++) {
+        ParameterInfo info = {0};
+        tresult r = c->v->get_parameter_info(c, i, &info);
+        if (r != kResultOk) failed(p->base.id, @"IEditController.getParameterInfo", r);
+        if (r != kResultOk || !(info.flags & kCanAutomate) || info.flags & (kIsHidden | kIsReadOnly)) continue;
+        PluginParam *param = &p->base.params[p->base.param_count++];
+        *param = (PluginParam){.id = info.id, .min = 0, .max = 1};
+        strlcpy(param->name, wide_text(info.title).UTF8String ?: "", sizeof param->name);
+    }
+}
+
+static const PluginKind VST3_KIND = {
+    .render = vst3_render, .save = vst3_save, .restore = vst3_restore, .get = vst3_get, .show = vst3_show,
+    .open_view = vst3_open_view, .close_view = vst3_close_view, .destroy = vst3_destroy,
+};
 
 // A plugin without a usable controller still processes audio, so nothing here is fatal.
 static void set_up_controller(Vst3 *p, IPluginFactory *factory) {
@@ -568,7 +603,7 @@ void vst3_create(const char *id, PluginCreated created) {
     OSStatus st = noErr;
     tresult r = effect->factory->v->create_instance(effect->factory, effect->cid, IID_IComponent, &made);
     if (r != kResultOk || !made) {
-        free(p);
+        plugin_free(&p->base);
         created(NULL, failed(id, @"IPluginFactory.createInstance", r));
         return;
     }
@@ -576,7 +611,7 @@ void vst3_create(const char *id, PluginCreated created) {
     r = component->v->initialize(component, vst3_host());
     if (r != kResultOk) {
         let_go(component);
-        free(p);
+        plugin_free(&p->base);
         created(NULL, failed(id, @"IComponent.initialize", r));
         return;
     }
@@ -586,6 +621,7 @@ void vst3_create(const char *id, PluginCreated created) {
     if (st == noErr) {
         set_up_controller(p, effect->factory);
         st = set_up_audio(p);
+        describe_params(p);
     }
     if (st != noErr) {
         vst3_destroy(&p->base);

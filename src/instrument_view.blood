@@ -2,7 +2,8 @@
 namespace daw
 
 /// Takes the place of the effects panels, whose bars are `wide`.
-pub fn draw_instrument(t: Track, track: u64, wide: f32, mut v: ui.View<Msg>) {
+pub fn draw_instrument(s: State, track: u64, wide: f32, mut v: ui.View<Msg>) {
+    let t = s.tracks[track]
     let own = t.insert_in(INSTRUMENT_SLOT)
     // Five panels stand where the effects have four.
     let w = wide - 2.0
@@ -12,10 +13,10 @@ pub fn draw_instrument(t: Track, track: u64, wide: f32, mut v: ui.View<Msg>) {
         return
     }
     let p = t.synth
-    draw_oscillators(p, track, w, mut v)
-    draw_filter(p, track, w, mut v)
-    draw_envelope(p, track, true, w, mut v)
-    draw_envelope(p, track, false, w, mut v)
+    draw_oscillators(s, p, track, w, mut v)
+    draw_filter(s, track, w, mut v)
+    draw_envelope(s, p, track, true, w, mut v)
+    draw_envelope(s, p, track, false, w, mut v)
 }
 
 priv fn draw_source(t: Track, track: u64, own: Option<u64>, w: f32, mut v: ui.View<Msg>) {
@@ -40,18 +41,18 @@ priv fn draw_unit(x: Insert, w: f32, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_oscillators(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_oscillators(s: State, p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
     let d = SynthParams {}
     section(mut v, "osc", "Oscillators", 2.0, w) { mut v =>
         column(mut v, "shape", w) { mut v =>
             draw_waves_row(p, track, w, mut v)
-            knob(mut v, "Unison", "${p.unison}", w, UNISON, p.unison.to_f32(), d.unison.to_f32(), 1.0) { x => Msg.Synth { track, synth: SynthParams { unison: std.f32.round(x).to_u32(), ..p } } }
-            knob(mut v, "Sub", percent_text(p.sub), w, UNIT, p.sub, d.sub, 0.0) { x => Msg.Synth { track, synth: SynthParams { sub: x, ..p } } }
+            value_bar(mut v, "Unison", "Unison", "Unison", "${p.unison}", Bar { ratio: UNISON.ratio(p.unison.to_f32()), home: UNISON.ratio(d.unison.to_f32()), w, h: ROW_H }) { x => Msg.Synth { track, synth: SynthParams { unison: std.f32.round(UNISON.at(x)).to_u32(), ..p } } }
+            synth_knob(s, track, 4, w, d.sub, 0.0, mut v)
         }
         column(mut v, "width", w) { mut v =>
-            knob(mut v, "Detune", "${std.text.fmt_f32_fixed(p.detune, 0)} ct", w, DETUNE, p.detune, d.detune, 0.0) { x => Msg.Synth { track, synth: SynthParams { detune: x, ..p } } }
-            knob(mut v, "Spread", percent_text(p.spread), w, UNIT, p.spread, d.spread, 0.0) { x => Msg.Synth { track, synth: SynthParams { spread: x, ..p } } }
-            knob(mut v, "Level", gain_text(p.level_db), w, LEVEL_DB, p.level_db, 0.0, 0.0) { x => Msg.Synth { track, synth: SynthParams { level_db: x, ..p } } }
+            synth_knob(s, track, 2, w, d.detune, 0.0, mut v)
+            synth_knob(s, track, 3, w, d.spread, 0.0, mut v)
+            synth_knob(s, track, 5, w, 0.0, 0.0, mut v)
         }
     }
 }
@@ -66,13 +67,13 @@ priv fn draw_waves_row(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) 
     }
 }
 
-priv fn draw_filter(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_filter(s: State, track: u64, w: f32, mut v: ui.View<Msg>) {
     let d = SynthParams {}
     section(mut v, "filter", "Low-Pass", 1.0, w) { mut v =>
         column(mut v, "bars", w) { mut v =>
-            knob(mut v, "Cutoff", hz_text(p.cutoff_hz), w, CUTOFF_HZ, p.cutoff_hz, d.cutoff_hz, CUTOFF_HZ.min) { x => Msg.Synth { track, synth: SynthParams { cutoff_hz: x, ..p } } }
-            knob(mut v, "Resonance", percent_text(p.resonance), w, UNIT, p.resonance, d.resonance, 0.0) { x => Msg.Synth { track, synth: SynthParams { resonance: x, ..p } } }
-            knob(mut v, "Envelope", "${std.text.fmt_f32_fixed(p.filter_octaves, 1)} oct", w, ENV_OCTAVES, p.filter_octaves, d.filter_octaves, 0.0) { x => Msg.Synth { track, synth: SynthParams { filter_octaves: x, ..p } } }
+            synth_knob(s, track, 6, w, d.cutoff_hz, CUTOFF_HZ.min, mut v)
+            synth_knob(s, track, 7, w, d.resonance, 0.0, mut v)
+            synth_knob(s, track, 8, w, d.filter_octaves, 0.0, mut v)
         }
     }
 }
@@ -80,27 +81,29 @@ priv fn draw_filter(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
 /// The filter's envelope if `filter`, else the amp's.
 priv fn SynthParams.envelope(p: SynthParams, filter: bool) -> Envelope { if filter { p.filter } else { p.amp } }
 
-priv fn envelope_msg(track: u64, p: SynthParams, filter: bool, e: Envelope) -> Msg {
-    .Synth { track, synth: if filter { SynthParams { filter: e, ..p } } else { SynthParams { amp: e, ..p } } }
+/// A setting of the synth.
+priv fn synth_knob(s: State, track: u64, param: u32, w: f32, home: f32, from: f32, mut v: ui.View<Msg>) {
+    knob(s, track, Target.synth(param), synth_name(param), w, synth_range(param), home, from, mut v)
 }
 
-priv fn draw_envelope(p: SynthParams, track: u64, filter: bool, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_envelope(s: State, p: SynthParams, track: u64, filter: bool, w: f32, mut v: ui.View<Msg>) {
     section(mut v, if filter { "filter_env" } else { "amp_env" }, if filter { "Filter Envelope" } else { "Amp Envelope" }, 2.0, w) { mut v =>
-        draw_stages(p, track, filter, w, mut v)
+        draw_stages(s, p, track, filter, w, mut v)
     }
 }
 
-priv fn draw_stages(p: SynthParams, track: u64, filter: bool, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_stages(s: State, p: SynthParams, track: u64, filter: bool, w: f32, mut v: ui.View<Msg>) {
     let e = p.envelope(filter)
+    let first = if filter { FILTER_ENV_IX } else { AMP_IX }
     let d = SynthParams {}.envelope(filter)
     v.col("rows", ui.Box { gap: 4.0 }) { mut v =>
         v.row("first", ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP }) { mut v =>
-            knob(mut v, "Attack", ms_text(e.attack_ms), w, ENV_ATTACK, e.attack_ms, d.attack_ms, ENV_ATTACK.min) { x => envelope_msg(track, p, filter, Envelope { attack_ms: x, ..e }) }
-            knob(mut v, "Decay", ms_text(e.decay_ms), w, ENV_FALL, e.decay_ms, d.decay_ms, ENV_FALL.min) { x => envelope_msg(track, p, filter, Envelope { decay_ms: x, ..e }) }
+            synth_knob(s, track, first + 0, w, d.attack_ms, ENV_ATTACK.min, mut v)
+            synth_knob(s, track, first + 1, w, d.decay_ms, ENV_FALL.min, mut v)
         }
         v.row("second", ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP }) { mut v =>
-            knob(mut v, "Sustain", percent_text(e.sustain), w, UNIT, e.sustain, d.sustain, 0.0) { x => envelope_msg(track, p, filter, Envelope { sustain: x, ..e }) }
-            knob(mut v, "Release", ms_text(e.release_ms), w, ENV_FALL, e.release_ms, d.release_ms, ENV_FALL.min) { x => envelope_msg(track, p, filter, Envelope { release_ms: x, ..e }) }
+            synth_knob(s, track, first + 2, w, d.sustain, 0.0, mut v)
+            synth_knob(s, track, first + 3, w, d.release_ms, ENV_FALL.min, mut v)
         }
         draw_shape(mut v, e, 2.0 * w + GAP)
     }

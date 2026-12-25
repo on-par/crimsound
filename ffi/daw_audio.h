@@ -42,6 +42,9 @@ typedef struct {
     uint32_t recording;
     uint32_t input_open;
     uint32_t midi_sources; // connected CoreMIDI sources
+    uint32_t mouse_down;   // the left button is held, anywhere on screen
+    uint64_t cycle_from, cycle_to; // what the current take repeats, or 0 and 0
+    uint64_t now_ms;       // a clock for the UI, from no particular beginning
 } DawStatus;
 
 typedef struct {
@@ -49,11 +52,51 @@ typedef struct {
     float reduction_db; // most compressor gain reduction since the previous call
 } DawLevels;
 
+// A take as captured, or audio that was loaded. `id` names the source that holds its samples.
 typedef struct {
     uint64_t start;
     uint64_t frames;
     int32_t id;
 } DawClip;
+
+enum { DAW_LINEAR, DAW_EQUAL_POWER };
+
+// A gain that rises from 0 at `from` to 1 at `to` if `up`, else falls from 1 to 0. Timeline frames.
+typedef struct {
+    uint64_t from, to;
+    uint32_t up, curve;
+} DawRamp;
+
+// Part of a source on the timeline: `src` is the source's frame heard at `start`. Its gain is
+// `gain` times every ramp in `ramps[first..first + count]`.
+typedef struct {
+    uint64_t start, end, src;
+    int32_t source;
+    float gain;
+    uint32_t first, count;
+} DawRegion;
+
+// What an automation lane drives. The numbers are those of `Target` in src/params.blood.
+enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN };
+
+// `param` is a return, a word of the rack's or synth's settings, or a plugin's own parameter id.
+typedef struct {
+    uint32_t kind, slot, param;
+    uint32_t first, count; // its points
+} DawLane;
+
+// `value` is 0 to 1 across the target's range, `curve` bends the way to the next point.
+typedef struct {
+    uint64_t at;
+    float value, curve;
+} DawPoint;
+
+// A parameter moved in a plugin's own editor.
+enum { DAW_EDIT_BEGIN, DAW_EDIT_CHANGE, DAW_EDIT_END };
+typedef struct {
+    uint32_t bus, slot, param, phase;
+    float value;
+} DawPluginEdit;
 
 // What sounds on a track besides its audio clips.
 enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT };
@@ -106,18 +149,31 @@ int64_t daw_plugin_state(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap);
 // Opens the plugin's own editor in a floating window, or brings it to the front.
 int32_t daw_plugin_edit(uint32_t bus, uint32_t slot, const uint8_t *title, size_t title_len);
 
+// The parameters automation can drive, by index, and their values from 0 to 1 by id.
+uint32_t daw_plugin_param_count(uint32_t bus, uint32_t slot);
+int64_t daw_plugin_param_text(uint32_t bus, uint32_t slot, uint32_t ix, uint32_t *id, uint8_t *out, size_t cap);
+float daw_plugin_param_get(uint32_t bus, uint32_t slot, uint32_t id);
+void daw_plugin_param_set(uint32_t bus, uint32_t slot, uint32_t id, float value);
+// Hands over what was moved in plugin editors since the previous call.
+uint64_t daw_plugin_take_edits(DawPluginEdit *out, size_t cap);
+
+// Replaces a track's automation. Each lane's points must be sorted.
+int32_t daw_audio_set_autos(uint32_t track, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count);
+
 int32_t daw_audio_input_open(void);
 void daw_audio_input_close(void);
+// Follows the loop, if that is on: one long take, whose first pass ends at the loop's end.
 int32_t daw_audio_record_start(void);
-// Ends the take, writes it to `path` and places it on `track`.
-int32_t daw_audio_record_stop(uint32_t track, const uint8_t *path, size_t path_len, DawClip *out);
+// Ends the take, writes it to `path` and keeps it as a source.
+int32_t daw_audio_record_stop(const uint8_t *path, size_t path_len, DawClip *out);
 
-int32_t daw_audio_clip_load(uint32_t track, uint64_t start, const uint8_t *path, size_t path_len, DawClip *out);
-void daw_audio_clip_remove(int32_t id);
-// Moves a clip and shows only its first `frames`, which may not exceed what was loaded.
-void daw_audio_clip_place(int32_t id, uint32_t track, uint64_t start, uint64_t frames);
+int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out);
+// Forgets every source, and with them every track's regions.
+void daw_audio_sources_clear(void);
+// Replaces what a track plays.
+int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count);
 // Both write one absolute peak per DAW_PEAK_FRAMES frames and return how many were written.
-uint64_t daw_audio_clip_peaks(int32_t id, float *out, size_t cap);
+uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap);
 uint64_t daw_audio_take_peaks(uint64_t first_bin, float *out, size_t cap);
 
 int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);

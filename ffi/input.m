@@ -2,8 +2,8 @@
 #include "internal.h"
 #import <AVFoundation/AVFoundation.h>
 #include <CoreAudio/HostTime.h>
-#include <pthread.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #define QUEUE_FRAMES 960
 #define QUEUE_BUFFERS 4
@@ -19,9 +19,11 @@ __attribute__((used, section("__TEXT,__info_plist"))) static const char info_pli
     "</dict></plist>";
 
 static AudioQueueRef queue;
-static pthread_mutex_t take_lock = PTHREAD_MUTEX_INITIALIZER; // guards `take` between the UI and queue threads
-static float *take;
-static bool take_started;
+// The queue's thread never waits: it announces that it is writing, then looks whether there is a
+// take. The UI thread takes the take away, then waits for a write that had already begun.
+static _Atomic(float *) take;
+static _Atomic bool writing;
+static bool take_started; // queue's thread, and the UI thread while there is no take
 static _Atomic uint64_t take_frames;
 static _Atomic bool take_open;
 
@@ -30,7 +32,7 @@ static _Atomic bool take_open;
 static uint32_t align_first_buffer(const AudioTimeStamp *ts, uint32_t frames) {
     uint64_t heard = engine_roll_host_time();
     if (!(ts->mFlags & kAudioTimeStampHostTimeValid)) {
-        daw_log("warn", "record.align", 0, "input has no host time: take is not latency compensated");
+        daw_note(NOTE_INPUT, "warn", "record.align", 0, "input has no host time: take is not latency compensated");
         return 0;
     }
     if (ts->mHostTime >= heard) {
@@ -43,8 +45,9 @@ static uint32_t align_first_buffer(const AudioTimeStamp *ts, uint32_t frames) {
 }
 
 static void capture(const float *in, uint32_t frames, const AudioTimeStamp *ts) {
-    pthread_mutex_lock(&take_lock);
-    if (take && engine_recording() && engine_roll_host_time() != 0) {
+    atomic_store(&writing, true);
+    float *to = atomic_load(&take);
+    if (to && engine_recording() && engine_roll_host_time() != 0) {
         uint32_t skip = 0;
         if (!take_started) {
             skip = align_first_buffer(ts, frames);
@@ -53,13 +56,13 @@ static void capture(const float *in, uint32_t frames, const AudioTimeStamp *ts) 
         uint64_t at = atomic_load(&take_frames);
         uint64_t n = frames - skip, room = MAX_TAKE_FRAMES - at;
         if (n > room) {
-            if (room) daw_log("warn", "record.capture", DAW_ERR_LIMIT, "take reached 30 minutes: capture stopped");
+            if (room) daw_note(NOTE_INPUT, "warn", "record.capture", DAW_ERR_LIMIT, "take reached 30 minutes: capture stopped");
             n = room;
         }
-        memcpy(take + at, in + skip, n * sizeof *in);
+        memcpy(to + at, in + skip, n * sizeof *in);
         atomic_store(&take_frames, at + n);
     }
-    pthread_mutex_unlock(&take_lock);
+    atomic_store(&writing, false);
 }
 
 static void on_input(void *ctx, AudioQueueRef q, AudioQueueBufferRef buf, const AudioTimeStamp *ts, UInt32 packets,
@@ -71,7 +74,7 @@ static void on_input(void *ctx, AudioQueueRef q, AudioQueueBufferRef buf, const 
         capture(buf->mAudioData, frames, ts);
     }
     OSStatus st = AudioQueueEnqueueBuffer(q, buf, 0, NULL);
-    if (st != noErr && st != kAudioQueueErr_EnqueueDuringReset) daw_log("warn", "input.enqueue", st, "");
+    if (st != noErr && st != kAudioQueueErr_EnqueueDuringReset) daw_note(NOTE_INPUT, "warn", "input.enqueue", st, "");
 }
 
 static int32_t check_permission(void) {
@@ -136,7 +139,7 @@ void daw_audio_input_close(void) {
 }
 
 int32_t daw_audio_record_start(void) {
-    if (take) {
+    if (atomic_load(&take)) {
         daw_log("warn", "record.start", DAW_ERR_BUSY, "already recording");
         return DAW_ERR_BUSY;
     }
@@ -148,48 +151,44 @@ int32_t daw_audio_record_start(void) {
         daw_log("error", "record.start", DAW_ERR_NO_MEMORY, "no room for a take");
         return DAW_ERR_NO_MEMORY;
     }
-    pthread_mutex_lock(&take_lock);
-    take = fresh;
     take_started = false;
     atomic_store(&take_frames, 0);
-    pthread_mutex_unlock(&take_lock);
+    atomic_store(&take, fresh);
     atomic_store(&take_open, true);
-    engine_begin_take();
+    engine_begin_take(true);
     daw_log("info", "record.start", 0, "rolling");
     return 0;
 }
 
-int32_t daw_audio_record_stop(uint32_t track, const uint8_t *path, size_t path_len, DawClip *out) {
+int32_t daw_audio_record_stop(const uint8_t *path, size_t path_len, DawClip *out) {
     engine_end_take();
     atomic_store(&take_open, false);
-    pthread_mutex_lock(&take_lock);
-    float *samples = take;
-    uint64_t frames = atomic_load(&take_frames);
-    take = NULL;
-    atomic_store(&take_frames, 0);
-    pthread_mutex_unlock(&take_lock);
-    if (!samples || frames == 0 || track >= DAW_MAX_TRACKS) {
+    float *samples = atomic_exchange(&take, NULL);
+    while (atomic_load(&writing)) usleep(100);
+    uint64_t frames = atomic_exchange(&take_frames, 0);
+    if (!samples || frames == 0) {
         free(samples);
         daw_log("warn", "record.stop", DAW_ERR_EMPTY_TAKE, "nothing was captured");
         return DAW_ERR_EMPTY_TAKE;
     }
     float *fitted = realloc(samples, frames * sizeof(float));
     if (fitted) samples = fitted;
-    // A failed write is reported but the take still lands on the track, so it can be heard.
+    // A failed write is reported, but the take is kept, so it can still be heard.
     int32_t written = wav_write(path, path_len, samples, frames, 1);
-    int32_t st = clips_add(track, engine_roll_frame(), samples, frames, 1, out);
+    int32_t st = clips_add(engine_roll_frame(), samples, frames, 1, out);
     if (st != 0) {
         free(samples);
         return st;
     }
-    daw_log("info", "record.stop", written, "take placed on the timeline");
+    daw_log("info", "record.stop", written, "take captured");
     return written;
 }
 
 uint64_t daw_audio_take_peaks(uint64_t first_bin, float *out, size_t cap) {
-    if (!take) return 0;
+    const float *from = atomic_load(&take);
+    if (!from) return 0;
     uint64_t bins = atomic_load(&take_frames) / DAW_PEAK_FRAMES, n = 0;
     for (; first_bin + n < bins && n < cap; n++)
-        out[n] = clips_abs_peak(take + (first_bin + n) * DAW_PEAK_FRAMES, DAW_PEAK_FRAMES);
+        out[n] = clips_abs_peak(from + (first_bin + n) * DAW_PEAK_FRAMES, DAW_PEAK_FRAMES);
     return n;
 }

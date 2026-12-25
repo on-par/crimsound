@@ -19,9 +19,89 @@ typedef struct {
 static Slot slots[DAW_BUSES][SLOTS];
 static Plugin *retired;
 static NSArray<NSArray<NSString *> *> *catalog; // in DAW_PLUGIN_ID.. order
+static DawPluginEdit edited[256];                // moved in editors and not collected yet
+static uint32_t edited_count;
 
 void plugin_log(const char *level, const char *op, OSStatus status, const char *id, NSString *detail) {
     daw_log(level, op, status, [NSString stringWithFormat:@"plugin=%s %@", id, detail].UTF8String);
+}
+
+const PluginParam *plugin_param(const Plugin *p, uint32_t id) {
+    uint32_t lo = 0, hi = p->param_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const PluginParam *at = &p->params[p->by_id[mid]];
+        if (at->id == id) return at;
+        if (at->id < id) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+bool plugin_reserve_params(Plugin *p, uint32_t count) {
+    if (count > MAX_PARAMS) {
+        plugin_log("warn", "plugin.params", (OSStatus)count, p->id, @"only its first 4096 parameters can be automated");
+        count = MAX_PARAMS;
+    }
+    if (count == 0) return true;
+    p->params = calloc(count, sizeof *p->params);
+    p->by_id = calloc(count, sizeof *p->by_id);
+    if (p->params && p->by_id) return true;
+    plugin_log("warn", "plugin.params", DAW_ERR_NO_MEMORY, p->id, @"its parameters cannot be automated");
+    return false;
+}
+
+static void sort_params(Plugin *p) {
+    for (uint32_t i = 0; i < p->param_count; i++) p->by_id[i] = (uint16_t)i;
+    if (p->param_count < 2) return;
+    const PluginParam *params = p->params;
+    qsort_b(p->by_id, p->param_count, sizeof *p->by_id, ^int(const void *a, const void *b) {
+        uint32_t x = params[*(const uint16_t *)a].id, y = params[*(const uint16_t *)b].id;
+        return x < y ? -1 : x > y;
+    });
+}
+
+void plugin_free(Plugin *p) {
+    free(p->params);
+    free(p->by_id);
+    free(p);
+}
+
+bool plugin_push_edit(Plugin *p, uint32_t id, double value) {
+    if (!NSThread.isMainThread) { // the ring has room for one writer only
+        plugin_log("warn", "plugin.edit", DAW_ERR_BUSY, p->id, @"parameter edited off the main thread was ignored");
+        return false;
+    }
+    uint32_t head = atomic_load_explicit(&p->ring_head, memory_order_relaxed);
+    if (head - atomic_load_explicit(&p->ring_tail, memory_order_acquire) == EDIT_RING) {
+        plugin_log("warn", "plugin.edit", DAW_ERR_LIMIT, p->id, @"parameter edits arrive faster than they are rendered");
+        return false;
+    }
+    p->ring[head % EDIT_RING] = (PluginEdit){id, value};
+    atomic_store_explicit(&p->ring_head, head + 1, memory_order_release);
+    return true;
+}
+
+bool plugin_next_edit(Plugin *p, PluginEdit *out) {
+    uint32_t tail = atomic_load_explicit(&p->ring_tail, memory_order_relaxed);
+    if (tail == atomic_load_explicit(&p->ring_head, memory_order_acquire)) return false;
+    *out = p->ring[tail % EDIT_RING];
+    atomic_store_explicit(&p->ring_tail, tail + 1, memory_order_release);
+    return true;
+}
+
+void plugin_edited(Plugin *p, uint32_t param, uint32_t phase, double value) {
+    for (uint32_t b = 0; b < DAW_BUSES; b++)
+        for (uint32_t s = 0; s < SLOTS; s++) {
+            if (atomic_load(&slots[b][s].live) != p) continue; // `p` itself may be gone already
+            DawPluginEdit e = {b, s, param, phase, (float)value};
+            DawPluginEdit *last = edited_count ? &edited[edited_count - 1] : NULL;
+            bool again = last && phase == DAW_EDIT_CHANGE && last->phase == phase && last->bus == b && last->slot == s && last->param == param;
+            if (again) *last = e;
+            else if (edited_count < sizeof edited / sizeof *edited) edited[edited_count++] = e;
+            else daw_log("warn", "plugin.edited", DAW_ERR_LIMIT, "too many editor changes at once: one was not recorded");
+            return;
+        }
 }
 
 // Audio thread. A bypassed plugin keeps running, so its tails and parameters stay current.
@@ -90,6 +170,19 @@ static void destroy(Plugin *p) {
     p->kind->destroy(p);
 }
 
+// Moves the controls in a track's plugin editors along with its automation.
+static void show_automation(uint32_t track) {
+    const Autos *a = autos_of(track);
+    if (!a || !a->slots) return;
+    for (uint32_t i = 0; i < a->count; i++) {
+        const DawLane *lane = &a->lanes[i];
+        if (lane->kind != DAW_AUTO_PLUGIN || lane->slot >= SLOTS) continue;
+        Plugin *p = atomic_load(&slots[track][lane->slot].live);
+        const PluginParam *param = p && plugin_window_showing(p) ? plugin_param(p, lane->param) : NULL;
+        if (param) p->kind->show(p, param, lane_height(a, lane, engine_position(), false));
+    }
+}
+
 void plugins_poll(void) {
     @autoreleasepool {
         uint64_t epoch = engine_epoch();
@@ -102,6 +195,7 @@ void plugins_poll(void) {
             *at = p->next_retired;
             destroy(p);
         }
+        for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) show_automation(t);
         for (int b = 0; b < DAW_BUSES; b++) {
             for (int s = 0; s < SLOTS; s++) {
                 Plugin *p = atomic_load(&slots[b][s].live);
@@ -229,6 +323,10 @@ int32_t daw_plugin_insert(uint32_t bus, uint32_t slot, const uint8_t *id, size_t
                 p = NULL;
             }
             at->status = st;
+            if (p) {
+                p->slot = slot;
+                sort_params(p);
+            }
             if (p) atomic_store_explicit(&at->live, p, memory_order_release);
             plugin_log(p ? "info" : "warn", "plugin.insert", st, who, [NSString stringWithFormat:@"bus=%u slot=%u %s", bus, slot, p ? "live" : "unavailable"]);
         };
@@ -263,6 +361,51 @@ int64_t daw_plugin_state(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap) 
         plugin_log("warn", "plugin.state", st, p->id, error ? error.localizedDescription : @"the plugin gave no state");
         return st < 0 ? st : DAW_ERR_STATE;
     }
+}
+
+static Plugin *live_at(const char *op, uint32_t bus, uint32_t slot) {
+    Slot *at = slot_at(op, bus, slot);
+    return at ? atomic_load(&at->live) : NULL;
+}
+
+uint32_t daw_plugin_param_count(uint32_t bus, uint32_t slot) {
+    Plugin *p = live_at("plugin.params", bus, slot);
+    return p ? p->param_count : 0;
+}
+
+int64_t daw_plugin_param_text(uint32_t bus, uint32_t slot, uint32_t ix, uint32_t *id, uint8_t *out, size_t cap) {
+    Plugin *p = live_at("plugin.param", bus, slot);
+    if (!p || ix >= p->param_count) return 0;
+    *id = p->params[ix].id;
+    size_t len = strlen(p->params[ix].name);
+    if (len <= cap) memcpy(out, p->params[ix].name, len);
+    return (int64_t)len;
+}
+
+float daw_plugin_param_get(uint32_t bus, uint32_t slot, uint32_t id) {
+    @autoreleasepool {
+        Plugin *p = live_at("plugin.param_get", bus, slot);
+        const PluginParam *param = p ? plugin_param(p, id) : NULL;
+        return param ? (float)p->kind->get(p, param) : 0;
+    }
+}
+
+void daw_plugin_param_set(uint32_t bus, uint32_t slot, uint32_t id, float value) {
+    @autoreleasepool {
+        Plugin *p = live_at("plugin.param_set", bus, slot);
+        const PluginParam *param = p ? plugin_param(p, id) : NULL;
+        if (!param) return; // the plugin is still loading or gone, and its slot says so
+        if (plugin_push_edit(p, id, value)) p->kind->show(p, param, value);
+    }
+}
+
+uint64_t daw_plugin_take_edits(DawPluginEdit *out, size_t cap) {
+    uint64_t n = edited_count < cap ? edited_count : cap;
+    if (n == 0) return 0;
+    memcpy(out, edited, n * sizeof *out);
+    edited_count -= (uint32_t)n;
+    memmove(edited, edited + n, edited_count * sizeof *edited);
+    return n;
 }
 
 int32_t daw_plugin_edit(uint32_t bus, uint32_t slot, const uint8_t *title, size_t title_len) {

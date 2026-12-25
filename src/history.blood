@@ -1,0 +1,95 @@
+/// Undo and redo. A step is the whole session as text, in the form a project is saved in, so a change
+/// is whatever makes that text differ and undoing goes the same way as loading.
+///
+/// What lies outside the text is not undone: the transport, the view, the loop and metronome, which
+/// track is armed, and what a plugin's own window did.
+namespace daw
+
+/// A stretch of messages that make up one step, such as a fader's drag.
+@derive(Copy, Eq)
+pub enum Gesture { Control { bus: u64, target: Target }, Tempo, Pointer, ClipGain, ClipFade { out: bool }, Synth { track: u64 } }
+
+/// `now` is the session as of the last step.
+pub struct History {
+    undo: Vec<str> = []
+    redo: Vec<str> = []
+    now: str = ""
+    open: Option<Gesture> = .None
+    /// When the open gesture last did something, in `EngineStatus.now_ms`.
+    last_ms: u64 = 0
+    /// Something ended by itself and still has to become a step.
+    due: bool = false
+}
+
+priv const MAX_STEPS: u64 = 200
+priv const MAX_BYTES: u64 = 64_000_000
+/// A gesture without an end of its own is over once nothing has happened for this long.
+priv const SETTLE_MS: u64 = 400
+
+/// Takes the session as it is for the state the next step starts from.
+pub fn rebase(mut s: State) { s.history.now = session_text(s) }
+
+pub fn forget_history(mut s: State) {
+    s.history = History {}
+    rebase(mut s)
+}
+
+/// Makes a step of whatever has changed since the last one. Waits while automation is recorded, which
+/// is one step in all.
+pub fn commit(mut s: State) {
+    s.history.open = .None
+    if s.writes_autos() {
+        s.history.due = true
+        return
+    }
+    s.history.due = false
+    let text = session_text(s)
+    if text == s.history.now { return }
+    s.history.undo.push(std.mem.replace(mut s.history.now, text))
+    s.history.redo.clear()
+    let bytes: u64 = 0
+    for t in s.history.undo { bytes += t.len() }
+    while s.history.undo.len() > 1 && (s.history.undo.len() > MAX_STEPS || bytes > MAX_BYTES) {
+        bytes -= s.history.undo[0].len()
+        s.history.undo.drop_front(1)
+    }
+}
+
+/// Ends the open gesture if it has gone quiet.
+pub fn settle(mut s: State) {
+    let quiet = s.engine.mouse_down == 0 && s.engine.now_ms > s.history.last_ms + SETTLE_MS
+    if (s.history.open.is_some() && quiet) || (s.history.due && !s.writes_autos() && s.touch.is_none()) { commit(mut s) }
+}
+
+/// Goes one step back, or with `forward` one ahead again.
+pub fn step(mut s: State, forward: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.engine.recording != 0 {
+        s.message = "Stop recording first"
+        return
+    }
+    release(mut s)
+    finish_passes(mut s)
+    s.drag = .Nothing
+    commit(mut s)
+    let what = if forward { "redo" } else { "undo" }
+    let .Some(text) = (if forward { last_of(mut s.history.redo) } else { last_of(mut s.history.undo) }) else {
+        s.message = "Nothing to $what"
+        return
+    }
+    try {
+        restore(mut s, text)?
+    } catch {
+        std.json.Bad { .. } => {
+            log("error", "history.$what", "status=json a step could not be read and was dropped")
+            s.message = "Could not $what"
+            return
+        }
+    }
+    let old = std.mem.take(mut s.history.now)
+    if forward { s.history.undo.push(old) } else { s.history.redo.push(old) }
+    // Not `text`: plugins kept their present settings.
+    rebase(mut s)
+    s.message = if forward { "Redone" } else { "Undone" }
+}
+
+priv fn last_of(mut steps: Vec<str>) -> Option<str> { try { .Some(steps.pop()?) } catch { std.NotFound {} => .None } }

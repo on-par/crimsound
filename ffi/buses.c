@@ -62,10 +62,18 @@ void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t f
     }
 }
 
+// Gains reach a new target within a stretch of frames, but no faster than over this many.
+#define RAMP 64
+
+static float ramp_step(float *cur, float target, uint32_t n) {
+    float from = *cur, step = (target - from) / (float)(n > RAMP ? n : RAMP);
+    *cur = n >= RAMP ? target : from + step * (float)n;
+    return step;
+}
+
 // Adds a stereo signal to another one while its gain ramps from `*cur` to `target`.
 static void add_ramped(float *to_l, float *to_r, const float *l, const float *r, float *cur, float target, uint32_t n) {
-    float from = *cur, step = (target - from) / (float)n;
-    *cur = target;
+    float from = *cur, step = ramp_step(cur, target, n);
     if (from == 0 && target == 0) return;
     for (uint32_t i = 0; i < n; i++) {
         float g = from + step * (float)(i + 1);
@@ -75,8 +83,7 @@ static void add_ramped(float *to_l, float *to_r, const float *l, const float *r,
 }
 
 static void scale_ramped(float *x, float *cur, float target, uint32_t n) {
-    float from = *cur, step = (target - from) / (float)n;
-    *cur = target;
+    float from = *cur, step = ramp_step(cur, target, n);
     for (uint32_t i = 0; i < n; i++) x[i] *= from + step * (float)(i + 1);
 }
 
@@ -85,17 +92,52 @@ static void run_rack(uint32_t bus, const PluginTime *now, float *l, float *r, ui
     uint32_t params[MAX_PARAM_WORDS];
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(b->params[i]);
     float *space = atomic_load_explicit(&b->space, memory_order_acquire);
-    float reduction = daw_dsp_strip(b->state, params, space, space ? space_len : 0, l, n, r, n);
-    if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
-    else raise_peak(&meters[bus].reduction, reduction);
+    const Autos *a = now->autos && now->autos->kinds & 1u << DAW_AUTO_FX ? now->autos : NULL;
+    for (uint32_t from = 0, to; from < n; from = to) {
+        to = autos_step(a, now->pos, now->rolling, from, n);
+        for (uint32_t i = 0; a && i < a->count; i++) {
+            const DawLane *lane = &a->lanes[i];
+            if (lane->kind != DAW_AUTO_FX || lane->param >= param_words) continue;
+            float value = daw_auto_value(DAW_AUTO_FX, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
+            memcpy(&params[lane->param], &value, sizeof value);
+        }
+        float reduction = daw_dsp_strip(b->state, params, space, space ? space_len : 0, l + from, to - from, r + from, to - from);
+        if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
+        else raise_peak(&meters[bus].reduction, reduction);
+    }
     plugins_run(bus, now, l, r, n);
 }
 
-static void run_fader(Bus *b, float gain, float *l, float *r, uint32_t n) {
+static void run_fader(Bus *b, float gain, float pan, float *l, float *r, uint32_t n) {
     // Balance law: unity in the centre, so a panned take never gets louder than it was.
-    float pan = GET(b->pan);
     scale_ramped(l, &b->cur_l, gain * fminf(1, 1 - pan), n);
     scale_ramped(r, &b->cur_r, gain * fminf(1, 1 + pan), n);
+}
+
+// A track's pre-fader sends, fader and post-fader sends, following its automation.
+static void run_strip(Bus *b, const PluginTime *now, float *l, float *r, float aux_l[][CHUNK], float aux_r[][CHUNK], uint32_t n) {
+    const uint32_t mine = 1u << DAW_AUTO_VOLUME | 1u << DAW_AUTO_PAN | 1u << DAW_AUTO_SEND;
+    const Autos *a = now->autos && now->autos->kinds & mine ? now->autos : NULL;
+    for (uint32_t from = 0, to; from < n; from = to) {
+        to = autos_step(a, now->pos, now->rolling, from, n);
+        float gain = GET(b->gain), pan = GET(b->pan), send[DAW_MAX_AUX];
+        for (int x = 0; x < DAW_MAX_AUX; x++) send[x] = GET(b->send_gain[x]);
+        for (uint32_t i = 0; a && i < a->count; i++) {
+            const DawLane *lane = &a->lanes[i];
+            if (!(mine & 1u << lane->kind)) continue;
+            float value = daw_auto_value(lane->kind, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
+            if (lane->kind == DAW_AUTO_VOLUME) gain = value;
+            else if (lane->kind == DAW_AUTO_PAN) pan = value;
+            else if (lane->param < DAW_MAX_AUX) send[lane->param] = value;
+        }
+        // Both taps ramp, so switching between them crossfades.
+        uint32_t m = to - from;
+        for (int x = 0; x < DAW_MAX_AUX; x++)
+            add_ramped(aux_l[x] + from, aux_r[x] + from, l + from, r + from, &b->cur_pre[x], GET(b->send_pre[x]) ? send[x] : 0, m);
+        run_fader(b, gain, pan, l + from, r + from, m);
+        for (int x = 0; x < DAW_MAX_AUX; x++)
+            add_ramped(aux_l[x] + from, aux_r[x] + from, l + from, r + from, &b->cur_post[x], GET(b->send_pre[x]) ? 0 : send[x], m);
+    }
 }
 
 static bool any_solo(uint32_t from, uint32_t count) {
@@ -108,7 +150,7 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
     float l[CHUNK], r[CHUNK], aux_l[DAW_MAX_AUX][CHUNK] = {{0}}, aux_r[DAW_MAX_AUX][CHUNK] = {{0}};
     memset(mix_l, 0, n * sizeof *mix_l);
     memset(mix_r, 0, n * sizeof *mix_r);
-    PluginTime now = {pos, rolling, engine_tempo()};
+    PluginTime now = {pos, rolling, engine_tempo(), NULL};
     // A soloed track keeps its returns audible. A soloed return keeps its tracks feeding it, but
     // takes their direct sound away.
     bool track_solo = any_solo(0, DAW_MAX_TRACKS), aux_solo = any_solo(DAW_BUS_AUX, DAW_MAX_AUX);
@@ -117,28 +159,25 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
         Bus *b = &buses[t];
         memset(l, 0, n * sizeof *l);
         memset(r, 0, n * sizeof *r);
-        if (rolling) clips_mix(t, pos, l, r, n);
+        now.autos = autos_of(t);
+        clips_mix(t, pos, rolling, l, r, n);
         midi_render(t, &now, l, r, n);
         run_rack(t, &now, l, r, n);
         bool solo = GET(b->solo), open = !GET(b->mute) && (!track_solo || solo);
         scale_ramped(r, &(float){b->cur_open}, open, n);
         scale_ramped(l, &b->cur_open, open, n);
-        // Both taps ramp, so switching between them crossfades.
-        for (int a = 0; a < DAW_MAX_AUX; a++)
-            add_ramped(aux_l[a], aux_r[a], l, r, &b->cur_pre[a], GET(b->send_pre[a]) ? GET(b->send_gain[a]) : 0, n);
-        run_fader(b, GET(b->gain), l, r, n);
-        for (int a = 0; a < DAW_MAX_AUX; a++)
-            add_ramped(aux_l[a], aux_r[a], l, r, &b->cur_post[a], GET(b->send_pre[a]) ? 0 : GET(b->send_gain[a]), n);
+        run_strip(b, &now, l, r, aux_l, aux_r, n);
         add_ramped(mix_l, mix_r, l, r, &b->cur_direct, !aux_solo || solo, n);
         buses_add_levels(t, l, r, n);
     }
+    now.autos = NULL;
 
     for (uint32_t a = 0; a < DAW_MAX_AUX; a++) {
         uint32_t bus = DAW_BUS_AUX + a;
         Bus *b = &buses[bus];
         run_rack(bus, &now, aux_l[a], aux_r[a], n);
         bool audible = !GET(b->mute) && (!aux_solo || GET(b->solo));
-        run_fader(b, audible ? GET(b->gain) : 0, aux_l[a], aux_r[a], n);
+        run_fader(b, audible ? GET(b->gain) : 0, GET(b->pan), aux_l[a], aux_r[a], n);
         add_ramped(mix_l, mix_r, aux_l[a], aux_r[a], &b->cur_direct, 1, n);
         buses_add_levels(bus, aux_l[a], aux_r[a], n);
     }
@@ -146,7 +185,7 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
     Bus *master = &buses[DAW_BUS_MASTER];
     run_rack(DAW_BUS_MASTER, &now, mix_l, mix_r, n);
     if (click) engine_add_click(pos, mix_l, mix_r, n); // after the rack, so it never pumps the compressor
-    run_fader(master, GET(master->gain), mix_l, mix_r, n);
+    run_fader(master, GET(master->gain), GET(master->pan), mix_l, mix_r, n);
     buses_add_levels(DAW_BUS_MASTER, mix_l, mix_r, n);
 }
 

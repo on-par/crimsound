@@ -16,6 +16,7 @@ static OSStatus on_render(void *ctx, AudioUnitRenderActionFlags *flags, const Au
                           UInt32 frames, AudioBufferList *io) {
     (void)ctx, (void)flags, (void)bus;
     uint64_t host = ts->mFlags & kAudioTimeStampHostTimeValid ? ts->mHostTime : AudioGetCurrentHostTime();
+    if (!io->mBuffers[0].mData) daw_note(NOTE_RENDER, "warn", "output.render", kAudio_ParamError, "the device gave no buffer to fill");
     engine_render(io->mBuffers[0].mData, frames, host);
     return noErr;
 }

@@ -119,6 +119,8 @@ int32_t plugin_window_open(Plugin *p, NSString *title) {
     }
 }
 
+bool plugin_window_showing(Plugin *p) { return windows[key_of(p)] != nil; }
+
 void plugin_window_close(Plugin *p) {
     // Views hold on to their plugin, so they must be gone before it is destroyed.
     @autoreleasepool { [windows[key_of(p)] close]; }

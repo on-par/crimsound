@@ -3,6 +3,7 @@
 #import <AudioToolbox/AUCocoaUIView.h>
 #import <CoreAudioKit/CoreAudioKit.h>
 #include <CoreAudio/HostTime.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,8 @@ typedef struct {
     uint32_t in_frames;
     PluginTime now;
     double sample_time;
+    bool refuses_events; // has said so once
+    AUEventListenerRef listener; // main thread
     float spare[2][CHUNK]; // input for units that bring no buffers of their own
 } AuPlugin;
 
@@ -87,8 +90,70 @@ static OSStatus transport_state(void *ctx, Boolean *playing, Boolean *changed, F
     return noErr;
 }
 
+#define MOST_EVENTS 32
+
+static void schedule(AuPlugin *au, const AudioUnitParameterEvent *events, uint32_t count) {
+    OSStatus st = count ? AudioUnitScheduleParameters(au->unit, events, count) : noErr;
+    if (st == noErr || au->refuses_events) return;
+    au->refuses_events = true;
+    daw_note(NOTE_RENDER, "warn", "au.schedule", st, "an Audio Unit refuses scheduled parameters: edits and automation do not reach it");
+}
+
+static AudioUnitParameterEvent event_at(const PluginParam *param, uint32_t from, uint32_t to, double start, double end) {
+    double span = param->max - param->min;
+    AudioUnitParameterEvent e = {.scope = kAudioUnitScope_Global, .parameter = param->id};
+    if (param->ramps && start != end) {
+        e.eventType = kParameterEvent_Ramped;
+        e.eventValues.ramp.startBufferOffset = (SInt32)from;
+        e.eventValues.ramp.durationInFrames = to - from;
+        e.eventValues.ramp.startValue = (float)(param->min + start * span);
+        e.eventValues.ramp.endValue = (float)(param->min + end * span);
+    } else {
+        e.eventType = kParameterEvent_Immediate;
+        e.eventValues.immediate.bufferOffset = from;
+        e.eventValues.immediate.value = (float)(param->min + start * span);
+    }
+    return e;
+}
+
+// Schedules a block's edits and automation, each at its own frame.
+static void move_params(AuPlugin *au, const PluginTime *now, uint32_t n) {
+    AudioUnitParameterEvent events[MOST_EVENTS];
+    uint32_t count = 0;
+    PluginEdit edit;
+    while (count < MOST_EVENTS && plugin_next_edit(&au->base, &edit)) {
+        const PluginParam *param = plugin_param(&au->base, edit.id);
+        if (param) events[count++] = event_at(param, 0, n, edit.value, edit.value);
+    }
+    schedule(au, events, count);
+    const Autos *a = now->autos;
+    if (!a || !(a->slots & 1u << au->base.slot)) return;
+    for (uint32_t i = 0; i < a->count; i++) {
+        const DawLane *lane = &a->lanes[i];
+        if (lane->kind != DAW_AUTO_PLUGIN || lane->slot != au->base.slot) continue;
+        const PluginParam *param = plugin_param(&au->base, lane->param);
+        if (!param) continue;
+        count = 0;
+        float last = -1;
+        for (uint32_t from = 0, to; from < n; from = to) {
+            to = autos_step(a, now->pos, now->rolling, from, n);
+            float start = lane_height(a, lane, now->rolling ? now->pos + from : now->pos, false);
+            float end = now->rolling ? lane_height(a, lane, now->pos + to, true) : start;
+            if (start == last && end == last) continue; // it already stands there
+            last = end;
+            events[count++] = event_at(param, from, to, start, end);
+            if (count == MOST_EVENTS) {
+                schedule(au, events, count);
+                count = 0;
+            }
+        }
+        schedule(au, events, count);
+    }
+}
+
 static OSStatus au_render(Plugin *p, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n) {
     AuPlugin *au = (AuPlugin *)p;
+    move_params(au, now, n);
     au->in = in;
     au->in_frames = n;
     au->now = *now;
@@ -109,6 +174,90 @@ static OSStatus au_render(Plugin *p, const PluginTime *now, const float *const i
 
 static OSStatus au_midi(Plugin *p, const DawMidi *e) {
     return MusicDeviceMIDIEvent(((AuPlugin *)p)->unit, e->status, e->a, e->b, e->offset);
+}
+
+// Parameters, on the main thread
+
+static void describe_params(AuPlugin *au) {
+    UInt32 size = 0;
+    OSStatus st = AudioUnitGetPropertyInfo(au->unit, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, &size, NULL);
+    if (st == kAudioUnitErr_InvalidProperty || size == 0) return;
+    AudioUnitParameterID *ids = st == noErr ? malloc(size) : NULL;
+    if (ids) st = AudioUnitGetProperty(au->unit, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, ids, &size);
+    if (st != noErr || !ids) {
+        plugin_log("warn", "au.params", st, au->base.id, @"its parameters cannot be automated");
+        free(ids);
+        return;
+    }
+    uint32_t count = size / sizeof *ids;
+    if (plugin_reserve_params(&au->base, count)) {
+        for (uint32_t i = 0; i < count && au->base.param_count < MAX_PARAMS; i++) {
+            AudioUnitParameterInfo info = {0};
+            UInt32 bytes = sizeof info;
+            st = AudioUnitGetProperty(au->unit, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, ids[i], &info, &bytes);
+            if (st != noErr) {
+                plugin_log("warn", "au.param", st, au->base.id, [NSString stringWithFormat:@"parameter %u has no description", (unsigned)ids[i]]);
+                continue;
+            }
+            bool named = info.flags & kAudioUnitParameterFlag_HasCFNameString && info.cfNameString;
+            PluginParam *p = &au->base.params[au->base.param_count];
+            if (!named || !CFStringGetCString(info.cfNameString, p->name, sizeof p->name, kCFStringEncodingUTF8)) strlcpy(p->name, info.name, sizeof p->name);
+            if (named && info.flags & kAudioUnitParameterFlag_CFNameRelease) CFRelease(info.cfNameString);
+            if (!(info.flags & kAudioUnitParameterFlag_IsWritable) || !(info.maxValue > info.minValue)) continue;
+            p->id = ids[i];
+            p->min = info.minValue;
+            p->max = info.maxValue;
+            p->ramps = info.flags & kAudioUnitParameterFlag_CanRamp;
+            au->base.param_count++;
+        }
+    }
+    free(ids);
+}
+
+static double height_of(const PluginParam *param, double value) { return fmax(0, fmin(1, (value - param->min) / (param->max - param->min))); }
+
+static double au_get(Plugin *p, const PluginParam *param) {
+    AudioUnitParameterValue value = param->min;
+    OSStatus st = AudioUnitGetParameter(((AuPlugin *)p)->unit, param->id, kAudioUnitScope_Global, 0, &value);
+    if (st != noErr) plugin_log("warn", "au.param_get", st, p->id, @(param->name));
+    return height_of(param, value);
+}
+
+static AudioUnitEvent param_event(AuPlugin *au, AudioUnitEventType type, uint32_t id) {
+    AudioUnitEvent e = {.mEventType = type};
+    e.mArgument.mParameter = (AudioUnitParameter){au->unit, id, kAudioUnitScope_Global, 0};
+    return e;
+}
+
+static void au_show(Plugin *p, const PluginParam *param, double value) {
+    (void)value; // an editor asks the unit itself
+    AuPlugin *au = (AuPlugin *)p;
+    AudioUnitEvent e = param_event(au, kAudioUnitEvent_ParameterValueChange, param->id);
+    if (au->listener) AUEventListenerNotify(au->listener, au, &e); // everyone but our own listener
+}
+
+#define MOST_WATCHED 1024
+static const AudioUnitEventType WATCHED[] = {kAudioUnitEvent_BeginParameterChangeGesture, kAudioUnitEvent_ParameterValueChange, kAudioUnitEvent_EndParameterChangeGesture};
+
+// Hears what the unit's editor does to its parameters.
+static void watch_params(AuPlugin *au) {
+    Plugin *base = &au->base;
+    OSStatus st = AUEventListenerCreateWithDispatchQueue(&au->listener, 0.02f, 0.02f, dispatch_get_main_queue(),
+                                                         ^(void *object, const AudioUnitEvent *e, UInt64 time, AudioUnitParameterValue value) {
+        (void)time;
+        if (object != au) return; // the listener is disposed of before `au` is freed
+        const PluginParam *param = plugin_param(base, e->mArgument.mParameter.mParameterID);
+        if (!param) return;
+        uint32_t phase = e->mEventType == kAudioUnitEvent_BeginParameterChangeGesture ? DAW_EDIT_BEGIN
+                       : e->mEventType == kAudioUnitEvent_EndParameterChangeGesture ? DAW_EDIT_END : DAW_EDIT_CHANGE;
+        plugin_edited(base, param->id, phase, phase == DAW_EDIT_CHANGE ? height_of(param, value) : au_get(base, param));
+    });
+    for (uint32_t i = 0; st == noErr && i < base->param_count && i < MOST_WATCHED; i++)
+        for (size_t k = 0; st == noErr && k < sizeof WATCHED / sizeof *WATCHED; k++) {
+            AudioUnitEvent e = param_event(au, WATCHED[k], base->params[i].id);
+            st = AUEventListenerAddEventType(au->listener, au, &e);
+        }
+    if (st != noErr) plugin_log("warn", "au.listen", st, base->id, @"moves in its editor cannot be recorded");
 }
 
 static NSDictionary *au_save(Plugin *p, OSStatus *status) {
@@ -184,14 +333,19 @@ static void au_close_view(Plugin *p) { (void)p; }
 
 static void au_destroy(Plugin *p) {
     AuPlugin *au = (AuPlugin *)p;
-    OSStatus st = AudioUnitUninitialize(au->unit);
+    OSStatus st = au->listener ? AUListenerDispose(au->listener) : noErr;
+    if (st != noErr) plugin_log("warn", "au.unlisten", st, p->id, @"");
+    st = AudioUnitUninitialize(au->unit);
     if (st != noErr) plugin_log("warn", "au.uninitialize", st, p->id, @"");
     st = AudioComponentInstanceDispose(au->unit);
     if (st != noErr) plugin_log("warn", "au.dispose", st, p->id, @"");
-    free(au);
+    plugin_free(p);
 }
 
-static const PluginKind AU_KIND = {au_render, au_save, au_restore, au_open_view, au_close_view, au_destroy, au_midi};
+static const PluginKind AU_KIND = {
+    .render = au_render, .midi = au_midi, .save = au_save, .restore = au_restore, .get = au_get, .show = au_show,
+    .open_view = au_open_view, .close_view = au_close_view, .destroy = au_destroy,
+};
 
 static OSStatus set_up(AuPlugin *au) {
     AudioUnit unit = au->unit;
@@ -232,6 +386,8 @@ static void finish(AudioUnit unit, OSStatus st, const char *id, PluginCreated cr
         created(NULL, st);
         return;
     }
+    describe_params(au);
+    watch_params(au);
     created(&au->base, noErr);
 }
 

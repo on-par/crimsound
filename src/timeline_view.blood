@@ -1,14 +1,17 @@
 /// The arrange view: ruler, track headers, and lanes with clips, waveforms and the playhead.
 namespace daw
 
-/// Waveforms are one stroke per `WAVE_STEP` points, in tiles that stay under a canvas's 256 strokes.
+/// Waveforms are one stroke per `WAVE_STEP` points, in tiles where two of them can overlap without
+/// going over a canvas's 256 strokes.
 priv const WAVE_STEP: f32 = 2.0
-priv const TILE_W: f32 = 480.0
+pub const TILE_W: f32 = 240.0
+pub const MAX_STROKES: u64 = 250
+priv const FADE_STEPS: u64 = 10
 
 pub fn draw_arrange(s: State, mut v: ui.View<Msg>) {
     v.col("arrange", ui.Box { h: .Fill, style: v.style(filled(BG)) }) { mut v =>
         v.row("top", ui.Box { h: .Fixed { pt: RULER_H } }) { mut v =>
-            draw_tools(s, mut v)
+            draw_tools(mut v)
             draw_ruler(s, mut v)
         }
         v.scroll("tracks", ui.Box { h: .Fill }) { mut v =>
@@ -17,38 +20,29 @@ pub fn draw_arrange(s: State, mut v: ui.View<Msg>) {
                     draw_header(s, i, mut v)
                     draw_lane(s, i, mut v)
                 }
+                if s.take_rows(i) + s.auto_rows(i) == 0 { continue }
+                v.col_at("under", i, ui.Box {}) { mut v =>
+                    for row in 0..s.take_rows(i) { draw_take_row(s, i, row, mut v) }
+                    for lane in 0..s.auto_rows(i) { draw_auto_row(s, i, lane, mut v) }
+                }
             }
         }
     }
 }
 
-priv fn draw_tools(s: State, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 2.0) })
-    let h: f32 = 17.0
-    v.col("tools", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 2.0, style: st }) { mut v =>
-        v.row("add", ui.Box { h: .Fixed { pt: h }, gap: 4.0 }) { mut v =>
-            small_chip(mut v, "audio", "+ Audio Track", false, BLUE, 90.0, h, .AddTrack { kind: .Audio })
-            small_chip(mut v, "midi", "+ MIDI Track", false, BLUE, 90.0, h, .AddTrack { kind: .Midi })
-        }
-        v.row("view", ui.Box { h: .Fixed { pt: h }, gap: 3.0 }) { mut v =>
-            let page = s.lane_w.to_f64() / s.pps.to_f64() * 0.5
-            small_chip(mut v, "left", "<", false, BLUE, 17.0, h, .Scroll { seconds: -page })
-            small_chip(mut v, "right", ">", false, BLUE, 17.0, h, .Scroll { seconds: page })
-            small_chip(mut v, "out", "-", false, BLUE, 17.0, h, .Zoom { factor: 0.7 })
-            small_chip(mut v, "in", "+", false, BLUE, 17.0, h, .Zoom { factor: 1.4 })
-            let loops = if s.roll_clip() is .Some(ix) { s.midi_clips[ix].loop_len > 0 } else { false }
-            small_chip(mut v, "clip", "+ Clip", false, BLUE, 34.0, h, .NewClip)
-            small_chip(mut v, "split", "Split", false, BLUE, 30.0, h, .SplitClip)
-            small_chip(mut v, "loop", "Loop", loops, YELLOW, 30.0, h, .LoopClip)
-        }
+priv fn draw_tools(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("tools", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, align: .Center, style: st }) { mut v =>
+        small_chip(mut v, "audio", "+ Audio Track", false, BLUE, 90.0, 19.0, .AddTrack { kind: .Audio })
+        small_chip(mut v, "midi", "+ MIDI Track", false, BLUE, 90.0, 19.0, .AddTrack { kind: .Midi })
     }
 }
 
 @derive(Copy)
-priv struct BarLine { bar: u64, x: f32 }
+pub struct BarLine { bar: u64, x: f32 }
 
 /// Every visible bar line, skipping bars that would stand closer than `min_gap` points.
-priv fn bar_lines(s: State, min_gap: f32) -> Vec<BarLine> {
+pub fn bar_lines(s: State, min_gap: f32) -> Vec<BarLine> {
     let bar_w = (s.bar_frames() / SAMPLE_RATE * s.pps.to_f64()).to_f32()
     let step: u64 = 1
     while bar_w * step.to_f32() < min_gap { step *= 2 }
@@ -96,13 +90,20 @@ priv fn loop_msg(s: State, ev: ui.DragEvent) -> Msg {
 
 priv fn draw_header(s: State, i: u64, mut v: ui.View<Msg>) {
     let t = s.tracks[i]
-    let st = v.style(ui.Style { bg: .Some(rgb(if s.selected_track == i { PANEL_HI } else { PANEL })), pad: ui.Insets { left: 14.0, top: 12.0, right: 10.0, bottom: 8.0 } })
-    v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 10.0, style: st }) { mut v =>
+    let st = v.style(ui.Style { bg: .Some(rgb(if s.selected_track == i { PANEL_HI } else { PANEL })), pad: ui.Insets { left: 14.0, top: 7.0, right: 10.0, bottom: 4.0 } })
+    v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 5.0, style: st }) { mut v =>
         v.on_click(.SelectTrack { track: i })
         fill(mut v, 0.0, 0.0, 5.0, LANE_H, rgb(track_color(i)))
         fill(mut v, 0.0, LANE_H - 1.0, HEAD_W, 1.0, rgb(LINE))
         v.text("name", t.name, v.style(ink(13.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
-        v.row("buttons", ui.Box { gap: 5.0 }) { mut v => track_buttons(t, i, mut v) }
+        v.row("buttons", ui.Box { h: .Fixed { pt: 20.0 }, gap: 5.0 }) { mut v => track_buttons(t, i, mut v) }
+        v.row("lanes", ui.Box { h: .Fixed { pt: 19.0 }, gap: 5.0 }) { mut v =>
+            small_chip(mut v, "autos", "Auto", t.show_auto, 0x8fd0ff, 32.0, 19.0, .ToggleAuto { track: i })
+            let written = t.auto_mode != .Read
+            small_chip(mut v, "mode", mode_text(t.auto_mode), written, if t.auto_mode == .Write { RED } else { ORANGE }, 40.0, 19.0, .NextAutoMode { track: i })
+            if t.show_auto { small_chip(mut v, "target", "+ Lane", false, BLUE, 40.0, 19.0, .PickTarget { track: i }) }
+            if !t.is_midi() { small_chip(mut v, "takes", "Takes", t.show_takes, 0x8fd0ff, 36.0, 19.0, .ToggleTakes { track: i }) }
+        }
     }
 }
 
@@ -120,23 +121,24 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
         for c in 0..s.clips.len() {
             let clip = s.clips[c]
             if clip.track != i { continue }
-            let color = if clip.id < 0 { 0x6b6b70 } else { track_color(i) }
-            let name = if clip.id < 0 { "${clip.file} (missing)" } else { clip.file.clone() }
+            let source = s.sources[clip.takes[0].source]
+            let color = if source.id < 0 { 0x6b6b70 } else { track_color(i) }
+            let name = if source.id < 0 { "${source.file} (missing)" } else if clip.takes.len() > 1 { "Comp of ${clip.takes.len()} takes" } else { source.file.clone() }
             draw_clip_box(s, clip.start, clip.frames, name, color, s.selected == .Some(.Audio { ix: c }), mut v)
         }
+        draw_crossings(s, i, mut v)
         for c in 0..s.midi_clips.len() { if s.midi_clips[c].track == i { draw_midi_clip(s, c, mut v) } }
         let live = s.engine.recording != 0 && s.tracks[i].arm
         if live {
-            draw_clip_box(s, s.engine.rec_start, s.engine.rec_frames, "Recording", RED, false, mut v)
+            let w = s.live_wave()
+            draw_clip_box(s, w.start, w.frames, "Recording", RED, false, mut v)
             let now = s.engine.rec_start + s.engine.rec_frames
             for n in s.take_notes { draw_note(s, n.start, if n.end == 0 { now } else { n.end }, n.pitch, mut v) }
         }
         fill(mut v, 0.0, LANE_H - 1.0, s.lane_w, 1.0, rgb(LINE))
         draw_waves(s, i, live, mut v)
-        v.col("playhead", ui.Box { h: .Fill }) { mut v =>
-            v.decorative()
-            fill(mut v, s.x_of(s.engine.position), 0.0, 1.0, LANE_H, rgb(TEXT))
-        }
+        draw_fades(s, i, mut v)
+        playhead(s, LANE_H, mut v)
     }
     v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.Lane { track: i, p }) } else { .Pass } }
 }
@@ -181,41 +183,136 @@ priv fn draw_clip_box(s: State, start: u64, frames: u64, name: str, color: u32, 
     if x1 - x0 > 30.0 { write_at(mut v, name, x0 + 7.0, 5.0, x1 - x0 - 12.0, 10.0, rgb(TEXT)) }
 }
 
+/// How many tiles of a width cover the lanes.
+pub fn tile_count(s: State, w: f32) -> u64 { std.f32.ceil(s.lane_w / w).to_u64() }
+
+/// Part of a source on the timeline, and the fades and gain that shape it.
+@derive(Copy)
+pub struct Wave { start: u64, frames: u64, src: u64 = 0, gain: f32 = 1.0 }
+
+/// Part of a lane `h` high; a wave keeps `top` free above it.
+@derive(Copy)
+pub struct Tile { x: f32, w: f32, h: f32, top: f32 }
+
+/// The pass being recorded: while looping, that is only what followed the last jump back.
+priv fn State.live_wave(s: State) -> Wave {
+    let e = s.engine
+    let first = e.cycle_to.saturating_sub(e.rec_start)
+    if e.cycle_to <= e.cycle_from || e.rec_frames <= first { return Wave { start: e.rec_start, frames: e.rec_frames } }
+    let done = (e.rec_frames - first) / (e.cycle_to - e.cycle_from) * (e.cycle_to - e.cycle_from)
+    Wave { start: e.cycle_from, frames: e.rec_frames - first - done, src: first + done }
+}
+
 priv fn draw_waves(s: State, track: u64, live: bool, mut v: ui.View<Msg>) {
     v.row("waves", ui.Box { h: .Fill }) { mut v =>
         v.decorative()
-        let x: f32 = 0.0
-        let n: u64 = 0
-        while x < s.lane_w {
-            let w = std.f32.min(TILE_W, s.lane_w - x)
-            v.canvas_static("tile$n", ui.Size { w, h: LANE_H }) { mut c =>
-                for k in s.clips {
-                    if k.track == track { paint_wave(s, k.start, k.frames, k.peaks.view_of(), x, w, mut c) }
+        for n in 0..tile_count(s, TILE_W) {
+            let x = n.to_f32() * TILE_W
+            let tile = Tile { x, w: std.f32.min(TILE_W, s.lane_w - x), h: LANE_H, top: 14.0 }
+            v.canvas_static("tile$n", ui.Size { w: tile.w, h: LANE_H }) { mut g =>
+                let room = MAX_STROKES
+                for c in s.clips {
+                    if c.track != track { continue }
+                    for r in c.runs() {
+                        let t = c.takes[r.take]
+                        let wave = Wave { start: c.time_of(r.from), frames: r.to - r.from, src: t.src + r.from - t.at, gain: gain_of_clip(c.gain_db + t.gain_db) }
+                        paint_wave(s, wave, s.sources[t.source].peaks.view_of(), tile, mut room, mut g)
+                    }
                 }
-                if live { paint_wave(s, s.engine.rec_start, s.engine.rec_frames, s.take_peaks.view_of(), x, w, mut c) }
+                if live { paint_wave(s, s.live_wave(), s.take_peaks.view_of(), tile, mut room, mut g) }
             }
-            x += TILE_W
-            n += 1
         }
     }
 }
 
-/// Strokes the part of one clip's waveform that falls in the tile at `tile_x`.
-priv fn paint_wave(s: State, start: u64, frames: u64, peaks: [f32], tile_x: f32, tile_w: f32, mut c: ui.canvas.Ctx) {
-    let mid = LANE_H * 0.5 + 6.0
-    let half = LANE_H * 0.5 - 14.0
+/// Strokes the part of a waveform that falls in a tile, as far as the canvas has `room`.
+pub fn paint_wave(s: State, k: Wave, peaks: [f32], tile: Tile, mut room: u64, mut g: ui.canvas.Ctx) {
+    let half = (tile.h - tile.top) * 0.5 - if tile.top > 4.0 { 7.0 } else { 2.0 }
+    let mid = tile.top + (tile.h - tile.top) * 0.5 - 1.0
     let style = ui.canvas.StrokeStyle { width: 1.3, ink: rgb(0xf2f4f8).with_alpha(0.82) }
     let bins_per_pt = SAMPLE_RATE / s.pps.to_f64() / PEAK_FRAMES.to_f64()
-    let from = std.f32.max(0.0, s.x_of(start) - tile_x)
-    let to = std.f32.min(tile_w, s.x_of(start + frames) - tile_x)
+    let from = std.f32.max(0.0, s.x_of(k.start) - tile.x)
+    let to = std.f32.min(tile.w, s.x_of(k.start + k.frames) - tile.x)
+    let skip = k.src.to_f64() / PEAK_FRAMES.to_f64()
     let x = std.f32.ceil(from / WAVE_STEP) * WAVE_STEP
-    while x < to {
-        let first = (std.f32.max(0.0, x + tile_x - s.x_of(start)).to_f64() * bins_per_pt).to_u64()
+    while x < to && room > 0 {
+        let first = (skip + std.f32.max(0.0, x + tile.x - s.x_of(k.start)).to_f64() * bins_per_pt).to_u64()
         let last = std.num.min(first + (WAVE_STEP.to_f64() * bins_per_pt).to_u64() + 1, peaks.len())
         let peak: f32 = 0.0
         for b in first..last { peak = std.f32.max(peak, peaks[b]) }
-        let h = std.f32.max(0.6, std.f32.min(1.0, peak) * half)
-        c.line(ui.canvas.Pt.new(x, mid - h), ui.canvas.Pt.new(x, mid + h), style)
+        let h = std.f32.max(0.6, std.f32.min(1.0, peak * k.gain) * half)
+        g.line(ui.canvas.Pt.new(x, mid - h), ui.canvas.Pt.new(x, mid + h), style)
         x += WAVE_STEP
+        room -= 1
+    }
+}
+
+/// Shades what two clips share, and marks where a comp changes takes.
+priv fn draw_crossings(s: State, track: u64, mut v: ui.View<Msg>) {
+    for i in 0..s.clips.len() {
+        let c = s.clips[i]
+        if c.track != track { continue }
+        if s.crossfade_after(i) is .Some((from, to)) { span_fill(s, from, to, 3.0, LANE_H - 7.0, rgb(YELLOW).with_alpha(0.22), mut v) }
+        let runs = c.runs()
+        for k in 1..runs.len() {
+            let x = s.x_of(c.time_of(runs[k].from))
+            if x > 0.0 && x < s.lane_w { fill(mut v, x, 18.0, 1.0, LANE_H - 23.0, rgb(YELLOW).with_alpha(0.7)) }
+        }
+    }
+}
+
+/// How loud a fade or crossfade is `t` of the way up.
+priv fn fade_height(t: f32, curve: u32) -> f32 { if curve == EQUAL_POWER { std.f32.sin(t * std.f32.PI * 0.5) } else { t } }
+
+/// The lines of fades and crossfades, and for the selected clip the handles that set the fades.
+priv fn draw_fades(s: State, track: u64, mut v: ui.View<Msg>) {
+    v.canvas_static("fades", ui.Size { w: s.lane_w, h: LANE_H }) { mut g =>
+        let room = MAX_STROKES
+        for i in 0..s.clips.len() {
+            let c = s.clips[i]
+            if c.track != track { continue }
+            paint_fade(s, c.start, c.start + c.fade_in, true, c.in_curve, mut room, mut g)
+            paint_fade(s, c.end() - c.fade_out, c.end(), false, c.out_curve, mut room, mut g)
+            if s.crossfade_after(i) is .Some((from, to)) {
+                let curve = s.crossing_curve(track, from)
+                paint_fade(s, from, to, true, curve, mut room, mut g)
+                paint_fade(s, from, to, false, curve, mut room, mut g)
+            }
+        }
+    }
+    let .Some(ix) = s.audio_clip() else { return }
+    let c = s.clips[ix]
+    if c.track != track { return }
+    v.stack("handles", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        for at in [c.start + c.fade_in, c.end() - c.fade_out] {
+            let x = s.x_of(at)
+            if x > -6.0 && x < s.lane_w + 6.0 { fill(mut v, x - 4.0, 4.0, 8.0, 8.0, rgb(0xffffff), 2.0) }
+        }
+    }
+}
+
+priv fn State.crossing_curve(s: State, track: u64, start: u64) -> u32 {
+    for c in s.clips { if c.track == track && c.start == start { return c.cross_curve } }
+    EQUAL_POWER
+}
+
+priv fn paint_fade(s: State, from: u64, to: u64, up: bool, curve: u32, mut room: u64, mut g: ui.canvas.Ctx) {
+    let x0 = s.x_of(from)
+    let x1 = s.x_of(to)
+    if to <= from || x1 < 0.0 || x0 > s.lane_w || room < FADE_STEPS { return }
+    let line = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(0xffffff).with_alpha(0.85), caps: 1u32 }
+    let low = LANE_H - 6.0
+    let y_at = [0.0f32; 11]
+    for k in 0..=FADE_STEPS {
+        let t = k.to_f32() / FADE_STEPS.to_f32()
+        y_at[k] = low - fade_height(if up { t } else { 1.0 - t }, curve) * (low - 5.0)
+    }
+    for k in 0..FADE_STEPS {
+        let a = std.f32.lerp(x0, x1, k.to_f32() / FADE_STEPS.to_f32())
+        let b = std.f32.lerp(x0, x1, (k + 1).to_f32() / FADE_STEPS.to_f32())
+        if b < 0.0 || a > s.lane_w { continue }
+        g.line(ui.canvas.Pt.new(a, y_at[k]), ui.canvas.Pt.new(b, y_at[k + 1]), line)
+        room -= 1
     }
 }

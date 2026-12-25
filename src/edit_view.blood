@@ -1,0 +1,57 @@
+/// The bar under the transport: undo, the arrange view's zoom, and the selected clip.
+namespace daw
+
+/// The longest fade the bar sets; the handles on a clip go further.
+priv const FADE_SPAN: f32 = 96000.0
+priv const CHIP: f32 = 18.0
+
+pub fn draw_edit_bar(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("edit", ui.Box { h: .Fixed { pt: EDIT_H }, gap: 4.0, align: .Center, style: st }) { mut v =>
+        let undo = !s.history.undo.is_empty()
+        let redo = !s.history.redo.is_empty()
+        small_chip(mut v, "undo", "Undo", undo, 0x8a8a94, 38.0, CHIP, .Undo)
+        small_chip(mut v, "redo", "Redo", redo, 0x8a8a94, 38.0, CHIP, .Redo)
+        space_by(mut v, "g1")
+        let page = s.lane_w.to_f64() / s.pps.to_f64() * 0.5
+        small_chip(mut v, "left", "<", false, BLUE, 20.0, CHIP, .Scroll { seconds: -page })
+        small_chip(mut v, "right", ">", false, BLUE, 20.0, CHIP, .Scroll { seconds: page })
+        small_chip(mut v, "out", "-", false, BLUE, 20.0, CHIP, .Zoom { factor: 0.7 })
+        small_chip(mut v, "in", "+", false, BLUE, 20.0, CHIP, .Zoom { factor: 1.4 })
+        space_by(mut v, "g2")
+        let loops = if s.roll_clip() is .Some(ix) { s.midi_clips[ix].loop_len > 0 } else { false }
+        small_chip(mut v, "clip", "+ MIDI Clip", false, BLUE, 58.0, CHIP, .NewClip)
+        small_chip(mut v, "split", "Split", false, BLUE, 38.0, CHIP, .SplitClip)
+        small_chip(mut v, "copy", "Duplicate", false, BLUE, 52.0, CHIP, .DuplicateClip)
+        small_chip(mut v, "loop", "Loop", loops, YELLOW, 38.0, CHIP, .LoopClip)
+        small_chip(mut v, "cross", "Crossfade", if s.audio_clip() is .Some(ix) { s.crossfade_after(ix).is_some() } else { false }, YELLOW, 54.0, CHIP, .Crossfade)
+        space_by(mut v, "g3")
+        match s.audio_clip() {
+            .Some(ix) => draw_clip_tools(s.clips[ix], mut v)
+            .None => v.text("hint", "Select an audio clip to set its gain, fades and curves", v.style(ink(10.0, ui.FACE_REGULAR, MUTED, .Left)))
+        }
+    }
+}
+
+priv fn space_by(mut v: ui.View<Msg>, key: str) { v.spacer(key, .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 }) }
+
+priv fn curve_text(curve: u32) -> str { if curve == LINEAR { "Linear" } else { "Eq pow" } }
+
+priv fn draw_clip_tools(c: Clip, mut v: ui.View<Msg>) {
+    let gain = Bar { ratio: (c.gain_db - CLIP_DB_MIN) / (CLIP_DB_MAX - CLIP_DB_MIN), home: -CLIP_DB_MIN / (CLIP_DB_MAX - CLIP_DB_MIN), from: -CLIP_DB_MIN / (CLIP_DB_MAX - CLIP_DB_MIN), w: 120.0, h: CHIP }
+    value_bar(mut v, "gain", "Clip gain", "Gain", gain_text(c.gain_db), gain) { r => Msg.ClipGain { db: std.f32.round((CLIP_DB_MIN + r * (CLIP_DB_MAX - CLIP_DB_MIN)) * 10.0) / 10.0 } }
+    space_by(mut v, "c1")
+    draw_fade(mut v, "in", "Fade in", c.fade_in, false)
+    small_chip(mut v, "in_curve", curve_text(c.in_curve), c.in_curve == EQUAL_POWER, GREEN, 42.0, CHIP, .ClipCurve { edge: .In })
+    space_by(mut v, "c2")
+    draw_fade(mut v, "out", "Fade out", c.fade_out, true)
+    small_chip(mut v, "out_curve", curve_text(c.out_curve), c.out_curve == EQUAL_POWER, GREEN, 42.0, CHIP, .ClipCurve { edge: .Out })
+    space_by(mut v, "c3")
+    small_chip(mut v, "cross_curve", "X: ${curve_text(c.cross_curve)}", c.cross_curve == EQUAL_POWER, GREEN, 54.0, CHIP, .ClipCurve { edge: .Cross })
+}
+
+/// Short fades get most of the bar.
+priv fn draw_fade(mut v: ui.View<Msg>, key: str, label: str, frames: u64, out: bool) {
+    let bar = Bar { ratio: std.f32.sqrt(std.f32.min(frames.to_f32() / FADE_SPAN, 1.0)), w: 120.0, h: CHIP }
+    value_bar(mut v, key, label, label, ms_text((frames.to_f64() / 48.0).to_f32()), bar) { r => Msg.ClipFade { out, frames: (r * r * FADE_SPAN).to_u64() } }
+}

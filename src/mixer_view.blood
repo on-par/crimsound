@@ -43,13 +43,14 @@ priv fn draw_strip(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
         let active = fx.eq.on || fx.comp.on || fx.delay.on || fx.reverb.on || t.has_effects()
         chip(mut v, "rack", "FX", active, if s.rack == .Some(bus) { 0x8fd0ff } else { BLUE }, inner, .ToggleRack { bus })
         draw_sends(s, t, bus, inner, mut v)
-        draw_pan(t, bus, inner, mut v)
+        draw_pan(s, t, bus, inner, mut v)
+        let db = DB_FLOOR + s.shown(bus, Target { kind: VOLUME }) * (DB_TOP - DB_FLOOR)
         v.row("levels", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
-            draw_fader(mut v, "${t.name} volume", t.db) { db => Msg.Fader { bus, db } }
+            draw_fader(mut v, "${t.name} volume", db) { db => Msg.Set { bus, target: Target { kind: VOLUME }, height: db_ratio(db) } }
             draw_meter(mut v, t.meter)
             draw_reduction(mut v, t.meter.reduction_db)
         }
-        v.text("db", db_text(t.db), v.style(ink(10.0, ui.FACE_MONO, TEXT, .Center)))
+        v.text("db", db_text(db), v.style(ink(10.0, ui.FACE_MONO, TEXT, .Center)))
         v.row("buttons", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: 20.0 }, gap: 2.0 }) { mut v => strip_buttons(t, bus, inner, mut v) }
         v.text_box("name", t.name, .Fixed { pt: inner }, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_SEMIBOLD, TEXT, .Center)))
     }
@@ -78,9 +79,11 @@ priv fn draw_sends(s: State, t: Track, bus: u64, inner: f32, mut v: ui.View<Msg>
         for a in 0..t.sends.len() {
             let send = t.sends[a]
             v.row_ix(a, ui.Box { h: .Fixed { pt: SEND_H }, gap: 2.0 }) { mut v =>
-                let bar = Bar { ratio: db_ratio(send.db), w: inner - tap_w - 2.0, h: SEND_H, color: aux_color(a) }
-                value_bar(mut v, "level", "${t.name} send to ${s.auxes[a].name}", if wide { "${a + 1}" } else { "" }, db_text(send.db), bar) { r =>
-                    Msg.SendLevel { track: bus, aux: a, db: DB_FLOOR + r * (DB_TOP - DB_FLOOR) }
+                let target = Target { kind: SEND, param: a.to_u32() }
+                let at = s.shown(bus, target)
+                let bar = Bar { ratio: at, w: inner - tap_w - 2.0, h: SEND_H, color: aux_color(a) }
+                value_bar(mut v, "level", "${t.name} send to ${s.auxes[a].name}", if wide { "${a + 1}" } else { "" }, target_text(target, at), bar) { r =>
+                    Msg.Set { bus, target, height: r }
                 }
                 let tap = if wide { if send.pre { "PRE" } else { "POST" } } else if send.pre { "Pr" } else { "Po" }
                 small_chip(mut v, "tap", tap, send.pre, aux_color(a), tap_w, SEND_H, .SendPre { track: bus, aux: a })
@@ -89,18 +92,14 @@ priv fn draw_sends(s: State, t: Track, bus: u64, inner: f32, mut v: ui.View<Msg>
     }
 }
 
-priv fn draw_pan(t: Track, bus: u64, inner: f32, mut v: ui.View<Msg>) {
+priv fn draw_pan(s: State, t: Track, bus: u64, inner: f32, mut v: ui.View<Msg>) {
     if bus == MASTER_BUS {
         v.spacer("pan", .Fixed { pt: inner }, .Fixed { pt: 16.0 })
         return
     }
-    let bar = Bar { ratio: (t.pan + 1.0) * 0.5, home: 0.5, from: 0.5, w: inner, h: 16.0, color: MUTED }
-    value_bar(mut v, "pan", "${t.name} pan", if inner >= 60.0 { "Pan" } else { "" }, pan_text(t.pan), bar) { r => Msg.Pan { bus, value: std.f32.round(r * 40.0) / 20.0 - 1.0 } }
-}
-
-priv fn pan_text(pan: f32) -> str {
-    let n = std.f32.round(pan.abs() * 100.0).to_u64()
-    if n == 0 { "C" } else if pan < 0.0 { "L$n" } else { "R$n" }
+    let at = s.shown(bus, Target { kind: PAN })
+    let bar = Bar { ratio: at, home: 0.5, from: 0.5, w: inner, h: 16.0, color: MUTED }
+    value_bar(mut v, "pan", "${t.name} pan", if inner >= 60.0 { "Pan" } else { "" }, pan_text(at * 2.0 - 1.0), bar) { r => Msg.Set { bus, target: Target { kind: PAN }, height: std.f32.round(r * 40.0) / 40.0 } }
 }
 
 /// A vertical fader in dB. Up and Down move it by 1 dB, and activating it returns to 0 dB.
@@ -116,7 +115,7 @@ priv fn draw_fader(mut v: ui.View<Msg>, label: str, db: f32, change: |f32| -> Ms
         v.button_box("hit", label, .Fill, .Fill, clear, change(0.0))
         v.describe(0u8, "${db_text(db)} dB")
         v.on_drag { ev =>
-            if ev.kind is .Cancel | .End { return .None }
+            if ev.kind is .Cancel | .End { return .Some(.Release) }
             let r = std.f32.clamp(1.0 - (ev.y - ev.rect.y - CAP_H * 0.5) / travel, 0.0, 1.0)
             .Some(change(DB_FLOOR + r * (DB_TOP - DB_FLOOR)))
         }

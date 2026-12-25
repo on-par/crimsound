@@ -23,13 +23,13 @@ pub fn draw_rack(s: State, mut v: ui.View<Msg>) {
         v.col("chain", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
             v.row("panels", ui.Box { h: .Fixed { pt: PANELS_H }, gap: GAP }) { mut v =>
                 if t.is_midi() && !s.show_fx {
-                    draw_instrument(t, bus, w, mut v)
+                    draw_instrument(s, bus, w, mut v)
                     return
                 }
-                draw_eq(t.fx, bus, w, mut v)
-                draw_comp(t.fx, t.meter.reduction_db, bus, w, mut v)
-                draw_delay(t.fx, bus, w, mut v)
-                draw_reverb(t.fx, bus, w, mut v)
+                draw_eq(s, t.fx, bus, w, mut v)
+                draw_comp(s, t.fx, t.meter.reduction_db, bus, w, mut v)
+                draw_delay(s, t.fx, bus, w, mut v)
+                draw_reverb(s, t.fx, bus, w, mut v)
             }
             // As wide as the panels above.
             draw_inserts(t, bus, COLUMNS * w + 4.0 * GAP + 8.0 * PAD + 3.0 * GAP, mut v)
@@ -70,10 +70,16 @@ pub fn column(mut v: ui.View<Msg>, key: str, w: f32, body: |mut ui.View<Msg>| ->
     v.col(key, ui.Box { w: .Fixed { pt: w }, gap: 4.0 }) { mut v => body(mut v) }
 }
 
-/// One setting. `from` is the value its fill starts at.
-pub fn knob(mut v: ui.View<Msg>, name: str, text: str, w: f32, r: Range, value: f32, home: f32, from: f32, change: |f32| -> Msg) {
-    let bar = Bar { ratio: r.ratio(value), home: r.ratio(home), from: r.ratio(from), w, h: ROW_H }
-    value_bar(mut v, name, name, name, text, bar) { at => change(r.at(at)) }
+/// One setting, named `name`. `home` is the value a click returns it to, `from` where its fill starts.
+pub fn knob(s: State, bus: u64, target: Target, name: str, w: f32, r: Range, home: f32, from: f32, mut v: ui.View<Msg>) {
+    let at = s.shown(bus, target)
+    let bar = Bar { ratio: at, home: r.ratio(home), from: r.ratio(from), w, h: ROW_H }
+    value_bar(mut v, name, name, name, target_text(target, at), bar) { h => Msg.Set { bus, target, height: h } }
+}
+
+/// A setting of the effects rack.
+priv fn fx_knob(s: State, bus: u64, param: u32, w: f32, home: f32, from: f32, mut v: ui.View<Msg>) {
+    knob(s, bus, Target.fx(param), fx_name(param), w, fx_range(param), home, from, mut v)
 }
 
 pub fn hz_text(hz: f32) -> str { if hz < 1000.0 { "${std.text.fmt_f32_fixed(hz, 0)} Hz" } else { "${std.text.fmt_f32_fixed(hz / 1000.0, 2)} kHz" } }
@@ -84,40 +90,40 @@ pub fn gain_text(db: f32) -> str { "${if db > 0.0 { "+" } else { "" }}${std.text
 
 pub fn percent_text(x: f32) -> str { "${std.text.fmt_f32_fixed(x * 100.0, 0)} %" }
 
-priv fn draw_eq(fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_eq(s: State, fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let p = fx.eq
     let d = EqParams {}
     panel(mut v, "eq", "3-Band EQ", p.on, 3.0, w, .Fx { bus, fx: FxParams { eq: EqParams { on: !p.on, ..p }, ..fx } }) { mut v =>
         column(mut v, "low", w) { mut v =>
-            knob(mut v, "Low shelf", hz_text(p.low_hz), w, LOW_HZ, p.low_hz, d.low_hz, LOW_HZ.min) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { low_hz: x, ..p }, ..fx } } }
-            knob(mut v, "Low gain", gain_text(p.low_db), w, EQ_DB, p.low_db, 0.0, 0.0) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { low_db: x, ..p }, ..fx } } }
-            knob(mut v, "Low Q", std.text.fmt_f32_fixed(p.low_q, 2), w, EQ_Q, p.low_q, d.low_q, EQ_Q.min) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { low_q: x, ..p }, ..fx } } }
+            fx_knob(s, bus, 1, w, d.low_hz, LOW_HZ.min, mut v)
+            fx_knob(s, bus, 2, w, 0.0, 0.0, mut v)
+            fx_knob(s, bus, 3, w, d.low_q, EQ_Q.min, mut v)
         }
         column(mut v, "mid", w) { mut v =>
-            knob(mut v, "Mid peak", hz_text(p.mid_hz), w, MID_HZ, p.mid_hz, d.mid_hz, MID_HZ.min) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { mid_hz: x, ..p }, ..fx } } }
-            knob(mut v, "Mid gain", gain_text(p.mid_db), w, EQ_DB, p.mid_db, 0.0, 0.0) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { mid_db: x, ..p }, ..fx } } }
-            knob(mut v, "Mid Q", std.text.fmt_f32_fixed(p.mid_q, 2), w, EQ_Q, p.mid_q, d.mid_q, EQ_Q.min) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { mid_q: x, ..p }, ..fx } } }
+            fx_knob(s, bus, 4, w, d.mid_hz, MID_HZ.min, mut v)
+            fx_knob(s, bus, 5, w, 0.0, 0.0, mut v)
+            fx_knob(s, bus, 6, w, d.mid_q, EQ_Q.min, mut v)
         }
         column(mut v, "high", w) { mut v =>
-            knob(mut v, "High shelf", hz_text(p.high_hz), w, HIGH_HZ, p.high_hz, d.high_hz, HIGH_HZ.min) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { high_hz: x, ..p }, ..fx } } }
-            knob(mut v, "High gain", gain_text(p.high_db), w, EQ_DB, p.high_db, 0.0, 0.0) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { high_db: x, ..p }, ..fx } } }
-            knob(mut v, "High Q", std.text.fmt_f32_fixed(p.high_q, 2), w, EQ_Q, p.high_q, d.high_q, EQ_Q.min) { x => Msg.Fx { bus, fx: FxParams { eq: EqParams { high_q: x, ..p }, ..fx } } }
+            fx_knob(s, bus, 7, w, d.high_hz, HIGH_HZ.min, mut v)
+            fx_knob(s, bus, 8, w, 0.0, 0.0, mut v)
+            fx_knob(s, bus, 9, w, d.high_q, EQ_Q.min, mut v)
         }
     }
 }
 
-priv fn draw_comp(fx: FxParams, reduction: f32, bus: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_comp(s: State, fx: FxParams, reduction: f32, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let p = fx.comp
     let d = CompParams {}
     panel(mut v, "comp", "Compressor", p.on, 2.0, w, .Fx { bus, fx: FxParams { comp: CompParams { on: !p.on, ..p }, ..fx } }) { mut v =>
         column(mut v, "level", w) { mut v =>
-            knob(mut v, "Threshold", gain_text(p.threshold_db), w, THRESHOLD_DB, p.threshold_db, d.threshold_db, 0.0) { x => Msg.Fx { bus, fx: FxParams { comp: CompParams { threshold_db: x, ..p }, ..fx } } }
-            knob(mut v, "Ratio", "${std.text.fmt_f32_fixed(p.ratio, 1)} : 1", w, RATIO, p.ratio, d.ratio, 1.0) { x => Msg.Fx { bus, fx: FxParams { comp: CompParams { ratio: x, ..p }, ..fx } } }
-            knob(mut v, "Makeup", gain_text(p.makeup_db), w, MAKEUP_DB, p.makeup_db, 0.0, 0.0) { x => Msg.Fx { bus, fx: FxParams { comp: CompParams { makeup_db: x, ..p }, ..fx } } }
+            fx_knob(s, bus, 11, w, d.threshold_db, 0.0, mut v)
+            fx_knob(s, bus, 12, w, d.ratio, 1.0, mut v)
+            fx_knob(s, bus, 15, w, 0.0, 0.0, mut v)
         }
         column(mut v, "time", w) { mut v =>
-            knob(mut v, "Attack", ms_text(p.attack_ms), w, ATTACK_MS, p.attack_ms, d.attack_ms, ATTACK_MS.min) { x => Msg.Fx { bus, fx: FxParams { comp: CompParams { attack_ms: x, ..p }, ..fx } } }
-            knob(mut v, "Release", ms_text(p.release_ms), w, RELEASE_MS, p.release_ms, d.release_ms, RELEASE_MS.min) { x => Msg.Fx { bus, fx: FxParams { comp: CompParams { release_ms: x, ..p }, ..fx } } }
+            fx_knob(s, bus, 13, w, d.attack_ms, ATTACK_MS.min, mut v)
+            fx_knob(s, bus, 14, w, d.release_ms, RELEASE_MS.min, mut v)
             draw_reduction_bar(mut v, reduction, w)
         }
     }
@@ -134,29 +140,29 @@ priv fn draw_reduction_bar(mut v: ui.View<Msg>, db: f32, w: f32) {
     }
 }
 
-priv fn draw_delay(fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_delay(s: State, fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let p = fx.delay
     let d = DelayParams {}
     panel(mut v, "delay", "Stereo Delay", p.on, 2.0, w, .Fx { bus, fx: FxParams { delay: DelayParams { on: !p.on, ..p }, ..fx } }) { mut v =>
         column(mut v, "line", w) { mut v =>
-            knob(mut v, "Time", ms_text(p.time_ms), w, TIME_MS, p.time_ms, d.time_ms, TIME_MS.min) { x => Msg.Fx { bus, fx: FxParams { delay: DelayParams { time_ms: x, ..p }, ..fx } } }
-            knob(mut v, "Feedback", percent_text(p.feedback), w, FEEDBACK, p.feedback, d.feedback, 0.0) { x => Msg.Fx { bus, fx: FxParams { delay: DelayParams { feedback: x, ..p }, ..fx } } }
+            fx_knob(s, bus, 17, w, d.time_ms, TIME_MS.min, mut v)
+            fx_knob(s, bus, 18, w, d.feedback, 0.0, mut v)
         }
         column(mut v, "tone", w) { mut v =>
-            knob(mut v, "Filter", hz_text(p.filter_hz), w, FILTER_HZ, p.filter_hz, d.filter_hz, FILTER_HZ.min) { x => Msg.Fx { bus, fx: FxParams { delay: DelayParams { filter_hz: x, ..p }, ..fx } } }
-            knob(mut v, "Mix", percent_text(p.mix), w, UNIT, p.mix, 1.0, 0.0) { x => Msg.Fx { bus, fx: FxParams { delay: DelayParams { mix: x, ..p }, ..fx } } }
+            fx_knob(s, bus, 19, w, d.filter_hz, FILTER_HZ.min, mut v)
+            fx_knob(s, bus, 20, w, 1.0, 0.0, mut v)
         }
     }
 }
 
-priv fn draw_reverb(fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_reverb(s: State, fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let p = fx.reverb
     let d = ReverbParams {}
     panel(mut v, "reverb", "Reverb", p.on, 1.0, w, .Fx { bus, fx: FxParams { reverb: ReverbParams { on: !p.on, ..p }, ..fx } }) { mut v =>
         column(mut v, "room", w) { mut v =>
-            knob(mut v, "Room size", percent_text(p.size), w, UNIT, p.size, d.size, 0.0) { x => Msg.Fx { bus, fx: FxParams { reverb: ReverbParams { size: x, ..p }, ..fx } } }
-            knob(mut v, "Damping", percent_text(p.damping), w, UNIT, p.damping, d.damping, 0.0) { x => Msg.Fx { bus, fx: FxParams { reverb: ReverbParams { damping: x, ..p }, ..fx } } }
-            knob(mut v, "Mix", percent_text(p.mix), w, UNIT, p.mix, 1.0, 0.0) { x => Msg.Fx { bus, fx: FxParams { reverb: ReverbParams { mix: x, ..p }, ..fx } } }
+            fx_knob(s, bus, 22, w, d.size, 0.0, mut v)
+            fx_knob(s, bus, 23, w, d.damping, 0.0, mut v)
+            fx_knob(s, bus, 24, w, 1.0, 0.0, mut v)
         }
     }
 }

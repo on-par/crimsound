@@ -2,15 +2,16 @@
 // and feeds the track's instrument, either the Blood synth or a hosted Audio Unit.
 //
 // A track's notes are an immutable list behind one atomic pointer. A sounding note remembers its own
-// end, so replacing the list, seeking or looping never leaves one hanging.
+// end, so replacing the list, seeking or looping never leaves one hanging. If live input ever
+// outruns its queue, the keys that are down are let go, since the end of one may have been lost.
 #include "internal.h"
 #include <CoreAudio/HostTime.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MAX_SYNTH_WORDS 64
-#define MAX_EVENTS 512 // per track and chunk
-#define SPARE_EVENTS 260 // kept free of new notes, so there is always room to end the sounding ones
+#define MAX_EVENTS 768 // per track and chunk
+#define SPARE_EVENTS 400 // kept free of new notes, so there is always room to end the sounding ones
 #define RING 1024      // a power of two
 #define CC_PEDAL 64
 #define CC_SOUND_OFF 120
@@ -55,6 +56,7 @@ static MidiTrack tracks[DAW_MAX_TRACKS];
 static Ring from_ui, from_devices;
 static _Atomic uint32_t live_track = DAW_LIVE;
 static _Atomic uint32_t lost_live;
+static _Atomic bool let_go; // of every live key: a queue was full
 static uint32_t synth_words;
 static uint64_t synth_bytes;
 static Notes *retired;
@@ -70,10 +72,13 @@ static uint64_t last_block_at;
 
 #define GET(x) atomic_load_explicit(&(x), memory_order_relaxed)
 
+static bool is_note(uint8_t status) { return (status & 0xf0) == 0x80 || (status & 0xf0) == 0x90; }
+
 static bool ring_push(Ring *ring, LiveEvent e) {
     uint32_t head = GET(ring->head);
     if (head - atomic_load_explicit(&ring->tail, memory_order_acquire) == RING) {
         atomic_fetch_add(&lost_live, 1);
+        if (is_note(e.status)) atomic_store(&let_go, true);
         return false;
     }
     ring->items[head % RING] = e;
@@ -88,8 +93,6 @@ void midi_device_event(uint64_t host_time, uint8_t status, uint8_t a, uint8_t b)
 void daw_midi_send(uint32_t track, uint32_t status, uint32_t a, uint32_t b) {
     ring_push(&from_ui, (LiveEvent){AudioGetCurrentHostTime(), track, (uint8_t)status, a & 127, b & 127});
 }
-
-static bool is_note(uint8_t status) { return (status & 0xf0) == 0x80 || (status & 0xf0) == 0x90; }
 
 static int64_t frames_between(uint64_t from, uint64_t to) {
     bool back = to < from;
@@ -138,6 +141,8 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time) {
         if (seen_live < DAW_MAX_TRACKS) tracks[seen_live].release_live = true;
         seen_live = target;
     }
+    if (atomic_exchange(&let_go, false))
+        for (int t = 0; t < DAW_MAX_TRACKS; t++) tracks[t].release_live = true;
     block_count = 0;
     if (frames == 0) return;
     bool taking = engine_recording() && !input_take_open();
@@ -219,7 +224,13 @@ static void play_live(MidiTrack *t, uint32_t track, Batch *out, uint32_t n) {
     for (uint32_t i = 0; i < block_count; i++) {
         if (block[i].track != track || block[i].offset < chunk_from || block[i].offset >= chunk_from + n) continue;
         uint8_t status = block[i].status, a = block[i].a, b = block[i].b;
-        if (is_note(status)) t->held[a & 127] = (status & 0xf0) == 0x90 && b > 0;
+        bool on = (status & 0xf0) == 0x90 && b > 0;
+        if (out->count == MAX_EVENTS && is_note(status)) {
+            atomic_fetch_add_explicit(&lost_live, 1, memory_order_relaxed);
+            t->release_live = t->release_live || !on; // its end comes with the next chunk instead
+            continue;
+        }
+        if (is_note(status)) t->held[a & 127] = on;
         if ((status & 0xf0) == 0xb0 && a == CC_PEDAL) t->pedal = b >= 64;
         add(out, block[i].offset - chunk_from, status, a, b);
     }
@@ -232,6 +243,27 @@ static void by_offset(Batch *out) {
         uint32_t k = i;
         for (; k > 0 && out->events[k - 1].offset > e.offset; k--) out->events[k] = out->events[k - 1];
         out->events[k] = e;
+    }
+}
+
+// Plays the batch, which must be sorted, in stretches short enough for the synth's automation.
+static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *batch, float *l, float *r, uint32_t n) {
+    uint32_t params[MAX_SYNTH_WORDS];
+    for (uint32_t i = 0; i < synth_words; i++) params[i] = GET(t->params[i]);
+    const Autos *a = now->autos && now->autos->kinds & 1u << DAW_AUTO_SYNTH ? now->autos : NULL;
+    uint32_t next = 0;
+    for (uint32_t from = 0, to; from < n; from = to) {
+        to = autos_step(a, now->pos, now->rolling, from, n);
+        for (uint32_t i = 0; a && i < a->count; i++) {
+            const DawLane *lane = &a->lanes[i];
+            if (lane->kind != DAW_AUTO_SYNTH || lane->param >= synth_words) continue;
+            float value = daw_auto_value(DAW_AUTO_SYNTH, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
+            memcpy(&params[lane->param], &value, sizeof value);
+        }
+        uint32_t first = next;
+        for (; next < batch->count && (batch->events[next].offset < to || to == n); next++) batch->events[next].offset -= from;
+        if (!daw_synth_render(synth, params, batch->events + first, next - first, l + from, to - from, r + from, to - from))
+            atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
     }
 }
 
@@ -262,9 +294,7 @@ void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint
     if (instrument == DAW_PLUGIN_INSTRUMENT) {
         plugins_play(track, now, out.events, out.count, l, r, n);
     } else if (synth) {
-        uint32_t params[MAX_SYNTH_WORDS];
-        for (uint32_t i = 0; i < synth_words; i++) params[i] = GET(t->params[i]);
-        if (!daw_synth_render(synth, params, out.events, out.count, l, n, r, n)) atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
+        play_synth(t, synth, now, &out, l, r, n);
     }
 }
 
@@ -377,7 +407,7 @@ int32_t daw_midi_record_start(void) {
         return DAW_ERR_BUSY;
     }
     atomic_store(&take_tail, atomic_load(&take_head));
-    engine_begin_take();
+    engine_begin_take(false); // notes are recorded in one pass, whatever the loop
     daw_log("info", "midi.record", 0, "rolling");
     return 0;
 }

@@ -16,7 +16,6 @@ static _Atomic uint64_t position, epoch, roll_host, roll_frame;
 static _Atomic uint64_t cycle_start, cycle_end; // the loop as it was when the take began
 static _Atomic int64_t seek_to = -1;
 static _Atomic uint64_t heard; // the playhead less what the graph delays
-static _Atomic uint64_t callbacks;
 static _Atomic bool detached, rendering;
 static _Atomic uint32_t block_frames;
 static _Atomic float load; // of the busiest block since the last poll
@@ -160,7 +159,6 @@ static void render_chunk(float *out, uint32_t n) {
 #define FLUSH_TO_ZERO ((1ull << 24) | (1ull << 19))
 
 void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
-    atomic_fetch_add(&callbacks, 1);
     atomic_store(&rendering, true); // announced first, so engine_detach can tell when it is alone
     if (atomic_load(&detached)) {
         atomic_store(&rendering, false);
@@ -239,7 +237,6 @@ bool engine_detach(void) {
 
 void engine_attach(void) { atomic_store(&detached, false); }
 bool engine_detached(void) { return atomic_load(&detached); }
-uint64_t engine_callbacks(void) { return atomic_load(&callbacks); }
 
 void engine_render_offline(Clock *c, const Taps *taps, float *l, float *r, uint32_t n) {
     uint64_t fpcr = __builtin_arm_rsr64("fpcr");

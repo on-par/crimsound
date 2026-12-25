@@ -3,7 +3,8 @@
 // The system tells listeners, on threads of its own, when the device or its settings change. They only
 // take a note. `output_watch`, on the main thread, then opens the device again, so nothing is rebuilt
 // under the audio thread. As long as no device works the timer keeps the transport moving, silently, and
-// opening one is tried again at growing intervals and whenever the list of devices changes.
+// opening one is tried again at growing intervals and whenever the list of devices changes. The timer
+// also bridges the time until a device that was started asks for its first block, and then leaves to it.
 #include "internal.h"
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/HostTime.h>
@@ -29,7 +30,8 @@ static Float64 rate;
 static UInt32 buffer;
 static OSStatus status;
 static pthread_t timer;
-static _Atomic bool timer_on;
+static _Atomic bool timer_on, timer_renders, device_here; // only one of the two may render
+static _Atomic uint64_t device_calls;
 static _Atomic uint32_t noted;
 static _Atomic uint64_t noted_ms;
 static bool started, asleep;
@@ -41,6 +43,12 @@ static OSStatus on_render(void *ctx, AudioUnitRenderActionFlags *flags, const Au
                           UInt32 frames, AudioBufferList *io) {
     (void)ctx, (void)flags, (void)bus;
     uint64_t host = ts->mFlags & kAudioTimeStampHostTimeValid ? ts->mHostTime : AudioGetCurrentHostTime();
+    atomic_fetch_add_explicit(&device_calls, 1, memory_order_relaxed);
+    if (atomic_load(&timer_renders)) { // until it has seen this, some milliseconds from now
+        if (!atomic_exchange(&device_here, true)) buses_greet();
+        if (io->mBuffers[0].mData) memset(io->mBuffers[0].mData, 0, io->mBuffers[0].mDataByteSize);
+        return noErr;
+    }
     if (!io->mBuffers[0].mData) daw_note(NOTE_RENDER, "warn", "output.render", kAudio_ParamError, "the device gave no buffer to fill");
     engine_render(io->mBuffers[0].mData, frames, host);
     return noErr;
@@ -48,27 +56,34 @@ static OSStatus on_render(void *ctx, AudioUnitRenderActionFlags *flags, const Au
 
 static void *software_transport(void *ctx) {
     (void)ctx;
+    buses_greet();
     uint64_t begun = AudioGetCurrentHostTime(), rendered = 0;
-    while (atomic_load(&timer_on)) {
+    while (atomic_load(&timer_on) && !atomic_load(&device_here)) {
         uint64_t now = AudioGetCurrentHostTime();
         uint64_t due = AudioConvertHostTimeToNanos(now - begun) * (DAW_SAMPLE_RATE / 1000) / 1000000;
         if (due > rendered) engine_render(NULL, (uint32_t)(due - rendered), now);
         rendered = due;
         usleep(10000);
     }
+    atomic_store(&timer_renders, false);
     return NULL;
-}
-
-static void start_timer(void) {
-    if (atomic_exchange(&timer_on, true)) return;
-    int err = pthread_create(&timer, NULL, software_transport, NULL);
-    if (!err) return;
-    atomic_store(&timer_on, false);
-    daw_log("error", "transport.timer", err, "no transport clock is available");
 }
 
 static void stop_timer(void) {
     if (atomic_exchange(&timer_on, false)) pthread_join(timer, NULL);
+}
+
+// Anew if it runs, since it may be about to leave for a device that is closed by now.
+static void start_timer(void) {
+    stop_timer();
+    atomic_store(&device_here, false);
+    atomic_store(&timer_renders, true);
+    atomic_store(&timer_on, true);
+    int err = pthread_create(&timer, NULL, software_transport, NULL);
+    if (!err) return;
+    atomic_store(&timer_on, false);
+    atomic_store(&timer_renders, false);
+    daw_log("error", "transport.timer", err, "no transport clock is available");
 }
 
 static void watch_soon(void *ctx) {
@@ -140,7 +155,7 @@ static void close_device(void) {
     device = kAudioObjectUnknown;
 }
 
-// Everything but starting it, so that the timer can go on until then.
+// Everything but starting it.
 static OSStatus set_up(AudioDeviceID chosen) {
     AudioComponentDescription want = {kAudioUnitType_Output, kAudioUnitSubType_HALOutput, kAudioUnitManufacturer_Apple, 0, 0};
     AudioComponent comp = AudioComponentFindNext(NULL, &want);
@@ -180,8 +195,8 @@ static void open_device(const char *why) {
     OSStatus st = default_device(&chosen);
     if (st == noErr) st = set_up(chosen);
     if (st == noErr) {
-        stop_timer(); // only one thread may render
-        opened_calls = engine_callbacks();
+        start_timer();
+        opened_calls = atomic_load(&device_calls);
         st = AudioOutputUnitStart(unit);
     }
     status = st;
@@ -227,7 +242,7 @@ static const char *what_changed(uint32_t seen) {
 }
 
 static bool has_gone_quiet(uint64_t now) {
-    uint64_t calls = engine_callbacks();
+    uint64_t calls = atomic_load(&device_calls);
     if (calls != seen_calls || seen_ms == 0) {
         seen_calls = calls;
         seen_ms = now;

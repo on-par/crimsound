@@ -101,6 +101,7 @@ void autos_free(void);
 int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
 void buses_free(void);           // once nothing renders any more
 void buses_reset(void);          // to silence, while nothing renders
+void buses_greet(void);          // on a thread that is about to render for the first time
 void buses_report_faults(void);
 // Where a bounce wants tracks and returns copied to, as they leave their faders. NULL for the others.
 typedef struct {
@@ -215,7 +216,6 @@ void engine_attach(void);
 bool engine_detached(void);
 // Renders a chunk of a detached graph and moves the clock on.
 void engine_render_offline(Clock *c, const Taps *taps, float *l, float *r, uint32_t n);
-uint64_t engine_callbacks(void); // how often the device has called, detached or not
 uint64_t engine_epoch(void);     // how many blocks of the graph were rendered
 // Returns once no render can still see state unpublished before the call. False if the renderer is
 // stuck: that state must then be left alone.

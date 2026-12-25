@@ -315,9 +315,9 @@ int32_t stream_feed(Stream *s, const float *samples, uint32_t frames) {
 }
 
 int32_t stream_end(Stream *s, ExtAudioFileRef file) {
+    if (!start_reader()) return DAW_ERR_LIMIT;
     s->pages = alloc_touched((size_t)(s->frames / s->page_frames + 1) * sizeof *s->pages);
     if (!s->pages) return DAW_ERR_NO_MEMORY;
-    if (!start_reader()) return DAW_ERR_LIMIT;
     s->file = file;
     atomic_fetch_add(&streams, 1);
     return 0;

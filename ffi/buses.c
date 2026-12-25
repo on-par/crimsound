@@ -39,6 +39,7 @@ static Bus buses[DAW_BUSES];
 static Meter meters[DAW_BUSES + 1];
 static uint32_t param_words;
 static uint64_t space_len, strip_bytes;
+static void *nobodys; // rack state for `buses_greet`
 
 #define GET(x) atomic_load_explicit(&(x), memory_order_relaxed)
 
@@ -111,6 +112,15 @@ static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, double tempo, c
         else raise_peak(&meters[bus].reduction, reduction);
     }
     plugins_run(bus, c, lag, tempo, autos, l, r, n);
+}
+
+// Blood keeps something per thread, which is allocated on its first use there. The device's thread does
+// that here, on its first callback, which is silent, instead of in the middle of a block.
+void buses_greet(void) {
+    float l[1] = {0}, r[1] = {0};
+    uint32_t params[MAX_PARAM_WORDS];
+    for (uint32_t i = 0; i < param_words; i++) params[i] = GET(buses[DAW_BUS_MASTER].params[i]);
+    if (nobodys) daw_dsp_strip(nobodys, params, NULL, 0, l, 1, r, 1);
 }
 
 static void run_fader(Bus *b, float gain, float pan, float *l, float *r, uint32_t n) {
@@ -222,6 +232,7 @@ int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_f
     param_words = (uint32_t)(params_bytes / 4);
     space_len = space_floats;
     strip_bytes = state_bytes;
+    nobodys = alloc_touched(state_bytes); // without it that happens a little later, no more
     for (int i = 0; i < DAW_BUSES; i++) {
         atomic_store(&buses[i].gain, 1.0f);
         buses[i].state = alloc_touched(state_bytes);
@@ -235,6 +246,8 @@ int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_f
 }
 
 void buses_free(void) {
+    free(nobodys);
+    nobodys = NULL;
     for (int i = 0; i < DAW_BUSES; i++) {
         free(buses[i].state);
         buses[i].state = NULL;

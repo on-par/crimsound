@@ -167,6 +167,7 @@ static int32_t render_range(uint64_t *written) {
         if (unread != 0) return unread;
         uint32_t n = CHUNK;
         if (rendered < length && length - rendered < n) n = (uint32_t)(length - rendered);
+        n = engine_chunk(&c, n);
         @autoreleasepool { render(&c, n); }
         uint64_t first = rendered;
         rendered += n;

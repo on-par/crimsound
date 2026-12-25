@@ -152,6 +152,8 @@ static void hear(Plugin *p, uint32_t bus, uint32_t slot, uint64_t now) {
         const PluginParam *param = plugin_param(p, e.id);
         if (!param) continue;
         if (e.phase != DAW_EDIT_CHANGE) e.value = p->kind->get(p, param);
+        // Some report a hair more than the range has, and that would not be a valid breakpoint.
+        e.value = isfinite(e.value) ? fmin(fmax(e.value, 0), 1) : 0;
         DawPluginEdit fresh = {bus, slot, e.id, e.phase, (float)e.value};
         DawPluginEdit *last = edited_count ? &edited[edited_count - 1] : NULL;
         bool again = last && e.phase == DAW_EDIT_CHANGE && last->phase == e.phase && last->bus == bus && last->slot == slot && last->param == e.id;
@@ -202,7 +204,10 @@ static void carry_out_move(void) {
     }
     for (uint32_t i = 0; i < move.count; i++) {
         Slot *to = &slots[move.to[i].bus][move.to[i].slot];
-        if (moved[i]) atomic_store(&moved[i]->slot, move.to[i].slot);
+        if (moved[i]) {
+            atomic_store(&moved[i]->slot, move.to[i].slot);
+            moved[i]->displaced = true;
+        }
         atomic_store(&to->bypass, bypass[i]);
         atomic_store_explicit(&to->live, moved[i], memory_order_release);
     }
@@ -226,9 +231,11 @@ void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const
     for (int s = 0; s < DAW_INSERTS; s++) {
         Slot *slot = &slots[bus][s];
         Plugin *p = atomic_load_explicit(&slot->live, memory_order_acquire);
-        if (!p) continue;
-        if (atomic_load(&p->gate) == GATE_SHUT) {
-            p->wet = 0;
+        if (!p || atomic_load(&p->gate) == GATE_SHUT) {
+            if (p) p->wet = 0;
+            // Goes on all the same, or it would keep what was heard long ago for the next plugin here.
+            line_run(&dry_lines[bus][s], plan->slots[bus][s], l, r, n);
+            lag += plan->slots[bus][s];
             continue;
         }
         PluginTime now = time_behind(c, lag, tempo, autos);
@@ -290,10 +297,24 @@ static bool any_down(const Plugin *p) {
     return false;
 }
 
+// Ends what an instrument was playing on the track it came from, which will not do so any more.
+static OSStatus let_go(Plugin *p) {
+    OSStatus refused = sound_off(p);
+    for (uint8_t ch = 0; ch < 16; ch++)
+        for (uint8_t key = 0; key < 128; key++) {
+            if (!(p->down[ch][key / 32] & 1u << (key & 31))) continue;
+            OSStatus st = p->kind->midi(p, &(DawMidi){.status = 0x80 | ch, .a = key});
+            if (st != noErr) refused = st;
+        }
+    memset(p->down, 0, sizeof p->down);
+    p->displaced = false;
+    return refused;
+}
+
 // While an instrument is being silenced its events wait. Of too many, the ends of notes win.
 static void keep_late(Plugin *p, const DawMidi *events, uint32_t count) {
     for (uint32_t i = 0; i < count; i++) {
-        if (p->late_count == LATE_EVENTS - (is_start(&events[i]) ? LATE_EVENTS / 2 : 0)) {
+        if (p->late_count >= LATE_EVENTS - (is_start(&events[i]) ? LATE_EVENTS / 2 : 0)) {
             atomic_store_explicit(&p->fault, DAW_ERR_LIMIT, memory_order_relaxed);
             continue;
         }
@@ -325,6 +346,7 @@ void plugins_play(uint32_t track, const PluginTime *now, const DawMidi *events, 
         return;
     }
     OSStatus refused = noErr;
+    if (p->displaced) refused = let_go(p);
     if ((jumps && !now->offline) || (starts && (p->hushing || gate == GATE_ASKED))) refused = sound_off(p);
     if (starts) p->hushing = false;
     if (p->muted && (starts || gate == GATE_OPEN)) {
@@ -661,6 +683,7 @@ void daw_plugin_order(const uint32_t *from, size_t count) {
                 Slot *at = &slots[to[t]][s];
                 at->status = was[t][s].status;
                 atomic_store(&at->bypass, atomic_load(&was[t][s].bypass));
+                if (p && to[t] != t) p->displaced = true; // nothing renders it at the moment
                 atomic_store_explicit(&at->live, p, memory_order_release);
             }
         uint32_t kept = 0;

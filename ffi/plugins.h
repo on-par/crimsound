@@ -78,6 +78,7 @@ struct Plugin {
     // Audio thread only.
     float wet;              // 0 dry, 1 processed
     bool parting;           // on its way to another slot
+    bool displaced;         // has come to another slot and may still have keys down from the last
     float level;            // of an instrument
     bool rolled, hushing, muted;
     uint64_t next_pos;      // where it should go on, if it rolled

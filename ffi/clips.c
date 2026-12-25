@@ -276,9 +276,12 @@ void daw_audio_sources_clear(void) {
     for (int t = 0; t < DAW_MAX_TRACKS; t++) retire(atomic_exchange(&players[t].live, NULL));
     stream_release();
     bool quiet = engine_wait_quiescent();
-    if (!quiet) daw_log("warn", "sources.clear", DAW_ERR_BUSY, "the renderer may still read them: their memory is kept");
+    if (!quiet) {
+        daw_log("warn", "sources.clear", DAW_ERR_BUSY, "the renderer may still read them: they are kept until the next time");
+        return;
+    }
     for (int s = 0; s < MAX_SOURCES; s++) {
-        if (quiet) free_source(&sources[s]);
+        free_source(&sources[s]);
         sources[s] = (Source){0};
     }
 }

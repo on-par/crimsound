@@ -204,7 +204,7 @@ void midi_free(void); // once nothing renders any more
 // Audio thread: first the block, then each chunk of it, then each track. In a take, `pos` counts on
 // through the passes of the loop.
 void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time);
-void midi_begin_offline(void); // instead of the two above: live events are ignored
+void midi_begin_offline(uint32_t n); // instead of the two above: live events are ignored
 void midi_reset(void);         // to silence, while nothing renders
 void midi_begin_chunk(uint32_t from);
 void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, float *r, uint32_t n);
@@ -235,6 +235,7 @@ bool engine_detach(void);
 void engine_attach(void);
 bool engine_detached(void);
 // Renders a chunk of a detached graph and moves the clock on.
+uint32_t engine_chunk(const Clock *c, uint32_t n); // how much of `n` <= CHUNK frames may be rendered in one go
 void engine_render_offline(Clock *c, const Taps *taps, float *l, float *r, uint32_t n);
 uint64_t engine_epoch(void);     // how many blocks of the graph were rendered
 // Returns once no render can still see state unpublished before the call. False if the renderer is

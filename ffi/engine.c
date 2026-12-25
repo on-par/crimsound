@@ -137,6 +137,16 @@ Clock clock_behind(const Clock *c, uint32_t lag) {
     return then;
 }
 
+// A chunk ends where a jump reaches the faders or the output, which are late, so that they follow it to
+// the frame.
+uint32_t engine_chunk(const Clock *c, uint32_t n) {
+    const Plan *plan = plan_now();
+    const uint32_t lags[] = {plan->tracks, plan->returns, plan->master, plan->total};
+    for (int i = 0; i < 4; i++)
+        if (lags[i] > c->since && lags[i] - c->since < n) n = (uint32_t)(lags[i] - c->since);
+    return n;
+}
+
 static uint32_t least(uint64_t a, uint32_t b) { return a < b ? (uint32_t)a : b; }
 
 static void add_lead_clicks(float *l, float *r, uint32_t n) {
@@ -189,7 +199,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     uint64_t pos = seek >= 0 ? (uint64_t)seek : atomic_load(&position);
     bool rec = atomic_load(&recording), rolling = atomic_load(&playing);
     uint32_t take = atomic_load(&take_number);
-    if (rec && take != lead.take) {
+    if (rec && rolling && take != lead.take) {
         lead.take = take;
         lead.left = lead.clicks = atomic_load(&count_frames);
         lead.click_at = pos;
@@ -223,6 +233,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         if (rolling && looping && pos < to && to - pos < n) n = (uint32_t)(to - pos);
         midi_begin_chunk(done);
         clock_set(&live, pos, rolling);
+        n = engine_chunk(&live, n);
         render_chunk(stereo ? stereo + 2 * done : NULL, n);
         clock_advance(&live, n);
         done += n;
@@ -263,7 +274,7 @@ bool engine_detached(void) { return atomic_load(&detached); }
 void engine_render_offline(Clock *c, const Taps *taps, float *l, float *r, uint32_t n) {
     uint64_t fpcr = __builtin_arm_rsr64("fpcr");
     __builtin_arm_wsr64("fpcr", fpcr | FLUSH_TO_ZERO);
-    midi_begin_offline();
+    midi_begin_offline(n);
     buses_render(c, false, taps, l, r, n);
     clock_advance(c, n);
     atomic_fetch_add(&epoch, 1);

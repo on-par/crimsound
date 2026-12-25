@@ -10,17 +10,46 @@
 #include <string.h>
 #include <unistd.h>
 
-static _Atomic bool playing, metronome, loop_on, recording;
+static _Atomic bool playing, metronome, recording, count_in, interrupted;
 static _Atomic float tempo = 120.0f;
-static _Atomic uint64_t position, loop_start, loop_end, epoch, roll_host, roll_frame;
+static _Atomic uint64_t position, epoch, roll_host, roll_frame;
 static _Atomic uint64_t cycle_start, cycle_end; // the loop as it was when the take began
 static _Atomic int64_t seek_to = -1;
 static _Atomic uint64_t heard; // the playhead less what the graph delays
-static _Atomic uint64_t callbacks;
 static _Atomic bool detached, rendering;
 static _Atomic uint32_t block_frames;
 static _Atomic float load; // of the busiest block since the last poll
 static Clock live; // audio thread only
+
+// The loop. The UI thread writes all of it or, as far as others can tell, nothing: `loop_edits` is odd
+// while it does.
+typedef struct {
+    uint64_t from, to;
+    bool on;
+} Loop;
+static _Atomic uint32_t loop_edits;
+static _Atomic uint64_t loop_start, loop_end;
+static _Atomic bool loop_on;
+
+// False if it was changed meanwhile.
+static bool read_loop(Loop *out) {
+    uint32_t edits = atomic_load_explicit(&loop_edits, memory_order_acquire);
+    Loop seen = {atomic_load_explicit(&loop_start, memory_order_relaxed), atomic_load_explicit(&loop_end, memory_order_relaxed), atomic_load_explicit(&loop_on, memory_order_relaxed)};
+    atomic_thread_fence(memory_order_acquire);
+    if (edits % 2 || edits != atomic_load_explicit(&loop_edits, memory_order_relaxed)) return false;
+    *out = seen;
+    return true;
+}
+
+// Counting in. The UI thread numbers its takes and says how long to count; `count_left` is for it to see.
+static _Atomic uint32_t take_number;
+static _Atomic uint64_t count_frames, count_left;
+// Audio thread only: frames until the take begins, and the clicks before it, which are heard as late as
+// everything else. They carry on the beat of the bar the take begins in.
+static struct {
+    uint32_t take;
+    uint64_t left, click_at, click_wait, clicks;
+} lead;
 
 // One writer, its thread, and one reader, daw_audio_poll.
 #define NOTES 64 // a power of two
@@ -57,7 +86,9 @@ static void write_notes(void) {
         for (; tail != head; tail++) daw_log(notes[t].items[tail % NOTES].level, notes[t].items[tail % NOTES].op, notes[t].items[tail % NOTES].status, notes[t].items[tail % NOTES].detail);
         atomic_store_explicit(&notes[t].tail, tail, memory_order_release);
         uint32_t lost = atomic_exchange(&notes[t].lost, 0);
-        if (lost) daw_log("warn", "notes.write", (int32_t)lost, "this many lines from an audio thread were lost");
+        if (!lost) continue;
+        diag_add(DIAG_NOTES, lost);
+        daw_log("warn", "notes.write", (int32_t)lost, "this many lines from an audio thread were lost");
     }
 }
 
@@ -102,9 +133,20 @@ Clock clock_behind(const Clock *c, uint32_t lag) {
     return then;
 }
 
+static uint32_t least(uint64_t a, uint32_t b) { return a < b ? (uint32_t)a : b; }
+
+static void add_lead_clicks(float *l, float *r, uint32_t n) {
+    uint32_t wait = least(lead.click_wait, n), m = least(lead.clicks, n - wait);
+    if (m) engine_add_click(lead.click_at, buses_master_gain(), l + wait, r + wait, m);
+    lead.click_wait -= wait;
+    lead.click_at += m;
+    lead.clicks -= m;
+}
+
 static void render_chunk(float *out, uint32_t n) {
     float l[CHUNK], r[CHUNK];
     buses_render(&live, atomic_load_explicit(&metronome, memory_order_relaxed), NULL, l, r, n);
+    if (lead.clicks) add_lead_clicks(l, r, n);
     if (!out) return;
     for (uint32_t i = 0; i < n; i++) {
         out[2 * i] = fmaxf(-1, fminf(1, l[i]));
@@ -117,49 +159,68 @@ static void render_chunk(float *out, uint32_t n) {
 #define FLUSH_TO_ZERO ((1ull << 24) | (1ull << 19))
 
 void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
-    atomic_fetch_add(&callbacks, 1);
     atomic_store(&rendering, true); // announced first, so engine_detach can tell when it is alone
     if (atomic_load(&detached)) {
         atomic_store(&rendering, false);
         if (stereo) memset(stereo, 0, frames * 2 * sizeof *stereo);
         return;
     }
+    diag_begin_render();
     uint64_t begun = AudioGetCurrentHostTime(); // reads a register, no system call
     uint64_t fpcr = __builtin_arm_rsr64("fpcr");
     __builtin_arm_wsr64("fpcr", fpcr | FLUSH_TO_ZERO);
     uint32_t latency = plan_now()->total;
     int64_t seek = atomic_exchange(&seek_to, -1);
     uint64_t pos = seek >= 0 ? (uint64_t)seek : atomic_load(&position);
-    bool rolling = atomic_load(&playing);
-    bool rec = atomic_load(&recording);
-    if (rolling && rec && atomic_load(&roll_host) == 0) {
+    bool rec = atomic_load(&recording), rolling = atomic_load(&playing);
+    uint32_t take = atomic_load(&take_number);
+    if (rec && take != lead.take) {
+        lead.take = take;
+        lead.left = lead.clicks = atomic_load(&count_frames);
+        lead.click_at = pos;
+        lead.click_wait = latency;
+    }
+    if (!rec || !rolling) lead.left = lead.clicks = 0;
+    // How far into the block the playhead stands still.
+    uint32_t still = least(lead.left, frames);
+    if (rolling && rec && still < frames && atomic_load(&roll_host) == 0) {
         atomic_store(&roll_frame, pos);
         // The player follows what they hear, which is late by the graph's delay.
-        atomic_store(&roll_host, host_time + AudioConvertNanosToHostTime((uint64_t)latency * 1000000 / (DAW_SAMPLE_RATE / 1000)));
+        atomic_store(&roll_host, host_time + AudioConvertNanosToHostTime(((uint64_t)still + latency) * 1000000 / (DAW_SAMPLE_RATE / 1000)));
     }
-    uint64_t from = atomic_load(rec ? &cycle_start : &loop_start), to = atomic_load(rec ? &cycle_end : &loop_end);
-    bool looping = rolling && (rec || atomic_load(&loop_on)) && to > from;
-    midi_begin_block(pos, frames, host_time);
+    static Loop loop;
+    Loop now;
+    if (read_loop(&now)) loop = now; // else it changes with the next block
+    uint64_t from = rec ? atomic_load(&cycle_start) : loop.from, to = rec ? atomic_load(&cycle_end) : loop.to;
+    bool looping = rolling && (rec || loop.on) && to > from;
+    midi_begin_block(pos - still, frames, host_time); // the place this block's first frame would have
+    const bool plays = rolling;
     for (uint32_t done = 0; done < frames;) {
         uint32_t n = frames - done < CHUNK ? frames - done : CHUNK;
-        if (looping && pos < to && to - pos < n) n = (uint32_t)(to - pos);
+        if (lead.left) n = least(lead.left, n);
+        rolling = plays && lead.left == 0;
+        if (rolling && looping && pos < to && to - pos < n) n = (uint32_t)(to - pos);
         midi_begin_chunk(done);
         clock_set(&live, pos, rolling);
         render_chunk(stereo ? stereo + 2 * done : NULL, n);
         clock_advance(&live, n);
         done += n;
         if (rolling) pos += n;
-        if (looping && pos == to) pos = from;
+        if (rolling && looping && pos == to) pos = from;
+        lead.left -= least(lead.left, n);
     }
+    atomic_store(&count_left, lead.left);
     atomic_store(&position, pos);
     atomic_store(&heard, rolling ? clock_behind(&live, latency).pos : pos);
     atomic_fetch_add(&epoch, 1);
     __builtin_arm_wsr64("fpcr", fpcr);
+    uint64_t ns = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime() - begun);
+    float took = frames ? (float)ns * (DAW_SAMPLE_RATE / 1e9f) / (float)frames : 0;
     if (frames) {
-        float took = (float)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime() - begun) * (DAW_SAMPLE_RATE / 1e9f) / (float)frames;
         if (took > atomic_load_explicit(&load, memory_order_relaxed)) atomic_store_explicit(&load, took, memory_order_relaxed);
         atomic_store_explicit(&block_frames, frames, memory_order_relaxed);
     }
+    diag_end_render(ns, took);
     atomic_store(&rendering, false);
 }
 
@@ -176,7 +237,6 @@ bool engine_detach(void) {
 
 void engine_attach(void) { atomic_store(&detached, false); }
 bool engine_detached(void) { return atomic_load(&detached); }
-uint64_t engine_callbacks(void) { return atomic_load(&callbacks); }
 
 void engine_render_offline(Clock *c, const Taps *taps, float *l, float *r, uint32_t n) {
     uint64_t fpcr = __builtin_arm_rsr64("fpcr");
@@ -203,7 +263,20 @@ bool engine_wait_quiescent(void) {
     return false;
 }
 
-bool engine_recording(void) { return atomic_load(&recording); }
+bool engine_rolling(void) { return atomic_load(&playing); }
+
+void engine_ahead(uint64_t *pos, uint64_t *from, uint64_t *to) {
+    int64_t seek = atomic_load(&seek_to);
+    *pos = seek >= 0 ? (uint64_t)seek : atomic_load(&position);
+    Loop loop;
+    while (!read_loop(&loop)) {}
+    bool rec = atomic_load(&recording);
+    *from = rec ? atomic_load(&cycle_start) : loop.on ? loop.from : 0;
+    *to = rec ? atomic_load(&cycle_end) : loop.on ? loop.to : 0;
+}
+
+bool engine_take_open(void) { return atomic_load(&recording); }
+bool engine_recording(void) { return atomic_load(&recording) && atomic_load(&playing) && atomic_load(&roll_host) != 0; }
 uint64_t engine_roll_host_time(void) { return atomic_load(&roll_host); }
 uint64_t engine_roll_frame(void) { return atomic_load(&roll_frame); }
 uint64_t engine_take_length(void) {
@@ -211,29 +284,53 @@ uint64_t engine_take_length(void) {
     return engine_roll_host_time() != 0 && to > from ? to - from : 0;
 }
 
+static double engine_beat(void) { return DAW_SAMPLE_RATE * 60.0 / engine_tempo(); }
+
+static void stay_awake(void) { app_keep_awake(AWAKE_TRANSPORT, atomic_load(&playing) || atomic_load(&recording)); }
+
 void engine_begin_take(bool cycle) {
-    uint64_t from = atomic_load(&loop_start), to = atomic_load(&loop_end);
+    uint64_t from = atomic_load(&loop_start), to = atomic_load(&loop_end), pos;
     // A take that starts beyond the loop never reaches its end, so it runs on in one piece.
-    int64_t seek = atomic_load(&seek_to);
-    cycle = cycle && atomic_load(&loop_on) && to > from && (seek >= 0 ? (uint64_t)seek : atomic_load(&position)) < to;
+    engine_ahead(&pos, &(uint64_t){0}, &(uint64_t){0});
+    cycle = cycle && atomic_load(&loop_on) && to > from && pos < to;
+    uint64_t bar = atomic_load(&count_in) && !atomic_load(&playing) ? (uint64_t)llround(4 * engine_beat()) : 0;
+    clips_prepare(pos);
     atomic_store(&cycle_start, cycle ? from : 0);
     atomic_store(&cycle_end, cycle ? to : 0);
+    atomic_store(&roll_frame, pos);
     atomic_store(&roll_host, 0);
+    atomic_store(&count_frames, bar);
+    atomic_store(&count_left, bar);
+    atomic_fetch_add(&take_number, 1);
     atomic_store(&recording, true);
     atomic_store(&playing, true);
+    stay_awake();
 }
 
 void engine_end_take(void) {
     atomic_store(&playing, false);
     atomic_store(&recording, false);
+    stay_awake();
+}
+
+void engine_interrupt(void) {
+    if (!atomic_exchange(&playing, false)) return;
+    atomic_store(&interrupted, true);
+    daw_log("info", "transport.stop", 0, "the computer goes to sleep");
 }
 
 int32_t daw_audio_init(const DawSizes *sizes) {
+    if (sizes->tracks != DAW_MAX_TRACKS || sizes->returns != DAW_MAX_AUX) {
+        daw_log("error", "audio.init", DAW_ERR_LIMIT, "src/audio.blood and daw_audio.h disagree about bus numbers");
+        return DAW_ERR_LIMIT;
+    }
+    diag_init();
     int32_t st = midi_init(sizes->synth, sizes->synth_params);
     if (st == 0) st = buses_init(sizes->strip, sizes->strip_params, sizes->space_floats);
     if (st == 0) st = master_init(sizes);
     if (st != 0) return st;
     midi_input_start();
+    app_watch_power();
     return output_start();
 }
 
@@ -251,6 +348,8 @@ void daw_audio_shutdown(void) {
     buses_free();
     delays_free();
     master_free();
+    diag_free();
+    stay_awake();
     write_notes();
 }
 
@@ -265,35 +364,62 @@ void daw_audio_poll(DawStatus *out) {
     midi_poll();
     master_poll();
     bounce_poll();
+    stay_awake();
+    bool taking = engine_take_open();
+    uint64_t left = taking ? atomic_load(&count_left) : 0;
     int64_t seek = atomic_load(&seek_to);
     *out = (DawStatus){
         .position = seek >= 0 ? (uint64_t)seek : atomic_load(&heard),
         .rec_start = atomic_load(&roll_frame),
-        .rec_frames = input_take_open() ? input_take_frames() : engine_recording() ? engine_take_length() : 0,
+        .rec_frames = input_take_open() ? input_take_frames() : taking ? engine_take_length() : 0,
         .output_status = output_status(),
-        .playing = atomic_load(&playing),
-        .recording = atomic_load(&recording),
+        .playing = atomic_load(&playing) && left == 0,
+        .recording = taking,
         .input_open = input_is_open(),
         .midi_sources = midi_input_sources(),
         .mouse_down = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft),
-        .cycle_from = engine_recording() ? atomic_load(&cycle_start) : 0,
-        .cycle_to = engine_recording() ? atomic_load(&cycle_end) : 0,
+        .cycle_from = taking ? atomic_load(&cycle_start) : 0,
+        .cycle_to = taking ? atomic_load(&cycle_end) : 0,
         .now_ms = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()) / 1000000,
         .latency = plan_now()->total,
         .block = atomic_load(&block_frames),
         .load = atomic_exchange(&load, 0.0f),
+        .count_in = (uint32_t)ceil((double)left / engine_beat()),
+        .interrupted = atomic_exchange(&interrupted, false),
     };
 }
 
-void daw_audio_play(void) { atomic_store(&playing, true); }
-void daw_audio_stop(void) { atomic_store(&playing, false); }
-void daw_audio_seek(uint64_t frame) { if (!engine_recording()) atomic_store(&seek_to, (int64_t)frame); }
+void daw_audio_play(void) {
+    uint64_t pos;
+    engine_ahead(&pos, &(uint64_t){0}, &(uint64_t){0});
+    clips_prepare(pos);
+    atomic_store(&playing, true);
+    stay_awake();
+}
+
+void daw_audio_stop(void) {
+    atomic_store(&playing, false);
+    stay_awake();
+}
+
+void daw_audio_seek(uint64_t frame) {
+    if (engine_take_open()) return;
+    // While it plays, the old place is heard until the new one has been read.
+    if (engine_rolling()) clips_prepare(frame);
+    atomic_store(&seek_to, (int64_t)frame);
+}
+
 void daw_audio_set_tempo(float bpm) { atomic_store(&tempo, fmaxf(20, fminf(400, bpm))); }
 void daw_audio_set_metronome(uint32_t on) { atomic_store(&metronome, on != 0); }
+void daw_audio_set_count_in(uint32_t on) { atomic_store(&count_in, on != 0); }
 
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end) {
-    atomic_store(&loop_on, false);
-    atomic_store(&loop_start, start);
-    atomic_store(&loop_end, end);
-    atomic_store(&loop_on, on != 0);
+    if (on && engine_rolling()) clips_prepare(start);
+    uint32_t edits = atomic_load(&loop_edits);
+    atomic_store_explicit(&loop_edits, edits + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&loop_start, start, memory_order_relaxed);
+    atomic_store_explicit(&loop_end, end, memory_order_relaxed);
+    atomic_store_explicit(&loop_on, on != 0, memory_order_relaxed);
+    atomic_store_explicit(&loop_edits, edits + 2, memory_order_release);
 }

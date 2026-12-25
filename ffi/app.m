@@ -5,7 +5,6 @@
 
 static NSString *chosen; // not collected yet
 static NSOpenPanel *panel;
-static id<NSObject> activity;
 
 void daw_app_setup(void) {
     @autoreleasepool {
@@ -69,9 +68,28 @@ void daw_app_reveal(const uint8_t *path, size_t path_len) {
     }
 }
 
-void app_keep_awake(bool on) {
+void app_keep_awake(Awake why, bool on) {
+    static uint32_t holds;
+    static id<NSObject> activity;
+    uint32_t now = on ? holds | why : holds & ~(uint32_t)why;
+    if (now == holds) return;
+    holds = now;
     @autoreleasepool {
-        if (activity) [NSProcessInfo.processInfo endActivity:activity];
-        activity = on ? [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated reason:@"Exporting audio"] : nil;
+        id<NSObject> before = activity;
+        NSActivityOptions how = NSActivityUserInitiated | (now & AWAKE_TRANSPORT ? NSActivityLatencyCritical : 0);
+        activity = now ? [NSProcessInfo.processInfo beginActivityWithOptions:how reason:now & AWAKE_TRANSPORT ? @"Playing or recording audio" : @"Exporting audio"] : nil;
+        // Only now, so that there is no moment without one.
+        if (before) [NSProcessInfo.processInfo endActivity:before];
+    }
+}
+
+void app_watch_power(void) {
+    static bool watching;
+    if (watching) return;
+    watching = true;
+    @autoreleasepool {
+        NSNotificationCenter *news = NSWorkspace.sharedWorkspace.notificationCenter;
+        [news addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; output_sleep(); }];
+        [news addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; output_wake(); }];
     }
 }

@@ -37,7 +37,19 @@ Drag a clip to move it, or either edge to trim it; nothing in the file is lost. 
 
 Recording over an audio clip adds a take to it, and recording with the loop on adds one per round. **Takes** unfolds them: swipe over a take to hear it there, double-click it to use all of it. Where the comp changes takes it crossfades over 10 ms.
 
+A clip of more than 10 seconds is played from its file, read ahead of the playhead, so its length costs no memory; shorter ones are held in memory. Keep the files where they are while the project is open.
+
 Undo covers clips, notes, the mixer, racks, plugins in their slots, tempo and automation, and a whole drag is one step. It does not cover the transport, the loop, or what is set in a plugin's own window, except parameters that have a lane. It never deletes a WAV file, and loading a project clears it.
+
+## Recording, meters and the output
+
+A session has up to 64 tracks. With **Count-in** on (the timer button beside the metronome), recording starts after one bar of clicks: the playhead waits, the take begins exactly where it stands, and **Stop** during the count records nothing. Recording while already playing punches in at once.
+
+The light at the top of a meter comes on above 0 dBFS and stays on until it is clicked or playback starts. Peaks hold for two seconds.
+
+When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
+
+Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations and lost events should all stay at 0.
 
 ## Automation
 
@@ -64,8 +76,8 @@ CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators 
 
 Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Audio recording follows the loop, MIDI recording ignores it.
 
-- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `params` (every setting by number, for controls and automation), `clip` (audio clips, takes, and the regions the engine plays), `automation` (lanes and recording them), `history` (undo), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog and inserts), `synth` and `synth_presets` (the built-in instrument), `midi` (clips and notes), `clip_edit` (editing on the timeline), `midi_edit` (editing notes, MIDI takes, musical typing), `*_view` and `theme` (drawing).
-- `ffi/`: `engine.c` (transport), `buses.c` (strips, sends, solo logic, meters), `clips.c` (sources, regions, crossfades, WAV files), `automation.c` (lanes on the audio thread), `output.c` (device or software clock), `input.m` (microphone and takes), `midi.c` (note playback and live MIDI on the audio thread), `midi_input.m` (CoreMIDI and typed keys), `plugins.m` (insert and instrument slots), `plugin_au.m` and `plugin_vst3.m` (the two formats), `vst3_abi.h` and `vst3_host.m` (the VST3 interface and the host's side of it), `plugin_window.m` (editors).
+- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `params` (every setting by number, for controls and automation), `clip` (audio clips, takes, and the regions the engine plays), `automation` (lanes and recording them), `history` (undo), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog and inserts), `diag_view` (the diagnostics panel), `synth` and `synth_presets` (the built-in instrument), `midi` (clips and notes), `clip_edit` (editing on the timeline), `midi_edit` (editing notes, MIDI takes, musical typing), `*_view` and `theme` (drawing).
+- `ffi/`: `engine.c` (transport), `buses.c` (strips, sends, solo logic, meters), `clips.c` (sources, regions, crossfades, WAV files), `stream.c` (long files, read ahead on a thread of its own), `diag.c` (counters, and the hook that notices allocations on the audio thread), `automation.c` (lanes on the audio thread), `output.c` (device or software clock, and getting the device back), `input.m` (microphone and takes), `midi.c` (note playback and live MIDI on the audio thread), `midi_input.m` (CoreMIDI and typed keys), `plugins.m` (insert and instrument slots), `plugin_au.m` and `plugin_vst3.m` (the two formats), `vst3_abi.h` and `vst3_host.m` (the VST3 interface and the host's side of it), `plugin_window.m` (editors).
 
 A plugin leaves its slot through one atomic pointer and is destroyed only after the audio thread has finished a block begun without it. A plugin that is missing or refuses its saved state keeps its slot and that state, so saving again loses nothing.
 

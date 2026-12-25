@@ -356,6 +356,7 @@ void midi_poll(void) {
         if (dropped) daw_log("warn", "midi.play", (int32_t)dropped, "too many notes at once: this many were not played");
     }
     uint32_t lost = atomic_exchange(&lost_live, 0);
+    if (lost) diag_add(DIAG_MIDI, lost);
     if (lost) daw_log("warn", "midi.live", (int32_t)lost, "events arrived faster than they could be handled: this many were lost");
 }
 

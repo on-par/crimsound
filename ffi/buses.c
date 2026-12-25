@@ -39,6 +39,7 @@ static Bus buses[DAW_BUSES];
 static Meter meters[DAW_BUSES + 1];
 static uint32_t param_words;
 static uint64_t space_len, strip_bytes;
+static void *nobodys; // rack state for `buses_greet`
 
 #define GET(x) atomic_load_explicit(&(x), memory_order_relaxed)
 
@@ -113,6 +114,15 @@ static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, double tempo, c
     plugins_run(bus, c, lag, tempo, autos, l, r, n);
 }
 
+// Blood keeps something per thread, which is allocated on its first use there. The device's thread does
+// that here, on its first callback, which is silent, instead of in the middle of a block.
+void buses_greet(void) {
+    float l[1] = {0}, r[1] = {0};
+    uint32_t params[MAX_PARAM_WORDS];
+    for (uint32_t i = 0; i < param_words; i++) params[i] = GET(buses[DAW_BUS_MASTER].params[i]);
+    if (nobodys) daw_dsp_strip(nobodys, params, NULL, 0, l, 1, r, 1);
+}
+
 static void run_fader(Bus *b, float gain, float pan, float *l, float *r, uint32_t n) {
     // Balance law: unity in the centre, so a panned take never gets louder than it was.
     scale_ramped(l, &b->cur_l, gain * fminf(1, 1 - pan), n);
@@ -145,6 +155,8 @@ static void run_strip(Bus *b, const PluginTime *now, float *l, float *r, float a
     }
 }
 
+float buses_master_gain(void) { return GET(buses[DAW_BUS_MASTER].gain); }
+
 static bool any_solo(uint32_t from, uint32_t count) {
     for (uint32_t i = from; i < from + count; i++)
         if (GET(buses[i].solo)) return true;
@@ -173,7 +185,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
         memset(r, 0, n * sizeof *r);
         const Autos *autos = autos_of(t);
         PluginTime now = time_behind(c, 0, tempo, autos);
-        clips_mix(t, c->pos, c->rolling, l, r, n);
+        clips_mix(t, c->pos, c->rolling, c->offline, l, r, n);
         midi_render(t, &now, l, r, n);
         run_rack(t, c, plan->slots[t][DAW_INSTRUMENT_SLOT], tempo, autos, l, r, n);
         line_run(&pad_lines[t], plan->pads[t], l, r, n);
@@ -220,9 +232,10 @@ int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_f
     param_words = (uint32_t)(params_bytes / 4);
     space_len = space_floats;
     strip_bytes = state_bytes;
+    nobodys = alloc_touched(state_bytes); // without it that happens a little later, no more
     for (int i = 0; i < DAW_BUSES; i++) {
         atomic_store(&buses[i].gain, 1.0f);
-        buses[i].state = calloc(1, state_bytes);
+        buses[i].state = alloc_touched(state_bytes);
         if (!buses[i].state) {
             daw_log("error", "buses.init", DAW_ERR_NO_MEMORY, "no room for rack state");
             buses_free();
@@ -233,6 +246,8 @@ int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_f
 }
 
 void buses_free(void) {
+    free(nobodys);
+    nobodys = NULL;
     for (int i = 0; i < DAW_BUSES; i++) {
         free(buses[i].state);
         buses[i].state = NULL;
@@ -290,12 +305,11 @@ void daw_audio_set_fx(uint32_t bus, const void *params) {
 int32_t daw_audio_prepare_space(uint32_t bus) {
     if (!valid("fx.space", bus, DAW_BUSES)) return DAW_ERR_LIMIT;
     if (atomic_load(&buses[bus].space)) return 0;
-    float *fresh = malloc(space_len * sizeof(float));
+    float *fresh = alloc_touched(space_len * sizeof(float));
     if (!fresh) {
         daw_log("error", "fx.space", DAW_ERR_NO_MEMORY, "no room for delay and reverb lines");
         return DAW_ERR_NO_MEMORY;
     }
-    memset(fresh, 0, space_len * sizeof(float)); // written, not calloc'd: the audio thread must not page-fault
     atomic_store_explicit(&buses[bus].space, fresh, memory_order_release);
     return 0;
 }

@@ -184,6 +184,16 @@ int32_t daw_audio_record_stop(const uint8_t *path, size_t path_len, DawClip *out
     return written;
 }
 
+void daw_audio_record_cancel(void) {
+    engine_end_take();
+    atomic_store(&take_open, false);
+    float *samples = atomic_exchange(&take, NULL);
+    while (atomic_load(&writing)) usleep(100);
+    atomic_store(&take_frames, 0);
+    free(samples);
+    daw_log("info", "record.cancel", 0, "nothing was kept");
+}
+
 uint64_t daw_audio_take_peaks(uint64_t first_bin, float *out, size_t cap) {
     const float *from = atomic_load(&take);
     if (!from) return 0;

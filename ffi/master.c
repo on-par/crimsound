@@ -24,8 +24,8 @@ int32_t master_init(const DawSizes *s) {
         return DAW_ERR_LIMIT;
     }
     sizes = *s;
-    limiter = calloc(1, s->limiter);
-    tap = calloc(1, s->loudness_tap);
+    limiter = alloc_touched(s->limiter);
+    tap = alloc_touched(s->loudness_tap);
     stats = calloc(1, s->loudness_stats);
     if (limiter && tap && stats) return 0;
     daw_log("error", "master.init", DAW_ERR_NO_MEMORY, "no room for the limiter and the loudness meter");
@@ -101,6 +101,7 @@ static void read_ring(bool count) {
 void master_poll(void) {
     read_ring(true);
     uint32_t missed = atomic_exchange(&lost, 0);
+    if (missed) diag_add(DIAG_LOUDNESS, missed);
     if (missed) daw_log("warn", "loudness.read", (int32_t)missed, "blocks of 100 ms were not measured: the UI fell behind");
     static bool logged;
     bool faulted = atomic_exchange(&faults, 0) != 0;

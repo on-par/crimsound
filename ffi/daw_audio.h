@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define DAW_SAMPLE_RATE 48000
-#define DAW_MAX_TRACKS 32
+#define DAW_MAX_TRACKS 64
 #define DAW_MAX_AUX 4
 // A bus is a track, an aux return or the master. Meters use the same numbers, plus one for the input.
 #define DAW_BUS_AUX DAW_MAX_TRACKS
@@ -51,7 +51,22 @@ typedef struct {
     uint32_t latency;      // frames by which plugins and the limiter delay the output
     uint32_t block;        // frames the device asks for at a time
     float load;            // share of its time the renderer has needed lately
+    uint32_t count_in;     // beats left until the take that `recording` announces begins, or 0
+    uint32_t interrupted;  // since the previous call the computer went to sleep, which stops the transport
 } DawStatus;
+
+// Since the last reset.
+typedef struct {
+    uint64_t callbacks, elapsed_ms;
+    float longest_ms;      // a callback has taken
+    float most_load;       // the largest share of its time a callback has needed
+    uint32_t overloads;    // the system says the device was not served in time
+    uint32_t underruns;    // gaps because a long file had not been read
+    uint32_t allocations;  // and frees, on the audio thread
+    uint32_t lost_notes, lost_midi, lost_loudness; // log lines, MIDI events and 100 ms blocks that found their ring full
+    uint32_t restarts;     // how often the output was opened again
+    float streamed_mb;     // memory that long files take up now
+} DawDiag;
 
 // Loudness of the master in LUFS, its highest true peak in dBTP and sample peak in dBFS since the
 // last reset, and the limiter's most gain reduction since the previous call.
@@ -131,11 +146,14 @@ typedef struct {
     uint64_t synth, synth_params;
     uint64_t limiter, limiter_params;
     uint64_t loudness_tap, loudness_stats;
+    uint64_t tracks, returns; // what it takes bus numbers to mean, checked against the defines above
 } DawSizes;
 
 int32_t daw_audio_init(const DawSizes *sizes);
 void daw_audio_shutdown(void);
 void daw_audio_poll(DawStatus *out);
+void daw_audio_diag(DawDiag *out);
+void daw_audio_diag_reset(void);
 
 void daw_audio_play(void);
 void daw_audio_stop(void);
@@ -143,6 +161,8 @@ void daw_audio_seek(uint64_t frame);
 void daw_audio_set_tempo(float bpm);
 void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
+// A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
+void daw_audio_set_count_in(uint32_t on);
 void daw_audio_set_bus(uint32_t bus, float gain, float pan, uint32_t mute, uint32_t solo);
 void daw_audio_set_send(uint32_t track, uint32_t aux, float gain, uint32_t pre);
 void daw_audio_set_fx(uint32_t bus, const void *params);
@@ -236,6 +256,9 @@ void daw_audio_input_close(void);
 int32_t daw_audio_record_start(void);
 // Ends the take, writes it to `path` and keeps it as a source.
 int32_t daw_audio_record_stop(const uint8_t *path, size_t path_len, DawClip *out);
+
+// Ends an audio or MIDI take and forgets it.
+void daw_audio_record_cancel(void);
 
 int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out);
 // Forgets every source, and with them every track's regions.

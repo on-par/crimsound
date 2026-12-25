@@ -228,6 +228,8 @@ uint32_t daw_app_animate(uint32_t on) {
                 ticker = [FrameTicker new];
                 link = [w displayLinkWithTarget:ticker selector:@selector(tick:)];
                 link.paused = YES;
+                // 60 a second is as smooth as a playhead needs; a faster display would only cost more.
+                link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
                 [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
             }
             if (link && link.paused != !on) link.paused = !on;

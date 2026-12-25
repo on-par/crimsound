@@ -156,6 +156,7 @@ priv fn tick(mut s: State) needs { Audio } {
     Audio.poll(mut e)
     s.engine = e
     let ms = if was.now_ms == 0 { 0 } else { e.now_ms.saturating_sub(was.now_ms) }
+    s.glide(was, ms)
     if e.playing != 0 && was.playing == 0 { put_out_clips(mut s) }
     if s.loudness_auto && e.playing != 0 && was.playing == 0 { Audio.reset_loudness() }
     tick_autos(mut s, was)
@@ -190,13 +191,24 @@ priv fn tick(mut s: State) needs { Audio } {
     }
 }
 
+/// Moves the drawn playhead on by the time that has passed, and steers it towards the engine's, which
+/// jumps by a block. After a seek, a loop or a pause of the ticks it goes there at once.
+priv fn State.glide(mut s: State, was: EngineStatus, ms: u64) {
+    let at = s.engine.position
+    if s.engine.playing == 0 || was.playing == 0 || ms > 200 { s.playhead = at; return }
+    let next = s.playhead.to_i64() + (ms.to_f64() * SAMPLE_RATE / 1000.0).to_i64()
+    let off = at.to_i64() - next
+    let most = (s.engine.block * 2).to_i64() + (SAMPLE_RATE * 0.05).to_i64()
+    s.playhead = if off > most || off < -most { at } else { std.num.max(next + off / 8, 0).to_u64() }
+}
+
 priv fn read_diag(mut s: State) needs { Audio } {
     let d = EngineDiag {}
     Audio.diag(mut d)
     s.diag = d
 }
 
-/// Ticks come 33 ms apart while something moves, and later if a frame takes longer than that.
+/// Ticks come with every frame of the display while something moves, and later if drawing one takes longer.
 priv fn State.keep_pace(mut s: State, ticked: bool) {
     let now = s.engine.now_ms
     if ticked {

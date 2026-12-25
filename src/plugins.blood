@@ -1,0 +1,79 @@
+/// Hosted plugins: the catalog of installed effects, and each strip's insert slots.
+namespace daw
+
+/// An installed effect. `id` is the shim's, and the same on every Mac that has the plugin.
+pub struct PluginInfo { id: str, name: str, maker: str, kind: str }
+
+/// A filled insert slot. `status` is 0 while the plugin runs, `PLUGIN_LOADING`, or why it does not
+/// run; then it keeps its place and its `state`, so saving again never drops either.
+pub struct Insert { slot: u64, id: str, name: str, bypass: bool = false, status: i32 = 0, state: str = "" }
+
+/// The open plugin picker: where the plugin will go, and what the list is narrowed to.
+pub struct Picker { bus: u64, slot: u64, query: str = "" }
+
+priv fn plugin_text(ix: u64, field: u32) -> str needs { Audio } {
+    let bytes = Vec.filled<u8>(256, 0)
+    let n = Audio.plugin_text(ix.to_u32(), field, mut bytes.items.slice_mut(0, 256))
+    if n <= 0 || n > 256 { return "" }
+    std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? ""
+}
+
+/// Finds every installed effect. It loads VST3 bundles, so it runs once, at startup.
+pub fn scan_plugins() -> Vec<PluginInfo> needs { Audio } {
+    let found: Vec<PluginInfo> = []
+    for i in 0..Audio.plugin_scan().to_u64() {
+        let id = plugin_text(i, 0)
+        if id != "" { found.push(PluginInfo { id, name: plugin_text(i, 1), maker: plugin_text(i, 2), kind: plugin_text(i, 3) }) }
+    }
+    found
+}
+
+/// True if every word of `query` occurs in the name, maker or kind.
+pub fn PluginInfo.matches(p: PluginInfo, query: str) -> bool {
+    let text = lower("${p.maker} ${p.name} ${p.kind}")
+    for word in lower(query).split(" ") { if !text.contains(word) { return false } }
+    true
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Where `slot`'s plugin is in the strip's `inserts`.
+pub fn Track.insert_in(t: Track, slot: u64) -> Option<u64> {
+    for i in 0..t.inserts.len() { if t.inserts[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+/// Starts the plugin of one insert, with its state if it has one, and returns its status.
+pub fn start_insert(bus: u64, x: Insert) -> i32 needs { Audio } {
+    let status = Audio.plugin_insert(bus.to_u32(), x.slot.to_u32(), std.bytes.of_str(x.id), std.bytes.of_str(x.state))
+    Audio.plugin_set_bypass(bus.to_u32(), x.slot.to_u32(), if x.bypass { 1 } else { 0 })
+    status
+}
+
+/// Asks a running plugin for its state, as text.
+pub fn insert_state(bus: u64, slot: u64) -> Result<str, i64> needs { Audio } {
+    let room: u64 = 16384
+    loop {
+        let bytes = Vec.filled<u8>(room, 0)
+        let n = Audio.plugin_state(bus.to_u32(), slot.to_u32(), mut bytes.items.slice_mut(0, room))
+        if n < 0 { return .Err(n) }
+        let len = n.to_u64()
+        // A state may grow between two calls, so ask until it fits.
+        if len <= room { return .Ok(std.text.from_utf8_slice(bytes.view_of()[0..len]) ?? "") }
+        room = len + 1024
+    }
+}
+
+/// Why an insert is silent, in a word or two for its slot.
+pub fn status_text(status: i32) -> str {
+    if status == PLUGIN_LOADING { return "loading" }
+    if status == ERR_NO_PLUGIN { return "not installed" }
+    "error $status"
+}

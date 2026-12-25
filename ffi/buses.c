@@ -1,9 +1,10 @@
-// The mixer. Every track, aux return and the master is one Bus: rack (in Blood), sends, fader, meter.
+// The mixer. Every track, aux return and the master is one Bus: rack (in Blood), plugin
+// inserts, sends, fader, meter.
 //
-//   clips -> rack -> gate -+-> pre-fader sends
-//                          +-> fader, pan -+-> post-fader sends
-//                                          +-> master
-//   sends -> rack -> fader, pan -> master -> rack -> fader -> output
+//   clips -> rack -> inserts -> gate -+-> pre-fader sends
+//                                     +-> fader, pan -+-> post-fader sends
+//                                                     +-> master
+//   sends -> rack -> inserts -> fader, pan -> master -> rack -> inserts -> fader -> output
 #include "internal.h"
 #include <math.h>
 #include <stdlib.h>
@@ -79,7 +80,7 @@ static void scale_ramped(float *x, float *cur, float target, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) x[i] *= from + step * (float)(i + 1);
 }
 
-static void run_rack(uint32_t bus, float *l, float *r, uint32_t n) {
+static void run_rack(uint32_t bus, const PluginTime *now, float *l, float *r, uint32_t n) {
     Bus *b = &buses[bus];
     uint32_t params[MAX_PARAM_WORDS];
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(b->params[i]);
@@ -87,6 +88,7 @@ static void run_rack(uint32_t bus, float *l, float *r, uint32_t n) {
     float reduction = daw_dsp_strip(b->state, params, space, space ? space_len : 0, l, n, r, n);
     if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
     else raise_peak(&meters[bus].reduction, reduction);
+    plugins_run(bus, now, l, r, n);
 }
 
 static void run_fader(Bus *b, float gain, float *l, float *r, uint32_t n) {
@@ -106,6 +108,7 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
     float l[CHUNK], r[CHUNK], aux_l[DAW_MAX_AUX][CHUNK] = {{0}}, aux_r[DAW_MAX_AUX][CHUNK] = {{0}};
     memset(mix_l, 0, n * sizeof *mix_l);
     memset(mix_r, 0, n * sizeof *mix_r);
+    PluginTime now = {pos, rolling, engine_tempo()};
     // A soloed track keeps its returns audible. A soloed return keeps its tracks feeding it, but
     // takes their direct sound away.
     bool track_solo = any_solo(0, DAW_MAX_TRACKS), aux_solo = any_solo(DAW_BUS_AUX, DAW_MAX_AUX);
@@ -115,7 +118,7 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
         memset(l, 0, n * sizeof *l);
         memset(r, 0, n * sizeof *r);
         if (rolling) clips_mix(t, pos, l, r, n);
-        run_rack(t, l, r, n);
+        run_rack(t, &now, l, r, n);
         bool solo = GET(b->solo), open = !GET(b->mute) && (!track_solo || solo);
         scale_ramped(r, &(float){b->cur_open}, open, n);
         scale_ramped(l, &b->cur_open, open, n);
@@ -132,7 +135,7 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
     for (uint32_t a = 0; a < DAW_MAX_AUX; a++) {
         uint32_t bus = DAW_BUS_AUX + a;
         Bus *b = &buses[bus];
-        run_rack(bus, aux_l[a], aux_r[a], n);
+        run_rack(bus, &now, aux_l[a], aux_r[a], n);
         bool audible = !GET(b->mute) && (!aux_solo || GET(b->solo));
         run_fader(b, audible ? GET(b->gain) : 0, aux_l[a], aux_r[a], n);
         add_ramped(mix_l, mix_r, aux_l[a], aux_r[a], &b->cur_direct, 1, n);
@@ -140,7 +143,7 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
     }
 
     Bus *master = &buses[DAW_BUS_MASTER];
-    run_rack(DAW_BUS_MASTER, mix_l, mix_r, n);
+    run_rack(DAW_BUS_MASTER, &now, mix_l, mix_r, n);
     if (click) engine_add_click(pos, mix_l, mix_r, n); // after the rack, so it never pumps the compressor
     run_fader(master, GET(master->gain), mix_l, mix_r, n);
     buses_add_levels(DAW_BUS_MASTER, mix_l, mix_r, n);

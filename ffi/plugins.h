@@ -1,0 +1,52 @@
+// Plugin hosting. plugins.m keeps the catalog and the insert slots, plugin_au.m and plugin_vst3.m
+// each implement one PluginKind, and plugin_window.m shows editors. All of it runs on the main
+// thread except PluginKind.render and plugins_run.
+#pragma once
+#include "internal.h"
+#import <Cocoa/Cocoa.h>
+
+typedef struct Plugin Plugin;
+
+// Shows `view` in the plugin's window; `owner` lives as long as the view does. A `resizable` view
+// follows the window, any other view dictates the window's size.
+typedef void (^PluginShowView)(NSView *view, id owner, bool resizable);
+// Receives a plugin that is ready to render, or NULL and why not.
+typedef void (^PluginCreated)(Plugin *plugin, OSStatus status);
+
+typedef struct {
+    // Audio thread. Reads `n` <= CHUNK frames from `in` and writes as many to `out`; never in place.
+    OSStatus (*render)(Plugin *p, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n);
+    NSDictionary *(*save)(Plugin *p, OSStatus *status); // a property list
+    OSStatus (*restore)(Plugin *p, NSDictionary *state);
+    void (*open_view)(Plugin *p, PluginShowView show);
+    void (*close_view)(Plugin *p);
+    void (*destroy)(Plugin *p);
+} PluginKind;
+
+// The first member of every hosted plugin.
+struct Plugin {
+    const PluginKind *kind;
+    char id[64];
+    _Atomic OSStatus fault; // last render failure not reported yet
+    bool fault_logged;
+    float wet;              // audio thread only: 0 dry, 1 processed
+    uint64_t retired_at;
+    Plugin *next_retired;
+};
+
+void plugin_log(const char *level, const char *op, OSStatus status, const char *id, NSString *detail);
+
+typedef struct {
+    NSString *id, *name, *maker, *kind;
+} PluginEntry;
+typedef void (^PluginFound)(PluginEntry entry);
+
+// Ids are `au:<type>:<subtype>:<manufacturer>` in hex and `vst3:<class id>` in hex.
+uint32_t au_scan(PluginFound found);   // returns how many Audio Units of any type are installed
+void au_create(const char *id, PluginCreated created);
+uint32_t vst3_scan(PluginFound found); // returns how many bundles were loaded
+void vst3_create(const char *id, PluginCreated created);
+void vst3_unload(void);
+
+int32_t plugin_window_open(Plugin *p, NSString *title);
+void plugin_window_close(Plugin *p);

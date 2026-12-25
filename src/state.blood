@@ -21,6 +21,8 @@ pub struct Track {
     fx: FxParams = FxParams {}
     /// One per aux return, in the same order.
     sends: Vec<Send> = []
+    /// Plugins that follow the rack, in slot order.
+    inserts: Vec<Insert> = []
     meter: Levels = Levels {}
 }
 
@@ -55,12 +57,14 @@ pub struct State {
     pps: f32 = 48.0
     lane_w: f32 = lane_width(WINDOW_W)
     engine: EngineStatus = EngineStatus {}
+    /// Installed effects, sorted by maker, and the slot one is being picked for.
+    plugins: Vec<PluginInfo> = []
+    picker: Option<Picker> = .None
     /// Waveform of the take being recorded.
     take_peaks: Vec<f32> = []
     message: str
 }
 
-@derive(Copy)
 pub enum Msg {
     Tick
     Resized { width: f32 }
@@ -91,6 +95,14 @@ pub enum Msg {
     ToggleRack { bus: u64 }
     /// Points an open rack at another bus.
     Inspect { bus: u64 }
+    PickPlugin { bus: u64, slot: u64 }
+    SearchPlugins { query: str }
+    ClosePicker
+    /// Puts an installed plugin, by its place in `State.plugins`, into the picker's slot.
+    AddInsert { plugin: u64 }
+    RemoveInsert { bus: u64, slot: u64 }
+    BypassInsert { bus: u64, slot: u64 }
+    EditInsert { bus: u64, slot: u64 }
     Zoom { factor: f32 }
     Scroll { seconds: f64 }
 }
@@ -116,6 +128,10 @@ pub fn new_track(name: str, auxes: u64) -> Track { Track { name: name.clone(), s
 
 pub fn State.strip(s: State, bus: u64) -> view Track from { s } {
     if bus == MASTER_BUS { s.master } else if bus >= AUX_BUS { s.auxes[bus - AUX_BUS] } else { s.tracks[bus] }
+}
+
+pub fn change_strip(mut s: State, bus: u64, change: (mut Track) -> ()) {
+    if bus == MASTER_BUS { change(mut s.master) } else if bus >= AUX_BUS { change(mut s.auxes[bus - AUX_BUS]) } else { change(mut s.tracks[bus]) }
 }
 
 /// A bus's place in the colour cycle, apart from the master.
@@ -155,6 +171,15 @@ pub fn State.animates(s: State) -> bool {
     for t in s.tracks { if t.meter.moves() { return true } }
     for t in s.auxes { if t.meter.moves() { return true } }
     false
+}
+
+/// The numbers of every bus in use.
+pub fn State.buses(s: State) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..s.tracks.len() { all.push(i) }
+    for a in 0..s.auxes.len() { all.push(AUX_BUS + a) }
+    all.push(MASTER_BUS)
+    all
 }
 
 priv fn Levels.moves(l: Levels) -> bool { l.peak_l > 0.0005 || l.peak_r > 0.0005 || l.reduction_db > 0.05 }

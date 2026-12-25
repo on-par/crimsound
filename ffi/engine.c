@@ -73,6 +73,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     fesetenv(&before);
 }
 
+double engine_tempo(void) { return atomic_load_explicit(&tempo, memory_order_relaxed); }
 uint64_t engine_epoch(void) { return atomic_load(&epoch); }
 
 void engine_wait_quiescent(void) {
@@ -108,6 +109,7 @@ void daw_audio_shutdown(void) {
     atomic_store(&playing, false);
     daw_audio_input_close();
     output_stop();
+    plugins_free();
     clips_clear();
     buses_free();
 }
@@ -115,6 +117,7 @@ void daw_audio_shutdown(void) {
 void daw_audio_poll(DawStatus *out) {
     output_watch();
     buses_report_faults();
+    plugins_poll();
     int64_t seek = atomic_load(&seek_to);
     *out = (DawStatus){
         .position = seek >= 0 ? (uint64_t)seek : atomic_load(&position),

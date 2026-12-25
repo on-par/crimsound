@@ -12,6 +12,7 @@
 #define DAW_BUS_MASTER (DAW_BUS_AUX + DAW_MAX_AUX)
 #define DAW_BUSES (DAW_BUS_MASTER + 1)
 #define DAW_METER_INPUT DAW_BUSES
+#define DAW_INSERTS 4 // plugin slots per bus
 #define DAW_PEAK_FRAMES 512 // frames summarised by one waveform bin
 
 enum {
@@ -21,6 +22,13 @@ enum {
     DAW_ERR_NO_MEMORY = -20004,
     DAW_ERR_LIMIT = -20005,
     DAW_ERR_EMPTY_TAKE = -20006,
+    DAW_ERR_NO_PLUGIN = -20007,  // not installed, or not an effect this host can run
+    DAW_ERR_STATE = -20008,      // saved plugin state is unusable
+    DAW_ERR_NOT_FINITE = -20009, // a plugin returned NaN or infinity
+    DAW_ERR_LAYOUT = -20010,     // a plugin has no stereo in and out
+    DAW_ERR_VST3 = -20011,       // a VST3 call failed; the log line before it has its result
+
+    DAW_PLUGIN_LOADING = 1,
 };
 
 typedef struct {
@@ -63,6 +71,24 @@ void daw_audio_set_fx(uint32_t bus, const void *params);
 int32_t daw_audio_prepare_space(uint32_t bus);
 // Peaks are the maximum since the previous call for the same meter.
 void daw_audio_take_levels(uint32_t meter, DawLevels *out);
+
+// Text fields of a catalog entry.
+enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND };
+
+// Finds the installed Audio Unit and VST3 effects and returns how many there are. Call it once.
+uint32_t daw_plugin_scan(void);
+// Returns the text's length, having written it only if it fits in `cap`.
+int64_t daw_plugin_text(uint32_t ix, uint32_t field, uint8_t *out, size_t cap);
+// Replaces what is in the slot. Returns 0, an error, or DAW_PLUGIN_LOADING until daw_plugin_status
+// says otherwise. `state` is what daw_plugin_state gave, or empty.
+int32_t daw_plugin_insert(uint32_t bus, uint32_t slot, const uint8_t *id, size_t id_len, const uint8_t *state, size_t state_len);
+int32_t daw_plugin_status(uint32_t bus, uint32_t slot);
+void daw_plugin_remove(uint32_t bus, uint32_t slot);
+void daw_plugin_set_bypass(uint32_t bus, uint32_t slot, uint32_t on);
+// The state as text. Returns its length, having written it only if it fits in `cap`, or an error.
+int64_t daw_plugin_state(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap);
+// Opens the plugin's own editor in a floating window, or brings it to the front.
+int32_t daw_plugin_edit(uint32_t bus, uint32_t slot, const uint8_t *title, size_t title_len);
 
 int32_t daw_audio_input_open(void);
 void daw_audio_input_close(void);

@@ -20,8 +20,20 @@ void buses_report_faults(void);
 void buses_render(uint64_t pos, bool rolling, bool click, float *l, float *r, uint32_t n);
 void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames);
 
+// plugins.m
+typedef struct {
+    uint64_t pos;
+    bool rolling;
+    double tempo;
+} PluginTime;
+// Runs a bus's inserts in place. Real-time safe as far as the plugins are.
+void plugins_run(uint32_t bus, const PluginTime *now, float *l, float *r, uint32_t n);
+void plugins_poll(void); // destroys plugins the renderer has let go of, and logs render failures
+void plugins_free(void); // once nothing renders any more
+
 // engine.c
 #define CHUNK 512
+double engine_tempo(void);
 void engine_add_click(uint64_t pos, float *l, float *r, uint32_t frames);
 void engine_render(float *stereo, uint32_t frames, uint64_t host_time);
 uint64_t engine_epoch(void);

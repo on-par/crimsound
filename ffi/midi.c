@@ -14,7 +14,8 @@
 #define MAX_EVENTS 768 // per track and chunk
 #define RING 4096      // a power of two
 #define TAKE_RING 8192 // as well
-#define MAX_OPEN 512   // keys and controllers that live players hold
+#define MAX_OPEN 2048  // keys and controllers that live players hold
+#define SYNTH_STEP 16  // the synth renews its filters this often, counted from where a call or event begins
 #define CHANNELS 16
 #define NONE UINT64_MAX
 #define TAKEN UINT32_MAX // the track of a waiting event that has been played
@@ -124,7 +125,7 @@ static DawTakeEvent take_events[TAKE_RING];
 static struct { uint64_t at; uint32_t track; uint8_t source, status, a, b; } waiting[RING];
 static uint32_t waiting_count, seen_live = DAW_LIVE;
 static struct { uint64_t at; uint32_t rank; } latest[SOURCES];
-static uint64_t block_clock = 1, chunk_clock = 1, last_frames;
+static uint64_t block_clock = CHUNK, chunk_clock = CHUNK, last_frames;
 static int64_t lead; // how far ahead of us the device's time stamps are, in ns
 static bool lead_known, was_taking;
 
@@ -763,7 +764,8 @@ static void silence(MidiTrack *t, Batch *out, uint32_t channels) {
     }
 }
 
-// Plays the batch, which must be sorted, in stretches short enough for the synth's automation.
+// Plays the batch, which must be sorted, in stretches short enough for the synth's automation. After an
+// event, or a start between two steps, one ends at the next step, so the block size makes no difference.
 static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *batch, float *l, float *r, uint32_t n) {
     uint32_t params[MAX_SYNTH_WORDS];
     for (uint32_t i = 0; i < synth_words; i++) params[i] = GET(t->params[i]);
@@ -771,6 +773,12 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
     uint32_t next = 0;
     for (uint32_t from = 0, to; from < n; from = to) {
         to = autos_step(a, now->pos, now->rolling, from, n);
+        for (uint32_t i = next, odd = from;; odd = batch->events[i++].offset) {
+            uint32_t on_step = odd + (uint32_t)(-(chunk_clock + odd) & (SYNTH_STEP - 1));
+            if (odd >= to || on_step >= to) break;
+            if (on_step > odd) to = on_step;
+            if (i == batch->count) break;
+        }
         for (uint32_t i = 0; a && i < a->count; i++) {
             const DawLane *lane = &a->lanes[i];
             if (lane->kind != DAW_AUTO_SYNTH || lane->param >= synth_words) continue;

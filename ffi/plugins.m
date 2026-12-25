@@ -144,6 +144,7 @@ const Autos *plugin_lanes(const Plugin *p, const PluginTime *now) {
 static void hear(Plugin *p, uint32_t bus, uint32_t slot, uint64_t now) {
     bool deaf = now < p->deaf_until_ms;
     if (atomic_exchange(&p->changed, false) && !deaf) plugin_stir(p, false);
+    uint32_t dropped = 0;
     PluginEdit e;
     for (uint32_t i = 0; i < EDIT_RING && ring_pop(&p->to_main, &e); i++) {
         if (deaf) continue;
@@ -156,9 +157,9 @@ static void hear(Plugin *p, uint32_t bus, uint32_t slot, uint64_t now) {
         bool again = last && e.phase == DAW_EDIT_CHANGE && last->phase == e.phase && last->bus == bus && last->slot == slot && last->param == e.id;
         if (again) *last = fresh;
         else if (edited_count < sizeof edited / sizeof *edited) edited[edited_count++] = fresh;
-        else daw_log("warn", "plugin.edited", DAW_ERR_LIMIT, "too many editor changes at once: one was not recorded");
+        else dropped++;
     }
-    uint32_t lost = atomic_exchange(&p->to_main.lost, 0) + atomic_exchange(&p->to_audio.lost, 0);
+    uint32_t lost = dropped + atomic_exchange(&p->to_main.lost, 0) + atomic_exchange(&p->to_audio.lost, 0);
     if (lost) plugin_log("warn", "plugin.edit", (OSStatus)lost, p->id, @"this many parameter edits arrived faster than they could be handled and were lost");
 }
 

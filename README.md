@@ -29,7 +29,7 @@ Run it from the repository root: projects are read from and written to `projects
 
 Every strip has an effects rack (its **FX** button): 3-band EQ, compressor, stereo delay and reverb, in that order. Each track has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar sets it.
 
-Below the rack are four plugin slots per strip, processed after it. **+ Plugin** lists the installed Audio Unit and VST3 effects, **Edit** opens the plugin's own window. VST3 bundles are read from `~/Library/Audio/Plug-Ins/VST3` and `/Library/Audio/Plug-Ins/VST3`. Plugins run inside this process, so one that crashes takes the DAW with it; the last `vst3.load` or `plugin.insert` line on stderr names it. Their latency is compensated.
+Below the rack are four plugin slots per strip, processed after it. **+ Insert** lists the installed Audio Unit and VST3 effects. A click on a plugin opens its own window, the dot bypasses it, and **x** removes it. Drag it to another slot of the strip, or in the mixer to a free one of another strip; Option+Up and Option+Down move it by one. It keeps its settings, and its automation where the new strip can have it. VST3 bundles are read from `~/Library/Audio/Plug-Ins/VST3` and `/Library/Audio/Plug-Ins/VST3`. Plugins run inside this process, so one that crashes takes the DAW with it; the last `vst3.load` or `plugin.insert` line on stderr names it. Their latency is compensated. An export waits for plugins that are still loading, and tells them that it runs offline; if one then sounds wrong, switch **Offline plugin mode** off in the export dialog.
 
 ## Clips, fades and takes
 
@@ -37,7 +37,7 @@ Drag a clip to move it, or either edge to trim it; nothing in the file is lost. 
 
 Recording over an audio clip adds a take to it, and recording with the loop on adds one per round. **Takes** unfolds them: swipe over a take to hear it there, double-click it to use all of it. Where the comp changes takes it crossfades over 10 ms.
 
-Undo covers clips, notes, the mixer, racks, plugins in their slots, tempo and automation, and a whole drag is one step. It does not cover the transport, the loop, or what is set in a plugin's own window, except parameters that have a lane. It never deletes a WAV file, and loading a project clears it.
+Undo covers clips, notes, the mixer, racks, plugins in their slots and what is set in their windows, tempo and automation, and a whole drag is one step. It does not cover the transport or the loop. It never deletes a WAV file, and loading a project clears it.
 
 ## Automation
 
@@ -58,11 +58,11 @@ In the piano roll, **Draw** adds a note where you click and stretches it as you 
 
 Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave; C, K and E then lose their shortcuts. Recording adds the notes to the clip under the playhead, or makes one.
 
-The rack of a MIDI track has an **Instrument** page: the built-in synth (16 voices, unison, sub-oscillator, resonant low-pass, two envelopes) or any installed Audio Unit instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
+The rack of a MIDI track has an **Instrument** page: the built-in synth (16 voices, unison, sub-oscillator, resonant low-pass, two envelopes) or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
 Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Audio recording follows the loop, MIDI recording ignores it.
 
-- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `params` (every setting by number, for controls and automation), `clip` (audio clips, takes, and the regions the engine plays), `automation` (lanes and recording them), `history` (undo), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog and inserts), `synth` (the built-in instrument), `midi` (clips and notes), `clip_edit` (editing on the timeline), `midi_edit` (editing notes, MIDI takes, musical typing), `*_view` and `theme` (drawing).
+- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `params` (every setting by number, for controls and automation), `clip` (audio clips, takes, and the regions the engine plays), `automation` (lanes and recording them), `history` (undo), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog), `inserts` (picking, moving, removing and undoing plugins), `synth` (the built-in instrument), `midi` (clips and notes), `clip_edit` (editing on the timeline), `midi_edit` (editing notes, MIDI takes, musical typing), `*_view` and `theme` (drawing).
 - `ffi/`: `engine.c` (transport), `buses.c` (strips, sends, solo logic, meters), `clips.c` (sources, regions, crossfades, WAV files), `automation.c` (lanes on the audio thread), `output.c` (device or software clock), `input.m` (microphone and takes), `midi.c` (note playback and live MIDI on the audio thread), `midi_input.m` (CoreMIDI and typed keys), `plugins.m` (insert and instrument slots), `plugin_au.m` and `plugin_vst3.m` (the two formats), `vst3_abi.h` and `vst3_host.m` (the VST3 interface and the host's side of it), `plugin_window.m` (editors).
 
 A plugin leaves its slot through one atomic pointer and is destroyed only after the audio thread has finished a block begun without it. A plugin that is missing or refuses its saved state keeps its slot and that state, so saving again loses nothing.

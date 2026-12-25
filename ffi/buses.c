@@ -65,18 +65,20 @@ void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t f
     }
 }
 
-// Gains reach a new target within a stretch of frames, but no faster than over this many.
+// Gains reach a new target within a stretch of frames, but no faster than over `least`. That is RAMP
+// for controls. Automation comes in stretches of its own and is exact at the end of each: AT_ONCE.
 #define RAMP 64
+#define AT_ONCE 1
 
-static float ramp_step(float *cur, float target, uint32_t n) {
-    float from = *cur, step = (target - from) / (float)(n > RAMP ? n : RAMP);
-    *cur = n >= RAMP ? target : from + step * (float)n;
+static float ramp_step(float *cur, float target, uint32_t n, uint32_t least) {
+    float from = *cur, step = (target - from) / (float)(n > least ? n : least);
+    *cur = n >= least ? target : from + step * (float)n;
     return step;
 }
 
 // Adds a stereo signal to another one while its gain ramps from `*cur` to `target`.
-static void add_ramped(float *to_l, float *to_r, const float *l, const float *r, float *cur, float target, uint32_t n) {
-    float from = *cur, step = ramp_step(cur, target, n);
+static void add_over(uint32_t least, float *to_l, float *to_r, const float *l, const float *r, float *cur, float target, uint32_t n) {
+    float from = *cur, step = ramp_step(cur, target, n, least);
     if (from == 0 && target == 0) return;
     for (uint32_t i = 0; i < n; i++) {
         float g = from + step * (float)(i + 1);
@@ -85,10 +87,17 @@ static void add_ramped(float *to_l, float *to_r, const float *l, const float *r,
     }
 }
 
-static void scale_ramped(float *x, float *cur, float target, uint32_t n) {
-    float from = *cur, step = ramp_step(cur, target, n);
+static void add_ramped(float *to_l, float *to_r, const float *l, const float *r, float *cur, float target, uint32_t n) {
+    add_over(RAMP, to_l, to_r, l, r, cur, target, n);
+}
+
+static void scale_over(uint32_t least, float *x, float *cur, float target, uint32_t n) {
+    float from = *cur, step = ramp_step(cur, target, n, least);
+    if (from == 1 && target == 1) return;
     for (uint32_t i = 0; i < n; i++) x[i] *= from + step * (float)(i + 1);
 }
+
+static void scale_ramped(float *x, float *cur, float target, uint32_t n) { scale_over(RAMP, x, cur, target, n); }
 
 // `lag` is how late the audio already is.
 static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const Autos *autos, float *l, float *r, uint32_t n) {
@@ -113,36 +122,44 @@ static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, double tempo, c
     plugins_run(bus, c, lag, tempo, autos, l, r, n);
 }
 
-static void run_fader(Bus *b, float gain, float pan, float *l, float *r, uint32_t n) {
+static void run_fader(Bus *b, uint32_t least, float gain, float pan, float *l, float *r, uint32_t n) {
     // Balance law: unity in the centre, so a panned take never gets louder than it was.
-    scale_ramped(l, &b->cur_l, gain * fminf(1, 1 - pan), n);
-    scale_ramped(r, &b->cur_r, gain * fminf(1, 1 + pan), n);
+    scale_over(least, l, &b->cur_l, gain * fminf(1, 1 - pan), n);
+    scale_over(least, r, &b->cur_r, gain * fminf(1, 1 + pan), n);
 }
 
-// A track's pre-fader sends, fader and post-fader sends, following its automation.
+// A bus's pre-fader sends, fader and post-fader sends, following its automation. Without `aux_l` it has
+// no sends.
 static void run_strip(Bus *b, const PluginTime *now, float *l, float *r, float aux_l[][CHUNK], float aux_r[][CHUNK], uint32_t n) {
     const uint32_t mine = 1u << DAW_AUTO_VOLUME | 1u << DAW_AUTO_PAN | 1u << DAW_AUTO_SEND;
     const Autos *a = now->autos && now->autos->kinds & mine ? now->autos : NULL;
     for (uint32_t from = 0, to; from < n; from = to) {
         to = autos_step(a, now->pos, now->rolling, from, n);
         float gain = GET(b->gain), pan = GET(b->pan), send[DAW_MAX_AUX];
-        for (int x = 0; x < DAW_MAX_AUX; x++) send[x] = GET(b->send_gain[x]);
+        uint32_t fader = RAMP, tap[DAW_MAX_AUX];
+        for (int x = 0; x < DAW_MAX_AUX; x++) send[x] = GET(b->send_gain[x]), tap[x] = RAMP;
         for (uint32_t i = 0; a && i < a->count; i++) {
             const DawLane *lane = &a->lanes[i];
             if (!(mine & 1u << lane->kind)) continue;
             float value = daw_auto_value(lane->kind, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
-            if (lane->kind == DAW_AUTO_VOLUME) gain = value;
-            else if (lane->kind == DAW_AUTO_PAN) pan = value;
-            else if (lane->param < DAW_MAX_AUX) send[lane->param] = value;
+            if (lane->kind == DAW_AUTO_VOLUME) gain = value, fader = AT_ONCE;
+            else if (lane->kind == DAW_AUTO_PAN) pan = value, fader = AT_ONCE;
+            else if (lane->param < DAW_MAX_AUX) send[lane->param] = value, tap[lane->param] = AT_ONCE;
         }
         // Both taps ramp, so switching between them crossfades.
         uint32_t m = to - from;
-        for (int x = 0; x < DAW_MAX_AUX; x++)
-            add_ramped(aux_l[x] + from, aux_r[x] + from, l + from, r + from, &b->cur_pre[x], GET(b->send_pre[x]) ? send[x] : 0, m);
-        run_fader(b, gain, pan, l + from, r + from, m);
-        for (int x = 0; x < DAW_MAX_AUX; x++)
-            add_ramped(aux_l[x] + from, aux_r[x] + from, l + from, r + from, &b->cur_post[x], GET(b->send_pre[x]) ? 0 : send[x], m);
+        for (int x = 0; aux_l && x < DAW_MAX_AUX; x++)
+            add_over(tap[x], aux_l[x] + from, aux_r[x] + from, l + from, r + from, &b->cur_pre[x], GET(b->send_pre[x]) ? send[x] : 0, m);
+        run_fader(b, fader, gain, pan, l + from, r + from, m);
+        for (int x = 0; aux_l && x < DAW_MAX_AUX; x++)
+            add_over(tap[x], aux_l[x] + from, aux_r[x] + from, l + from, r + from, &b->cur_post[x], GET(b->send_pre[x]) ? 0 : send[x], m);
     }
+}
+
+// How late the signal is behind a bus's inserts, if it was `lag` late before them.
+static uint32_t after_slots(const Plan *plan, uint32_t bus, uint32_t lag) {
+    for (uint32_t s = 0; s < DAW_INSERTS; s++) lag += plan->slots[bus][s];
+    return lag;
 }
 
 static bool any_solo(uint32_t from, uint32_t count) {
@@ -191,9 +208,13 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     for (uint32_t a = 0; a < DAW_MAX_AUX; a++) {
         uint32_t bus = DAW_BUS_AUX + a;
         Bus *b = &buses[bus];
-        run_rack(bus, c, plan->tracks, tempo, NULL, aux_l[a], aux_r[a], n);
+        const Autos *autos = autos_of(bus);
+        run_rack(bus, c, plan->tracks, tempo, autos, aux_l[a], aux_r[a], n);
         bool audible = !GET(b->mute) && (!aux_solo || GET(b->solo));
-        run_fader(b, audible ? GET(b->gain) : 0, GET(b->pan), aux_l[a], aux_r[a], n);
+        scale_ramped(aux_r[a], &(float){b->cur_open}, audible, n);
+        scale_ramped(aux_l[a], &b->cur_open, audible, n);
+        PluginTime now = time_behind(c, after_slots(plan, bus, plan->tracks), tempo, autos);
+        run_strip(b, &now, aux_l[a], aux_r[a], NULL, NULL, n);
         line_run(&pad_lines[bus], plan->pads[bus], aux_l[a], aux_r[a], n);
         add_ramped(mix_l, mix_r, aux_l[a], aux_r[a], &b->cur_direct, 1, n);
         buses_add_levels(bus, aux_l[a], aux_r[a], n);
@@ -201,15 +222,17 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     }
 
     Bus *master = &buses[DAW_BUS_MASTER];
-    run_rack(DAW_BUS_MASTER, c, plan->returns, tempo, NULL, mix_l, mix_r, n);
-    run_fader(master, GET(master->gain), GET(master->pan), mix_l, mix_r, n);
-    master_limit(mix_l, mix_r, n);
+    const Autos *autos = autos_of(DAW_BUS_MASTER);
+    run_rack(DAW_BUS_MASTER, c, plan->returns, tempo, autos, mix_l, mix_r, n);
+    PluginTime at_fader = time_behind(c, plan->master, tempo, autos);
+    run_strip(master, &at_fader, mix_l, mix_r, NULL, NULL, n);
+    master_limit(&at_fader, mix_l, mix_r, n);
     buses_add_levels(DAW_BUS_MASTER, mix_l, mix_r, n);
     if (c->offline) return; // a bounce measures what it writes
     master_listen(mix_l, mix_r, n);
     // Last, so the click neither works the limiter nor counts as loudness.
     Clock now = clock_behind(c, plan->total);
-    if (click && now.rolling) engine_add_click(now.pos, GET(master->gain), mix_l, mix_r, n);
+    if (click && now.rolling) engine_add_click(now.pos, fmaxf(master->cur_l, master->cur_r), mix_l, mix_r, n);
 }
 
 int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats) {

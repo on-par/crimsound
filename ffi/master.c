@@ -66,13 +66,22 @@ void daw_audio_set_limiter(const void *params) {
 }
 
 // Audio thread.
-void master_limit(float *l, float *r, uint32_t n) {
+void master_limit(const PluginTime *now, float *l, float *r, uint32_t n) {
     uint32_t words[MAX_LIMITER_WORDS];
     read_settings(words);
-    float db = daw_limiter(limiter, words, l, n, r, n);
-    if (isnan(db)) {
-        atomic_fetch_add_explicit(&faults, 1, memory_order_relaxed);
-        return;
+    const Autos *a = now->autos && now->autos->kinds & 1u << DAW_AUTO_LIMITER ? now->autos : NULL;
+    float db = 0;
+    for (uint32_t from = 0, to; from < n; from = to) {
+        to = autos_step(a, now->pos, now->rolling, from, n);
+        for (uint32_t i = 0; a && i < a->count; i++) {
+            const DawLane *lane = &a->lanes[i];
+            if (lane->kind != DAW_AUTO_LIMITER || lane->param >= sizes.limiter_params / 4) continue;
+            float value = daw_auto_value(DAW_AUTO_LIMITER, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
+            memcpy(&words[lane->param], &value, sizeof value);
+        }
+        float cut = daw_limiter(limiter, words, l + from, to - from, r + from, to - from);
+        if (isnan(cut)) atomic_fetch_add_explicit(&faults, 1, memory_order_relaxed);
+        else db = fmaxf(db, cut);
     }
     float seen = atomic_load_explicit(&reduction, memory_order_relaxed);
     while (db > seen && !atomic_compare_exchange_weak_explicit(&reduction, &seen, db, memory_order_relaxed, memory_order_relaxed)) {}

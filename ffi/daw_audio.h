@@ -89,7 +89,7 @@ typedef struct {
 } DawRegion;
 
 // What an automation lane drives. The numbers are those of `Target` in src/params.blood.
-enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN };
+enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN, DAW_AUTO_LIMITER };
 
 // `param` is a return, a word of the rack's or synth's settings, or a plugin's own parameter id.
 typedef struct {
@@ -227,8 +227,8 @@ void daw_plugin_param_set(uint32_t bus, uint32_t slot, uint32_t id, float value)
 // Hands over what was moved in plugin editors since the previous call.
 uint64_t daw_plugin_take_edits(DawPluginEdit *out, size_t cap);
 
-// Replaces a track's automation. Each lane's points must be sorted.
-int32_t daw_audio_set_autos(uint32_t track, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count);
+// Replaces a bus's automation. Each lane's points must be sorted.
+int32_t daw_audio_set_autos(uint32_t bus, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count);
 
 int32_t daw_audio_input_open(void);
 void daw_audio_input_close(void);

@@ -1,13 +1,13 @@
-// Automation on the audio thread. A track's lanes and their points are one immutable list behind an
+// Automation on the audio thread. A bus's lanes and their points are one immutable list behind an
 // atomic pointer, replaced as a whole by the UI and freed once the renderer has let go of it.
 #include "internal.h"
 #include <stdlib.h>
 #include <string.h>
 
-static _Atomic(Autos *) live[DAW_MAX_TRACKS];
+static _Atomic(Autos *) live[DAW_BUSES];
 static Autos *retired;
 
-const Autos *autos_of(uint32_t track) { return atomic_load_explicit(&live[track], memory_order_acquire); }
+const Autos *autos_of(uint32_t bus) { return atomic_load_explicit(&live[bus], memory_order_acquire); }
 
 uint32_t autos_step(const Autos *a, uint64_t pos, bool rolling, uint32_t from, uint32_t n) {
     if (!a || !rolling) return n;
@@ -25,22 +25,22 @@ uint32_t autos_step(const Autos *a, uint64_t pos, bool rolling, uint32_t from, u
     return end;
 }
 
-int32_t daw_audio_set_autos(uint32_t track, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count) {
-    if (track >= DAW_MAX_TRACKS || lane_count > MAX_LANES) {
-        daw_log("warn", "auto.set", DAW_ERR_LIMIT, "no such track, or too many lanes: it keeps its previous automation");
+int32_t daw_audio_set_autos(uint32_t bus, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count) {
+    if (bus >= DAW_BUSES || lane_count > MAX_LANES) {
+        daw_log("warn", "auto.set", DAW_ERR_LIMIT, "no such bus, or too many lanes: it keeps its previous automation");
         return DAW_ERR_LIMIT;
     }
     Autos *fresh = NULL;
     if (lane_count) {
         fresh = calloc(1, sizeof *fresh + point_count * sizeof *points);
         if (!fresh) {
-            daw_log("error", "auto.set", DAW_ERR_NO_MEMORY, "no room for a track's automation: it keeps its previous one");
+            daw_log("error", "auto.set", DAW_ERR_NO_MEMORY, "no room for a bus's automation: it keeps its previous one");
             return DAW_ERR_NO_MEMORY;
         }
         memcpy(fresh->points, points, point_count * sizeof *points);
         for (size_t i = 0; i < lane_count; i++) {
             const DawLane *lane = &lanes[i];
-            if (lane->count == 0 || lane->kind > DAW_AUTO_PLUGIN || lane->slot > DAW_INSTRUMENT_SLOT || (uint64_t)lane->first + lane->count > point_count) {
+            if (lane->count == 0 || lane->kind > DAW_AUTO_LIMITER || lane->slot > DAW_INSTRUMENT_SLOT || (uint64_t)lane->first + lane->count > point_count) {
                 daw_log("warn", "auto.set", (int32_t)i, "a lane without a usable target or points was left out");
                 continue;
             }
@@ -49,7 +49,7 @@ int32_t daw_audio_set_autos(uint32_t track, const DawLane *lanes, size_t lane_co
             if (lane->kind == DAW_AUTO_PLUGIN) fresh->slots |= 1u << lane->slot;
         }
     }
-    Autos *old = atomic_exchange(&live[track], fresh);
+    Autos *old = atomic_exchange(&live[bus], fresh);
     if (old) {
         old->retired_at = engine_epoch();
         old->next_retired = retired;
@@ -73,7 +73,7 @@ void autos_poll(void) {
 
 // Only for shutdown, once nothing renders any more.
 void autos_free(void) {
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) free(atomic_exchange(&live[t], NULL));
+    for (int b = 0; b < DAW_BUSES; b++) free(atomic_exchange(&live[b], NULL));
     while (retired) {
         Autos *old = retired;
         retired = old->next_retired;

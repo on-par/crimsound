@@ -173,14 +173,14 @@ static void destroy(Plugin *p) {
     p->kind->destroy(p);
 }
 
-// Moves the controls in a track's plugin editors along with its automation.
-static void show_automation(uint32_t track) {
-    const Autos *a = autos_of(track);
+// Moves the controls in a bus's plugin editors along with its automation.
+static void show_automation(uint32_t bus) {
+    const Autos *a = autos_of(bus);
     if (!a || !a->slots) return;
     for (uint32_t i = 0; i < a->count; i++) {
         const DawLane *lane = &a->lanes[i];
         if (lane->kind != DAW_AUTO_PLUGIN || lane->slot >= SLOTS) continue;
-        Plugin *p = atomic_load(&slots[track][lane->slot].live);
+        Plugin *p = atomic_load(&slots[bus][lane->slot].live);
         const PluginParam *param = p && plugin_window_showing(p) ? plugin_param(p, lane->param) : NULL;
         if (param) p->kind->show(p, param, lane_height(a, lane, engine_position(), false));
     }
@@ -253,7 +253,7 @@ void plugins_poll(void) {
             *at = p->next_retired;
             destroy(p);
         }
-        for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) show_automation(t);
+        for (uint32_t b = 0; b < DAW_BUSES; b++) show_automation(b);
         for (int b = 0; b < DAW_BUSES; b++) {
             for (int s = 0; s < SLOTS; s++) {
                 Plugin *p = atomic_load(&slots[b][s].live);

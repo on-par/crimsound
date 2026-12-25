@@ -65,7 +65,7 @@ void clock_advance(Clock *c, uint32_t n);             // after it
 Clock clock_behind(const Clock *c, uint32_t lag);
 
 // automation.c
-#define AUTO_STEP 64 // automated settings are renewed at least this often, and at every point
+#define AUTO_STEP 32 // automated settings are renewed at least this often, and at every point
 #define MAX_LANES 64
 typedef struct Autos {
     struct Autos *next_retired;
@@ -76,7 +76,7 @@ typedef struct Autos {
     DawLane lanes[MAX_LANES];
     DawPoint points[];
 } Autos;
-const Autos *autos_of(uint32_t track); // valid until the end of the block, or NULL
+const Autos *autos_of(uint32_t bus); // valid until the end of the block, or NULL
 // The end of the stretch that begins `from` frames into a chunk of `n` at `pos`.
 uint32_t autos_step(const Autos *a, uint64_t pos, bool rolling, uint32_t from, uint32_t n);
 static inline float lane_height(const Autos *a, const DawLane *lane, uint64_t at, bool before) {
@@ -84,6 +84,19 @@ static inline float lane_height(const Autos *a, const DawLane *lane, uint64_t at
 }
 void autos_poll(void);
 void autos_free(void);
+
+// A place on the timeline as plugins and automation see it.
+typedef struct {
+    uint64_t pos;
+    bool rolling, offline;
+    double tempo;
+    const Autos *autos; // of the plugin's bus, or NULL
+} PluginTime;
+// The time of audio that is `lag` frames late.
+static inline PluginTime time_behind(const Clock *c, uint32_t lag, double tempo, const Autos *autos) {
+    Clock then = clock_behind(c, lag);
+    return (PluginTime){then.pos, then.rolling, c->offline, tempo, autos};
+}
 
 // buses.c: strips, sends and meters
 int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
@@ -133,7 +146,7 @@ void line_run(Line *line, uint32_t delay, float *l, float *r, uint32_t n);
 int32_t master_init(const DawSizes *sizes);
 void master_free(void);
 void master_reset(void);     // to silence, while nothing renders
-void master_limit(float *l, float *r, uint32_t n);
+void master_limit(const PluginTime *now, float *l, float *r, uint32_t n); // follows the master's automation
 void master_listen(const float *l, const float *r, uint32_t n);
 uint32_t master_latency(void);
 void master_poll(void);
@@ -148,17 +161,6 @@ void bounce_stop(void);      // cancels and waits, for shutdown
 void app_keep_awake(bool on);
 
 // plugins.m
-typedef struct {
-    uint64_t pos;
-    bool rolling, offline;
-    double tempo;
-    const Autos *autos; // of the plugin's track, or NULL
-} PluginTime;
-// The time of audio that is `lag` frames late.
-static inline PluginTime time_behind(const Clock *c, uint32_t lag, double tempo, const Autos *autos) {
-    Clock then = clock_behind(c, lag);
-    return (PluginTime){then.pos, then.rolling, c->offline, tempo, autos};
-}
 // Runs a bus's inserts in place on audio that is `lag` frames late. Real-time safe as far as the
 // plugins are.
 void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const Autos *autos, float *l, float *r, uint32_t n);

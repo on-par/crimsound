@@ -27,14 +27,14 @@ typedef struct {
     _Atomic uint32_t refs;
     CFMutableDataRef data;
     int64_t pos;
-} Stream;
+} StateStream;
 
-QUERY(stream_query, IID_IBStream)
+QUERY(state_stream_query, IID_IBStream)
 
-static uint32_t stream_add_ref(void *self) { return atomic_fetch_add(&((Stream *)self)->refs, 1) + 1; }
+static uint32_t state_stream_add_ref(void *self) { return atomic_fetch_add(&((StateStream *)self)->refs, 1) + 1; }
 
-static uint32_t stream_release(void *self) {
-    Stream *s = self;
+static uint32_t state_stream_release(void *self) {
+    StateStream *s = self;
     uint32_t left = atomic_fetch_sub(&s->refs, 1) - 1;
     if (left == 0) {
         CFRelease(s->data);
@@ -43,8 +43,8 @@ static uint32_t stream_release(void *self) {
     return left;
 }
 
-static tresult stream_read(void *self, void *to, int32_t n, int32_t *done) {
-    Stream *s = self;
+static tresult state_stream_read(void *self, void *to, int32_t n, int32_t *done) {
+    StateStream *s = self;
     int64_t room = CFDataGetLength(s->data) - s->pos;
     int32_t take = n < 0 || room <= 0 ? 0 : room < n ? (int32_t)room : n;
     if (take) memcpy(to, CFDataGetBytePtr(s->data) + s->pos, (size_t)take);
@@ -53,8 +53,8 @@ static tresult stream_read(void *self, void *to, int32_t n, int32_t *done) {
     return n < 0 ? kInvalidArgument : kResultOk;
 }
 
-static tresult stream_write(void *self, void *from, int32_t n, int32_t *done) {
-    Stream *s = self;
+static tresult state_stream_write(void *self, void *from, int32_t n, int32_t *done) {
+    StateStream *s = self;
     if (done) *done = 0;
     if (n < 0) return kInvalidArgument;
     if (s->pos + n > CFDataGetLength(s->data)) CFDataSetLength(s->data, s->pos + n);
@@ -64,8 +64,8 @@ static tresult stream_write(void *self, void *from, int32_t n, int32_t *done) {
     return kResultOk;
 }
 
-static tresult stream_seek(void *self, int64_t pos, int32_t mode, int64_t *now) {
-    Stream *s = self;
+static tresult state_stream_seek(void *self, int64_t pos, int32_t mode, int64_t *now) {
+    StateStream *s = self;
     int64_t base = mode == 0 ? 0 : mode == 1 ? s->pos : CFDataGetLength(s->data);
     if (mode < 0 || mode > 2 || base + pos < 0) return kInvalidArgument;
     s->pos = base + pos;
@@ -73,15 +73,15 @@ static tresult stream_seek(void *self, int64_t pos, int32_t mode, int64_t *now) 
     return kResultOk;
 }
 
-static tresult stream_tell(void *self, int64_t *pos) {
-    *pos = ((Stream *)self)->pos;
+static tresult state_stream_tell(void *self, int64_t *pos) {
+    *pos = ((StateStream *)self)->pos;
     return kResultOk;
 }
 
-static const struct IBStreamTable STREAM = {stream_query, stream_add_ref, stream_release, stream_read, stream_write, stream_seek, stream_tell};
+static const struct IBStreamTable STREAM = {state_stream_query, state_stream_add_ref, state_stream_release, state_stream_read, state_stream_write, state_stream_seek, state_stream_tell};
 
 IBStream *vst3_stream(NSData *content) {
-    Stream *s = calloc(1, sizeof *s);
+    StateStream *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->iface.v = &STREAM;
     s->refs = 1;
@@ -89,7 +89,7 @@ IBStream *vst3_stream(NSData *content) {
     return &s->iface;
 }
 
-NSData *vst3_stream_data(IBStream *s) { return [(__bridge NSData *)((Stream *)s)->data copy]; }
+NSData *vst3_stream_data(IBStream *s) { return [(__bridge NSData *)((StateStream *)s)->data copy]; }
 
 // Attribute lists and messages, which a plugin's two halves use to talk to each other. A plugin may
 // make them on any thread, its render thread included, so they are plain memory: a pool of blocks,

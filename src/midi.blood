@@ -59,13 +59,36 @@ pub fn MidiClip.content_at(c: MidiClip, tick: u64) -> Option<u64> {
 }
 
 /// Cuts the clip at `tick`, which must lie inside it, and returns the right half. Both halves keep
-/// all the notes, so lengthening one brings back what the cut hid.
+/// all the notes, so lengthening one brings back what the cut hid. A note that sounds across the cut
+/// becomes two; in a loop that would add one to every repeat, so there the right half stops looping.
 pub fn MidiClip.split(mut c: MidiClip, tick: u64) -> MidiClip {
     let left = tick - c.start
-    let offset = c.offset + left
-    if c.loop_len > 0 { offset = offset % c.loop_len }
-    let right = MidiClip { track: c.track, start: tick, len: c.len - left, offset, loop_len: c.loop_len, notes: [Note { selected: false, ..n } for n in c.notes] }
+    let held = [n for n in c.sounds() if n.start < tick && n.end > tick]
+    let right = c.clone()
+    right.start = tick
+    right.len -= left
+    right.offset += left
+    if c.loop_len > 0 { right.offset = right.offset % c.loop_len }
     c.len = left
+    right.select_only(.None)
+    if held.is_empty() { return right }
+    if c.loop_len > 0 {
+        right.notes = [Note { start: n.start - tick, len: n.end - n.start, pitch: n.pitch, velocity: n.velocity } for n in right.sounds()]
+        for n in held { right.notes.push(Note { start: 0, len: n.end - tick, pitch: n.pitch, velocity: n.velocity }) }
+        right.offset = 0
+        right.loop_len = 0
+        return right
+    }
+    let cut = right.offset
+    for i in 0..right.notes.len() {
+        let n = right.notes[i]
+        if n.start < c.offset || n.start >= cut || n.start + n.len <= cut { continue }
+        let rest = Note { start: cut, len: n.start + n.len - cut, ..n }
+        right.notes[i].len = cut - n.start
+        right.notes.push(rest)
+        c.notes[i].len = cut - n.start
+        c.notes.push(Note { selected: false, ..rest })
+    }
     right
 }
 

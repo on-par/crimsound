@@ -39,13 +39,15 @@ static Source sources[MAX_SOURCES];
 static Player players[DAW_MAX_TRACKS];
 static Regions *retired;
 
-// Multiplies `g`, the gains of `n` frames from `at` on, by a ramp.
+// Multiplies `g`, the gains of `n` frames from `at` on, by a ramp. Its start may lie before the
+// timeline's, as a negative number.
 static void apply_ramp(const DawRamp *ramp, uint64_t at, float *g, uint32_t n) {
-    if (ramp->up ? at >= ramp->to : at + n <= ramp->from) return;
-    float per_frame = ramp->to > ramp->from ? 1.0f / (float)(ramp->to - ramp->from) : 1.0f;
+    int64_t from = (int64_t)ramp->from, to = (int64_t)ramp->to, first = (int64_t)at;
+    if (ramp->up ? first >= to : first + n <= from) return;
+    float per_frame = to > from ? 1.0f / (float)(to - from) : 1.0f;
     for (uint32_t i = 0; i < n; i++) {
-        uint64_t f = at + i;
-        float t = f < ramp->from ? 0 : f >= ramp->to ? 1 : ((float)(f - ramp->from) + 0.5f) * per_frame;
+        int64_t f = first + i;
+        float t = f < from ? 0 : f >= to ? 1 : ((float)(f - from) + 0.5f) * per_frame;
         if (!ramp->up) t = 1 - t;
         g[i] *= ramp->curve == DAW_EQUAL_POWER ? sinf(t * (float)M_PI_2) : t;
     }

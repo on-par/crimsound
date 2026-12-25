@@ -15,7 +15,7 @@ typedef enum { NOTE_RENDER, NOTE_INPUT, NOTE_THREADS } NoteThread;
 void daw_note(NoteThread thread, const char *level, const char *op, int32_t status, const char *detail);
 
 // diag.c: the counters behind the diagnostics panel. Any thread may add to one.
-typedef enum { DIAG_OVERLOADS, DIAG_UNDERRUNS, DIAG_ALLOCATIONS, DIAG_NOTES, DIAG_MIDI, DIAG_LOUDNESS, DIAG_RESTARTS, DIAG_COUNTS } Diag;
+typedef enum { DIAG_OVERLOADS, DIAG_UNDERRUNS, DIAG_ALLOCATIONS, DIAG_NOTES, DIAG_MIDI, DIAG_LOUDNESS, DIAG_RESTARTS, DIAG_INPUT, DIAG_COUNTS } Diag;
 void diag_add(Diag what, uint32_t n);
 uint32_t diag_total(Diag what); // since the app started, whatever was reset
 void diag_init(void);
@@ -203,6 +203,10 @@ void midi_begin_offline(void); // instead of the two above: live events are igno
 void midi_reset(void);         // to silence, while nothing renders
 void midi_begin_chunk(uint32_t from);
 void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, float *r, uint32_t n);
+// Between these two a take collects what is played live.
+void midi_begin_take(void);
+void midi_end_take(void);
+bool midi_take_open(void);
 #define DAW_MIDI_DEVICES 64 // CoreMIDI sources that can be connected at once, numbered from 0
 void midi_device_event(uint32_t source, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b); // CoreMIDI's thread only
 // Main thread: a source was unplugged, so what it holds is let go.
@@ -241,9 +245,15 @@ bool engine_recording(void); // the take's first frame has been rendered and it 
 uint64_t engine_roll_host_time(void); // host time at which the take's first frame is heard, 0 until then
 uint64_t engine_roll_frame(void);
 uint64_t engine_take_length(void); // every pass of the loop counted
+// Which frame of the take the latest block began with, and when that is heard. False before the first,
+// or if it just changes. Any thread.
+bool engine_take_clock(uint64_t *frame, uint64_t *host_time);
+uint32_t engine_block(void); // the frames of the latest block
 // Repeats the loop, if `cycle` and it is on. Counts a bar in first, if that is on and nothing plays.
 void engine_begin_take(bool cycle);
 void engine_end_take(void);
+
+typedef struct Stream Stream; // stream.c
 
 // clips.c
 // Adds what a track plays to `l` and `r`. Real-time safe; call it for every chunk, rolling or not.
@@ -251,15 +261,15 @@ void clips_reset(void); // forgets what was heard last, while nothing renders
 void clips_mix(uint32_t track, uint64_t pos, bool rolling, bool offline, float *l, float *r, uint32_t frames);
 // Takes ownership of `samples` on success.
 int32_t clips_add(uint64_t start, float *samples, uint64_t frames, uint32_t channels, DawClip *out);
+// Adds a file that was just recorded, which `made` has been fed with. Takes `made` either way.
+int32_t clips_adopt(const char *path, uint64_t start, uint64_t frames, uint32_t channels, Stream *made, DawClip *out);
 // Reads what long files need at a place, before playback gets there. Does nothing without any.
 void clips_prepare(uint64_t pos);
 void clips_poll(void); // frees region lists the renderer has let go of
 void clips_free(void); // once nothing renders any more
 float clips_abs_peak(const float *samples, uint64_t count);
-int32_t wav_write(const uint8_t *path, size_t path_len, const float *samples, uint64_t frames, uint32_t channels);
 
 // stream.c: files too long to keep in memory
-typedef struct Stream Stream;
 typedef struct {
     uint64_t due; // in how many frames, roughly
     Stream *stream;
@@ -273,6 +283,7 @@ int32_t stream_feed(Stream *s, const float *samples, uint32_t frames);
 int32_t stream_end(Stream *s, ExtAudioFileRef file);
 void stream_free(Stream *s); // once nothing plays or wants it any more
 uint64_t stream_peaks(const Stream *s, float *out, size_t cap);
+uint64_t stream_new_peaks(const Stream *s, uint64_t from, float *out, size_t cap); // the finished ones from `from` on
 // Real-time safe unless `offline`: at most `*n` frames from `at` on, and how many. NULL if they have
 // not been read, which offline does not happen.
 const float *stream_frames(Stream *s, uint64_t at, uint32_t *n, bool offline);
@@ -297,8 +308,20 @@ void output_watch(void);
 void output_sleep(void);
 void output_wake(void);
 int32_t output_status(void);
+AudioDeviceID output_device(void);           // the one that is open, or kAudioObjectUnknown
+bool output_shares_clock(AudioDeviceID other); // the output is rendered by the clock of that device. Any thread that may block.
 
 // input.m
+void input_start(void);
+void input_stop(void);
+void input_poll(void); // main thread, often: opens the input again if it has changed
 bool input_is_open(void);
-uint64_t input_take_frames(void);
-bool input_take_open(void); // true while a take records the microphone, not MIDI
+int32_t input_status(void);
+
+// record.c
+int32_t record_status(void);
+void record_quit(void);
+
+// monitor.c, on the audio thread: reads the input for a chunk, then adds it to a track that wants it.
+void monitor_begin(const Clock *c, uint32_t n);
+void monitor_mix(uint32_t track, const Clock *c, float *l, float *r, uint32_t n);

@@ -329,6 +329,12 @@ uint64_t stream_peaks(const Stream *s, float *out, size_t cap) {
     return n;
 }
 
+uint64_t stream_new_peaks(const Stream *s, uint64_t from, float *out, size_t cap) {
+    uint64_t whole = s->bins - (s->in_bin != 0), n = from >= whole ? 0 : whole - from < cap ? whole - from : cap;
+    if (n) memcpy(out, s->peaks + from, n * sizeof *out);
+    return n;
+}
+
 // Nothing may play or want the stream any more.
 void stream_free(Stream *s) {
     if (!s) return;

@@ -67,6 +67,7 @@ void daw_audio_diag(DawDiag *out) {
         .lost_loudness = COUNT(DIAG_LOUDNESS),
         .restarts = COUNT(DIAG_RESTARTS),
         .streamed_mb = stream_megabytes(),
+        .lost_input = COUNT(DIAG_INPUT),
     };
 #undef COUNT
 }

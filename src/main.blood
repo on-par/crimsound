@@ -1,0 +1,65 @@
+/// Opens the window and runs the app loop.
+namespace daw
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePlay)
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Rewind)
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .Record)
+    v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods {}, .ToggleLoop)
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .ToggleMetronome)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Load)
+    v.key(ui.KeyIn.Backspace, ui.Mods {}, .DeleteClip)
+    v.col("root", ui.Box { h: .Fill, gap: 1.0, style: v.style(filled(LINE)) }) { mut v =>
+        draw_transport(s, mut v)
+        draw_arrange(s, mut v)
+        draw_mixer(s, mut v)
+    }
+}
+
+priv fn window() -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(WINDOW_W, WINDOW_H)
+            min: .Some(ui.app.Size.new(1200.0, 640.0))
+        }
+        capacity: 2048
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Audio } {
+        let status = Audio.init()
+        defer Audio.shutdown()
+        log("info", "app.start", "status=$status audio engine ready")
+
+        let s = State.new()
+        sync_engine(s)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened = false
+        while r.next(
+            mut s,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, "Blood DAW", window())
+                sh.on_change { info => Msg.Resized { width: info.w } }
+                // Fast while anything moves, otherwise just often enough to notice a lost device.
+                if s.animates() { sh.every("frame", std.time.millis(33), .Tick) } else { sh.every("idle", std.time.millis(500), .Tick) }
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut _cmds => update(mut s, msg) },
+        ) {
+            if !opened && r.is_open(ui.app.MAIN) {
+                opened = true
+                log("info", "window.open", "status=0 ${WINDOW_W}x${WINDOW_H}")
+            }
+        }
+        if s.engine.recording != 0 { finish_take(mut s) }
+        if !opened {
+            log("error", "window.open", "status=2 no window could be opened")
+            return 2
+        }
+        log("info", "app.exit", "status=0")
+        0
+    }
+}

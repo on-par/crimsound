@@ -1,0 +1,179 @@
+/// The arrange view: ruler, track headers, and lanes with clips, waveforms and the playhead.
+namespace daw
+
+/// Waveforms are one stroke per `WAVE_STEP` points, in tiles that stay under a canvas's 256 strokes.
+priv const WAVE_STEP: f32 = 2.0
+priv const TILE_W: f32 = 480.0
+
+pub fn draw_arrange(s: State, mut v: ui.View<Msg>) {
+    v.col("arrange", ui.Box { h: .Fill, style: v.style(filled(BG)) }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed { pt: RULER_H } }) { mut v =>
+            draw_tools(s, mut v)
+            draw_ruler(s, mut v)
+        }
+        v.scroll("tracks", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..s.tracks.len() {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: LANE_H } }) { mut v =>
+                    draw_header(s, i, mut v)
+                    draw_lane(s, i, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tools(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("tools", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, align: .Center, style: st }) { mut v =>
+        chip(mut v, "add", "+ Track", false, BLUE, 60.0, .AddTrack)
+        v.space()
+        let page = s.lane_w.to_f64() / s.pps.to_f64() * 0.5
+        chip(mut v, "left", "<", false, BLUE, 22.0, .Scroll { seconds: -page })
+        chip(mut v, "right", ">", false, BLUE, 22.0, .Scroll { seconds: page })
+        chip(mut v, "out", "-", false, BLUE, 22.0, .Zoom { factor: 0.7 })
+        chip(mut v, "in", "+", false, BLUE, 22.0, .Zoom { factor: 1.4 })
+    }
+}
+
+@derive(Copy)
+priv struct BarLine { bar: u64, x: f32 }
+
+/// Every visible bar line, skipping bars that would stand closer than `min_gap` points.
+priv fn bar_lines(s: State, min_gap: f32) -> Vec<BarLine> {
+    let bar_w = (s.bar_frames() / SAMPLE_RATE * s.pps.to_f64()).to_f32()
+    let step: u64 = 1
+    while bar_w * step.to_f32() < min_gap { step *= 2 }
+    let lines: Vec<BarLine> = []
+    let bar = (s.view_start.to_f64() / s.bar_frames()).to_u64() / step * step
+    while s.x_of(s.bar_start(bar)) < s.lane_w {
+        lines.push(BarLine { bar, x: s.x_of(s.bar_start(bar)) })
+        bar += step
+    }
+    lines
+}
+
+/// The strip on top sets the loop region by dragging, the scale below it moves the playhead.
+priv fn draw_ruler(s: State, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true, ..filled(PANEL) })
+    v.stack("ruler", ui.Box { h: .Fill, style: clip }) { mut v =>
+        let from = s.x_of(s.bar_start(s.loop_from))
+        let to = s.x_of(s.bar_start(s.loop_to))
+        fill(mut v, 0.0, 0.0, s.lane_w, LOOP_H, rgb(WELL))
+        fill(mut v, from, 1.0, to - from, LOOP_H - 2.0, rgb(if s.loop_on { YELLOW } else { 0x5a5a60 }), 3.0)
+        for l in bar_lines(s, 46.0) {
+            fill(mut v, l.x, LOOP_H, 1.0, RULER_H - LOOP_H, rgb(0x5a5a60))
+            write_at(mut v, "${l.bar + 1}", l.x + 4.0, LOOP_H + 3.0, 40.0, 10.0, rgb(MUTED))
+        }
+        let head = s.x_of(s.engine.position)
+        fill(mut v, head - 4.0, LOOP_H, 9.0, 9.0, rgb(TEXT), 4.5)
+        fill(mut v, head, LOOP_H, 1.0, RULER_H, rgb(TEXT))
+        v.col("hit", ui.Box { h: .Fill }) { mut v =>
+            v.col("loop", ui.Box { h: .Fixed { pt: LOOP_H } }) { mut v =>
+                v.on_drag { ev => if ev.kind is .Move { .Some(loop_msg(s, ev)) } else { .None } }
+            }
+            v.col("scale", ui.Box { h: .Fill }) { mut v =>
+                v.on_drag { ev => if ev.kind is .Start | .Move { .Some(.Seek { frame: s.frame_at(ev.x - ev.rect.x) }) } else { .None } }
+            }
+        }
+    }
+}
+
+priv fn loop_msg(s: State, ev: ui.DragEvent) -> Msg {
+    let a = s.frame_at(std.f32.min(ev.x, ev.start_x) - ev.rect.x).to_f64() / s.bar_frames()
+    let b = s.frame_at(std.f32.max(ev.x, ev.start_x) - ev.rect.x).to_f64() / s.bar_frames()
+    let from = a.to_u64()
+    .LoopBars { from, to: std.num.max(std.f64.ceil(b).to_u64(), from + 1) }
+}
+
+priv fn draw_header(s: State, i: u64, mut v: ui.View<Msg>) {
+    let t = s.tracks[i]
+    let st = v.style(ui.Style { bg: .Some(rgb(if s.selected_track == i { PANEL_HI } else { PANEL })), pad: ui.Insets { left: 14.0, top: 12.0, right: 10.0, bottom: 8.0 } })
+    v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 10.0, style: st }) { mut v =>
+        v.on_click(.SelectTrack { track: i })
+        fill(mut v, 0.0, 0.0, 5.0, LANE_H, rgb(track_color(i)))
+        fill(mut v, 0.0, LANE_H - 1.0, HEAD_W, 1.0, rgb(LINE))
+        v.text("name", t.name, v.style(ink(13.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+        v.row("buttons", ui.Box { gap: 5.0 }) { mut v => track_buttons(t, i, mut v) }
+    }
+}
+
+/// Record-arm, mute and solo: the same three buttons in the header and the mixer strip.
+pub fn track_buttons(t: Track, i: u64, mut v: ui.View<Msg>) {
+    chip(mut v, "arm", "R", t.arm, RED, 22.0, .Arm { track: i })
+    chip(mut v, "mute", "M", t.mute, BLUE, 22.0, .Mute { track: i })
+    chip(mut v, "solo", "S", t.solo, YELLOW, 22.0, .Solo { track: i })
+}
+
+priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { clip_children: true, ..filled(LANE) })
+    v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
+        v.on_drag { ev => if ev.kind is .Start { .Some(.Pick { track: i, frame: s.frame_at(ev.x - ev.rect.x) }) } else { .None } }
+        for l in bar_lines(s, 24.0) { fill(mut v, l.x, 0.0, 1.0, LANE_H, rgb(0x303034)) }
+        for c in 0..s.clips.len() {
+            let clip = s.clips[c]
+            if clip.track != i { continue }
+            let color = if clip.id < 0 { 0x6b6b70 } else { track_color(i) }
+            let name = if clip.id < 0 { "${clip.file} (missing)" } else { clip.file.clone() }
+            draw_clip_box(s, clip.start, clip.frames, name, color, s.selected_clip == .Some(c), mut v)
+        }
+        let live = s.engine.recording != 0 && s.tracks[i].arm
+        if live { draw_clip_box(s, s.engine.rec_start, s.engine.rec_frames, "Recording", RED, false, mut v) }
+        fill(mut v, 0.0, LANE_H - 1.0, s.lane_w, 1.0, rgb(LINE))
+        draw_waves(s, i, live, mut v)
+        v.col("playhead", ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            fill(mut v, s.x_of(s.engine.position), 0.0, 1.0, LANE_H, rgb(TEXT))
+        }
+    }
+}
+
+priv fn draw_clip_box(s: State, start: u64, frames: u64, name: str, color: u32, selected: bool, mut v: ui.View<Msg>) {
+    // Bounded to just outside the lane, so a long clip never makes an enormous rectangle.
+    let x0 = std.f32.max(s.x_of(start), -8.0)
+    let x1 = std.f32.min(s.x_of(start + frames), s.lane_w + 8.0)
+    if x1 <= x0 { return }
+    let base = rgb(color)
+    let body = ui.Color.over_srgb(rgb(LANE), base, if selected { 0.62 } else { 0.38 })
+    let edge = if selected { rgb(0xffffff) } else { base }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, 3.0, x1 - x0, LANE_H - 7.0), fill: body, radius: 5.0, border_w: 1.0, border_color: edge })
+    if x1 - x0 > 30.0 { write_at(mut v, name, x0 + 7.0, 5.0, x1 - x0 - 12.0, 10.0, rgb(TEXT)) }
+}
+
+priv fn draw_waves(s: State, track: u64, live: bool, mut v: ui.View<Msg>) {
+    v.row("waves", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        let x: f32 = 0.0
+        let n: u64 = 0
+        while x < s.lane_w {
+            let w = std.f32.min(TILE_W, s.lane_w - x)
+            v.canvas_static("tile$n", ui.Size { w, h: LANE_H }) { mut c =>
+                for k in s.clips {
+                    if k.track == track { paint_wave(s, k.start, k.frames, k.peaks.view_of(), x, w, mut c) }
+                }
+                if live { paint_wave(s, s.engine.rec_start, s.engine.rec_frames, s.take_peaks.view_of(), x, w, mut c) }
+            }
+            x += TILE_W
+            n += 1
+        }
+    }
+}
+
+/// Strokes the part of one clip's waveform that falls in the tile at `tile_x`.
+priv fn paint_wave(s: State, start: u64, frames: u64, peaks: [f32], tile_x: f32, tile_w: f32, mut c: ui.canvas.Ctx) {
+    let mid = LANE_H * 0.5 + 6.0
+    let half = LANE_H * 0.5 - 14.0
+    let style = ui.canvas.StrokeStyle { width: 1.3, ink: rgb(0xf2f4f8).with_alpha(0.82) }
+    let bins_per_pt = SAMPLE_RATE / s.pps.to_f64() / PEAK_FRAMES.to_f64()
+    let from = std.f32.max(0.0, s.x_of(start) - tile_x)
+    let to = std.f32.min(tile_w, s.x_of(start + frames) - tile_x)
+    let x = std.f32.ceil(from / WAVE_STEP) * WAVE_STEP
+    while x < to {
+        let first = (std.f32.max(0.0, x + tile_x - s.x_of(start)).to_f64() * bins_per_pt).to_u64()
+        let last = std.num.min(first + (WAVE_STEP.to_f64() * bins_per_pt).to_u64() + 1, peaks.len())
+        let peak: f32 = 0.0
+        for b in first..last { peak = std.f32.max(peak, peaks[b]) }
+        let h = std.f32.max(0.6, std.f32.min(1.0, peak) * half)
+        c.line(ui.canvas.Pt.new(x, mid - h), ui.canvas.Pt.new(x, mid + h), style)
+        x += WAVE_STEP
+    }
+}

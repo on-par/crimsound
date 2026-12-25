@@ -1,0 +1,245 @@
+/// Turns messages into state changes and engine calls.
+namespace daw
+
+pub const BPM_MIN: f32 = 40.0
+pub const BPM_MAX: f32 = 240.0
+
+priv const LIVE_BINS: u64 = 256
+
+priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+priv fn sync_track(s: State, i: u64) needs { Audio } {
+    let t = s.tracks[i]
+    Audio.set_track(i.to_u32(), gain_of(t.db), t.pan, flag(t.mute), flag(t.solo))
+}
+
+priv fn sync_tempo(s: State) needs { Audio } {
+    Audio.set_tempo(s.bpm)
+    Audio.set_loop(flag(s.loop_on), s.bar_start(s.loop_from), s.bar_start(s.loop_to))
+}
+
+pub fn sync_engine(s: State) needs { Audio } {
+    for i in 0..s.tracks.len() { sync_track(s, i) }
+    // Engine tracks past the session's own must not keep a solo from an earlier project.
+    for i in s.tracks.len()..MAX_TRACKS { Audio.set_track(i.to_u32(), 1.0, 0.0, 0, 0) }
+    Audio.set_master(gain_of(s.master_db))
+    Audio.set_metronome(flag(s.metronome))
+    sync_tempo(s)
+}
+
+/// Peaks jump up at once and fall back smoothly.
+priv fn falling(old: Levels, now: Levels) -> Levels {
+    let keep: f32 = 0.86
+    Levels {
+        peak_l: std.f32.max(now.peak_l, old.peak_l * keep)
+        peak_r: std.f32.max(now.peak_r, old.peak_r * keep)
+        rms_l: now.rms_l
+        rms_r: now.rms_r
+    }
+}
+
+priv fn levels_of(channel: u32) -> Levels needs { Audio } {
+    let l = Levels {}
+    Audio.take_levels(channel, mut l)
+    l
+}
+
+priv fn tick(mut s: State) needs { Audio } {
+    let e = EngineStatus {}
+    Audio.poll(mut e)
+    s.engine = e
+    let input = if e.input_open != 0 { levels_of(METER_INPUT) } else { Levels {} }
+    for i in 0..s.tracks.len() {
+        let now = levels_of(i.to_u32())
+        if s.tracks[i].arm {
+            now = Levels {
+                peak_l: std.f32.max(now.peak_l, input.peak_l), peak_r: std.f32.max(now.peak_r, input.peak_r)
+                rms_l: std.f32.max(now.rms_l, input.rms_l), rms_r: std.f32.max(now.rms_r, input.rms_r)
+            }
+        }
+        s.tracks[i].meter = falling(s.tracks[i].meter, now)
+    }
+    s.master = falling(s.master, levels_of(METER_MASTER))
+    if e.recording != 0 { read_take(mut s) }
+}
+
+priv fn read_take(mut s: State) needs { Audio } {
+    let bins = Vec.filled<f32>(LIVE_BINS, 0.0)
+    let n = LIVE_BINS
+    while n == LIVE_BINS {
+        n = Audio.take_peaks(s.take_peaks.len(), mut bins.items.slice_mut(0, LIVE_BINS))
+        for i in 0..n { s.take_peaks.push(bins[i]) }
+    }
+}
+
+priv fn input_problem(status: i32) -> str {
+    if status == ERR_MIC_PENDING { return "Allow microphone access, then record again" }
+    if status == ERR_MIC_DENIED { return "Microphone access is off in System Settings" }
+    "No usable audio input (status $status)"
+}
+
+/// There is one input, so one track at a time records it.
+priv fn arm_only(mut s: State, track: u64, on: bool) {
+    for t in mut s.tracks { t.arm = false }
+    s.tracks[track].arm = on
+    s.selected_track = track
+}
+
+priv fn toggle_arm(mut s: State, track: u64) needs { Audio } {
+    let on = !s.tracks[track].arm
+    arm_only(mut s, track, on)
+    if !on {
+        Audio.input_close()
+        s.message = "${s.tracks[track].name} disarmed"
+        return
+    }
+    let status = Audio.input_open()
+    s.message = if status == 0 { "${s.tracks[track].name} armed" } else { input_problem(status) }
+}
+
+priv fn start_take(mut s: State) needs { Audio } {
+    if s.armed() is .None {
+        let track = s.selected_track
+        arm_only(mut s, track, true)
+    }
+    s.take_peaks.clear()
+    let status = Audio.record_start()
+    s.message = if status == 0 { "Recording" } else { input_problem(status) }
+}
+
+/// Stops the transport, writes the take and puts it on the armed track.
+pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let track = s.armed() ?? s.selected_track
+    let file = try { next_take()? } catch {
+        std.sys.IoError { .. } => {
+            log("error", "take.name", "status=io cannot create $PROJECT_DIR/audio")
+            "take-unsaved.wav"
+        }
+    }
+    let got = EngineClip {}
+    let path = audio_path(file)
+    let status = Audio.record_stop(track.to_u32(), std.bytes.of_str(path), mut got)
+    s.take_peaks.clear()
+    if got.id < 0 {
+        s.message = "Nothing was recorded (status $status)"
+        return
+    }
+    s.message = if status == 0 { "Recorded $file" } else { "Take kept in memory, but $file was not written (status $status)" }
+    s.clips.push(Clip { track, file, start: got.start, frames: got.frames, id: got.id, peaks: clip_peaks(got) })
+    s.selected_clip = .Some(s.clips.len() - 1)
+}
+
+priv fn seek(mut s: State, frame: u64) needs { Audio } {
+    if s.engine.recording != 0 { return }
+    Audio.seek(frame)
+}
+
+/// A click in a lane selects the clip under it, or moves the playhead on empty space.
+priv fn pick(mut s: State, track: u64, frame: u64) needs { Audio } {
+    s.selected_track = track
+    s.selected_clip = .None
+    for i in 0..s.clips.len() {
+        let c = s.clips[i]
+        if c.track == track && frame >= c.start && frame < c.start + c.frames { s.selected_clip = .Some(i) }
+    }
+    if s.selected_clip is .None { seek(mut s, frame) }
+}
+
+priv fn delete_clip(mut s: State) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.selected_clip else { return }
+    s.selected_clip = .None
+    try {
+        let c = s.clips.remove(ix)?
+        if c.id >= 0 { Audio.clip_remove(c.id) }
+        s.message = "Removed ${c.file} from the timeline (its WAV stays on disk)"
+    } catch {
+        std.NotFound {} => log("warn", "clip.delete", "status=not_found index=$ix")
+    }
+}
+
+priv fn save_project(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        save(s)?
+        s.message = "Saved $PROJECT_DIR"
+        log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()}")
+    } catch {
+        e => {
+            s.message = "Save failed: $e"
+            log("error", "project.save", "status=io $e")
+        }
+    }
+}
+
+priv fn load_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let problem = try {
+        let missing = load(mut s)?
+        Audio.input_close()
+        Audio.seek(0)
+        s.view_start = 0
+        sync_engine(s)
+        log("info", "project.load", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} missing=$missing")
+        s.message = if missing == 0 { "Loaded $PROJECT_DIR" } else { "Loaded, but $missing clip(s) have no readable audio" }
+        return
+    } catch {
+        std.sys.IoError { kind, .. } => "status=io $kind"
+        std.Malformed { .. } => "status=malformed unsupported or inconsistent project"
+        std.json.Bad { .. } => "status=json project.json is not valid"
+    }
+    log("error", "project.load", problem)
+    s.message = "Could not load $PROJECT_DIR"
+}
+
+/// Pages the arrange view along with the playhead.
+priv fn follow(mut s: State) {
+    if s.engine.playing == 0 { return }
+    let x = s.x_of(s.engine.position)
+    if x < 0.0 || x > s.lane_w { s.view_start = s.engine.position }
+}
+
+pub fn update(mut s: State, msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let recording = s.engine.recording != 0
+    match msg {
+        .Tick => {}
+        .Resized { width } => s.lane_w = lane_width(width)
+        .TogglePlay => {
+            if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { Audio.play() }
+        }
+        .Stop => {
+            // A second Stop returns to the start, as in Logic.
+            if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { Audio.seek(0); s.view_start = 0 }
+        }
+        .Record => if recording { finish_take(mut s) } else { start_take(mut s) }
+        .Rewind => { seek(mut s, 0); if !recording { s.view_start = 0 } }
+        .ToggleLoop => { s.loop_on = !s.loop_on; sync_tempo(s) }
+        .LoopBars { from, to } => { s.loop_from = from; s.loop_to = to; s.loop_on = true; sync_tempo(s) }
+        .ToggleMetronome => { s.metronome = !s.metronome; Audio.set_metronome(flag(s.metronome)) }
+        .Bpm { value } => { s.bpm = value; sync_tempo(s) }
+        .Seek { frame } => seek(mut s, frame)
+        .Save => if recording { s.message = "Stop recording before saving" } else { save_project(mut s) }
+        .Load => {
+            if recording { s.message = "Stop recording before loading" } else { Audio.stop(); load_project(mut s) }
+        }
+        .AddTrack => {
+            if s.tracks.len() < MAX_TRACKS {
+                s.tracks.push(Track { name: "Audio ${s.tracks.len() + 1}" })
+                s.selected_track = s.tracks.len() - 1
+                sync_track(s, s.selected_track)
+            } else { s.message = "$MAX_TRACKS tracks is the limit" }
+        }
+        .SelectTrack { track } => s.selected_track = track
+        .Pick { track, frame } => pick(mut s, track, frame)
+        .DeleteClip => delete_clip(mut s)
+        .Arm { track } => if recording { s.message = "Stop recording before changing the armed track" } else { toggle_arm(mut s, track) }
+        .Mute { track } => { s.tracks[track].mute = !s.tracks[track].mute; sync_track(s, track) }
+        .Solo { track } => { s.tracks[track].solo = !s.tracks[track].solo; sync_track(s, track) }
+        .Fader { track, db } => { s.tracks[track].db = db; sync_track(s, track) }
+        .Pan { track, value } => { s.tracks[track].pan = value; sync_track(s, track) }
+        .MasterFader { db } => { s.master_db = db; Audio.set_master(gain_of(db)) }
+        .Zoom { factor } => s.pps = std.f32.clamp(s.pps * factor, 6.0, 200.0)
+        .Scroll { seconds } => {
+            s.view_start = std.f64.max(0.0, s.view_start.to_f64() + seconds * SAMPLE_RATE).to_u64()
+        }
+    }
+    tick(mut s)
+    follow(mut s)
+}

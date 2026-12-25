@@ -1,0 +1,118 @@
+/// The mixer: one channel strip per track and the master strip.
+namespace daw
+
+pub const MIXER_H: f32 = 290.0
+
+priv const FADER_H: f32 = 138.0
+priv const CAP_H: f32 = 22.0
+priv const MASTER_W: f32 = 104.0
+priv const PAN_W: f32 = 52.0
+
+pub fn draw_mixer(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 }, bg: .Some(rgb(LINE)) })
+    let room = s.lane_w + HEAD_W - MASTER_W - 16.0
+    let strip_w = std.f32.clamp(room / s.tracks.len().to_f32() - 4.0, 60.0, 92.0)
+    v.row("mixer", ui.Box { h: .Fixed { pt: MIXER_H }, gap: 4.0, style: st }) { mut v =>
+        for i in 0..s.tracks.len() { draw_strip(s, i, strip_w, mut v) }
+        v.space()
+        draw_master(s, mut v)
+    }
+}
+
+priv fn strip_style(selected: bool) -> ui.Style {
+    ui.Style { bg: .Some(rgb(if selected { PANEL_HI } else { PANEL })), radius: 5.0, pad: ui.Insets.xy(0.0, 8.0) }
+}
+
+priv fn draw_strip(s: State, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let t = s.tracks[i]
+    let st = v.style(strip_style(s.selected_track == i))
+    v.col_ix(i, ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.SelectTrack { track: i })
+        fill(mut v, 0.0, 0.0, w, 4.0, rgb(track_color(i)), 2.0)
+        ui.kit.slider(mut v, "pan", "${t.name} pan", t.pan, ui.kit.SliderSpec { min: -1.0, max: 1.0, step: 0.05, width: PAN_W }, .Dark) { p => Msg.Pan { track: i, value: p } }
+        v.text("panval", pan_text(t.pan), v.style(ink(9.0, ui.FACE_MEDIUM, MUTED, .Center)))
+        v.row("levels", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            draw_fader(mut v, "${t.name} volume", t.db) { db => Msg.Fader { track: i, db } }
+            draw_meter(mut v, t.meter)
+        }
+        v.text("db", db_text(t.db), v.style(ink(10.0, ui.FACE_MONO, TEXT, .Center)))
+        v.row("buttons", ui.Box { w: .Hug, gap: (w - 58.0) / 10.0 }) { mut v => strip_buttons(t, i, mut v) }
+        v.text("name", t.name, v.style(ink(10.0, ui.FACE_SEMIBOLD, TEXT, .Center)))
+    }
+}
+
+/// Narrower than the header's buttons, so 16 strips still fit.
+priv fn strip_buttons(t: Track, i: u64, mut v: ui.View<Msg>) {
+    chip(mut v, "arm", "R", t.arm, RED, 18.0, .Arm { track: i })
+    chip(mut v, "mute", "M", t.mute, BLUE, 18.0, .Mute { track: i })
+    chip(mut v, "solo", "S", t.solo, YELLOW, 18.0, .Solo { track: i })
+}
+
+priv fn draw_master(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(strip_style(false))
+    v.col("master", ui.Box { w: .Fixed { pt: MASTER_W }, h: .Fill, gap: 6.0, align: .Center, style: st }) { mut v =>
+        fill(mut v, 0.0, 0.0, MASTER_W, 4.0, rgb(TEXT), 2.0)
+        v.spacer("top", .Fill, .Fixed { pt: 41.0 })
+        v.row("levels", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            draw_fader(mut v, "Master volume", s.master_db) { db => Msg.MasterFader { db } }
+            draw_meter(mut v, s.master)
+        }
+        v.text("db", db_text(s.master_db), v.style(ink(10.0, ui.FACE_MONO, TEXT, .Center)))
+        let peak = std.f32.max(s.master.peak_l, s.master.peak_r)
+        v.text("clip", if peak > 1.0 { "CLIP" } else { "" }, v.style(ink(10.0, ui.FACE_BOLD, RED, .Center)))
+        v.text("name", "Master", v.style(ink(10.0, ui.FACE_SEMIBOLD, TEXT, .Center)))
+    }
+}
+
+priv fn pan_text(pan: f32) -> str {
+    let n = std.f32.round(pan.abs() * 100.0).to_u64()
+    if n == 0 { "C" } else if pan < 0.0 { "L$n" } else { "R$n" }
+}
+
+/// A vertical fader in dB. Up and Down move it by 1 dB, and activating it returns to 0 dB.
+priv fn draw_fader(mut v: ui.View<Msg>, label: str, db: f32, change: |f32| -> Msg) {
+    v.stack("fader", fixed(30.0, FADER_H)) { mut v =>
+        let travel = FADER_H - CAP_H
+        let y = (1.0 - db_ratio(db)) * travel
+        fill(mut v, 13.0, 0.0, 4.0, FADER_H, rgb(WELL), 2.0)
+        fill(mut v, 6.0, (1.0 - db_ratio(0.0)) * travel + CAP_H * 0.5, 18.0, 1.0, rgb(MUTED))
+        fill(mut v, 3.0, y, 24.0, CAP_H, rgb(0xb9b9c0), 4.0)
+        fill(mut v, 3.0, y + CAP_H * 0.5 - 1.0, 24.0, 2.0, rgb(0x2a2a2d))
+        let clear = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.button_box("hit", label, .Fill, .Fill, clear, change(0.0))
+        v.describe(0u8, "${db_text(db)} dB")
+        v.on_drag { ev =>
+            if ev.kind is .Cancel | .End { return .None }
+            let r = std.f32.clamp(1.0 - (ev.y - ev.rect.y - CAP_H * 0.5) / travel, 0.0, 1.0)
+            .Some(change(DB_FLOOR + r * (DB_TOP - DB_FLOOR)))
+        }
+        v.on_key(.Up, ui.Mods {}, change(std.f32.min(db + 1.0, DB_TOP)))
+        v.on_key(.Down, ui.Mods {}, change(std.f32.max(db - 1.0, DB_FLOOR)))
+    }
+}
+
+/// Left and right bars: the solid part is RMS, the faint part and its tip are the peak.
+priv fn draw_meter(mut v: ui.View<Msg>, m: Levels) {
+    v.stack("meter", fixed(17.0, FADER_H)) { mut v =>
+        meter_bar(mut v, 0.0, m.peak_l, m.rms_l)
+        meter_bar(mut v, 9.0, m.peak_r, m.rms_r)
+    }
+}
+
+priv fn meter_bar(mut v: ui.View<Msg>, x: f32, peak: f32, rms: f32) {
+    fill(mut v, x, 0.0, 8.0, FADER_H, rgb(WELL), 1.5)
+    let top = scale_of(peak)
+    let body = scale_of(rms)
+    // Green to -12 dB, yellow to 0 dB, red above.
+    meter_zone(mut v, x, 0.0, db_ratio(-12.0), top, body, GREEN)
+    meter_zone(mut v, x, db_ratio(-12.0), db_ratio(0.0), top, body, YELLOW)
+    meter_zone(mut v, x, db_ratio(0.0), 1.0, top, body, RED)
+    if top > 0.0 { fill(mut v, x, (1.0 - top) * FADER_H, 8.0, 1.5, rgb(0xffffff)) }
+}
+
+priv fn meter_zone(mut v: ui.View<Msg>, x: f32, lo: f32, hi: f32, peak: f32, rms: f32, color: u32) {
+    let faint = std.f32.min(peak, hi)
+    let solid = std.f32.min(rms, hi)
+    fill(mut v, x, (1.0 - faint) * FADER_H, 8.0, (faint - lo) * FADER_H, rgb(color).with_alpha(0.4))
+    fill(mut v, x, (1.0 - solid) * FADER_H, 8.0, (solid - lo) * FADER_H, rgb(color))
+}

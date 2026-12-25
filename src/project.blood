@@ -1,13 +1,11 @@
 /// Projects on disk: `project.json` beside an `audio/` folder of WAV takes.
 namespace daw
 
-pub const PROJECT_DIR: str = "projects/default"
-
 /// Version 2 added sends, returns and racks, version 3 plugin inserts, version 4 MIDI tracks and
 /// clips, instruments and shortened audio clips, version 5 trims, fades, takes and automation, version 6
 /// the master limiter and the export settings, version 7 controllers, input choices, reordered plugins
 /// and window layout. Every field they added has a default, so older projects still load.
-priv const PROJECT_VERSION: u64 = 7
+pub const PROJECT_VERSION: u64 = 7
 /// A day at 48 kHz.
 priv const MAX_FRAMES: u64 = 4_147_200_000
 
@@ -237,15 +235,11 @@ priv fn InsertFile.inserts(files: Vec<InsertFile>) -> Vec<Insert> {
     [Insert { slot: x.slot, id: x.id.clone(), name: x.name.clone(), bypass: x.bypass, state: x.state.clone() } for x in files]
 }
 
-pub fn audio_path(file: str) -> str { "$PROJECT_DIR/audio/$file" }
-
-priv fn project_path() -> str { "$PROJECT_DIR/project.json" }
-
 /// Creates the audio folder and returns the first take name used neither on disk nor in the session.
 pub fn next_take(s: State) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("$PROJECT_DIR/audio")?
+    std.sys.Fs.make_dir_all("${s.project.dir}/audio")?
     let n: u64 = 1
-    while s.source_named("take-$n.wav").is_some() || std.sys.Fs.exists(audio_path("take-$n.wav"))? { n += 1 }
+    while s.source_named("take-$n.wav").is_some() || std.sys.Fs.exists(s.audio_path("take-$n.wav"))? { n += 1 }
     "take-$n.wav"
 }
 
@@ -384,18 +378,14 @@ pub fn session_text(s: State) -> str {
 /// Puts marks in the place of plugins' states.
 priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in 0..files.len() { files[i].state = inserts[i].mark() } }
 
-pub fn save(s: State) needs { std.sys.Fs } fails { std.sys.IoError } { save_as(s, "project.json")? }
-
-/// Saves under another name in the project's folder.
-pub fn save_as(s: State, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// The session as `project.json` holds it.
+pub fn project_text(s: State) -> str {
     let p = ProjectFile.of(s)
     // A pass that is still being recorded is saved as far as it has come, and goes on.
     for i in 0..s.tracks.len() { save_passes(mut p.tracks[i].autos, s.tracks[i].autos) }
     for i in 0..s.auxes.len() { save_passes(mut p.auxes[i].autos, s.auxes[i].autos) }
     save_passes(mut p.master_autos, s.master.autos)
-    let text = std.json.encode(p)
-    std.sys.Fs.make_dir_all("$PROJECT_DIR/audio")?
-    std.sys.Fs.write_atomic("$PROJECT_DIR/$name", std.bytes.of_str(text))?
+    std.json.encode(p)
 }
 
 priv fn save_passes(mut files: Vec<AutoFile>, autos: Vec<AutoLane>) {
@@ -424,12 +414,30 @@ pub fn parts_of(s: State) -> Parts {
     Parts { strips, clips, bpm: s.bpm, limiter: s.limiter }
 }
 
-/// Replaces the session with the one on disk and returns how many clips have no readable audio.
-/// `s` is untouched if the project file itself can't be read.
-pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let p = std.json.decode<ProjectFile>(std.sys.Fs.read_text(project_path())?)?
-    if !p.valid() { fail std.Malformed { at: 0 } }
+/// A project of a version that this app does not know yet.
+pub struct Newer { version: u64 }
 
+/// All that is read of such a project.
+@derive(std.Json)
+priv struct AnyVersion { version: u64 }
+
+/// Replaces the session with the project `text` describes, which is kept at `place`, and returns how many
+/// clips have no readable audio. `s` is untouched if the text is refused.
+pub fn load(mut s: State, text: str, move place: Project) -> u64 needs { Audio } fails { std.Malformed, std.json.Bad, Newer } {
+    let version = std.json.decode<AnyVersion>(text)?.version
+    if version > PROJECT_VERSION { fail Newer { version } }
+    let p = std.json.decode<ProjectFile>(text)?
+    if !p.valid() { fail std.Malformed { at: 0 } }
+    take_project(mut s, p, place)
+}
+
+/// Replaces the session with an empty one.
+pub fn start_empty(mut s: State, move place: Project) needs { Audio } {
+    let _ = take_project(mut s, ProjectFile.of(State.new()), place)
+}
+
+priv fn take_project(mut s: State, p: ProjectFile, move place: Project) -> u64 needs { Audio } {
+    s.project = place
     for bus in s.buses() { for x in s.strip(bus).inserts { Audio.plugin_remove(bus.to_u32(), x.slot.to_u32()) } }
     s.arriving.clear()
     s.carry = .None
@@ -623,7 +631,7 @@ priv fn source_of(mut s: State, file: str, frames: u64) -> u64 needs { Audio } {
         return ix
     }
     let got = EngineClip { frames }
-    let path = audio_path(file)
+    let path = s.audio_path(file)
     // The shim logs a failure, and `id` stays negative.
     let _ = Audio.source_load(std.bytes.of_str(path), mut got)
     add_source(mut s, file.clone(), got)

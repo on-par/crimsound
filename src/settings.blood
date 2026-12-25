@@ -1,0 +1,109 @@
+/// What belongs to the user and not to a project: kept in settings.json in CrimSound's folder in
+/// Application Support.
+namespace daw
+
+/// A window's place on the screen. Only the shim knows what the numbers count from.
+@repr(C) @derive(Copy, std.Json)
+pub struct Frame { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+/// A command's own key, or none with an empty `key`.
+@derive(std.Json)
+pub struct KeyChoice { act: str, key: str }
+
+/// Export settings under a name. The folder and the file's name are the project's and stay out.
+@derive(std.Json)
+pub struct Preset { name: str, settings: ExportSettings }
+
+/// The heights and widths are 0 for the automatic ones.
+@derive(std.Json)
+pub struct Settings {
+    /// Projects by folder, the last one first.
+    recent: Vec<str> = []
+    /// The one opened or saved last, or empty.
+    last: str = ""
+    reopen: bool = true
+    keys: Vec<KeyChoice> = []
+    presets: Vec<Preset> = []
+    frame: Frame = Frame {}
+    inspector_w: f32 = 0.0
+    rack_h: f32 = 0.0
+    dock_h: f32 = 0.0
+    show_inspector: bool = true
+    show_rack: bool = true
+    show_mixer: bool = true
+    show_roll: bool = false
+}
+
+pub const PLACE_SUPPORT: u32 = 0
+pub const PLACE_MUSIC: u32 = 1
+pub const PLACE_BUNDLE: u32 = 2
+pub const PLACE_ARGUMENT: u32 = 3
+priv const MAX_RECENT: u64 = 10
+/// How often it is looked whether anything changed.
+priv const LOOK_MS: u64 = 1000
+
+/// One of the folders above, or empty.
+pub fn place_named(which: u32) -> str needs { Audio } {
+    let room = Vec.filled<u8>(MAX_PATH, 0)
+    let n = Audio.app_place(which, mut room.items.slice_mut(0, MAX_PATH))
+    if n <= 0 { "" } else { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" }
+}
+
+priv fn settings_path(s: State) -> str { "${s.support}/settings.json" }
+
+/// Reads the settings, which are the defaults when there are none. A file that cannot be read is put
+/// aside, so that it is not lost when the next one is written.
+pub fn read_settings(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = settings_path(s)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .NotFound { log("warn", "settings.read", "status=io $kind the defaults apply") }
+            return
+        }
+        std.Malformed { .. } => ""
+    }
+    try { s.settings = std.json.decode<Settings>(text)? } catch {
+        std.json.Bad { .. } => {
+            log("warn", "settings.read", "status=json the defaults apply, and the file is kept as settings.json.bad")
+            try { std.sys.Fs.rename(path, "$path.bad")? } catch { e => log("warn", "settings.keep", "status=io $e") }
+            return
+        }
+    }
+    s.show_inspector = s.settings.show_inspector
+    s.show_rack = s.settings.show_rack
+    s.show_mixer = s.settings.show_mixer
+    s.roll.open = s.settings.show_roll
+    s.settings_text = std.json.encode(s.settings)
+}
+
+/// Writes the settings if they differ from what is on disk; `now` without waiting for the next look.
+pub fn keep_settings(mut s: State, now: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.support == "" || (!now && s.engine.now_ms < s.settings_ms + LOOK_MS) { return }
+    s.settings_ms = s.engine.now_ms
+    let frame = Frame {}
+    if s.placed_window && Audio.app_frame(mut frame) != 0 { s.settings.frame = frame }
+    s.settings.show_inspector = s.show_inspector
+    s.settings.show_rack = s.show_rack
+    s.settings.show_mixer = s.show_mixer
+    s.settings.show_roll = s.roll.open
+    let text = std.json.encode(s.settings)
+    if text == s.settings_text { return }
+    try {
+        std.sys.Fs.make_dir_all(s.support)?
+        std.sys.Fs.write_atomic(settings_path(s), std.bytes.of_str(text))?
+    } catch { e => log("warn", "settings.write", "status=io $e") }
+    // Also after a failure, which would only repeat itself.
+    s.settings_text = text
+}
+
+/// Puts a project first among the recent ones, and makes it the one to open next time.
+pub fn remember_project(mut s: State, dir: str) {
+    forget_project(mut s, dir)
+    let recent: Vec<str> = []
+    recent.push(dir.clone())
+    for r in s.settings.recent { if recent.len() < MAX_RECENT { recent.push(r.clone()) } }
+    s.settings.recent = recent
+    s.settings.last = dir.clone()
+}
+
+pub fn forget_project(mut s: State, dir: str) { s.settings.recent = [r.clone() for r in s.settings.recent if r != dir] }

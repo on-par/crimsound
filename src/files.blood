@@ -1,0 +1,525 @@
+/// New, Open, Save and Save As, the questions they ask, and what is kept in case the app crashes.
+///
+/// A project is a folder with `project.json` and `audio/`. A session that has no folder yet keeps its
+/// audio in a scratch folder in Application Support, where every session also has its recovery file.
+///
+/// `project.json` is only ever replaced by the session that read or wrote it last. That is told by its
+/// contents, so it also holds when something else has changed the file since.
+namespace daw
+
+/// Where projects made in the repository are.
+pub const DEFAULT_PROJECT: str = "projects/default"
+
+pub struct Project {
+    /// The project's folder, or the scratch folder of one that has none yet.
+    dir: str = DEFAULT_PROJECT
+    untitled: bool = false
+    /// The mark of the `project.json` that was read or written last. 0 if there was none.
+    seen: u64 = 0
+}
+
+/// The scratch folder of a session: `dir` is empty without one, `lock` keeps other instances off it.
+pub struct Scratch {
+    dir: str = ""
+    lock: i32 = -1
+    /// The state in the recovery file, and since when the session differs from it, or 0.
+    kept_id: Option<u64> = .None
+    since_ms: u64 = 0
+}
+
+/// What goes on once the user has said what is to become of unsaved changes.
+pub enum Then { New, Open { dir: str }, Revert, Quit }
+
+pub enum Ask {
+    Unsaved { then: Then }
+    /// What `project.json` holds is not what this session knows of it.
+    Replace
+    Recover { dir: str, name: str }
+    Notice { title: str, text: str }
+}
+
+@derive(Copy)
+pub enum Reply { Yes, No, Cancel }
+
+@derive(std.Json)
+priv struct RecoveryFile { dir: str, untitled: bool, seen: u64, project: str }
+
+pub const ANSWER_CANCEL: u32 = 1
+pub const ANSWER_OPEN: u32 = 2
+pub const ANSWER_SAVE: u32 = 3
+/// How long a change may go without being in the recovery file.
+priv const AUTOSAVE_MS: u64 = 20_000
+
+/// Tells contents apart (FNV-1a), never 0.
+priv fn mark_of(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..bytes.len() { h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211) }
+    std.num.max(h, 1)
+}
+
+/// The last part of a path.
+pub fn leaf(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 { end -= 1 }
+    let from: u64 = 0
+    for i in 0..end { if path.byte(i) == 47 && i + 1 < end { from = i + 1 } }
+    path[from..end].clone()
+}
+
+/// Everything before the last part.
+pub fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47 && i + 1 < path.len() { end = i } }
+    if end == 0 { if path.starts_with("/") { "/" } else { "." } } else { path[0..end].clone() }
+}
+
+pub fn State.project_name(s: State) -> str { if s.project.untitled { "Untitled" } else { leaf(s.project.dir) } }
+
+pub fn State.audio_path(s: State, file: str) -> str { "${s.project.dir}/audio/$file" }
+
+/// Where exports go unless the user chose a folder.
+pub fn State.export_dir(s: State) -> str {
+    if s.export.settings.folder != "" { return s.export.settings.folder.clone() }
+    if s.project.untitled && s.music != "" { "${s.music}/Exports" } else { "${s.project.dir}/exports" }
+}
+
+priv fn notice(mut s: State, title: str, text: str) {
+    s.message = title.clone()
+    s.ask = .Some(.Notice { title: title.clone(), text: text.clone() })
+}
+
+// Launch
+
+/// Decides what the app starts with: the project the command line names; in the repository, where it runs
+/// from its folder, `projects/default`; else the last project, if that is wanted and it is still there;
+/// else an empty session.
+pub fn start_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.support = place_named(PLACE_SUPPORT)
+    s.music = place_named(PLACE_MUSIC)
+    read_settings(mut s)
+    s.bindings = bindings_of(s.settings.keys)
+    begin_scratch(mut s)
+    let bundled = place_named(PLACE_BUNDLE) != ""
+    let here = std.sys.Fs.resolve(".") ?? ""
+    let in_repo = !bundled && here != "" && here != "/" && ((std.sys.Fs.exists("package.blood") ?? false) || (std.sys.Fs.exists("projects") ?? false))
+    if in_repo { s.home = "$here/projects" } else if s.music != "" { s.home = s.music.clone() }
+    let named = place_named(PLACE_ARGUMENT)
+    let last = s.settings.last.clone()
+    if named != "" { open_project(mut s, named) }
+    else if in_repo {
+        let dir = "$here/$DEFAULT_PROJECT"
+        if std.sys.Fs.exists("$dir/project.json") ?? false { open_project(mut s, dir) } else { s.project = Project { dir } }
+    } else if s.settings.reopen && last != "" && (std.sys.Fs.exists("$last/project.json") ?? false) { open_project(mut s, last) }
+    // Nothing was opened, or it could not be.
+    if s.project.seen == 0 && !(in_repo && named == "") { s.project = Project { dir: s.scratch.dir.clone(), untitled: s.scratch.dir != "" } }
+    if s.project.dir == "" { s.project = Project {} }
+    find_recovery(mut s)
+}
+
+// Scratch folders
+
+/// Gives the session a scratch folder of its own. Without one it goes on, only without recovery.
+priv fn begin_scratch(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.scratch = Scratch {}
+    if s.support == "" { return }
+    let n: u64 = 1
+    try {
+        while std.sys.Fs.exists("${s.support}/Sessions/session-$n")? { n += 1 }
+        let dir = "${s.support}/Sessions/session-$n"
+        std.sys.Fs.make_dir_all(dir)?
+        s.scratch = Scratch { lock: Audio.app_lock(std.bytes.of_str("$dir/lock")), dir }
+    } catch { e => log("error", "session.begin", "status=io $e there is no recovery for this session") }
+}
+
+/// Gives up the session's scratch folder.
+priv fn end_scratch(mut s: State, keep_audio: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let done = std.mem.replace(mut s.scratch, Scratch {})
+    Audio.app_unlock(done.lock)
+    if done.dir != "" { drop_scratch(done.dir, keep_audio) }
+}
+
+/// Removes a scratch folder. With `keep_audio`, audio in it goes to the Trash: it is in no project.
+priv fn drop_scratch(dir: str, keep_audio: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let recorded = false
+    if keep_audio { try { recorded = !std.sys.Fs.list("$dir/audio")?.is_empty() } catch { std.sys.IoError { .. } => {} } }
+    if recorded {
+        let status = Audio.app_trash(std.bytes.of_str(dir))
+        log(if status == 0 { "info" } else { "warn" }, "session.trash", "status=$status audio that is in no project: $dir")
+        return
+    }
+    try { std.sys.Fs.remove_tree(dir)? } catch { e => log("warn", "session.end", "status=io $e $dir stays") }
+}
+
+/// Looks for what a crash has left, and asks about the first. A folder whose lock is held belongs to
+/// another instance that runs.
+priv fn find_recovery(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.support == "" { return }
+    let all = try { std.sys.Fs.list("${s.support}/Sessions")? } catch { std.sys.IoError { .. } => return }
+    for entry in all {
+        let dir = "${s.support}/Sessions/${entry.name}"
+        if dir == s.scratch.dir || entry.kind != .Dir { continue }
+        let lock = Audio.app_lock(std.bytes.of_str("$dir/lock"))
+        if lock < 0 { continue }
+        Audio.app_unlock(lock)
+        if std.sys.Fs.exists("$dir/recovery.json") ?? false {
+            let name = try { let f = read_recovery(dir)?; if f.untitled { "an untitled project" } else { leaf(f.dir) } } catch {
+                _ => {
+                    log("warn", "recovery.read", "status=2 $dir cannot be read and is left alone")
+                    continue
+                }
+            }
+            s.ask = .Some(.Recover { dir, name })
+            return
+        }
+        // Nothing to recover but perhaps a recording, which `drop_scratch` keeps.
+        drop_scratch(dir, true)
+    }
+}
+
+priv fn read_recovery(dir: str) -> RecoveryFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<RecoveryFile>(std.sys.Fs.read_text("$dir/recovery.json")?)?
+}
+
+/// Opens what a crash has left. It counts as unsaved, and saving it still notices if its project has
+/// changed since.
+priv fn recover(mut s: State, dir: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let done = try {
+        let f = read_recovery(dir)?
+        let place = Project { dir: if f.untitled { dir.clone() } else { f.dir.clone() }, untitled: f.untitled, seen: f.seen }
+        let missing = load(mut s, f.project, place)?
+        end_scratch(mut s, true)
+        s.scratch = Scratch { dir: dir.clone(), lock: Audio.app_lock(std.bytes.of_str("$dir/lock")) }
+        settle_in(mut s, missing, "Recovered ${s.project_name()}. Save it to keep it")
+        // No step has this number, so that nothing counts as saved.
+        s.history.saved_id = std.u64.MAX
+        s.scratch.kept_id = .Some(s.history.now_id)
+        true
+    } catch { _ => false }
+    if !done {
+        log("error", "recovery.open", "status=2 $dir")
+        notice(mut s, "The session could not be recovered", "What was kept of it stays in $dir.")
+    }
+}
+
+/// Keeps the session in the recovery file once it has had unsaved changes for a while. `now` without
+/// waiting. Not in the middle of a gesture, which the next look will find over.
+pub fn autosave(mut s: State, now: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.scratch.dir == "" || s.export.running() { return }
+    if !s.edited() || s.scratch.kept_id == .Some(s.history.now_id) {
+        s.scratch.since_ms = 0
+        if !s.edited() && s.scratch.kept_id.is_some() {
+            s.scratch.kept_id = .None
+            try { std.sys.Fs.remove("${s.scratch.dir}/recovery.json")? } catch { e => log("warn", "recovery.remove", "status=io $e") }
+        }
+        return
+    }
+    if s.scratch.since_ms == 0 { s.scratch.since_ms = std.num.max(s.engine.now_ms, 1) }
+    if !now {
+        if s.engine.now_ms < s.scratch.since_ms + AUTOSAVE_MS || s.engine.recording != 0 { return }
+        if s.history.open.is_some() || s.touch.is_some() || s.writes_autos() || s.engine.mouse_down != 0 || !(s.drag is .Nothing) { return }
+    }
+    let text = whole_text(mut s)
+    let f = RecoveryFile { dir: s.project.dir.clone(), untitled: s.project.untitled, seen: s.project.seen, project: text }
+    try {
+        std.sys.Fs.write_atomic("${s.scratch.dir}/recovery.json", std.bytes.of_str(std.json.encode(f)))?
+        log("debug", "recovery.write", "status=0 ${s.project_name()}")
+    } catch { e => log("error", "recovery.write", "status=io $e") }
+    // Also after a failure: it is tried again with the next change.
+    s.scratch.kept_id = .Some(s.history.now_id)
+    s.scratch.since_ms = 0
+}
+
+// Asking first
+
+/// Does what would lose unsaved changes, after asking about them. A take that is being recorded is ended
+/// and kept when the app is to quit; otherwise it has to be stopped first.
+pub fn request(mut s: State, move then: Then) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.engine.recording != 0 {
+        if !(then is .Quit) {
+            s.message = "Stop recording first"
+            return
+        }
+        finish_take(mut s)
+        s.history.label = "Record"
+    }
+    flush_inserts(mut s)
+    commit(mut s)
+    if s.edited() { s.ask = .Some(.Unsaved { then }) } else { carry_out(mut s, then) }
+}
+
+priv fn carry_out(mut s: State, move then: Then) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.ask = .None
+    match then {
+        .New => new_project(mut s)
+        .Open { dir } => open_project(mut s, dir)
+        .Revert => { let dir = s.project.dir.clone(); open_project(mut s, dir) }
+        .Quit => s.quits = true
+    }
+}
+
+pub fn answer(mut s: State, reply: Reply) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(ask) = std.mem.take(mut s.ask) else { return }
+    match ask {
+        .Notice { .. } => {}
+        .Unsaved { then } => match reply {
+            .Yes => {
+                s.after_save = .Some(then)
+                save_project(mut s, false)
+            }
+            .No => carry_out(mut s, then)
+            .Cancel => {}
+        }
+        .Replace => match reply {
+            .Yes => save_project(mut s, true)
+            .No => ask_place(mut s)
+            .Cancel => s.after_save = .None
+        }
+        .Recover { dir, .. } => match reply {
+            .Yes => recover(mut s, dir)
+            .No => {
+                drop_scratch(dir, true)
+                find_recovery(mut s)
+            }
+            .Cancel => s.message = "The unsaved session will be offered again next time"
+        }
+    }
+}
+
+/// What waited for a save goes on.
+priv fn saved(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    mark_saved(mut s)
+    let dir = s.project.dir.clone()
+    remember_project(mut s, dir)
+    autosave(mut s, false)
+    if std.mem.take(mut s.after_save) is .Some(then) { carry_out(mut s, then) }
+}
+
+// New and Open
+
+/// The transport and the view for a session that has just been put in place of another.
+priv fn settle_in(mut s: State, missing: u64, title: str) needs { Audio, std.sys.Stdio } {
+    s.after_save = .None
+    s.live.clear()
+    Audio.stop()
+    Audio.seek(0)
+    Audio.reset_loudness()
+    s.view_start = 0
+    s.lanes_top = 0.0
+    sync_engine(s)
+    forget_history(mut s)
+    let silent = silent_inserts(s)
+    log("info", "project.load", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()} missing=$missing silent_plugins=$silent")
+    s.message = if missing > 0 { "$title, but $missing clip(s) have no readable audio" } else if silent > 0 { "$title, but $silent plugin(s) did not start" } else { title.clone() }
+}
+
+priv fn silent_inserts(s: State) -> u64 {
+    let n: u64 = 0
+    for bus in s.buses() { for x in s.strip(bus).inserts { if x.status != 0 && x.status != PLUGIN_LOADING { n += 1 } } }
+    n
+}
+
+priv fn new_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    end_scratch(mut s, true)
+    begin_scratch(mut s)
+    let place = Project { dir: s.scratch.dir.clone(), untitled: true }
+    if place.dir == "" { place = Project { dir: "${std.sys.Fs.resolve(".") ?? "."}/projects/untitled" } }
+    start_empty(mut s, place)
+    settle_in(mut s, 0, "New project")
+}
+
+/// Opens the project in a folder, or the one a `project.json` belongs to. If that fails, the session stays
+/// as it was, and the user learns why.
+priv fn open_project(mut s: State, path: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let dir = if leaf(path) == "project.json" { folder_of(path) } else { path.clone() }
+    while dir.len() > 1 && dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+    let name = leaf(dir)
+    let backup = if std.sys.Fs.exists("$dir/project.json.bak") ?? false { " The version saved before it is in project.json.bak." } else { "" }
+    let problem = try {
+        let text = std.sys.Fs.read_text("$dir/project.json")?
+        let missing = load(mut s, text, Project { dir: dir.clone(), seen: mark_of(std.bytes.of_str(text)) })?
+        end_scratch(mut s, true)
+        begin_scratch(mut s)
+        settle_in(mut s, missing, "Opened $name")
+        remember_project(mut s, dir)
+        return
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log("error", "project.load", "status=io $kind $dir")
+            if kind == .NotFound || kind == .NotDir {
+                forget_project(mut s, dir)
+                "There is no project here: ${home_text(s, dir)} has no project.json."
+            } else { "${home_text(s, dir)}/project.json could not be read ($kind)." }
+        }
+        std.Malformed { .. } => { log("error", "project.load", "status=malformed $dir"); "Its project.json contradicts itself or is not text.$backup" }
+        std.json.Bad { .. } => { log("error", "project.load", "status=json $dir"); "Its project.json is damaged.$backup" }
+        Newer { version } => { log("error", "project.load", "status=newer version=$version $dir"); "It was saved by a newer CrimSound, in version $version of the format. This one reads up to version $PROJECT_VERSION." }
+    }
+    notice(mut s, "$name was not opened", "$problem The project you had open is still open.")
+}
+
+/// A path as people read it, with ~ for the user's own folder.
+priv fn home_text(s: State, path: str) -> str {
+    let user = if s.music == "" { "" } else { folder_of(folder_of(s.music)) }
+    if user.len() > 1 && path.starts_with("$user/") { "~${path[user.len()..path.len()]}" } else { path.clone() }
+}
+
+pub fn ask_project(s: State) needs { Audio } { Audio.app_ask_open(std.bytes.of_str(s.home)) }
+
+// Save
+
+/// The whole session as a project's text, with what is still held or recorded as far as it has come.
+priv fn whole_text(mut s: State) -> str needs { Audio, std.sys.Stdio } {
+    // Whatever is being recorded or held goes on, and becomes a step of its own when it ends.
+    let busy = s.writes_autos() || s.touch.is_some()
+    if !busy {
+        flush_inserts(mut s)
+        commit(mut s)
+    }
+    collect_states(mut s)
+    if !busy { rebase(mut s) }
+    project_text(s)
+}
+
+/// The contents of a file, or none if there is no such file.
+priv fn bytes_at(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.read(path)?)
+}
+
+/// Saves the project in its folder; one without a folder asks for it. Unless `replace`, a `project.json`
+/// that is not the one this session read or wrote is only replaced after asking.
+pub fn save_project(mut s: State, replace: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.project.untitled {
+        ask_place(mut s)
+        return
+    }
+    let path = "${s.project.dir}/project.json"
+    let text = whole_text(mut s)
+    try {
+        let there = bytes_at(path)?
+        if there is .Some(old) {
+            if !replace && mark_of(old.view_of()) != s.project.seen {
+                s.ask = .Some(.Replace)
+                return
+            }
+        }
+        std.sys.Fs.make_dir_all("${s.project.dir}/audio")?
+        if there is .Some(old) { std.sys.Fs.write_atomic("$path.bak", old.view_of())? }
+        std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Ordered)?
+    } catch { e => { save_failed(mut s, s.project.dir.clone(), "$e", "${e.kind}"); return } }
+    s.project.seen = mark_of(std.bytes.of_str(text))
+    s.message = "Saved ${s.project_name()}"
+    log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()} ${s.project.dir}")
+    saved(mut s)
+}
+
+priv fn save_failed(mut s: State, folder: str, detail: str, why: str) needs { std.sys.Stdio } {
+    s.after_save = .None
+    log("error", "project.save", "status=io $detail")
+    notice(mut s, "The project was not saved", "${home_text(s, folder)} could not be written to ($why). What was saved before is as it was. Choose File, Save As to save it elsewhere.")
+}
+
+/// Asks for the place to save at.
+pub fn ask_place(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let dir = if s.project.untitled { s.home.clone() } else { folder_of(s.project.dir) }
+    if s.project.untitled { try { std.sys.Fs.make_dir_all(dir)? } catch { e => log("warn", "project.home", "status=io $e") } }
+    let name = if s.project.untitled { "Untitled" } else { "${s.project_name()} copy" }
+    Audio.app_ask_save(std.bytes.of_str(dir), std.bytes.of_str(name))
+}
+
+/// Saves the project as a new folder and goes on there. The new folder is built beside its place and
+/// moved there at the end, so that it is whole or not there at all. The panel has asked about a project
+/// that is there already, which goes to the Trash. A folder of something else is never replaced.
+priv fn save_as(mut s: State, dir: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let title = leaf(dir)
+    if !s.project.untitled && dir == s.project.dir {
+        save_project(mut s, false)
+        return
+    }
+    if s.project.dir.starts_with("$dir/") || dir.starts_with("${s.project.dir}/") {
+        s.after_save = .None
+        notice(mut s, "The project was not saved", "One project cannot be inside another. Choose a folder outside ${s.project_name()}.")
+        return
+    }
+    let build = "${folder_of(dir)}/.$title.saving"
+    let text = whole_text(mut s)
+    let missing: u64 = 0
+    let moved = ""
+    try {
+        if std.sys.Fs.exists(dir)? && !(std.sys.Fs.exists("$dir/project.json")? || (std.sys.Fs.list(dir)?.is_empty())) {
+            s.after_save = .None
+            notice(mut s, "The project was not saved", "$title is there already and is no project. Choose another name.")
+            return
+        }
+        if std.sys.Fs.exists(build)? { std.sys.Fs.remove_tree(build)? }
+        std.sys.Fs.make_dir_all("$build/audio")?
+        for x in s.sources {
+            let from = s.audio_path(x.file)
+            if std.sys.Fs.exists(from)? { let _ = std.sys.Fs.copy_file_with(from, "$build/audio/${x.file}", std.sys.CopyOptions {})? } else { missing += 1 }
+        }
+        std.sys.Fs.write_durable("$build/project.json", std.bytes.of_str(text), .Ordered)?
+        if std.sys.Fs.exists(dir)? {
+            let n: u64 = 1
+            moved = "$dir (replaced)"
+            while std.sys.Fs.exists(moved)? { n += 1; moved = "$dir (replaced $n)" }
+            std.sys.Fs.rename(dir, moved)?
+        }
+        std.sys.Fs.rename(build, dir)?
+    } catch {
+        e => {
+            try { if moved != "" && !std.sys.Fs.exists(dir)? { std.sys.Fs.rename(moved, dir)? } } catch { e2 => log("error", "project.save_as", "status=io $e2 the old project is at $moved") }
+            try { if std.sys.Fs.exists(build)? { std.sys.Fs.remove_tree(build)? } } catch { e2 => log("warn", "project.save_as", "status=io $e2 $build stays") }
+            save_failed(mut s, folder_of(dir), "$e", "${e.kind}")
+            return
+        }
+    }
+    if moved != "" { let _ = Audio.app_trash(std.bytes.of_str(moved)) }
+    let was_untitled = s.project.untitled
+    s.project = Project { dir: dir.clone(), seen: mark_of(std.bytes.of_str(text)) }
+    if was_untitled {
+        // Its audio has just been copied.
+        end_scratch(mut s, missing > 0)
+        begin_scratch(mut s)
+    }
+    s.message = if missing > 0 { "Saved $title, without $missing audio file(s) that are missing" } else { "Saved $title" }
+    log("info", "project.save_as", "status=0 files=${s.sources.len() - missing} missing=$missing $dir")
+    saved(mut s)
+}
+
+// Every tick
+
+/// Takes over what was chosen in the panels, keeps the recovery file, the window's mark and the settings.
+pub fn poll_files(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    autosave(mut s, false)
+    let edited = s.edited()
+    if edited != s.marked {
+        s.marked = edited
+        Audio.app_mark(if edited { 1 } else { 0 })
+    }
+    keep_settings(mut s, false)
+    // Whatever is being asked comes first.
+    if s.ask.is_some() || s.export.running() { return }
+    let kind: u32 = 0
+    let room = Vec.filled<u8>(4096, 0)
+    let n = Audio.app_next_answer(mut kind, mut room.items.slice_mut(0, 4096))
+    if kind == 0 { return }
+    let path = std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? ""
+    if kind == ANSWER_CANCEL || path == "" { s.after_save = .None }
+    else if kind == ANSWER_SAVE { save_as(mut s, path) }
+    else if kind == ANSWER_OPEN || path != s.project.dir { request(mut s, .Open { dir: path }) }
+}
+
+/// Before the app ends. It normally has asked by now. If it could not, unsaved changes and a take that is
+/// still running are left for the next launch, which offers to recover them.
+pub fn wind_up(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.engine.recording != 0 {
+        finish_take(mut s)
+        commit(mut s)
+    }
+    keep_settings(mut s, true)
+    if !s.quits && s.edited() {
+        autosave(mut s, true)
+        return
+    }
+    end_scratch(mut s, true)
+}

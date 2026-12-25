@@ -9,6 +9,7 @@ static NSOpenPanel *panel;
 void daw_app_setup(void) {
     @autoreleasepool {
         NSProcessInfo.processInfo.processName = @"CrimSound"; // menus are built from it
+        app_take_files();
         NSString *beside = NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent;
         NSArray<NSString *> *places = @[@"assets", [beside stringByAppendingPathComponent:@"../assets"], [beside stringByAppendingPathComponent:@"../Resources"]];
         for (NSString *place in places) {

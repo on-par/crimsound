@@ -211,58 +211,6 @@ pub fn seek(mut s: State, frame: u64) needs { Audio } {
     Audio.seek(frame)
 }
 
-priv fn save_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    // Whatever is being recorded or held goes on, and becomes a step of its own when it ends.
-    let busy = s.writes_autos() || s.touch.is_some()
-    if !busy {
-        flush_inserts(mut s)
-        commit(mut s)
-    }
-    collect_states(mut s)
-    if !busy { rebase(mut s) }
-    try {
-        save(s)?
-        mark_saved(mut s)
-        s.on_disk = true
-        s.message = "Saved $PROJECT_DIR"
-        log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()}")
-    } catch {
-        e => {
-            s.message = "Save failed: $e"
-            log("error", "project.save", "status=io $e")
-        }
-    }
-}
-
-priv fn silent_inserts(s: State) -> u64 {
-    let n: u64 = 0
-    for bus in s.buses() { for x in s.strip(bus).inserts { if x.status != 0 && x.status != PLUGIN_LOADING { n += 1 } } }
-    n
-}
-
-priv fn load_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    let problem = try {
-        let missing = load(mut s)?
-        s.on_disk = true
-        Audio.seek(0)
-        Audio.reset_loudness()
-        s.view_start = 0
-        s.lanes_top = 0.0
-        sync_engine(s)
-        forget_history(mut s)
-        let silent = silent_inserts(s)
-        log("info", "project.load", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()} missing=$missing silent_plugins=$silent")
-        s.message = if missing > 0 { "Loaded, but $missing clip(s) have no readable audio" } else if silent > 0 { "Loaded, but $silent plugin(s) did not start" } else { "Loaded $PROJECT_DIR" }
-        return
-    } catch {
-        std.sys.IoError { kind, .. } => "status=io $kind"
-        std.Malformed { .. } => "status=malformed unsupported or inconsistent project"
-        std.json.Bad { .. } => "status=json project.json is not valid"
-    }
-    log("error", "project.load", problem)
-    s.message = "Could not load $PROJECT_DIR"
-}
-
 /// Changes one strip and passes its fader, pan, mute and solo on to the engine.
 priv fn edit_strip(mut s: State, bus: u64, change: (mut Track) -> ()) needs { Audio } {
     change_strip(mut s, bus, change)
@@ -337,7 +285,7 @@ priv fn step_name(s: State, msg: Msg) -> Option<str> {
         .TogglePlay | .Stop | .Record => if s.engine.recording != 0 { "Record" } else { return .None }
         .TakeLane { .. } | .UseTake { .. } => "Comp Takes", .Flatten => "Flatten Takes", .Pack => "Pack Takes", .PasteClips => "Paste Clips"
         .MidiTake { .. } => "Choose Take", .MidiFrom { .. } | .MidiChannel { .. } => "MIDI Input", .ChooseInput { .. } | .TrackInput { .. } => "Audio Input", .Monitoring { .. } => "Monitoring", .RecordOffset { .. } => "Record Offset", .ToggleLoopMerge => "Loop Recording"
-        .Head { .. } | .MoveTrack { .. } => "Move Track", .DeleteTrack => "Delete Track", .DuplicateTrack => "Duplicate Track", .EndRename { .. } => "Rename Track"
+        .Head { .. } | .MoveTrack { .. } => "Move Track", .DeleteTrack => "Delete Track", .CutClips => "Cut Clips", .DuplicateTrack => "Duplicate Track", .EndRename { .. } => "Rename Track"
         .Turn { bus, target, .. } => s.control_name(bus, target)
         .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => s.control_name(bus, Target.fx(param))
         .Curve { .. } => "EQ Curve", .MoveInsert { .. } => "Move Plugin"
@@ -365,6 +313,8 @@ priv fn aside(msg: Msg) -> bool {
         .ResetClip { .. } | .ToggleHud | .ResetDiag | .ToggleCountIn => true
         .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
         .CarryInsert { .. } | .HoverPoint { .. } | .HoverTip { .. } | .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
+        .Do { .. } | .NewProject | .OpenProject { .. } | .ClearRecent | .SaveAs | .Close | .Answer { .. } | .ShowAbout => true
+        .ToggleSettings | .RecordKey { .. } | .PressKey { .. } | .ChooseKey { .. } | .ResetKeys | .ToggleReopen | .ResetPanes => true
         _ => false
     }
 }
@@ -407,7 +357,14 @@ priv fn follow(mut s: State) {
 }
 
 pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    if waits_for_export(s, msg) { return }
+    if msg is .Do { act } {
+        if s.can(act) { update(mut s, s.message_for(act)) }
+        return
+    }
+    if waits_for_export(s, msg) {
+        if msg is .Close { s.export.quits = true }
+        return
+    }
     // Doing anything else gives a track the name typed so far.
     if s.rename.is_some() && !match msg { .Tick | .Resized { .. } | .FocusName | .TypeName { .. } | .EndRename { .. } | .Wheel { .. } => true, .Head { p, .. } => p.kind == .Up, _ => false } {
         end_rename(mut s, true)
@@ -455,10 +412,26 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             set_bpm(mut s, std.f32.round(s.dragged_bpm + by))
         }
         .Seek { frame } => seek(mut s, frame)
-        .Save => if recording { s.message = "Stop recording before saving" } else { save_project(mut s) }
-        .Load => {
-            if recording { s.message = "Stop recording before loading" } else { Audio.stop(); load_project(mut s) }
+        .Do { act } => {}
+        .NewProject => request(mut s, .New)
+        .OpenProject { dir } => if recording { s.message = "Stop recording first" } else if dir == "" { ask_project(s) } else { request(mut s, .Open { dir }) }
+        .ClearRecent => s.settings.recent.clear()
+        .Save => if recording { s.message = "Stop recording before saving" } else { save_project(mut s, false) }
+        .SaveAs => if recording { s.message = "Stop recording before saving" } else { ask_place(mut s) }
+        .Close => request(mut s, .Quit)
+        .Answer { reply } => answer(mut s, reply)
+        .ShowAbout => Audio.app_about()
+        .ToggleSettings => { s.show_settings = !s.show_settings; s.recording_key = .None; s.clash = .None }
+        .RecordKey { ix } => { s.recording_key = ix; if ix.is_some() { s.clash = .None } }
+        .PressKey { key } => if s.recording_key is .Some(ix) {
+            if is_reserved(key) || s.key_owner(key, ix).is_some() { s.clash = .Some((ix, key)) } else { choose_key(mut s, ix, key) }
+            s.recording_key = .None
         }
+        .ChooseKey { ix, key } => { choose_key(mut s, ix, key); s.recording_key = .None; s.clash = .None }
+        .ResetKeys => { s.settings.keys.clear(); s.bindings = bindings_of(s.settings.keys); s.recording_key = .None; s.clash = .None }
+        .ToggleReopen => s.settings.reopen = !s.settings.reopen
+        .ResetPanes => { s.settings.inspector_w = 0.0; s.settings.rack_h = 0.0; s.settings.dock_h = 0.0; lay_out(mut s) }
+        .Load => request(mut s, .Revert)
         .AddTrack { kind } => {
             if s.tracks.len() < MAX_TRACKS {
                 let track = s.tracks.len()
@@ -477,6 +450,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .LoopClip => loop_clip(mut s)
         .DuplicateClip => duplicate_clips(mut s)
         .CopyClips => copy_selection(mut s)
+        .CutClips => { copy_selection(mut s); delete_clips(mut s) }
         .PasteClips => paste_clips(mut s)
         .PickTool { tool } => s.tool = tool
         .NextSnap => s.snap = next_snap(s.snap)
@@ -502,6 +476,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .DuplicateTrack => duplicate_track(mut s, s.selected_track)
         .MoveTrack { by } => move_track(mut s, s.selected_track, s.selected_track.to_i64() + by)
         .FocusName => {}
+        .BeginRename => { select_track(mut s, s.selected_track); begin_rename(mut s, s.selected_track) }
         .TypeName { text } => if std.mem.take(mut s.rename) is .Some(r) { s.rename = .Some(Rename { track: r.track, text }) }
         .EndRename { keep } => end_rename(mut s, keep)
         .Auto { track, lane, p } => auto_pointer(mut s, track, lane, p)
@@ -635,6 +610,13 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     follow_export(mut s)
     poll_folder(mut s)
     poll_window(mut s)
+    if s.export.quits && !s.export.running() {
+        s.export.quits = false
+        s.export.open = false
+        request(mut s, .Quit)
+    }
+    poll_files(mut s)
     watch_inserts(mut s)
     follow(mut s)
+    if ticked { if poll_menus(mut s) is .Some(chosen) { update(mut s, chosen) } }
 }

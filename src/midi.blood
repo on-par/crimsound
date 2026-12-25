@@ -11,7 +11,7 @@ pub const MAX_BARS: u64 = 100_000
 priv const MAX_SOUNDS: u64 = 100_000
 
 /// `start` counts from the start of the clip's content, `channel` from 0. A muted note is silent.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Note { start: u64, len: u64, pitch: u32, velocity: u32, selected: bool = false, channel: u32 = 0, mute: bool = false }
 
 /// What `Control.status` can be: a MIDI message's kind, without its channel.
@@ -39,7 +39,10 @@ pub struct MidiClip {
     len: u64
     offset: u64 = 0
     loop_len: u64 = 0
+    /// By `start`. Whoever changes them calls `tidy`.
     notes: Vec<Note> = []
+    /// Where the last of every `NOTE_RUN` notes ends, so that a long one is found without a look at all.
+    ends: Vec<u64> = []
     /// By `at`.
     controls: Vec<Control> = []
     /// Alternatives for the whole content, empty if there is only one. The one that plays is in `notes`
@@ -101,6 +104,126 @@ pub fn sort_controls(mut controls: Vec<Control>) {
     controls = [controls[r.1] for r in ranked]
 }
 
+priv const NOTE_RUN: u64 = 64
+
+/// Puts the notes in order, those that start together as they were, and notes how far they reach.
+pub fn MidiClip.tidy(mut c: MidiClip) {
+    let sorted = true
+    for i in 1..c.notes.len() { sorted = sorted && c.notes[i - 1].start <= c.notes[i].start }
+    if !sorted {
+        let ranked: Vec<(u64, u64)> = [(c.notes[i].start, i) for i in 0..c.notes.len()]
+        ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        c.notes = [c.notes[r.1] for r in ranked]
+    }
+    c.ends.clear()
+    for i in 0..c.notes.len() {
+        let end = c.notes[i].start + c.notes[i].len
+        if i % NOTE_RUN == 0 { c.ends.push(end) } else { c.ends[i / NOTE_RUN] = std.num.max(c.ends[i / NOTE_RUN], end) }
+    }
+}
+
+/// The first note that starts at `tick` of the content or later.
+pub fn MidiClip.note_from(c: MidiClip, tick: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.notes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.notes[mid].start < tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The first controller at `tick` of the content or later.
+pub fn MidiClip.control_from(c: MidiClip, tick: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = c.controls.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.controls[mid].at < tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The notes that sound somewhere between two ticks of the content, by their places.
+pub fn MidiClip.notes_between(c: MidiClip, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let last = c.note_from(to)
+    let i: u64 = 0
+    while i < last {
+        if i % NOTE_RUN == 0 && c.ends[i / NOTE_RUN] <= from {
+            i += NOTE_RUN
+            continue
+        }
+        if c.notes[i].start + c.notes[i].len > from { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+/// One time through the content, as far as it shows between two ticks of the timeline: ticks `from` to
+/// `to` of it, and where on the timeline `from` is.
+@derive(Copy)
+priv struct Window { from: u64, to: u64, place: u64 }
+
+priv fn MidiClip.passes_between(c: MidiClip, from: u64, to: u64) -> Vec<Window> {
+    let out: Vec<Window> = []
+    let at = std.num.max(from, c.start)
+    let end = std.num.min(to, c.end())
+    while at < end {
+        let inside = c.offset + at - c.start
+        if c.loop_len > 0 { inside = inside % c.loop_len }
+        let n = if c.loop_len > 0 { std.num.min(c.loop_len - inside, end - at) } else { end - at }
+        out.push(Window { from: inside, to: inside + n, place: at })
+        at += n
+    }
+    out
+}
+
+/// `sounds` for a picture of the timeline from tick `from` to `to`, with `step` ticks to a point: what
+/// would hide behind another note of its pitch is left out.
+pub fn MidiClip.sounds_between(c: MidiClip, from: u64, to: u64, step: u64) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    let drawn = [0u64; 128]
+    let (_, last) = c.region()
+    for p in c.passes_between(from, to) {
+        for i in c.notes_between(p.from, p.to) {
+            let n = c.notes[i]
+            // Notes that begin before the clip does are not heard.
+            if p.place + n.start < p.from + c.start { continue }
+            let start = p.place + n.start - p.from
+            let end = p.place + std.num.min(n.start + n.len, last) - p.from
+            let hidden = drawn[n.pitch.to_u64()]
+            if end <= start || (hidden > 0 && end < hidden + step) { continue }
+            drawn[n.pitch.to_u64()] = std.num.max(end, start + step)
+            out.push(Sound { start, end, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute })
+        }
+    }
+    out
+}
+
+/// Where on the timeline between two ticks the clip's controllers move, at least `gap` apart.
+pub fn MidiClip.moves_between(c: MidiClip, from: u64, to: u64, gap: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let free: u64 = 0
+    for p in c.passes_between(from, to) {
+        let i = c.control_from(p.from + free.saturating_sub(p.place))
+        while i < c.controls.len() && c.controls[i].at < p.to {
+            let at = p.place + c.controls[i].at - p.from
+            out.push(at)
+            free = at + std.num.max(gap, 1)
+            i = c.control_from(p.from + free - p.place)
+        }
+    }
+    out
+}
+
+/// What the arrange view shows, in ticks, and how many of them a point is.
+pub fn State.ticks_shown(s: State) -> (u64, u64, u64) {
+    let from = s.ticks_at(s.view_start)
+    let to = s.ticks_at(s.frame_at(s.lane_w)) + 1
+    (from, to, std.num.max(((to - from).to_f32() / s.lane_w).to_u64(), 1))
+}
+
 pub fn MidiClip.end(c: MidiClip) -> u64 { c.start + c.len }
 
 /// The part of the content that can be heard, as `from` and `to`.
@@ -158,6 +281,7 @@ priv fn MidiClip.each_take(mut c: MidiClip, change: (mut MidiTake) -> ()) {
     c.notes = std.mem.take(mut own.notes)
     c.controls = std.mem.take(mut own.controls)
     for t in mut c.takes { change(mut t) }
+    c.tidy()
 }
 
 pub fn MidiClip.take_count(c: MidiClip) -> u64 { std.num.max(c.takes.len(), 1) }
@@ -168,6 +292,7 @@ pub fn MidiClip.choose_take(mut c: MidiClip, take: u64) {
     let next = std.mem.replace(mut c.takes[take], MidiTake {})
     c.takes[c.take] = MidiTake { notes: std.mem.replace(mut c.notes, next.notes.clone()), controls: std.mem.replace(mut c.controls, next.controls.clone()) }
     c.take = take
+    c.tidy()
 }
 
 /// Adds a take and makes it play. It takes the place of a content that is still empty. False if the
@@ -178,6 +303,7 @@ pub fn MidiClip.add_take(mut c: MidiClip, t: MidiTake) -> bool {
         if c.notes.is_empty() && c.controls.is_empty() {
             c.notes = t.notes.clone()
             c.controls = t.controls.clone()
+            c.tidy()
             return true
         }
         c.takes.push(MidiTake {})

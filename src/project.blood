@@ -76,6 +76,15 @@ priv struct MidiTakeFile { notes: Vec<NoteFile> = [], controls: Vec<ControlFile>
 @derive(std.Json)
 priv struct MidiClipFile { track: u64, start: u64, len: u64, offset: u64 = 0, loop_len: u64 = 0, notes: Vec<NoteFile> = [], controls: Vec<ControlFile> = [], takes: Vec<MidiTakeFile> = [], take: u64 = 0 }
 
+/// How the piano roll edits: its grid in ticks, 0 for one that follows the zoom, quantizing, and the
+/// scale it keeps to, by its number.
+@derive(Copy, std.Json)
+priv struct RollFile { grid: u64 = 0, strength: f32 = 1.0, swing: f32 = 0.0, root: u32 = 0, scale: u32 = 0 }
+
+priv fn RollFile.valid(r: RollFile) -> bool {
+    (r.grid == 0 || grid_name(r.grid) != "") && r.strength >= 0.0 && r.strength <= 1.0 && r.swing >= 0.0 && r.swing <= 1.0 && r.root < 12 && r.scale < SCALES
+}
+
 @derive(std.Json)
 priv struct ProjectFile {
     version: u64
@@ -104,6 +113,7 @@ priv struct ProjectFile {
     midi_clips: Vec<MidiClipFile> = []
     record_offset_ms: f32 = 0.0
     loop_merge: bool = false
+    roll: RollFile = RollFile {}
 }
 
 /// The file may have been edited by hand, so everything later used as an index, a file name or
@@ -111,7 +121,7 @@ priv struct ProjectFile {
 priv fn ProjectFile.valid(p: ProjectFile) -> bool {
     if p.version == 0 || p.version > PROJECT_VERSION || p.auxes.len() > MAX_AUXES { return false }
     if p.tracks.is_empty() || p.tracks.len() > MAX_TRACKS { return false }
-    if p.loop_from > MAX_BARS || p.loop_to > MAX_BARS { return false }
+    if p.loop_from > MAX_BARS || p.loop_to > MAX_BARS || !p.roll.valid() { return false }
     for c in p.clips {
         if c.track >= p.tracks.len() || p.tracks[c.track].kind != "audio" || !c.valid() { return false }
     }
@@ -337,6 +347,7 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         midi_clips
         record_offset_ms: s.record_offset_ms
         loop_merge: s.loop_merge
+        roll: RollFile { grid: s.roll.snap, strength: s.roll.strength, swing: s.roll.swing, root: s.roll.root, scale: s.roll.scale }
     }
 }
 
@@ -353,6 +364,7 @@ pub fn session_text(s: State) -> str {
     p.snap = ""
     p.master_show_auto = false
     for t in mut p.auxes { t.show_auto = false }
+    p.roll = RollFile {}
     for t in mut p.tracks {
         t.show_auto = false
         t.show_takes = false
@@ -428,6 +440,7 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
     s.export.settings = p.export.clamped()
     s.loudness_auto = p.loudness_auto
     s.snap = snap_named(p.snap)
+    s.roll = Roll { snap: p.roll.grid, strength: p.roll.strength, swing: p.roll.swing, root: p.roll.root, scale: p.roll.scale, last_len: 0, menu: .Closed, ..s.roll }
     for bus in s.buses() {
         for ix in 0..s.strip(bus).inserts.len() {
             let status = start_insert(bus, s.strip(bus).inserts[ix])
@@ -587,6 +600,7 @@ priv fn take_clips(mut s: State, p: ProjectFile) -> u64 needs { Audio } {
     for c in p.midi_clips {
         let takes = [MidiTake { notes: NoteFile.notes(t.notes), controls: ControlFile.controls(t.controls) } for t in c.takes]
         s.midi_clips.push(MidiClip { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: NoteFile.notes(c.notes), controls: ControlFile.controls(c.controls), takes, take: c.take })
+        s.midi_clips[s.midi_clips.len() - 1].tidy()
     }
     missing
 }

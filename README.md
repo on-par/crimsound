@@ -27,6 +27,9 @@ Run it from the repository root: projects are read from and written to `projects
 | Cmd+C, Cmd+V | Copy the selected clips, paste them at the playhead |
 | Cmd+L | Loop the selected MIDI clip |
 | Cmd+A | Select all notes of the clip in the piano roll |
+| Left, Right | Move the selected notes by the grid, with Shift by a bar (piano roll open) |
+| Up, Down | Transpose them by a semitone or a note of the scale, with Shift by an octave |
+| Cmd+U, Ctrl+M | Quantize; mute or unmute the selected notes |
 | Backspace | Delete the selected breakpoint or notes, or else the selected clips |
 | Cmd+S, Cmd+O | Save, load |
 | Cmd+. | Panic: silence every note and controller |
@@ -101,7 +104,14 @@ MP3 needs `libmp3lame`, looked for in the app's `Contents/Frameworks`, beside th
 
 **+ MIDI Track** adds a track, and **+ Clip** or a double click in its lane adds a clip. A clip also moves to another track of its kind. A looped clip repeats as far as its right edge is dragged. Notes follow the tempo, audio does not.
 
-In the piano roll, **Draw** adds a note where you click and stretches it as you drag, **Select** draws a box. Drag a note to move it, its right end to resize it, double-click to delete it, Shift-click to add it to the selection. Drag in the lane below to set velocities, and in the ruler to move the playhead.
+In the piano roll, **Draw** adds a note of the last used length where you click and stretches it as you drag, **Select** draws a box, with Shift adding to the selection. Drag a note to move it, with Option to copy it, either end to resize it, and double-click to delete it. All selected notes follow. Drag in the ruler to move the playhead.
+
+- **Grid** goes from 1/1 to 1/64, with triplets and dotted values, or follows the zoom. Shift moves and draws without it.
+- **Quantize** moves the starts of the selected notes, or of all if none is selected, to the grid. The Grid panel has its strength and swing; 100% swing is a triplet's feel.
+- **Scale Lock** keeps drawn and moved notes to a scale and darkens the rows outside it. The grid, quantizing and the scale are saved with the project.
+- The lane below shows velocities, the pedal, mod wheel, pitch bend or pressure. Drag across velocities to draw a ramp; drag one of several selected notes to change them together, or with Option to draw a ramp over the selected ones alone. In the other lanes click or drag to add points on the grid, drag a point to move it, double-click it to delete it, and drag with Option to rub points out.
+- Scroll with the wheel or two fingers, zoom in time with Command and in pitch with Option held. **View** has the same as buttons, and **Fit clip**.
+- **Follow** pages along with the playhead. It rests while you drag, and once you scroll away from the playhead until you click it or start playback again.
 
 Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave; C, K and E then lose their shortcuts. Recording adds what you play to the clip under the playhead, or makes one.
 
@@ -117,7 +127,7 @@ CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators 
 
 Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
 
-- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `params` (every setting by number, for controls and automation), `clip` (audio clips, takes, and the regions the engine plays), `automation` (lanes and recording them), `history` (undo), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog), `inserts` (picking, moving, removing and undoing plugins), `diag_view` (the diagnostics panel), `synth` and `synth_presets` (the built-in instrument), `midi` (clips, notes, controllers and takes), `clip_edit` (editing on the timeline), `midi_edit` (editing notes, MIDI takes, musical typing), `*_view` and `theme` (drawing).
+- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `params` (every setting by number, for controls and automation), `clip` (audio clips, takes, and the regions the engine plays), `automation` (lanes and recording them), `history` (undo), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog), `inserts` (picking, moving, removing and undoing plugins), `diag_view` (the diagnostics panel), `synth` and `synth_presets` (the built-in instrument), `midi` (clips, notes, controllers and takes), `clip_edit` (editing on the timeline), `roll_edit` (the piano roll's grid, scales, view, notes and controllers), `midi_edit` (MIDI takes, musical typing), `*_view` and `theme` (drawing).
 - `ffi/`: `engine.c` (transport), `buses.c` (strips, sends, solo logic, meters), `clips.c` (sources, regions, crossfades, WAV files), `stream.c` (long files, read ahead on a thread of its own), `diag.c` (counters, and the hook that notices allocations on the audio thread), `automation.c` (lanes on the audio thread), `output.c` (device or software clock, and getting the device back), `input.m` (microphone and takes), `midi.c` (note playback and live MIDI on the audio thread), `midi_input.m` (CoreMIDI and typed keys), `plugins.m` (insert and instrument slots), `plugin_au.m` and `plugin_vst3.m` (the two formats), `vst3_abi.h` and `vst3_host.m` (the VST3 interface and the host's side of it), `plugin_window.m` (editors).
 
 A plugin leaves its slot through one atomic pointer and is destroyed only after the audio thread has finished a block begun without it. A plugin that is missing or refuses its saved state keeps its slot and that state, so saving again loses nothing.

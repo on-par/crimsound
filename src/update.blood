@@ -407,6 +407,7 @@ priv fn gesture_of(s: State, msg: Msg) -> Option<Gesture> {
         .ClipFade { out, .. } => .Some(.ClipFade { out })
         .RecordOffset { .. } => .Some(.RecordOffset)
         .Synth { track, synth } => .Some(.Synth { track, param: s.tracks[track].synth.changed(synth) ?? s.open_param() })
+        .Nudge { .. } => .Some(.Nudge)
         .Lane { p, .. } | .TakeLane { p, .. } | .Head { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } | .Curve { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
         _ => .None
     }
@@ -437,7 +438,8 @@ priv fn step_name(s: State, msg: Msg) -> Option<str> {
         .Turn { bus, target, .. } => s.control_name(bus, target)
         .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => s.control_name(bus, Target.fx(param))
         .Curve { .. } => "EQ Curve", .MoveInsert { .. } => "Move Plugin"
-        .Grid { .. } => "Edit Notes", .Velocity { .. } => "Velocity"
+        .Grid { .. } => "Edit Notes", .Velocity { .. } => if s.roll.lane == .Velocity { "Velocity" } else { "Edit Controllers" }
+        .Nudge { .. } => "Move Notes", .Quantize => "Quantize", .MuteNotes => "Mute Notes"
         .NextAutoMode { .. } => "Automation Mode", .AddLane { .. } | .ToggleAuto { .. } => "Add Lane", .RemoveLane { .. } => "Remove Lane"
         .AddInsert { .. } => "Add Plugin", .RemoveInsert { .. } => "Remove Plugin", .BypassInsert { .. } => "Bypass Plugin"
         .Delete => if s.point.is_none() && s.roll.open && s.roll_clip() is .Some(ix) && s.midi_clips[ix].any_selected() { "Delete Notes" } else { "Delete Clip" }
@@ -455,6 +457,7 @@ priv fn step_name(s: State, msg: Msg) -> Option<str> {
 priv fn aside(msg: Msg) -> bool {
     match msg {
         .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .ZoomFit | .Wheel { .. } | .PickTool { .. } | .NextSnap | .CopyClips | .Import | .FocusName | .TypeName { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } | .Panic => true
+        .RollTool { .. } | .RollSnap { .. } | .RollFit | .RollFollow | .RollMenu { .. } | .RollLane { .. } | .RollScale { .. } | .QuantizeBy { .. } => true
         .ResetLoudness | .AutoResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } | .ShowSynth { .. } => true
         .ResetClip { .. } | .ToggleHud | .ResetDiag | .ToggleCountIn => true
         .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
@@ -494,14 +497,10 @@ priv fn waits_for_export(s: State, msg: Msg) -> bool {
 
 /// Pages the arrange view and the piano roll along with the playhead.
 priv fn follow(mut s: State) {
+    follow_roll(mut s)
     if s.engine.playing == 0 { return }
     let x = s.x_of(s.engine.position)
     if x >= 0.0 && x <= s.lane_w { s.follows = true } else if s.follows { s.view_start = s.engine.position }
-    if !s.roll.open { return }
-    let .Some(ix) = s.roll_clip() else { return }
-    let .Some(at) = s.midi_clips[ix].content_at(s.ticks_at(s.engine.position)) else { return }
-    let roll_x = s.roll_x(at)
-    if s.drag is .Nothing && (roll_x < 0.0 || roll_x > s.lane_w + HEAD_W - KEY_W) { s.roll.view = at.to_f64() }
 }
 
 pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -517,7 +516,10 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     let records = !aside(msg)
     let ticked = msg is .Tick
     let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Head { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } | .Curve { .. } => gesture.is_none(), _ => false }
-    if records && !ends && s.history.open.is_some() && s.history.open != gesture { commit(mut s) }
+    if records && !ends && s.history.open.is_some() && s.history.open != gesture {
+        drop_roll_drag(mut s)
+        commit(mut s)
+    }
     let named = if records { step_name(s, msg) ?? "" } else { "" }
     if named != "" { s.history.label = named.clone() }
     match msg {
@@ -619,12 +621,17 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         }
         .RollTool { tool } => s.roll.tool = tool
         .RollSnap { ticks } => s.roll.snap = ticks
-        .RollZoom { factor } => s.roll.per_beat = std.f32.clamp(s.roll.per_beat * factor, 12.0, 400.0)
-        .RollScroll { dx, dy } => {
-            s.roll.view += (dx / s.roll.per_beat).to_f64() * PPQ.to_f64()
-            s.roll.top -= dy / ROW
-            clamp_roll(mut s)
-        }
+        .RollZoom { x, y, at_x, at_y } => zoom_roll(mut s, x, y, at_x, at_y)
+        .RollScroll { dx, dy } => scroll_roll(mut s, dx, dy)
+        .RollFit => fit_roll(mut s)
+        .RollFollow => toggle_follow(mut s)
+        .RollMenu { menu } => s.roll.menu = if s.roll.menu == menu { .Closed } else { menu }
+        .RollLane { lane } => s.roll.lane = lane
+        .RollScale { root, scale } => { s.roll.root = root; s.roll.scale = scale }
+        .Quantize => quantize(mut s)
+        .QuantizeBy { strength, swing } => { s.roll.strength = strength; s.roll.swing = swing }
+        .MuteNotes => mute_notes(mut s)
+        .Nudge { ticks, rise } => nudge(mut s, ticks, rise)
         .Grid { p } => grid_pointer(mut s, p)
         .Velocity { p } => velocity_pointer(mut s, p)
         .SelectAllNotes => if s.roll.open && s.roll_clip().is_some() { select_all_notes(mut s) } else { select_all_clips(mut s) }

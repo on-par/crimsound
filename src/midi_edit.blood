@@ -1,4 +1,4 @@
-/// Editing in the piano roll, recording notes and musical typing: what pointer events and keys do to notes.
+/// Recording notes, musical typing, and what a pointer can drag.
 namespace daw
 
 @derive(Copy, Eq)
@@ -7,22 +7,6 @@ pub enum PointerKind { Down, Move, Up }
 /// A pointer event in a lane or the piano roll, in points from its top left.
 @derive(Copy)
 pub struct Pointer { kind: PointerKind, x: f32, y: f32, clicks: u32 = 1, shift: bool = false, opt: bool = false }
-
-@derive(Copy, Eq)
-pub enum Tool { Draw, Select }
-
-/// The piano roll. `view` is the content tick at its left edge, `top` the pitch its top edge shows
-/// (128 for all the way up), `per_beat` its zoom in points.
-@derive(Copy)
-pub struct Roll {
-    open: bool = false
-    tool: Tool = .Draw
-    /// A sixteenth.
-    snap: u64 = 240
-    view: f64 = 0.0
-    top: f32 = 84.0
-    per_beat: f32 = 72.0
-}
 
 /// What the pointer is dragging. `from_x` and `from_y` are where it was pressed; nothing moves
 /// before it has gone a few points.
@@ -48,12 +32,20 @@ pub enum Drag {
     Bend { ix: u64, from: f32, press: Pointer, moved: bool }
     /// Draws a box in an automation lane that selects what is in it.
     Lasso { press: Pointer, x: f32, y: f32, moved: bool }
-    /// `grab` is how far into note `ix` it was taken.
-    MoveNotes { ix: u64, grab: f64, from_x: f32, from_y: f32, moved: bool }
-    SizeNotes { ix: u64, from_x: f32, moved: bool }
+    /// `grab` is how far into note `ix` of `roll_base` it was taken.
+    MoveNotes { ix: u64, grab: f64, from_x: f32, from_y: f32, moved: bool, copy: bool }
+    SizeNotes { ix: u64, left: bool, from_x: f32, moved: bool }
     /// In ticks and pitches.
     Marquee { from: f64, pitch: f32, to: f64, to_pitch: f32 }
-    Velocity
+    /// Drawing velocities, last `value` at `x`. Until the pointer has left `from_x` only what is there
+    /// changes. With `chosen` only selected notes do.
+    DrawVelocity { from_x: f32, x: f32, value: f32, away: bool, chosen: bool }
+    /// All selected notes together, from the velocity where it began.
+    ShiftVelocity { from: f32 }
+    /// Controller `ix` of `roll_base`.
+    MoveControl { ix: u64, from_x: f32, from_y: f32, moved: bool }
+    DrawControl { at: u64, value: f32 }
+    EraseControl { x: f32 }
 }
 
 /// A key held on the piano roll's keyboard, or a note sounding while it is edited.
@@ -65,19 +57,10 @@ pub const DRAG_START: f32 = 3.0
 priv const CLIP_EDGE: f32 = 7.0
 /// The band along the top of a clip where its fades are taken hold of.
 pub const FADE_GRIP: f32 = 14.0
-priv const NOTE_EDGE: f32 = 6.0
 pub const NEW_VELOCITY: u32 = 100
 
 /// The clip the piano roll shows.
 pub fn State.roll_clip(s: State) -> Option<u64> { if s.selected is .Some(.Midi { ix }) { .Some(ix) } else { .None } }
-
-pub fn State.roll_rows(s: State) -> f32 { (s.dock_height() - ROLL_CHROME) / ROW }
-
-pub fn State.roll_x(s: State, tick: u64) -> f32 { ((tick.to_f64() - s.roll.view) / PPQ.to_f64()).to_f32() * s.roll.per_beat }
-
-pub fn State.roll_tick(s: State, x: f32) -> f64 { std.f64.max(0.0, s.roll.view + (x / s.roll.per_beat).to_f64() * PPQ.to_f64()) }
-
-priv fn State.roll_pitch(s: State, y: f32) -> u32 { std.f32.clamp(std.f32.floor(s.roll.top - y / ROW), 0.0, 127.0).to_u32() }
 
 priv fn sync_clip(s: State, ix: u64) needs { Audio, std.sys.Stdio } { sync_notes(s, s.midi_clips[ix].track) }
 
@@ -92,175 +75,6 @@ pub fn audition(mut s: State, pitch: Option<u32>) needs { Audio } {
         Audio.midi_send(new.track.to_u32(), 0x90, new.pitch, NEW_VELOCITY)
         s.audition = next
     }
-}
-
-pub fn clamp_roll(mut s: State) {
-    s.roll.top = std.f32.clamp(s.roll.top, std.f32.min(s.roll_rows(), 128.0), 128.0)
-    s.roll.view = std.f64.max(0.0, s.roll.view)
-}
-
-/// Deletes the selected notes. False if the piano roll is closed or has none selected.
-pub fn delete_notes(mut s: State) -> bool needs { Audio, std.sys.Stdio } {
-    let .Some(ix) = s.roll_clip() else { return false }
-    if !s.roll.open || !s.midi_clips[ix].any_selected() { return false }
-    s.drag = .Nothing
-    s.midi_clips[ix].notes = [n for n in s.midi_clips[ix].notes if !n.selected]
-    sync_clip(s, ix)
-    true
-}
-
-pub fn select_all_notes(mut s: State) {
-    if s.roll_clip() is .Some(ix) { for n in mut s.midi_clips[ix].notes { n.selected = true } }
-}
-
-/// The topmost note at a point of the piano roll.
-priv fn note_at(s: State, ix: u64, x: f32, pitch: u32) -> Option<u64> {
-    let found: Option<u64> = .None
-    let notes = s.midi_clips[ix].notes.view_of()
-    for i in 0..notes.len() {
-        let n = notes[i]
-        if n.pitch == pitch && x >= s.roll_x(n.start) && x < std.f32.max(s.roll_x(n.start + n.len), s.roll_x(n.start) + 4.0) { found = .Some(i) }
-    }
-    found
-}
-
-/// Drawing, selecting, moving and stretching notes; a double click deletes one.
-pub fn grid_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio } {
-    let .Some(ix) = s.roll_clip() else { return }
-    match p.kind {
-        .Down => grid_down(mut s, ix, p)
-        .Move => grid_move(mut s, ix, p)
-        .Up => {
-            s.drag = .Nothing
-            audition(mut s, .None)
-        }
-    }
-}
-
-priv fn grid_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdio } {
-    let pitch = s.roll_pitch(p.y)
-    let tick = s.roll_tick(p.x)
-    s.drag = .Nothing
-    s.point = .None
-    if note_at(s, ix, p.x, pitch) is .Some(i) {
-        if p.clicks == 2 {
-            s.midi_clips[ix].select_only(.Some(i))
-            let _ = delete_notes(mut s)
-            return
-        }
-        if p.shift {
-            s.midi_clips[ix].notes[i].selected = !s.midi_clips[ix].notes[i].selected
-            return
-        }
-        if !s.midi_clips[ix].notes[i].selected { s.midi_clips[ix].select_only(.Some(i)) }
-        let n = s.midi_clips[ix].notes[i]
-        let width = s.roll_x(n.start + n.len) - s.roll_x(n.start)
-        let edge = s.roll_x(n.start + n.len) - p.x < std.f32.min(NOTE_EDGE, width * 0.4)
-        s.drag = if edge { .SizeNotes { ix: i, from_x: p.x, moved: false } } else { .MoveNotes { ix: i, grab: tick - n.start.to_f64(), from_x: p.x, from_y: p.y, moved: false } }
-        audition(mut s, .Some(pitch))
-        return
-    }
-    if s.roll.tool == .Select && p.clicks < 2 {
-        if !p.shift { s.midi_clips[ix].select_only(.None) }
-        s.drag = .Marquee { from: tick, pitch: s.roll.top - p.y / ROW, to: tick, to_pitch: s.roll.top - p.y / ROW }
-        return
-    }
-    let start = tick.to_u64() / s.roll.snap * s.roll.snap
-    let (from, to) = s.midi_clips[ix].region()
-    if start < from || (s.midi_clips[ix].loop_len > 0 && start >= to) || start > MAX_BARS * BAR_TICKS {
-        s.message = "That is outside the clip"
-        return
-    }
-    s.midi_clips[ix].select_only(.None)
-    s.midi_clips[ix].notes.push(Note { start, len: s.roll.snap, pitch, velocity: NEW_VELOCITY, selected: true })
-    s.midi_clips[ix].make_room()
-    s.drag = .SizeNotes { ix: s.midi_clips[ix].notes.len() - 1, from_x: p.x, moved: false }
-    audition(mut s, .Some(pitch))
-    sync_clip(s, ix)
-}
-
-priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdio } {
-    let tick = s.roll_tick(p.x)
-    match s.drag {
-        .MoveNotes { ix: i, grab, from_x, from_y, moved } => {
-            if !moved && (p.x - from_x).abs() <= DRAG_START && (p.y - from_y).abs() <= DRAG_START { return }
-            s.drag = .MoveNotes { ix: i, grab, from_x, from_y, moved: true }
-            let anchor = s.midi_clips[ix].notes[i]
-            // Only a sideways drag moves a note in time, so changing pitch keeps its timing.
-            let start = if (p.x - from_x).abs() > DRAG_START { nearest(tick - grab, s.roll.snap) } else { anchor.start }
-            move_notes(mut s.midi_clips[ix], start.to_i64() - anchor.start.to_i64(), s.roll_pitch(p.y).to_i64() - anchor.pitch.to_i64())
-            s.midi_clips[ix].make_room()
-            audition(mut s, .Some(s.midi_clips[ix].notes[i].pitch))
-            sync_clip(s, ix)
-        }
-        .SizeNotes { ix: i, from_x, moved } => {
-            if !moved && (p.x - from_x).abs() <= DRAG_START { return }
-            s.drag = .SizeNotes { ix: i, from_x, moved: true }
-            let anchor = s.midi_clips[ix].notes[i]
-            let end = std.num.max(nearest(tick, s.roll.snap), anchor.start + MIN_TICKS)
-            let by = end.to_i64() - (anchor.start + anchor.len).to_i64()
-            for n in mut s.midi_clips[ix].notes {
-                if n.selected { n.len = std.num.max(n.len.to_i64() + by, MIN_TICKS.to_i64()).to_u64() }
-            }
-            s.midi_clips[ix].make_room()
-            sync_clip(s, ix)
-        }
-        .Marquee { from, pitch, .. } => {
-            let to_pitch = s.roll.top - p.y / ROW
-            s.drag = .Marquee { from, pitch, to: tick, to_pitch }
-            let left = std.f64.min(from, tick)
-            let right = std.f64.max(from, tick)
-            let low = std.f32.min(pitch, to_pitch)
-            let high = std.f32.max(pitch, to_pitch)
-            for n in mut s.midi_clips[ix].notes {
-                n.selected = n.start.to_f64() < right && (n.start + n.len).to_f64() > left && n.pitch.to_f32() < high && n.pitch.to_f32() + 1.0 > low
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Shifts the selected notes together, as far as the lowest, highest and first of them allow.
-priv fn move_notes(mut c: MidiClip, ticks: i64, pitches: i64) {
-    let (from, _) = c.region()
-    let first: i64 = std.i64.MAX
-    let low: i64 = 127
-    let high: i64 = 0
-    for n in c.notes {
-        if !n.selected { continue }
-        first = std.num.min(first, n.start.to_i64())
-        low = std.num.min(low, n.pitch.to_i64())
-        high = std.num.max(high, n.pitch.to_i64())
-    }
-    if first == std.i64.MAX { return }
-    let by = std.num.max(ticks, std.num.min(0, from.to_i64() - first))
-    let up = std.num.clamp(pitches, -low, 127 - high)
-    for n in mut c.notes {
-        if !n.selected { continue }
-        n.start = (n.start.to_i64() + by).to_u64()
-        n.pitch = (n.pitch.to_i64() + up).to_u32()
-    }
-}
-
-/// Sets the velocity of the notes that start under the pointer: the selected ones if any are there.
-pub fn velocity_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio } {
-    let .Some(ix) = s.roll_clip() else { return }
-    if p.kind == .Up {
-        s.drag = .Nothing
-        return
-    }
-    s.drag = .Velocity
-    let value = std.f32.clamp((1.0 - (p.y - 3.0) / (VELOCITY_H - 6.0)) * 127.0, 1.0, 127.0).to_u32()
-    let hits: Vec<u64> = []
-    let chosen = false
-    for i in 0..s.midi_clips[ix].notes.len() {
-        let n = s.midi_clips[ix].notes[i]
-        if (s.roll_x(n.start) - p.x).abs() > 6.0 { continue }
-        hits.push(i)
-        chosen = chosen || n.selected
-    }
-    for i in hits { if !chosen || s.midi_clips[ix].notes[i].selected { s.midi_clips[ix].notes[i].velocity = value } }
-    if !hits.is_empty() { sync_clip(s, ix) }
 }
 
 /// Collects what was played since the last look into the take being recorded.
@@ -374,6 +188,7 @@ pub fn State.live_notes(s: State) -> Vec<Sound> {
 /// did there before.
 priv fn MidiClip.merge(mut c: MidiClip, t: MidiTake) {
     for n in t.notes { c.notes.push(Note { start: n.start - c.start + c.offset, ..n }) }
+    c.tidy()
     if t.controls.is_empty() { return }
     let from = t.controls[0].at - c.start + c.offset
     let to = t.controls[t.controls.len() - 1].at - c.start + c.offset
@@ -393,6 +208,7 @@ priv fn MidiClip.merge(mut c: MidiClip, t: MidiTake) {
 /// Ends a MIDI take. What was played joins the clip it was played over, or becomes a new one. Over a loop
 /// each pass is a take of that clip, unless they are to be merged.
 pub fn finish_midi_take(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    drop_roll_drag(mut s)
     let span = EngineClip {}
     Audio.midi_record_stop(mut span)
     read_midi_take(mut s)

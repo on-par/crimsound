@@ -148,6 +148,8 @@ static int32_t render_range(uint64_t *written) {
     Clock c = {.pos = spec.from, .was_pos = spec.from, .offline = true};
     for (uint32_t done = 0; done < SETTLE_FRAMES; done += CHUNK) render(&c, CHUNK);
 
+    stream_offline_error();
+
     // The first frames out are still from before the range.
     const uint64_t late = plan_now()->total, length = spec.to - spec.from, tail = most_tail(), quiet = quiet_frames();
     const double whole = (double)(late + length + (spec.tail == DAW_TAIL_AUTO ? quiet : tail));
@@ -155,6 +157,8 @@ static int32_t render_range(uint64_t *written) {
     clock_set(&c, spec.from, true);
     while (rendered < late + length + tail && held < quiet) {
         if (atomic_load(&cancelled)) return DAW_ERR_CANCELLED;
+        int32_t unread = stream_offline_error(); // rather no file than one with a hole
+        if (unread != 0) return unread;
         uint32_t n = CHUNK;
         if (rendered < length && length - rendered < n) n = (uint32_t)(length - rendered);
         @autoreleasepool { render(&c, n); }
@@ -292,7 +296,7 @@ static int32_t prepare(File *f) {
 }
 
 static int32_t check(void) {
-    if (running || engine_recording()) {
+    if (running || engine_take_open()) {
         daw_log("warn", "bounce.start", DAW_ERR_BUSY, "recording or bouncing already");
         return DAW_ERR_BUSY;
     }
@@ -363,7 +367,7 @@ int32_t daw_bounce_start(const DawBounceSpec *wanted) {
         return err;
     }
     running = true;
-    app_keep_awake(true);
+    app_keep_awake(AWAKE_BOUNCE, true);
     daw_log("info", "bounce.start", 0, "rendering");
     return 0;
 }
@@ -376,7 +380,7 @@ void bounce_poll(void) {
     running = false;
     silence_graph(false);
     engine_attach();
-    app_keep_awake(false);
+    app_keep_awake(AWAKE_BOUNCE, false);
     char line[160];
     snprintf(line, sizeof line, "files=%u frames=%llu speed=%.1fx integrated=%.1f LUFS true_peak=%.1f dBTP", result.files, result.frames, result.speed, result.integrated, result.true_peak);
     bool done = result.state == DAW_BOUNCE_DONE;

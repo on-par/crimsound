@@ -66,13 +66,18 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     sync_bus(s.master, MASTER_BUS)
     Audio.set_limiter(s.limiter)
     Audio.set_metronome(flag(s.metronome))
+    Audio.set_count_in(flag(s.count_in))
     sync_tempo(s)
     sync_live(s)
 }
 
+/// What is left after `ms` of something that keeps `share` of itself for every 33 ms, the time between
+/// two frames. Messages come more often than that while something is dragged.
+priv fn fading(share: f32, ms: u64) -> f32 { std.f32.pow(share, std.num.min(ms, 10000).to_f32() / 33.0) }
+
 /// Peaks jump up at once and fall back smoothly.
-priv fn falling(old: Levels, now: Levels) -> Levels {
-    let keep: f32 = 0.86
+priv fn falling(old: Levels, now: Levels, ms: u64) -> Levels {
+    let keep = fading(0.86, ms)
     Levels {
         peak_l: std.f32.max(now.peak_l, old.peak_l * keep)
         peak_r: std.f32.max(now.peak_r, old.peak_r * keep)
@@ -82,10 +87,29 @@ priv fn falling(old: Levels, now: Levels) -> Levels {
     }
 }
 
-/// The white ticks of the meters: up at once, down over some seconds.
-priv fn Track.hold_peaks(mut t: Track) {
-    t.hold_l = std.f32.max(t.meter.peak_l, t.hold_l * 0.975)
-    t.hold_r = std.f32.max(t.meter.peak_r, t.hold_r * 0.975)
+priv const HOLD_MS: u64 = 2000
+
+/// A white tick of the meters: up at once, there for two seconds, then down.
+priv fn hold_peak(mut hold: f32, mut held: u64, peak: f32, ms: u64) {
+    held += ms
+    if peak >= hold {
+        hold = peak
+        held = 0
+    } else if held > HOLD_MS { hold = std.f32.max(peak, hold * fading(0.92, std.num.min(ms, held - HOLD_MS))) }
+}
+
+priv fn Track.show_levels(mut t: Track, now: Levels, ms: u64) {
+    if std.f32.max(now.peak_l, now.peak_r) > 1.0 { t.clipped = true }
+    t.meter = falling(t.meter, now, ms)
+    // `meter` falls slowly itself, so what is held is what came in.
+    hold_peak(mut t.hold_l, mut t.held_l, now.peak_l, ms)
+    hold_peak(mut t.hold_r, mut t.held_r, now.peak_r, ms)
+}
+
+priv fn put_out_clips(mut s: State) {
+    for t in mut s.tracks { t.clipped = false }
+    for t in mut s.auxes { t.clipped = false }
+    s.master.clipped = false
 }
 
 priv fn levels_of(meter: u64) -> Levels needs { Audio } {
@@ -99,6 +123,8 @@ priv fn tick(mut s: State) needs { Audio } {
     let e = EngineStatus {}
     Audio.poll(mut e)
     s.engine = e
+    let ms = if was.now_ms == 0 { 0 } else { e.now_ms.saturating_sub(was.now_ms) }
+    if e.playing != 0 && was.playing == 0 { put_out_clips(mut s) }
     tick_autos(mut s, was)
     read_plugin_edits(mut s)
     settle(mut s)
@@ -112,19 +138,33 @@ priv fn tick(mut s: State) needs { Audio } {
                 reduction_db: now.reduction_db
             }
         }
-        s.tracks[i].meter = falling(s.tracks[i].meter, now)
+        s.tracks[i].show_levels(now, ms)
     }
-    for a in 0..s.auxes.len() { s.auxes[a].meter = falling(s.auxes[a].meter, levels_of(AUX_BUS + a)) }
-    s.master.meter = falling(s.master.meter, levels_of(MASTER_BUS))
-    for t in mut s.tracks { t.hold_peaks() }
-    for t in mut s.auxes { t.hold_peaks() }
-    s.master.hold_peaks()
+    for a in 0..s.auxes.len() { s.auxes[a].show_levels(levels_of(AUX_BUS + a), ms) }
+    s.master.show_levels(levels_of(MASTER_BUS), ms)
     let readout = MasterReadout {}
     Audio.take_master(mut readout)
-    readout.limiter_db = std.f32.max(readout.limiter_db, s.readout.limiter_db * 0.86)
+    readout.limiter_db = std.f32.max(readout.limiter_db, s.readout.limiter_db * fading(0.86, ms))
     s.readout = readout
-    s.load = std.f32.max(e.load, s.load * 0.95)
+    s.load = std.f32.max(e.load, s.load * fading(0.95, ms))
+    if s.show_hud { read_diag(mut s) }
     if e.recording != 0 { if s.takes_notes() { read_midi_take(mut s) } else { read_take(mut s) } }
+}
+
+priv fn read_diag(mut s: State) needs { Audio } {
+    let d = EngineDiag {}
+    Audio.diag(mut d)
+    s.diag = d
+}
+
+/// Ticks come 33 ms apart while something moves, and later if a frame takes longer than that.
+priv fn State.keep_pace(mut s: State, ticked: bool) {
+    let now = s.engine.now_ms
+    if ticked {
+        if s.pace.steady { s.pace.longest_ms = std.num.max(s.pace.longest_ms, now.saturating_sub(s.pace.last_ms)) }
+        s.pace.last_ms = now
+    }
+    s.pace.steady = s.animates() && (ticked || s.pace.steady)
 }
 
 /// True while a take, if there is one, goes to a MIDI track.
@@ -183,6 +223,13 @@ priv fn start_take(mut s: State) needs { Audio } {
 /// Stops the transport, writes the take and puts it on the armed track. What a loop recorded becomes
 /// a take per pass, the last one heard.
 pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.engine.count_in != 0 {
+        Audio.record_cancel()
+        s.take_peaks.clear()
+        s.take_notes.clear()
+        s.message = "Count-in cancelled, nothing was recorded"
+        return
+    }
     let track = s.armed() ?? s.selected_track
     if s.tracks[track].is_midi() {
         finish_midi_take(mut s, track)
@@ -421,6 +468,7 @@ priv fn gesture_of(msg: Msg) -> Option<Gesture> {
 priv fn aside(msg: Msg) -> bool {
     match msg {
         .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } => true
+        .ResetClip { .. } | .ToggleHud | .ResetDiag | .ToggleCountIn => true
         .ResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } => true
         .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
         .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
@@ -472,6 +520,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     let recording = s.engine.recording != 0
     let gesture = gesture_of(msg)
     let records = !aside(msg)
+    let ticked = msg is .Tick
     let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } => gesture.is_none(), _ => false }
     if records && !ends && s.history.open.is_some() && s.history.open != gesture { commit(mut s) }
     match msg {
@@ -493,6 +542,11 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .ToggleLoop => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_on = !s.loop_on; sync_loop(s) }
         .LoopBars { from, to } => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_from = from; s.loop_to = to; s.loop_on = true; sync_loop(s) }
         .ToggleMetronome => { s.metronome = !s.metronome; Audio.set_metronome(flag(s.metronome)) }
+        .ToggleCountIn => {
+            s.count_in = !s.count_in
+            Audio.set_count_in(flag(s.count_in))
+            s.message = if s.count_in { "Count-in on: a bar of clicks before recording" } else { "Count-in off" }
+        }
         .Bpm { value } => set_bpm(mut s, value)
         .DragBpm { begins, by } => {
             if begins { s.dragged_bpm = s.bpm }
@@ -587,6 +641,9 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Fx { bus, fx } => set_fx(mut s, bus, fx)
         .Limiter { params } => { s.limiter = params; Audio.set_limiter(params) }
         .ResetLoudness => Audio.reset_loudness()
+        .ResetClip { bus } => change_strip(mut s, bus) { mut t => t.clipped = false }
+        .ToggleHud => { s.show_hud = !s.show_hud; read_diag(mut s) }
+        .ResetDiag => { Audio.diag_reset(); s.pace.longest_ms = 0; read_diag(mut s) }
         .ToggleInspector => { s.show_inspector = !s.show_inspector; lay_out(mut s) }
         .ToggleRack => { s.show_rack = !s.show_rack; lay_out(mut s) }
         .Inspect { bus } => s.focus = bus
@@ -620,6 +677,13 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         } else { commit(mut s) }
     }
     tick(mut s)
+    s.keep_pace(ticked)
+    // Nothing more comes in while the computer sleeps.
+    if s.engine.interrupted != 0 && s.engine.recording != 0 {
+        finish_take(mut s)
+        commit(mut s)
+        tick(mut s)
+    }
     follow_export(mut s)
     poll_folder(mut s)
     poll_inserts(mut s)

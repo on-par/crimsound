@@ -145,6 +145,8 @@ static void run_strip(Bus *b, const PluginTime *now, float *l, float *r, float a
     }
 }
 
+float buses_master_gain(void) { return GET(buses[DAW_BUS_MASTER].gain); }
+
 static bool any_solo(uint32_t from, uint32_t count) {
     for (uint32_t i = from; i < from + count; i++)
         if (GET(buses[i].solo)) return true;
@@ -173,7 +175,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
         memset(r, 0, n * sizeof *r);
         const Autos *autos = autos_of(t);
         PluginTime now = time_behind(c, 0, tempo, autos);
-        clips_mix(t, c->pos, c->rolling, l, r, n);
+        clips_mix(t, c->pos, c->rolling, c->offline, l, r, n);
         midi_render(t, &now, l, r, n);
         run_rack(t, c, plan->slots[t][DAW_INSTRUMENT_SLOT], tempo, autos, l, r, n);
         line_run(&pad_lines[t], plan->pads[t], l, r, n);
@@ -222,7 +224,7 @@ int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_f
     strip_bytes = state_bytes;
     for (int i = 0; i < DAW_BUSES; i++) {
         atomic_store(&buses[i].gain, 1.0f);
-        buses[i].state = calloc(1, state_bytes);
+        buses[i].state = alloc_touched(state_bytes);
         if (!buses[i].state) {
             daw_log("error", "buses.init", DAW_ERR_NO_MEMORY, "no room for rack state");
             buses_free();
@@ -290,12 +292,11 @@ void daw_audio_set_fx(uint32_t bus, const void *params) {
 int32_t daw_audio_prepare_space(uint32_t bus) {
     if (!valid("fx.space", bus, DAW_BUSES)) return DAW_ERR_LIMIT;
     if (atomic_load(&buses[bus].space)) return 0;
-    float *fresh = malloc(space_len * sizeof(float));
+    float *fresh = alloc_touched(space_len * sizeof(float));
     if (!fresh) {
         daw_log("error", "fx.space", DAW_ERR_NO_MEMORY, "no room for delay and reverb lines");
         return DAW_ERR_NO_MEMORY;
     }
-    memset(fresh, 0, space_len * sizeof(float)); // written, not calloc'd: the audio thread must not page-fault
     atomic_store_explicit(&buses[bus].space, fresh, memory_order_release);
     return 0;
 }

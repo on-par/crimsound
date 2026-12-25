@@ -17,12 +17,11 @@ const Plan *plan_now(void) { return atomic_load_explicit(&live, memory_order_acq
 
 bool line_prepare(Line *line) {
     if (atomic_load(&line->frames)) return true;
-    float *fresh = malloc(LINE_FRAMES * 2 * sizeof(float));
+    float *fresh = alloc_touched(LINE_FRAMES * 2 * sizeof(float));
     if (!fresh) {
         daw_log("error", "delay.line", DAW_ERR_NO_MEMORY, "no room to compensate a delay");
         return false;
     }
-    memset(fresh, 0, LINE_FRAMES * 2 * sizeof(float)); // written, not calloc'd: the audio thread must not page-fault
     atomic_store_explicit(&line->frames, fresh, memory_order_release);
     return true;
 }

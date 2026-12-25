@@ -14,6 +14,19 @@ void daw_log(const char *level, const char *op, int32_t status, const char *deta
 typedef enum { NOTE_RENDER, NOTE_INPUT, NOTE_THREADS } NoteThread;
 void daw_note(NoteThread thread, const char *level, const char *op, int32_t status, const char *detail);
 
+// diag.c: the counters behind the diagnostics panel. Any thread may add to one.
+typedef enum { DIAG_OVERLOADS, DIAG_UNDERRUNS, DIAG_ALLOCATIONS, DIAG_NOTES, DIAG_MIDI, DIAG_LOUDNESS, DIAG_RESTARTS, DIAG_COUNTS } Diag;
+void diag_add(Diag what, uint32_t n);
+uint32_t diag_total(Diag what); // since the app started, whatever was reset
+void diag_init(void);
+void diag_free(void);
+// Around each of the device's blocks: until its end, allocations on this thread are counted.
+void diag_begin_render(void);
+void diag_end_render(uint64_t ns, float load);
+
+// Zeroed memory whose pages are all there already, for state the audio thread will write.
+void *alloc_touched(size_t bytes);
+
 // src/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
 float daw_dsp_strip(void *state, const void *params, float *space, size_t space_len,
                     float *l, size_t l_len, float *r, size_t r_len);
@@ -95,6 +108,7 @@ typedef struct {
 } Taps;
 // Mixes `n` <= CHUNK frames of every track, return and the master into `l` and `r`. Real-time safe.
 void buses_render(const Clock *c, bool click, const Taps *taps, float *l, float *r, uint32_t n);
+float buses_master_gain(void);
 void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames);
 
 // delays.c: delay compensation. Whatever a plugin or the limiter delays, the paths beside it are
@@ -144,7 +158,10 @@ void bounce_poll(void);
 void bounce_stop(void);      // cancels and waits, for shutdown
 
 // app.m
-void app_keep_awake(bool on);
+// While any reason holds, neither App Nap nor idle sleep comes. Holding one twice is the same as once.
+typedef enum { AWAKE_BOUNCE = 1, AWAKE_TRANSPORT = 2 } Awake;
+void app_keep_awake(Awake why, bool on);
+void app_watch_power(void); // tells output.c when the computer goes to sleep and wakes up
 
 // plugins.m
 typedef struct {
@@ -204,28 +221,70 @@ uint64_t engine_epoch(void);     // how many blocks of the graph were rendered
 // stuck: that state must then be left alone.
 bool engine_wait_quiescent(void);
 uint64_t engine_position(void);
-bool engine_recording(void);
+bool engine_rolling(void);   // the playhead moves, or is about to
+// Where the playhead is or will jump to next, and the loop it is in, or 0 and 0. Any thread.
+void engine_ahead(uint64_t *pos, uint64_t *from, uint64_t *to);
+void engine_interrupt(void); // stops, and has the UI finish a take
+bool engine_take_open(void); // a take is on, even if it is still being counted in
+bool engine_recording(void); // the take's first frame has been rendered and it goes on
 uint64_t engine_roll_host_time(void); // host time at which the take's first frame is heard, 0 until then
 uint64_t engine_roll_frame(void);
 uint64_t engine_take_length(void);
-void engine_begin_take(bool cycle); // repeats the loop, if `cycle` and it is on
+// Repeats the loop, if `cycle` and it is on. Counts a bar in first, if that is on and nothing plays.
+void engine_begin_take(bool cycle);
 void engine_end_take(void);
 
 // clips.c
 // Adds what a track plays to `l` and `r`. Real-time safe; call it for every chunk, rolling or not.
 void clips_reset(void); // forgets what was heard last, while nothing renders
-void clips_mix(uint32_t track, uint64_t pos, bool rolling, float *l, float *r, uint32_t frames);
+void clips_mix(uint32_t track, uint64_t pos, bool rolling, bool offline, float *l, float *r, uint32_t frames);
 // Takes ownership of `samples` on success.
 int32_t clips_add(uint64_t start, float *samples, uint64_t frames, uint32_t channels, DawClip *out);
+// Reads what long files need at a place, before playback gets there. Does nothing without any.
+void clips_prepare(uint64_t pos);
 void clips_poll(void); // frees region lists the renderer has let go of
 void clips_free(void); // once nothing renders any more
 float clips_abs_peak(const float *samples, uint64_t count);
 int32_t wav_write(const uint8_t *path, size_t path_len, const float *samples, uint64_t frames, uint32_t channels);
 
+// stream.c: files too long to keep in memory
+typedef struct Stream Stream;
+typedef struct {
+    uint64_t due; // in how many frames, roughly
+    Stream *stream;
+    uint32_t page;
+} Want;
+bool stream_any(void);
+// Opening one: begin, feed it the whole file in order, end. Not `copied` it is read from `file` later,
+// which it then owns; copied, from a temporary file with the samples it was fed.
+int32_t stream_begin(Stream **out, uint32_t channels, bool copied);
+int32_t stream_feed(Stream *s, const float *samples, uint32_t frames);
+int32_t stream_end(Stream *s, ExtAudioFileRef file);
+void stream_free(Stream *s); // once nothing plays or wants it any more
+uint64_t stream_peaks(const Stream *s, float *out, size_t cap);
+// Real-time safe unless `offline`: at most `*n` frames from `at` on, and how many. NULL if they have
+// not been read, which offline does not happen.
+const float *stream_frames(Stream *s, uint64_t at, uint32_t *n, bool offline);
+int32_t stream_offline_error(void); // the last failure to read for a bounce since the previous call
+// Between these two the reader thread stands still, and clips.c may change what it wants.
+void stream_hold(void);
+void stream_release(void);
+void stream_bring(Stream *s, uint64_t at, uint64_t frames); // reads what is missing; needs the hold
+// Lists the pages a stretch lies in, and returns how many.
+uint32_t stream_want(Stream *s, uint64_t at, uint64_t frames, uint64_t due, Want *out, uint32_t room);
+uint32_t clips_want(Want *out, uint32_t room); // in clips.c, called by the reader with the hold
+float stream_megabytes(void);
+void stream_stop(void);      // ends the reader
+void stream_forget(void);
+
 // output.c
 int32_t output_start(void);
 void output_stop(void);
-void output_watch(void); // falls back to the software transport if the device stops calling us
+// Main thread, often: reopens the device if it has changed, and if it is gone or has stopped calling us
+// plays to the software transport and tries again now and then.
+void output_watch(void);
+void output_sleep(void);
+void output_wake(void);
 int32_t output_status(void);
 
 // input.m

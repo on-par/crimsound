@@ -1,7 +1,6 @@
 /// The session: tracks, returns, clips, transport settings and what the engine last reported.
 namespace daw
 
-pub const MAX_TRACKS: u64 = 16
 pub const BEATS_PER_BAR: u64 = 4
 pub const DB_FLOOR: f32 = -60.0
 pub const DB_TOP: f32 = 6.0
@@ -36,9 +35,13 @@ pub struct Track {
     show_auto: bool = false
     show_takes: bool = false
     meter: Levels = Levels {}
-    /// The meter's peaks, held for a while.
+    /// The meter's peaks, held for a while, and how long ago they were reached, in ms.
     hold_l: f32 = 0.0
     hold_r: f32 = 0.0
+    held_l: u64 = 0
+    held_r: u64 = 0
+    /// It has gone over 0 dBFS since the light was last put out.
+    clipped: bool = false
 }
 
 pub struct State {
@@ -80,6 +83,8 @@ pub struct State {
     octave: u32 = 5
     bpm: f32 = 120.0
     metronome: bool = false
+    /// A bar of clicks before a take.
+    count_in: bool = false
     loop_on: bool = false
     /// Loop region in whole bars, end exclusive.
     loop_from: u64 = 0
@@ -93,6 +98,9 @@ pub struct State {
     engine: EngineStatus = EngineStatus {}
     /// `engine.load`, falling slowly.
     load: f32 = 0.0
+    show_hud: bool = false
+    diag: EngineDiag = EngineDiag {}
+    pace: Pace = Pace {}
     /// The tempo when a drag on it began.
     dragged_bpm: f32 = 0.0
     /// Installed effects, sorted by maker, and the slot one is being picked for.
@@ -104,6 +112,16 @@ pub struct State {
     message: str
 }
 
+/// How regularly the UI gets to draw while it animates.
+@derive(Copy)
+pub struct Pace {
+    /// It has animated since the last tick, which was then.
+    steady: bool = false
+    last_ms: u64 = 0
+    /// The longest time between two ticks.
+    longest_ms: u64 = 0
+}
+
 pub enum Msg {
     Tick
     Resized { width: f32, height: f32 }
@@ -113,6 +131,7 @@ pub enum Msg {
     Rewind
     ToggleLoop
     ToggleMetronome
+    ToggleCountIn
     Seek { frame: u64 }
     LoopBars { from: u64, to: u64 }
     Bpm { value: f32 }
@@ -175,6 +194,11 @@ pub enum Msg {
     Fx { bus: u64, fx: FxParams }
     Limiter { params: LimiterParams }
     ResetLoudness
+    /// Puts out a strip's clip light.
+    ResetClip { bus: u64 }
+    /// The diagnostics panel.
+    ToggleHud
+    ResetDiag
     ToggleInspector
     ToggleRack
     ToggleMixer
@@ -272,7 +296,7 @@ pub fn State.frame_at(s: State, x: f32) -> u64 {
 
 /// True while something on screen moves between user actions.
 pub fn State.animates(s: State) -> bool {
-    if s.engine.playing != 0 || s.engine.input_open != 0 || s.export.running() || s.readout.limiter_db > 0.05 || s.touch.is_some() || s.history.open.is_some() || s.master.moves() { return true }
+    if s.engine.playing != 0 || s.engine.recording != 0 || s.engine.input_open != 0 || s.export.running() || s.readout.limiter_db > 0.05 || s.touch.is_some() || s.history.open.is_some() || s.master.moves() { return true }
     for t in s.tracks { if t.moves() { return true } }
     for t in s.auxes { if t.moves() { return true } }
     false

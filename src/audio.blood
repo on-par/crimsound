@@ -3,8 +3,10 @@ namespace daw
 
 pub const SAMPLE_RATE: f64 = 48000.0
 pub const PEAK_FRAMES: u64 = 512
-/// Bus numbers: tracks from 0, then the aux returns, then the master. Meters share them.
-pub const AUX_BUS: u64 = 32
+/// Bus numbers: tracks from 0, then the aux returns, then the master. Meters share them. They are not
+/// saved, so `MAX_TRACKS` may change together with `DAW_MAX_TRACKS`.
+pub const MAX_TRACKS: u64 = 64
+pub const AUX_BUS: u64 = MAX_TRACKS
 pub const MAX_AUXES: u64 = 4
 pub const MASTER_BUS: u64 = AUX_BUS + MAX_AUXES
 pub const METER_INPUT: u64 = MASTER_BUS + 1
@@ -48,11 +50,32 @@ pub struct EngineStatus {
     block: u32 = 0
     /// Share of its time the renderer has needed lately.
     load: f32 = 0.0
+    /// Beats left until the take that `recording` announces begins, or 0.
+    count_in: u32 = 0
+    /// The computer went to sleep, which stopped the transport.
+    interrupted: u32 = 0
+}
+
+/// What the diagnostics panel shows, since its last reset.
+@repr(C) @derive(Copy)
+pub struct EngineDiag {
+    callbacks: u64 = 0
+    elapsed_ms: u64 = 0
+    longest_ms: f32 = 0.0
+    most_load: f32 = 0.0
+    overloads: u32 = 0
+    underruns: u32 = 0
+    allocations: u32 = 0
+    lost_notes: u32 = 0
+    lost_midi: u32 = 0
+    lost_loudness: u32 = 0
+    restarts: u32 = 0
+    streamed_mb: f32 = 0.0
 }
 
 /// How the shim learns the sizes of the engine's internal state.
 @repr(C) @derive(Copy)
-pub struct EngineSizes { strip: u64, strip_params: u64, space_floats: u64, synth: u64, synth_params: u64, limiter: u64, limiter_params: u64, loudness_tap: u64, loudness_stats: u64 }
+pub struct EngineSizes { strip: u64, strip_params: u64, space_floats: u64, synth: u64, synth_params: u64, limiter: u64, limiter_params: u64, loudness_tap: u64, loudness_stats: u64, tracks: u64, returns: u64 }
 
 pub fn engine_sizes() -> EngineSizes {
     return EngineSizes {
@@ -65,6 +88,8 @@ pub fn engine_sizes() -> EngineSizes {
         limiter_params: std.mem.size_of<LimiterParams>()
         loudness_tap: std.mem.size_of<LoudnessTap>()
         loudness_stats: std.mem.size_of<LoudnessStats>()
+        tracks: MAX_TRACKS
+        returns: MAX_AUXES
     }
 }
 
@@ -136,11 +161,14 @@ pub extern service Audio {
     fn init(sizes: EngineSizes) -> i32 = "daw_audio_init"
     fn shutdown() = "daw_audio_shutdown"
     fn poll(mut out: EngineStatus) = "daw_audio_poll"
+    fn diag(mut out: EngineDiag) = "daw_audio_diag"
+    fn diag_reset() = "daw_audio_diag_reset"
     fn play() = "daw_audio_play"
     fn stop() = "daw_audio_stop"
     fn seek(frame: u64) = "daw_audio_seek"
     fn set_tempo(bpm: f32) = "daw_audio_set_tempo"
     fn set_metronome(on: u32) = "daw_audio_set_metronome"
+    fn set_count_in(on: u32) = "daw_audio_set_count_in"
     fn set_loop(on: u32, start: u64, end: u64) = "daw_audio_set_loop"
     fn set_bus(bus: u32, gain: f32, pan: f32, mute: u32, solo: u32) = "daw_audio_set_bus"
     fn set_send(track: u32, aux: u32, gain: f32, pre: u32) = "daw_audio_set_send"
@@ -164,6 +192,7 @@ pub extern service Audio {
     fn input_close() = "daw_audio_input_close"
     fn record_start() -> i32 = "daw_audio_record_start"
     fn record_stop(path: [u8], mut out: EngineClip) -> i32 = "daw_audio_record_stop"
+    fn record_cancel() = "daw_audio_record_cancel"
     fn source_load(path: [u8], mut out: EngineClip) -> i32 = "daw_audio_source_load"
     fn sources_clear() = "daw_audio_sources_clear"
     fn source_peaks(id: i32, mut out: [f32]) -> u64 = "daw_audio_source_peaks"

@@ -55,7 +55,7 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     for i in 0..MAX_TRACKS {
         let used = i < s.tracks.len()
         sync_track(if used { s.tracks[i] } else { unused }, i, s.bpm)
-        if !used || !s.tracks[i].is_midi() { let _ = Audio.midi_set_notes(i.to_u32(), []) }
+        if !used || !s.tracks[i].is_midi() { let _ = Audio.midi_set_notes(i.to_u32(), [], []) }
         if used { sync_regions(s, i) } else {
             let _ = Audio.set_regions(i.to_u32(), [], [])
             let _ = Audio.set_autos(i.to_u32(), [], [])
@@ -131,6 +131,7 @@ priv fn tick(mut s: State) needs { Audio } {
     tick_autos(mut s, was)
     read_plugin_edits(mut s)
     settle(mut s)
+    read_midi_inputs(mut s)
     let input = if e.input_open != 0 { levels_of(METER_INPUT) } else { Levels {} }
     for i in 0..s.tracks.len() {
         let now = levels_of(i)
@@ -219,6 +220,7 @@ priv fn start_take(mut s: State) needs { Audio } {
     }
     s.take_peaks.clear()
     s.take_notes.clear()
+    s.take_controls.clear()
     let status = if s.takes_notes() { Audio.midi_record_start() } else { Audio.record_start() }
     s.message = if status == 0 { "Recording" } else { input_problem(status) }
 }
@@ -255,9 +257,10 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     }
     let name = file.clone()
     let source = add_source(mut s, file, got)
-    let looped = to > from && got.start < to && got.frames > to - got.start
-    let done = if looped { to - got.start } else { got.frames }
-    let ix = record_pass(mut s, track, source, 0, got.start, done)
+    let (place, skip) = s.placed(got.start, from, to)
+    let looped = to > from && place < to && got.frames > skip + to - place
+    let done = if looped { skip + to - place } else { got.frames }
+    let ix = record_pass(mut s, track, source, skip, place, done - std.num.min(skip, done))
     let passes: u64 = 1
     while done < got.frames {
         let n = std.num.min(to - from, got.frames - done)
@@ -463,6 +466,7 @@ priv fn gesture_of(msg: Msg) -> Option<Gesture> {
         .ClipGain { .. } => .Some(.ClipGain)
         .ClipFade { out, .. } => .Some(.ClipFade { out })
         .Synth { track, .. } => .Some(.Synth { track })
+        .RecordOffset { .. } => .Some(.RecordOffset)
         .Lane { p, .. } | .TakeLane { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } | .Curve { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
         _ => .None
     }
@@ -471,7 +475,7 @@ priv fn gesture_of(msg: Msg) -> Option<Gesture> {
 /// True for messages that change nothing undo covers, or see to it themselves.
 priv fn aside(msg: Msg) -> bool {
     match msg {
-        .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } => true
+        .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } | .Panic => true
         .ResetLoudness | .AutoResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } | .ShowSynth { .. } => true
         .ResetClip { .. } | .ToggleHud | .ResetDiag | .ToggleCountIn => true
         .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
@@ -622,6 +626,15 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .SelectAllNotes => select_all_notes(mut s)
         .PianoKey { pitch } => audition(mut s, pitch)
         .ToggleTyping => toggle_typing(mut s)
+        .MidiTake { take } => choose_midi_take(mut s, take)
+        .ToggleLoopMerge => {
+            s.loop_merge = !s.loop_merge
+            s.message = if s.loop_merge { "Recording notes over a loop adds each pass to the clip" } else { "Recording notes over a loop makes each pass a take" }
+        }
+        .MidiFrom { track, from } => { s.tracks[track].midi_from = from; sync_filter(s.tracks[track], track) }
+        .MidiChannel { track, channel } => { s.tracks[track].midi_channel = channel; sync_filter(s.tracks[track], track) }
+        .RecordOffset { ms } => s.record_offset_ms = std.f32.clamp(ms, -OFFSET_MOST, OFFSET_MOST)
+        .Panic => panic(mut s)
         .TypeKey { ix } => type_key(mut s, ix)
         .Octave { by } => {
             s.octave = std.num.clamp(s.octave.to_i32() + by, 0, 9).to_u32()

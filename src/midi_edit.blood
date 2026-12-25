@@ -251,42 +251,167 @@ pub fn velocity_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio }
     if !hits.is_empty() { sync_clip(s, ix) }
 }
 
-/// Collects the notes played since the last look into the take being recorded.
+/// Collects what was played since the last look into the take being recorded.
 pub fn read_midi_take(mut s: State) needs { Audio } {
-    let room: u64 = 64
+    let room: u64 = 256
     let events = Vec.filled<TakeEvent>(room, TakeEvent {})
     let n = room
     while n == room {
         n = Audio.midi_take_events(mut events.items.slice_mut(0, room))
-        for i in 0..n {
-            let e = events[i]
-            let pitch = e.a.to_u32()
-            for k in mut s.take_notes { if k.pitch == pitch && k.end == 0 { k.end = std.num.max(e.frame, k.start + 1) } }
-            if e.status == 0x90 && e.b > 0 { s.take_notes.push(TakeNote { start: e.frame, pitch, velocity: e.b.to_u32() }) }
-        }
+        for i in 0..n { take_event(mut s, events[i]) }
     }
 }
 
-/// Ends a MIDI take. Its notes join the clip it was played over, or become a new one.
+priv fn take_event(mut s: State, e: TakeEvent) {
+    let source = e.source.to_u32()
+    let kind = e.status.to_u32() & 0xf0
+    let channel = e.status.to_u32() & 15
+    let pitch = e.a.to_u32()
+    let gone = e.status == SOURCE_GONE
+    if gone || kind == 0x80 || kind == 0x90 {
+        for k in mut s.take_notes { if k.end == 0 && k.source == source && (gone || (k.pitch == pitch && k.channel == channel)) { k.end = std.num.max(e.frame, k.start + 1) } }
+    }
+    if gone {
+        let latest: Vec<Control> = []
+        for t in s.take_controls { if t.source == source { keep_latest(mut latest, t.c) } }
+        for c in latest { if c.let_go() is .Some(r) { s.take_controls.push(TakeControl { c: Control { at: e.frame, ..r }, source }) } }
+    } else if kind == 0x90 && e.b > 0 {
+        s.take_notes.push(TakeNote { start: e.frame, pitch, velocity: e.b.to_u32(), channel, source })
+    } else if kind == CONTROL_CHANGE || kind == PRESSURE || kind == PITCH_BEND {
+        s.take_controls.push(TakeControl { c: Control { at: e.frame, status: kind, channel, a: pitch, b: e.b.to_u32() }, source })
+    }
+}
+
+pub const OFFSET_MOST: f32 = 100.0
+
+/// `at` on the timeline, earlier by the record offset.
+priv fn State.earlier(s: State, at: u64) -> u64 { std.num.max(at.to_i64() - (s.record_offset_ms * 48.0).round().to_i64(), 0).to_u64() }
+
+/// Where a recording that arrived at `start` goes, and how much of its beginning has no place there,
+/// because it would come before the timeline or before the loop `from` to `to` it was made in.
+pub fn State.placed(s: State, start: u64, from: u64, to: u64) -> (u64, u64) {
+    let place = (start.to_i64() - (s.record_offset_ms * 48.0).round().to_i64())
+    let first = if to > from && start >= from && start < to { from.to_i64() } else { 0 }
+    let skip = std.num.max(first - place, 0)
+    ((place + skip).to_u64(), skip.to_u64())
+}
+
+/// One time through the loop, or a whole take without one: frames `lo` to `hi` of what was played, which
+/// belong at `place`.
+@derive(Copy)
+priv struct Pass { lo: u64, hi: u64, place: u64 }
+
+priv fn passes_of(span: EngineClip, from: u64, to: u64) -> Vec<Pass> {
+    let end = span.start + span.frames
+    if to <= from || span.start >= to { return [Pass { lo: span.start, hi: end, place: span.start }] }
+    let out: Vec<Pass> = [Pass { lo: span.start, hi: std.num.min(to, end), place: span.start }]
+    let at = to
+    while at < end {
+        out.push(Pass { lo: at, hi: std.num.min(at + to - from, end), place: from })
+        at += to - from
+    }
+    out
+}
+
+priv fn State.pass_tick(s: State, p: Pass, frame: u64) -> u64 { s.ticks_at(p.place + frame - p.lo) }
+
+/// What was played in a pass, in ticks on the timeline. Keys and pedals still down at its end are let go
+/// there, and pedals that were down before it are down from its start.
+priv fn State.played_in(s: State, p: Pass) -> MidiTake {
+    let t = MidiTake {}
+    for n in s.take_notes {
+        let start = std.num.max(s.earlier(n.start), if n.start >= p.lo && p.place == p.lo { p.lo } else { 0 })
+        if start < p.lo || start >= p.hi { continue }
+        let end = std.num.min(if n.end == 0 { p.hi } else { s.earlier(n.end) }, p.hi)
+        let at = s.pass_tick(p, start)
+        t.notes.push(Note { start: at, len: std.num.max(s.pass_tick(p, std.num.max(end, start)), at + MIN_TICKS) - at, pitch: n.pitch, velocity: n.velocity, channel: n.channel })
+    }
+    let latest: Vec<Control> = []
+    let begun = false
+    for e in s.take_controls {
+        let at = s.earlier(e.c.at)
+        if at >= p.hi { continue }
+        if at >= p.lo && !begun {
+            begun = true
+            for c in latest { if c.let_go().is_some() { t.controls.push(Control { at: s.pass_tick(p, p.lo), ..c }) } }
+        }
+        if at >= p.lo { t.controls.push(Control { at: s.pass_tick(p, at), ..e.c }) }
+        keep_latest(mut latest, e.c)
+    }
+    if !begun { for c in latest { if c.let_go().is_some() { t.controls.push(Control { at: s.pass_tick(p, p.lo), ..c }) } } }
+    for c in latest { if c.let_go() is .Some(r) { t.controls.push(Control { at: s.pass_tick(p, p.hi), ..r }) } }
+    sort_controls(mut t.controls)
+    t
+}
+
+/// The notes of the pass being recorded, as they will be placed.
+pub fn State.live_notes(s: State) -> Vec<Sound> {
+    let e = s.engine
+    let span = EngineClip { start: e.rec_start, frames: std.num.max(e.rec_frames, 1) }
+    let all = passes_of(span, e.cycle_from, e.cycle_to)
+    let p = all[all.len() - 1]
+    let out: Vec<Sound> = []
+    for n in s.take_notes {
+        let end = std.num.min(if n.end == 0 { p.hi } else { n.end }, p.hi)
+        if n.start >= p.lo && end > n.start { out.push(Sound { start: p.place + n.start - p.lo, end: p.place + end - p.lo, pitch: n.pitch, velocity: n.velocity }) }
+    }
+    out
+}
+
+/// Adds a pass, in ticks on the timeline, to what the clip holds. Controllers it moved replace what they
+/// did there before.
+priv fn MidiClip.merge(mut c: MidiClip, t: MidiTake) {
+    for n in t.notes { c.notes.push(Note { start: n.start - c.start + c.offset, ..n }) }
+    if t.controls.is_empty() { return }
+    let from = t.controls[0].at - c.start + c.offset
+    let to = t.controls[t.controls.len() - 1].at - c.start + c.offset
+    let kinds: Vec<Control> = []
+    for e in t.controls { keep_latest(mut kinds, e) }
+    let kept: Vec<Control> = []
+    for e in c.controls {
+        let moved = false
+        for k in kinds { moved = moved || k.same(e) }
+        if !moved || e.at < from || e.at > to { kept.push(e) }
+    }
+    for e in t.controls { kept.push(Control { at: e.at - c.start + c.offset, ..e }) }
+    sort_controls(mut kept)
+    c.controls = kept
+}
+
+/// Ends a MIDI take. What was played joins the clip it was played over, or becomes a new one. Over a loop
+/// each pass is a take of that clip, unless they are to be merged.
 pub fn finish_midi_take(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
     let span = EngineClip {}
     Audio.midi_record_stop(mut span)
     read_midi_take(mut s)
-    let taken = std.mem.take(mut s.take_notes)
-    if taken.is_empty() {
-        s.message = "No notes were played"
+    let (cycle_from, cycle_to) = (s.engine.cycle_from, s.engine.cycle_to)
+    let cycles = cycle_to > cycle_from && span.start < cycle_to
+    let passes: Vec<Pass> = []
+    let played: Vec<MidiTake> = []
+    for p in passes_of(span, cycle_from, cycle_to) {
+        let t = s.played_in(p)
+        // What was only held on from an earlier pass is nothing new.
+        let new = !t.notes.is_empty()
+        for e in s.take_controls { new = new || (s.earlier(e.c.at) >= p.lo && s.earlier(e.c.at) < p.hi) }
+        if new {
+            passes.push(p)
+            played.push(t)
+        }
+    }
+    s.take_notes.clear()
+    s.take_controls.clear()
+    if played.is_empty() {
+        s.message = "Nothing was played"
         return
     }
-    let from = s.ticks_at(span.start)
-    let last = from
-    let notes: Vec<Note> = []
-    for n in taken {
-        let start = std.num.max(s.ticks_at(n.start), from)
-        let end = std.num.max(s.ticks_at(if n.end == 0 { span.start + span.frames } else { n.end }), start + MIN_TICKS)
-        last = std.num.max(last, end)
-        notes.push(Note { start, len: end - start, pitch: n.pitch, velocity: n.velocity })
+    let from = s.ticks_at(if cycles { std.num.min(cycle_from, span.start) } else { span.start })
+    let last = if cycles { s.ticks_at(cycle_to) } else { from + 1 }
+    let count: u64 = 0
+    for t in played {
+        count += t.notes.len()
+        for n in t.notes { last = std.num.max(last, n.start + n.len) }
+        for e in t.controls { last = std.num.max(last, e.at) }
     }
-    let count = notes.len()
     let into: Option<u64> = .None
     for i in 0..s.midi_clips.len() {
         let c = s.midi_clips[i]
@@ -297,15 +422,82 @@ pub fn finish_midi_take(mut s: State, track: u64) needs { Audio, std.sys.Stdio }
         s.midi_clips.push(MidiClip { track, start, len: BAR_TICKS })
     }
     let ix = into ?? s.midi_clips.len() - 1
-    let c = s.midi_clips[ix]
-    let (base, offset) = (c.start, c.offset)
-    if last > c.end() { s.midi_clips[ix].len = up_to(last, BAR_TICKS) - base }
-    s.midi_clips[ix].select_only(.None)
-    for n in notes { s.midi_clips[ix].notes.push(Note { start: n.start - base + offset, ..n }) }
+    let c = s.midi_clips[ix].clone()
+    if last > c.end() { c.len = up_to(last, BAR_TICKS) - c.start }
+    c.select_only(.None)
+    s.message = "Recorded $count note(s)"
+    if cycles && !s.loop_merge {
+        // Each take keeps what the clip had outside the stretch it was recorded over.
+        let base = MidiClip { takes: [], take: 0, ..c.clone() }
+        let added: u64 = 0
+        for i in 0..played.len() {
+            let t = base.clone()
+            t.clear_between(s.ticks_at(passes[i].place), s.ticks_at(cycle_to))
+            t.merge(played[i])
+            if c.add_take(MidiTake { notes: t.notes.clone(), controls: t.controls.clone() }) { added += 1 }
+        }
+        s.message = "Recorded $added take(s), take ${c.take + 1} of ${c.take_count()} plays"
+        if added < played.len() {
+            log("warn", "take.add", "status=$ERR_LIMIT a clip holds at most $MAX_TAKES takes: ${played.len() - added} passes were left out")
+            s.message = "A clip holds at most $MAX_TAKES takes: ${played.len() - added} passes were left out"
+        }
+    } else { for t in played { c.merge(t) } }
+    s.midi_clips[ix] = c
     s.selected = .None
     select_clip(mut s, .Some(.Midi { ix }))
     sync_clip(s, ix)
-    s.message = "Recorded $count note(s)"
+}
+
+/// Empties a stretch of the timeline, but for what sounds or is set from before.
+priv fn MidiClip.clear_between(mut c: MidiClip, from: u64, to: u64) {
+    let lo = from - std.num.min(c.start, from) + c.offset
+    let hi = to - std.num.min(c.start, to) + c.offset
+    c.notes = [n for n in c.notes if n.start < lo || n.start >= hi]
+    c.controls = [e for e in c.controls if e.at < lo || e.at >= hi]
+}
+
+pub fn choose_midi_take(mut s: State, take: u64) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else {
+        s.message = "Select a MIDI clip to choose its take"
+        return
+    }
+    if s.midi_clips[ix].take_count() < 2 {
+        s.message = "This clip has one take: record over a loop for more"
+        return
+    }
+    s.drag = .Nothing
+    audition(mut s, .None)
+    s.midi_clips[ix].choose_take(take)
+    s.midi_clips[ix].select_only(.None)
+    sync_clip(s, ix)
+    s.message = "Take ${s.midi_clips[ix].take + 1} of ${s.midi_clips[ix].take_count()}"
+}
+
+/// Learns the names of the connected MIDI sources after one has come or gone.
+pub fn read_midi_inputs(mut s: State) needs { Audio } {
+    let setup = Audio.midi_setup()
+    if setup == s.midi_setup { return }
+    s.midi_setup = setup
+    s.midi_inputs.clear()
+    let room = Vec.filled<u8>(256, 0)
+    let ix: u32 = 0
+    loop {
+        let n = Audio.midi_source_name(ix, mut room.items.slice_mut(0, 256))
+        if n < 0 { break }
+        let name = if n <= 256 { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" } else { "" }
+        // Two of the same name are heard together.
+        if name != "" && !s.midi_inputs.contains(name) { s.midi_inputs.push(name) }
+        ix += 1
+    }
+}
+
+/// Ends every note, live or not, and stops playback. A take goes on.
+pub fn panic(mut s: State) needs { Audio } {
+    audition(mut s, .None)
+    Audio.midi_type_stop()
+    if s.engine.recording == 0 { Audio.stop() }
+    Audio.midi_panic()
+    s.message = "All sound off"
 }
 
 /// Semitones above C of the keys musical typing uses, laid out like GarageBand's.

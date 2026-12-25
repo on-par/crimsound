@@ -14,6 +14,7 @@ static _Atomic bool playing, metronome, recording, count_in, interrupted;
 static _Atomic float tempo = 120.0f;
 static _Atomic uint64_t position, epoch, roll_host, roll_frame;
 static _Atomic uint64_t cycle_start, cycle_end; // the loop as it was when the take began
+static _Atomic uint64_t take_rolled; // frames since the take began, every pass counted
 static _Atomic int64_t seek_to = -1;
 static _Atomic uint64_t heard; // the playhead less what the graph delays
 static _Atomic bool detached, rendering;
@@ -185,6 +186,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     uint32_t still = least(lead.left, frames);
     if (rolling && rec && still < frames && atomic_load(&roll_host) == 0) {
         atomic_store(&roll_frame, pos);
+        atomic_store(&take_rolled, 0);
         // The player follows what they hear, which is late by the graph's delay.
         atomic_store(&roll_host, host_time + AudioConvertNanosToHostTime(((uint64_t)still + latency) * 1000000 / (DAW_SAMPLE_RATE / 1000)));
     }
@@ -193,7 +195,8 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     if (read_loop(&now)) loop = now; // else it changes with the next block
     uint64_t from = rec ? atomic_load(&cycle_start) : loop.from, to = rec ? atomic_load(&cycle_end) : loop.to;
     bool looping = rolling && (rec || loop.on) && to > from;
-    midi_begin_block(pos - still, frames, host_time); // the place this block's first frame would have
+    bool taking = rec && rolling && atomic_load(&roll_host) != 0;
+    midi_begin_block((taking ? atomic_load(&roll_frame) + atomic_load(&take_rolled) : pos) - still, frames, host_time); // the place this block's first frame would have
     const bool plays = rolling;
     for (uint32_t done = 0; done < frames;) {
         uint32_t n = frames - done < CHUNK ? frames - done : CHUNK;
@@ -210,6 +213,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         lead.left -= least(lead.left, n);
     }
     atomic_store(&count_left, lead.left);
+    if (taking) atomic_fetch_add(&take_rolled, frames - still);
     atomic_store(&position, pos);
     atomic_store(&heard, rolling ? clock_behind(&live, latency).pos : pos);
     atomic_fetch_add(&epoch, 1);
@@ -279,10 +283,7 @@ bool engine_take_open(void) { return atomic_load(&recording); }
 bool engine_recording(void) { return atomic_load(&recording) && atomic_load(&playing) && atomic_load(&roll_host) != 0; }
 uint64_t engine_roll_host_time(void) { return atomic_load(&roll_host); }
 uint64_t engine_roll_frame(void) { return atomic_load(&roll_frame); }
-uint64_t engine_take_length(void) {
-    uint64_t from = engine_roll_frame(), to = atomic_load(&position);
-    return engine_roll_host_time() != 0 && to > from ? to - from : 0;
-}
+uint64_t engine_take_length(void) { return engine_roll_host_time() != 0 ? atomic_load(&take_rolled) : 0; }
 
 static double engine_beat(void) { return DAW_SAMPLE_RATE * 60.0 / engine_tempo(); }
 

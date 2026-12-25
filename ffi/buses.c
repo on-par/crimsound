@@ -40,6 +40,7 @@ static Meter meters[DAW_BUSES + 1];
 static uint32_t param_words;
 static uint64_t space_len, strip_bytes;
 static void *nobodys; // rack state for `buses_greet`
+static _Atomic bool hush;
 
 #define GET(x) atomic_load_explicit(&(x), memory_order_relaxed)
 
@@ -173,6 +174,8 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     float l[CHUNK], r[CHUNK], aux_l[DAW_MAX_AUX][CHUNK] = {{0}}, aux_r[DAW_MAX_AUX][CHUNK] = {{0}};
     memset(mix_l, 0, n * sizeof *mix_l);
     memset(mix_r, 0, n * sizeof *mix_r);
+    if (atomic_exchange_explicit(&hush, false, memory_order_relaxed))
+        for (int i = 0; i < DAW_BUSES; i++) memset(buses[i].state, 0, strip_bytes);
     const Plan *plan = plan_now();
     double tempo = engine_tempo();
     // A soloed track keeps its returns audible. A soloed return keeps its tracks feeding it, but
@@ -186,7 +189,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
         const Autos *autos = autos_of(t);
         PluginTime now = time_behind(c, 0, tempo, autos);
         clips_mix(t, c->pos, c->rolling, c->offline, l, r, n);
-        midi_render(t, &now, l, r, n);
+        midi_render(t, &now, GET(b->mute), l, r, n);
         run_rack(t, c, plan->slots[t][DAW_INSTRUMENT_SLOT], tempo, autos, l, r, n);
         line_run(&pad_lines[t], plan->pads[t], l, r, n);
         now = time_behind(c, plan->tracks, tempo, autos);
@@ -266,6 +269,8 @@ void buses_reset(void) {
         memset(meters[i].mean_sq, 0, sizeof meters[i].mean_sq);
     }
 }
+
+void buses_hush(void) { atomic_store(&hush, true); }
 
 void buses_report_faults(void) {
     for (int i = 0; i < DAW_BUSES; i++) {

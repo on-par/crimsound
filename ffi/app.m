@@ -10,8 +10,12 @@ void daw_app_setup(void) {
     @autoreleasepool {
         NSProcessInfo.processInfo.processName = @"CrimSound"; // menus are built from it
         app_take_files();
+        if ([NSBundle.mainBundle pathForResource:@"CrimSound" ofType:@"icns"]) {
+            daw_log("info", "app.icon", 0, "the bundle's");
+            return;
+        }
         NSString *beside = NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent;
-        NSArray<NSString *> *places = @[@"assets", [beside stringByAppendingPathComponent:@"../assets"], [beside stringByAppendingPathComponent:@"../Resources"]];
+        NSArray<NSString *> *places = @[@"assets", [beside stringByAppendingPathComponent:@"../assets"]];
         for (NSString *place in places) {
             NSImage *icon = [[NSImage alloc] initWithContentsOfFile:[place stringByAppendingPathComponent:@"crimsound-icon-1024.png"]];
             if (!icon) continue;

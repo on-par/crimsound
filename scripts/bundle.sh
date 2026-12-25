@@ -1,0 +1,70 @@
+#!/bin/zsh
+# Builds build/CrimSound.app from build/blood-daw, which it compiles first unless SKIP_BUILD is set.
+# BLOOD names another compiler command, LAME another folder with lib/libmp3lame.0.dylib.
+set -euo pipefail
+cd "${0:A:h}/.."
+program=build/blood-daw
+app=build/CrimSound.app
+new=build/CrimSound.new
+LAME=${LAME:-/opt/homebrew/opt/lame}
+
+[[ -n ${SKIP_BUILD:-} ]] || ${=BLOOD:-blood} build -o $program
+[[ -x $program ]] || { echo "bundle: $program is missing" >&2; exit 1 }
+
+# Built beside its place, so that a failure leaves the last good one.
+rm -rf $new
+mkdir -p $new/Contents/{MacOS,Resources,Frameworks}
+cp $program $new/Contents/MacOS/CrimSound
+cp scripts/Info.plist $new/Contents/Info.plist
+oldest=$(vtool -show-build $program | awk '$1 == "minos" { print $2; exit }')
+plutil -replace LSMinimumSystemVersion -string $oldest $new/Contents/Info.plist
+plutil -replace CFBundleVersion -string "$(git rev-list --count HEAD 2>/dev/null || echo 1)" $new/Contents/Info.plist
+plutil -lint -s $new/Contents/Info.plist
+printf 'APPL????' > $new/Contents/PkgInfo
+
+icons=build/CrimSound.iconset
+rm -rf $icons
+mkdir $icons
+for size in 16 32 128 256 512; do
+    sips -z $size $size assets/crimsound-icon-1024.png --out $icons/icon_${size}x$size.png >/dev/null
+    sips -z $((size * 2)) $((size * 2)) assets/crimsound-icon-1024.png --out $icons/icon_${size}x$size@2x.png >/dev/null
+done
+iconutil -c icns $icons -o $new/Contents/Resources/CrimSound.icns
+rm -rf $icons
+
+# LAME, and what it needs of Homebrew's, beside each other in Frameworks. Both are LGPL: they stay
+# libraries of their own that anyone can replace, and their licences go along.
+frameworks=$new/Contents/Frameworks
+notices=$new/Contents/Resources/Licenses
+bring() { # bring LIBRARY: copies it with its licence and finds its own libraries through itself
+    local from=$1 file=${1:t} home=${1:h:h} part other
+    [[ -e $frameworks/$file ]] && return
+    cp $from $frameworks/$file
+    chmod 644 $frameworks/$file
+    install_name_tool -id @rpath/$file $frameworks/$file 2>/dev/null
+    part=${file%%.*}
+    mkdir -p $notices/${part#lib}
+    for text in COPYING LICENSE AUTHORS README; do [[ -f $home/$text ]] && install -m 644 $home/$text $notices/${part#lib}/$text.txt; done
+    otool -L $from | awk 'NR > 2 { print $1 }' | while read -r other; do
+        [[ $other == /usr/lib/* || $other == /System/* ]] && continue
+        [[ -f $other ]] || { echo "bundle: $file needs $other, which is missing" >&2; exit 1 }
+        bring $other
+        install_name_tool -change $other @loader_path/${other:t} $frameworks/$file 2>/dev/null
+    done
+}
+if [[ -f $LAME/lib/libmp3lame.0.dylib ]]; then
+    bring $LAME/lib/libmp3lame.0.dylib
+    cp scripts/lgpl-notice.txt $notices/NOTICE.txt
+else
+    rmdir $frameworks
+    echo "bundle: no $LAME/lib/libmp3lame.0.dylib, so this app exports no MP3 unless LAME is installed (brew install lame)"
+fi
+
+# Ad hoc, the libraries first. Without the hardened runtime, which would refuse other makers' plugins.
+for file in $frameworks/*.dylib(N); do codesign --force --sign - $file; done
+codesign --force --sign - --entitlements scripts/CrimSound.entitlements $new
+codesign --verify --deep --strict $new
+
+rm -rf $app
+mv $new $app
+echo "bundle: $app, $(du -sh $app | cut -f1 | tr -d ' '), for macOS $oldest and later"

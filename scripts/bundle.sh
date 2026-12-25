@@ -1,9 +1,9 @@
 #!/bin/zsh
-# Builds build/CrimSound.app from build/blood-daw, which it compiles first unless SKIP_BUILD is set.
+# Builds build/CrimSound.app from build/crimsound, which it compiles first unless SKIP_BUILD is set.
 # BLOOD names another compiler command, LAME another folder with lib/libmp3lame.0.dylib.
 set -euo pipefail
 cd "${0:A:h}/.."
-program=build/blood-daw
+program=build/crimsound
 app=build/CrimSound.app
 new=build/CrimSound.new
 LAME=${LAME:-/opt/homebrew/opt/lame}

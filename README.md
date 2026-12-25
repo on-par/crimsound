@@ -3,12 +3,15 @@
 A native macOS multitrack recorder and MIDI sequencer, written in Blood 0.0.22 with a small CoreAudio shim in C and Objective-C.
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-blood check                          # the Blood code only
-blood build -o build/blood-daw       # and the C code
-./build/blood-daw                    # or ./build/blood-daw path/to/project
-scripts/bundle.sh                    # builds build/CrimSound.app
+make check                           # the Blood code only
+make build                           # and the C code, into build/crimsound
+make run                             # builds and starts it; or make run PROJECT=path/to/project
+make bundle                          # builds build/CrimSound.app
+make app                             # builds and opens the app
+make clean                           # removes build/
 ```
+
+`make` looks for Blood in `~/.blood/bin` first, then on your `PATH`. To do without `make`: `blood build -o build/crimsound`, then `./build/crimsound path/to/project`.
 
 `scripts/bundle.sh` compiles the program and puts it into an app with its icon, signed ad hoc for this Mac (macOS 15 or later). If Homebrew has LAME (`brew install lame`), it goes into the app with its licences, so that MP3 export no longer needs Homebrew. Homebrew's build of LAME may ask for a newer macOS than the app does.
 

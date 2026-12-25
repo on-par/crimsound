@@ -19,6 +19,9 @@ pub const TIME_MS: Range = Range { min: 10.0, max: 2000.0, log: true }
 pub const FEEDBACK: Range = Range { min: 0.0, max: 0.95 }
 pub const FILTER_HZ: Range = Range { min: 200.0, max: 18000.0, log: true }
 pub const UNIT: Range = Range { min: 0.0, max: 1.0 }
+pub const CUT_HZ: Range = Range { min: 20.0, max: 1000.0, log: true }
+pub const DECAY_S: Range = Range { min: 0.2, max: 20.0, log: true }
+pub const PRE_MS: Range = Range { min: 0.0, max: 250.0 }
 
 pub fn Range.clamp(r: Range, x: f32) -> f32 { std.f32.clamp(x, r.min, r.max) }
 
@@ -68,18 +71,73 @@ pub struct DelayParams {
 @repr(C) @derive(Copy, std.Json)
 pub struct ReverbParams {
     on: bool = false
-    size: f32 = 0.6
+    /// How long the lines are, not how long it rings: that is `RoomParams.decay_s`.
+    size: f32 = 0.5
     damping: f32 = 0.4
     mix: f32 = 0.3
 }
 
-/// One strip's rack, in processing order. The shim copies it as 32-bit words without looking inside.
+/// The EQ's high-pass. `slope` is 0 for off, 1 for 12 and 2 for 24 dB per octave.
+@repr(C) @derive(Copy, std.Json)
+pub struct CutParams { slope: u32 = 0, hz: f32 = 80.0 }
+
+/// The delay's sides. The right one has a time of its own once they are `split`. A `sync` that is not
+/// 0 picks a note length from `note_name` instead of the time in milliseconds.
+@repr(C) @derive(Copy, std.Json)
+pub struct EchoParams { split: bool = false, right_ms: f32 = 375.0, sync_l: u32 = 0, sync_r: u32 = 0 }
+
+pub const ROOM: u32 = 0
+pub const HALL: u32 = 1
+pub const PLATE: u32 = 2
+
+/// What the reverb is, and how long it takes to fall by 60 dB.
+@repr(C) @derive(Copy, std.Json)
+pub struct RoomParams { kind: u32 = ROOM, decay_s: f32 = 1.6062, pre_ms: f32 = 0.0 }
+
+/// One strip's rack. The shim copies it as 32-bit words without looking inside, and automation knows a
+/// setting by the number of its word: what is new goes to the end.
 @repr(C) @derive(Copy, std.Json)
 pub struct FxParams {
     eq: EqParams = EqParams {}
     comp: CompParams = CompParams {}
     delay: DelayParams = DelayParams {}
     reverb: ReverbParams = ReverbParams {}
+    cut: CutParams = CutParams {}
+    echo: EchoParams = EchoParams {}
+    room: RoomParams = RoomParams {}
+}
+
+/// What the engine gets: the rack, and what its note lengths come to at the present tempo, in
+/// milliseconds. 0 on a side that is not synced.
+@repr(C) @derive(Copy)
+pub struct RackParams { fx: FxParams, left_ms: f32 = 0.0, right_ms: f32 = 0.0 }
+
+pub fn FxParams.at_tempo(fx: FxParams, bpm: f32) -> RackParams {
+    RackParams { fx, left_ms: note_ms(fx.echo.sync_l, bpm), right_ms: if fx.echo.split { note_ms(fx.echo.sync_r, bpm) } else { 0.0 } }
+}
+
+pub fn FxParams.synced(fx: FxParams) -> bool { fx.echo.sync_l != 0 || fx.echo.sync_r != 0 }
+
+/// The longest note a delay side can follow is a half: 3 seconds at the slowest tempo.
+pub const NOTES: u32 = 11
+
+/// D is dotted, T a triplet.
+pub fn note_name(sync: u32) -> str {
+    match sync { 1 => "1/32", 2 => "1/16 T", 3 => "1/16", 4 => "1/8 T", 5 => "1/16 D", 6 => "1/8", 7 => "1/4 T", 8 => "1/8 D", 9 => "1/4", 10 => "1/4 D", 11 => "1/2", _ => "Free" }
+}
+
+/// A note's length in beats; 0 for none.
+priv fn note_beats(sync: u32) -> f32 {
+    match sync { 1 => 0.125, 2 => 1.0 / 6.0, 3 => 0.25, 4 => 1.0 / 3.0, 5 => 0.375, 6 => 0.5, 7 => 2.0 / 3.0, 8 => 0.75, 9 => 1.0, 10 => 1.5, 11 => 2.0, _ => 0.0 }
+}
+
+pub fn note_ms(sync: u32, bpm: f32) -> f32 { note_beats(sync) * 60000.0 / bpm }
+
+/// The note that comes closest to a time, for a side that starts to follow the tempo.
+pub fn nearest_note(ms: f32, bpm: f32) -> u32 {
+    let best: u32 = 1
+    for i in 1..=NOTES { if std.f32.ln(note_ms(i, bpm) / ms).abs() < std.f32.ln(note_ms(best, bpm) / ms).abs() { best = i } }
+    best
 }
 
 /// Pulls every setting into its range, for values read from a project file.
@@ -112,5 +170,13 @@ pub fn FxParams.clamped(p: FxParams) -> FxParams {
             damping: UNIT.clamp(p.reverb.damping)
             mix: UNIT.clamp(p.reverb.mix)
         }
+        cut: CutParams { slope: if p.cut.slope > 2 { 0 } else { p.cut.slope }, hz: CUT_HZ.clamp(p.cut.hz) }
+        echo: EchoParams {
+            split: p.echo.split
+            right_ms: TIME_MS.clamp(p.echo.right_ms)
+            sync_l: if p.echo.sync_l > NOTES { 0 } else { p.echo.sync_l }
+            sync_r: if p.echo.sync_r > NOTES { 0 } else { p.echo.sync_r }
+        }
+        room: RoomParams { kind: if p.room.kind > PLATE { ROOM } else { p.room.kind }, decay_s: DECAY_S.clamp(p.room.decay_s), pre_ms: PRE_MS.clamp(p.room.pre_ms) }
     }
 }

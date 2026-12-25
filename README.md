@@ -27,7 +27,11 @@ Run it from the repository root: projects are read from and written to `projects
 | Backspace | Delete the selected breakpoint or notes, or else the selected clip |
 | Cmd+S, Cmd+O | Save, load |
 
-Every strip has an effects rack (its **FX** button): 3-band EQ, compressor, stereo delay and reverb, in that order. Each track has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar sets it.
+Every strip has an effects rack (its **FX** button): EQ, compressor, stereo delay and reverb, in that order. Each track has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
+
+- **EQ**: low shelf, mid bell, high shelf and a high-pass (**HPF**) of 12 or 24 dB per octave. Drag the nodes on the curve for frequency and gain, with Shift or the wheel for Q. Double-click a node to flatten its band, or to switch the high-pass.
+- **Delay**: **Link L+R** off gives each side its own time, and the note button beside a time makes it follow the tempo, from 1/32 to 1/2 with dotted and triplet lengths. **Hi Cut** darkens the repeats.
+- **Reverb**: Room, Hall or Plate. **Decay** is the time to fall by 60 dB, **Size** the length of the reflections. In projects from before Decay existed, Size and its automation are turned into the decay they stood for.
 
 Below the rack are four plugin slots per strip, processed after it. **+ Plugin** lists the installed Audio Unit and VST3 effects, **Edit** opens the plugin's own window. VST3 bundles are read from `~/Library/Audio/Plug-Ins/VST3` and `/Library/Audio/Plug-Ins/VST3`. Plugins run inside this process, so one that crashes takes the DAW with it; the last `vst3.load` or `plugin.insert` line on stderr names it. Their latency is compensated.
 
@@ -61,6 +65,16 @@ Click the CPU reading to open **Diagnostics**: the longest audio callback, overl
 - **Write**: overwrites every lane of the track while playing.
 
 Points are in musical time, so they follow the tempo. Aux returns and the master have no lanes.
+
+## Loudness and export
+
+The loudness panel shows momentary, short-term and integrated loudness (ITU-R BS.1770-4) and the highest true peak, which lights above -1 dBTP. **Auto** resets it whenever playback starts.
+
+**Export** writes the mix, stems or both as WAV, FLAC or MP3. **Project** runs from the start to the last clip or breakpoint, whichever is later. The tail **Until silent** ends once every file has stayed below -90 dBFS for 1 s, and for longer than the longest gap between two echoes of the racks' delays or the tail a plugin asks for (10 s of it at most); 30 s is the limit.
+
+Stems are taken before the master, as far as mute and solo let them be heard, so they sum to what goes into it. With a return soloed, its tracks feed it but get no files unless they are soloed too. A track without clips gets none either.
+
+MP3 needs `libmp3lame`, looked for in the app's `Contents/Frameworks`, beside the program, and where Homebrew puts it (`brew install lame`).
 
 ## MIDI
 

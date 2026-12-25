@@ -8,6 +8,7 @@ namespace daw
 /// A strip's running state. The shim allocates it zeroed, so every default must be zero.
 @repr(C) @derive(Copy)
 pub struct StripDsp {
+    cut: [Band; 2] = [Band {}, Band {}]
     low: Band = Band {}
     mid: Band = Band {}
     high: Band = Band {}
@@ -20,15 +21,19 @@ pub struct StripDsp {
 /// `space` holds the delay and reverb lines, or is empty while the strip has never used them.
 /// Returns NaN after silencing the block and resetting the strip if the audio was not finite.
 @export("daw_dsp_strip")
-pub fn dsp_strip(mut st: StripDsp, p: FxParams, mut space: [f32], mut l: [f32], mut r: [f32]) -> f32 {
+pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f32], mut r: [f32]) -> f32 {
+    let p = rack.fx
     let eq = p.eq
+    let slope = if eq.on { p.cut.slope } else { 0 }
+    run_cut(mut st.cut[0], p.cut.hz, slope > 0, cut_q(0, p.cut.slope), mut l, mut r)
+    run_cut(mut st.cut[1], p.cut.hz, slope > 1, cut_q(1, p.cut.slope), mut l, mut r)
     run_band(mut st.low, .LowShelf, eq.low_hz, if eq.on { eq.low_db } else { 0.0 }, eq.low_q, mut l, mut r)
     run_band(mut st.mid, .Peak, eq.mid_hz, if eq.on { eq.mid_db } else { 0.0 }, eq.mid_q, mut l, mut r)
     run_band(mut st.high, .HighShelf, eq.high_hz, if eq.on { eq.high_db } else { 0.0 }, eq.high_q, mut l, mut r)
     let reduction = run_comp(mut st.comp, p.comp, mut l, mut r)
     if space.len() >= SPACE_LEN {
-        run_delay(mut st.delay, p.delay, mut space, mut l, mut r)
-        run_reverb(mut st.reverb, p.reverb, mut space, mut l, mut r)
+        run_delay(mut st.delay, rack, mut space, mut l, mut r)
+        run_reverb(mut st.reverb, p.reverb, p.room, mut space, mut l, mut r)
     }
     let sum: f32 = 0.0
     for i in 0..l.len() { sum += l[i] + r[i] }
@@ -45,12 +50,13 @@ pub fn dsp_strip(mut st: StripDsp, p: FxParams, mut space: [f32], mut l: [f32], 
 pub fn glide(ms: f32) -> f32 { 1.0 - std.f32.exp(-1000.0 / (ms * SAMPLE_RATE.to_f32())) }
 
 @derive(Copy)
-priv enum Shape { LowShelf, Peak, HighShelf }
+priv enum Shape { LowShelf, Peak, HighShelf, HighPass }
 
 @repr(C) @derive(Copy)
 priv struct Svf { a: f32 = 0.0, b: f32 = 0.0 }
 
-/// One EQ band: its gliding settings (`hz` is 0 before first use) and a filter per side.
+/// One EQ band: its gliding settings (`hz` is 0 before first use) and a filter per side. For a stage
+/// of the high-pass `db` is how much of it is heard, from 0 to 1.
 @repr(C) @derive(Copy)
 pub struct Band { hz: f32 = 0.0, db: f32 = 0.0, q: f32 = 0.0, l: Svf = Svf {}, r: Svf = Svf {} }
 
@@ -67,7 +73,7 @@ priv const EQ_GLIDE: f32 = 0.065
 priv fn coefs(shape: Shape, hz: f32, db: f32, q: f32) -> Coefs {
     let a = std.f32.pow(10.0, db / 40.0)
     let warped = std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32())
-    let g = match shape { .LowShelf => warped / std.f32.sqrt(a), .Peak => warped, .HighShelf => warped * std.f32.sqrt(a) }
+    let g = match shape { .LowShelf => warped / std.f32.sqrt(a), .Peak | .HighPass => warped, .HighShelf => warped * std.f32.sqrt(a) }
     let k = if shape is .Peak { 1.0 / (q * a) } else { 1.0 / q }
     let a1 = 1.0 / (1.0 + g * (g + k))
     let a2 = g * a1
@@ -76,6 +82,7 @@ priv fn coefs(shape: Shape, hz: f32, db: f32, q: f32) -> Coefs {
         .LowShelf => Coefs { a1, a2, a3, m0: 1.0, m1: k * (a - 1.0), m2: a * a - 1.0 }
         .Peak => Coefs { a1, a2, a3, m0: 1.0, m1: k * (a * a - 1.0), m2: 0.0 }
         .HighShelf => Coefs { a1, a2, a3, m0: a * a, m1: k * (1.0 - a) * a, m2: 1.0 - a * a }
+        .HighPass => Coefs { a1, a2, a3, m0: 1.0, m1: -k, m2: -1.0 }
     }
 }
 
@@ -89,11 +96,18 @@ priv fn Coefs.response_db(c: Coefs, hz: f32) -> f32 {
     let square = re * re + im * im
     let x = c.m0 + (c.m2 * re + c.m1 * w * im) / square
     let y = (c.m1 * w * re - c.m2 * im) / square
-    10.0 * std.f32.log10(std.f32.max(x * x + y * y, 0.000001))
+    10.0 * std.f32.log10(std.f32.max(x * x + y * y, 0.000000001))
 }
 
-pub fn EqParams.response_db(p: EqParams, hz: f32) -> f32 {
-    coefs(.LowShelf, p.low_hz, p.low_db, p.low_q).response_db(hz) + coefs(.Peak, p.mid_hz, p.mid_db, p.mid_q).response_db(hz) + coefs(.HighShelf, p.high_hz, p.high_db, p.high_q).response_db(hz)
+/// The Q of a Butterworth high-pass's stages.
+priv fn cut_q(stage: u64, slope: u32) -> f32 { if slope < 2 { 0.70710678 } else if stage == 0 { 0.5411961 } else { 1.3065630 } }
+
+/// What the whole EQ does to a frequency, in dB. For the UI, which draws it.
+pub fn FxParams.response_db(fx: FxParams, hz: f32) -> f32 {
+    let p = fx.eq
+    let cut: f32 = 0.0
+    for i in 0..fx.cut.slope.to_u64() { cut += coefs(.HighPass, fx.cut.hz, 0.0, cut_q(i, fx.cut.slope)).response_db(hz) }
+    cut + coefs(.LowShelf, p.low_hz, p.low_db, p.low_q).response_db(hz) + coefs(.Peak, p.mid_hz, p.mid_db, p.mid_q).response_db(hz) + coefs(.HighShelf, p.high_hz, p.high_db, p.high_q).response_db(hz)
 }
 
 @inline
@@ -126,6 +140,30 @@ priv fn run_band(mut s: Band, shape: Shape, hz: f32, db: f32, q: f32, mut l: [f3
         }
         l[i] = filter(mut s.l, c, l[i])
         r[i] = filter(mut s.r, c, r[i])
+    }
+}
+
+/// A stage of the high-pass. Switching it fades between its input and its output.
+priv fn run_cut(mut s: Band, hz: f32, on: bool, q: f32, mut l: [f32], mut r: [f32]) {
+    if !on && s.db < 0.0005 {
+        s = Band {}
+        return
+    }
+    if s.hz == 0.0 {
+        s.hz = hz
+        s.q = q
+    }
+    let wet = if on { 1.0 } else { 0.0 }
+    let c = coefs(.HighPass, s.hz, 0.0, s.q)
+    for i in 0..l.len() {
+        if i % EQ_STEP == 0 && (s.hz != hz || s.q != q) {
+            s.hz = toward(s.hz, hz, hz * 0.0005)
+            s.q = toward(s.q, q, 0.0005)
+            c = coefs(.HighPass, s.hz, 0.0, s.q)
+        }
+        s.db = if (wet - s.db).abs() < 0.0001 { wet } else { s.db + (wet - s.db) * 0.002 }
+        l[i] = std.f32.lerp(l[i], filter(mut s.l, c, l[i]), s.db)
+        r[i] = std.f32.lerp(r[i], filter(mut s.r, c, r[i]), s.db)
     }
 }
 

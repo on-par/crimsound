@@ -3,38 +3,61 @@
 namespace daw
 
 priv const BAR_H: f32 = 17.0
+/// Both panels and the gap between them.
+pub const MASTERING_H: f32 = 116.0 + 6.0 + 135.0
 /// The gain reduction meter's length in dB.
 priv const LIMIT_SPAN: f32 = 12.0
 
 pub fn draw_mastering(s: State, w: f32, mut v: ui.View<Msg>) {
     v.col("mastering", ui.Box { w: .Fixed { pt: w }, gap: 6.0 }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 5.0, border_w: 1.0, border: .Some(rgb(0x22262d)), pad: ui.Insets.xy(8.0, 7.0) })
-        v.col("loudness", ui.Box { gap: 4.0, style: st }) { mut v => draw_loudness(s.readout.loudness, w - 16.0, mut v) }
+        v.col("loudness", ui.Box { gap: 4.0, style: st }) { mut v => draw_loudness(s, w - 16.0, mut v) }
         v.col("limiter", ui.Box { gap: 4.0, style: st }) { mut v => draw_limiter(s.limiter, s.readout.limiter_db, w - 16.0, mut v) }
     }
 }
 
-priv fn draw_loudness(l: Loudness, w: f32, mut v: ui.View<Msg>) {
-    v.row("head", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center }) { mut v =>
+/// Loudness in LUFS from -48 to 0, the range of the other meters. Streaming services ask for -14.
+priv const LOUD_FLOOR: f32 = -48.0
+/// Above this true peak what a lossy encoder makes of the audio may clip.
+priv const MOST_PEAK: f32 = -1.0
+
+priv fn draw_loudness(s: State, w: f32, mut v: ui.View<Msg>) {
+    let l = s.readout.loudness
+    v.row("head", ui.Box { h: .Fixed { pt: 16.0 }, gap: 3.0, align: .Center }) { mut v =>
         caption(mut v, "cap", "LOUDNESS")
-        small_chip(mut v, "reset", "Reset", false, LIT, 38.0, 16.0, .ResetLoudness)
+        small_chip(mut v, "auto", "Auto", s.loudness_auto, GREEN, 32.0, 16.0, .AutoResetLoudness)
+        v.describe(0u8, "Reset the loudness meter whenever playback starts")
+        small_chip(mut v, "reset", "Reset", false, LIT, 36.0, 16.0, .ResetLoudness)
     }
+    loud_bar(mut v, "momentary", "M", l.momentary, w)
+    loud_bar(mut v, "short", "S", l.short_term, w)
     let half = (w - 6.0) * 0.5
-    v.row("now", ui.Box { h: .Fixed { pt: 30.0 }, gap: 6.0 }) { mut v =>
-        reading(mut v, "momentary", l.momentary, "M  LUFS", half, LCD_TEXT)
-        reading(mut v, "short", l.short_term, "S  LUFS", half, LCD_TEXT)
-    }
+    let over = l.true_peak > MOST_PEAK
     v.row("whole", ui.Box { h: .Fixed { pt: 30.0 }, gap: 6.0 }) { mut v =>
-        reading(mut v, "integrated", l.integrated, "I  LUFS", half, LCD_TEXT)
-        reading(mut v, "peak", l.true_peak, "MAX  dBTP", half, if l.true_peak > 0.0 { CRIMSON } else { LCD_TEXT })
+        reading(mut v, "integrated", l.integrated, "I  LUFS", half, false)
+        reading(mut v, "peak", l.true_peak, if over { "OVER  dBTP" } else { "MAX  dBTP" }, half, over)
     }
 }
 
-priv fn reading(mut v: ui.View<Msg>, key: str, level: f32, unit: str, w: f32, color: u32) {
+/// A loudness as a lying meter with its number beside it.
+priv fn loud_bar(mut v: ui.View<Msg>, key: str, name: str, level: f32, w: f32) {
+    v.stack(key, fixed(w, 15.0)) { mut v =>
+        let from: f32 = 12.0
+        let long = w - from - 36.0
+        write_at(mut v, name, 0.0, 0.0, from, 9.0, rgb(MUTED))
+        fill(mut v, from, 4.0, long, 7.0, rgb(LCD), 2.0)
+        let to = std.f32.clamp(1.0 - level / LOUD_FLOOR, 0.0, 1.0)
+        for z in ZONES { fill(mut v, from + z.from * long, 4.0, (std.f32.min(to, z.to) - z.from) * long, 7.0, rgb(z.color)) }
+        write_figure(mut v, level_text(level), w - 34.0, 0.0, 34.0, 10.0, rgb(LCD_TEXT), .Right)
+    }
+}
+
+/// `over` lights the whole field.
+priv fn reading(mut v: ui.View<Msg>, key: str, level: f32, unit: str, w: f32, over: bool) {
     v.stack(key, fixed(w, 30.0)) { mut v =>
-        fill(mut v, 0.0, 0.0, w, 30.0, rgb(LCD), 3.0)
-        let _ = v.paint_text(level_text(level), ui.PaintText { at: ui.Rect.new(5.0, 1.0, w - 10.0, 18.0), color: rgb(color), font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, .Left) })
-        write_at(mut v, unit, 5.0, 17.0, w - 10.0, 7.0, rgb(FAINT))
+        fill(mut v, 0.0, 0.0, w, 30.0, rgb(if over { CRIMSON } else { LCD }), 3.0)
+        write_figure(mut v, level_text(level), 5.0, 1.0, w - 10.0, 13.0, rgb(if over { 0xffffff } else { LCD_TEXT }))
+        write_at(mut v, unit, 5.0, 16.0, w - 10.0, 8.0, rgb(if over { 0xffffff } else { MUTED }))
     }
 }
 
@@ -44,7 +67,7 @@ pub fn level_text(db: f32) -> str { if db <= -99.0 { "--.-" } else { std.text.fm
 priv fn draw_limiter(p: LimiterParams, reduction: f32, w: f32, mut v: ui.View<Msg>) {
     let d = LimiterParams {}
     v.row("head", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
-        v.text("title", "CrimSound Limiter", v.style(ink(10.5, ui.FACE_SEMIBOLD, TEXT, .Left)))
+        v.text("title", "CrimSound Limiter", v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
         v.space()
         small_chip(mut v, "on", if p.on { "ON" } else { "OFF" }, p.on, GREEN, 30.0, 18.0, .Limiter { params: LimiterParams { on: !p.on, ..p } })
     }
@@ -57,14 +80,7 @@ priv fn draw_limiter(p: LimiterParams, reduction: f32, w: f32, mut v: ui.View<Ms
     value_bar(mut v, "release", "Limiter release", "Release", ms_text(p.release_ms), release) { r => Msg.Limiter { params: LimiterParams { release_ms: tenth(LIMIT_RELEASE_MS.at(r)), ..p } } }
     let lookahead = Bar { ratio: LOOKAHEAD_MS.ratio(p.lookahead_ms), home: LOOKAHEAD_MS.ratio(d.lookahead_ms), w, h: BAR_H, color }
     value_bar(mut v, "lookahead", "Limiter lookahead", "Lookahead", ms_text(p.lookahead_ms), lookahead) { r => Msg.Limiter { params: LimiterParams { lookahead_ms: tenth(LOOKAHEAD_MS.at(r)), ..p } } }
-    v.stack("reduction", fixed(w, 14.0)) { mut v =>
-        let part = std.f32.min(reduction / LIMIT_SPAN, 1.0) * w
-        fill(mut v, 0.0, 0.0, w, 14.0, rgb(WELL), 3.0)
-        fill(mut v, w - part, 0.0, part, 14.0, rgb(AMBER).with_alpha(0.3), 3.0)
-        fill(mut v, w - part, 12.0, part, 2.0, rgb(AMBER), 1.0)
-        write_at(mut v, "GR", 5.0, 0.0, 30.0, 9.0, rgb(MUTED))
-        write_at(mut v, reduction_text(reduction), 5.0, 0.0, w - 10.0, 9.0, rgb(TEXT), .Right)
-    }
+    draw_reduction_bar(mut v, "reduction", reduction, LIMIT_SPAN, w, 15.0)
 }
 
 priv fn tenth(x: f32) -> f32 { std.f32.round(x * 10.0) / 10.0 }

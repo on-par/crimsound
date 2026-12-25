@@ -290,6 +290,26 @@ pub fn move_control(mut s: State, bus: u64, target: Target, height: f32) needs {
     note_control(mut s, bus, target, h)
 }
 
+/// Moves two controls that one hand holds.
+pub fn move_pair(mut s: State, bus: u64, a: Target, height_a: f32, b: Target, height_b: f32) needs { Audio } {
+    let e = EngineStatus {}
+    Audio.poll(mut e)
+    s.engine.position = e.position
+    s.touched_ms = s.engine.now_ms
+    let (one, two) = (Touch { bus, target: a }, Touch { bus, target: b })
+    if s.touch != .Some(one) || s.touch2 != .Some(two) {
+        release(mut s)
+        s.touch = .Some(one)
+        s.touch2 = .Some(two)
+    }
+    for (target, height) in [(a, height_a), (b, height_b)] {
+        let h = std.f32.clamp(height, 0.0, 1.0)
+        grab(mut s, bus, target)
+        set_control(mut s, bus, target, h)
+        note_control(mut s, bus, target, h)
+    }
+}
+
 /// What a plugin's own editor did.
 pub fn read_plugin_edits(mut s: State) needs { Audio } {
     let room: u64 = 64
@@ -314,10 +334,15 @@ pub fn read_plugin_edits(mut s: State) needs { Audio } {
 priv fn hold(mut s: State, bus: u64, target: Target) needs { Audio } {
     let now = Touch { bus, target }
     s.touched_ms = s.engine.now_ms
-    if s.touch != .Some(now) {
+    if s.touch != .Some(now) || s.touch2.is_some() {
         release(mut s)
         s.touch = .Some(now)
     }
+    grab(mut s, bus, target)
+}
+
+/// Takes a held control off its lane, or begins to record it there.
+priv fn grab(mut s: State, bus: u64, target: Target) needs { Audio } {
     if bus >= AUX_BUS { return }
     let writes = s.engine.playing != 0 && s.tracks[bus].auto_mode != .Read
     let .Some(ix) = (if writes { ensure_lane(mut s, bus, target) } else { s.tracks[bus].lane_of(target) }) else { return }
@@ -340,6 +365,11 @@ priv fn note_control(mut s: State, bus: u64, target: Target, h: f32) {
 /// The held control was let go. In `Touch` mode that ends what it records.
 pub fn release(mut s: State) needs { Audio } {
     let .Some(t) = std.mem.take(mut s.touch) else { return }
+    let_go(mut s, t)
+    if std.mem.take(mut s.touch2) is .Some(other) { let_go(mut s, other) }
+}
+
+priv fn let_go(mut s: State, t: Touch) needs { Audio } {
     if t.bus >= s.tracks.len() { return }
     let .Some(ix) = s.tracks[t.bus].lane_of(t.target) else { return }
     if s.tracks[t.bus].autos[ix].writing {

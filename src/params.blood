@@ -32,7 +32,11 @@ pub const FEEDBACK_IX: u32 = 18
 pub const FILTER_IX: u32 = 19
 pub const DELAY_MIX_IX: u32 = 20
 pub const SIZE_IX: u32 = 22
-priv const FX_WORDS: u32 = 25
+pub const CUT_IX: u32 = 26
+pub const RIGHT_IX: u32 = 28
+pub const DECAY_IX: u32 = 32
+pub const PRE_IX: u32 = 33
+priv const FX_WORDS: u32 = 34
 /// Words of `SynthParams`. The first two, wave and unison, are whole numbers and not automated.
 pub const DETUNE_IX: u32 = 2
 pub const CUTOFF_IX: u32 = 6
@@ -60,7 +64,8 @@ pub fn fx_range(param: u32) -> Range {
         2 | 5 | 8 => EQ_DB
         3 | 6 | 9 => EQ_Q
         11 => THRESHOLD_DB, 12 => RATIO, 13 => ATTACK_MS, 14 => RELEASE_MS, 15 => MAKEUP_DB
-        17 => TIME_MS, 18 => FEEDBACK, 19 => FILTER_HZ
+        17 | 28 => TIME_MS, 18 => FEEDBACK, 19 => FILTER_HZ
+        26 => CUT_HZ, 32 => DECAY_S, 33 => PRE_MS
         _ => UNIT
     }
 }
@@ -95,6 +100,7 @@ pub fn FxParams.get(p: FxParams, param: u32) -> f32 {
         11 => p.comp.threshold_db, 12 => p.comp.ratio, 13 => p.comp.attack_ms, 14 => p.comp.release_ms, 15 => p.comp.makeup_db
         17 => p.delay.time_ms, 18 => p.delay.feedback, 19 => p.delay.filter_hz, 20 => p.delay.mix
         22 => p.reverb.size, 23 => p.reverb.damping, 24 => p.reverb.mix
+        26 => p.cut.hz, 28 => p.echo.right_ms, 32 => p.room.decay_s, 33 => p.room.pre_ms
         _ => 0.0
     }
 }
@@ -107,6 +113,7 @@ pub fn FxParams.set(mut p: FxParams, param: u32, x: f32) {
         11 => p.comp.threshold_db = x, 12 => p.comp.ratio = x, 13 => p.comp.attack_ms = x, 14 => p.comp.release_ms = x, 15 => p.comp.makeup_db = x
         17 => p.delay.time_ms = x, 18 => p.delay.feedback = x, 19 => p.delay.filter_hz = x, 20 => p.delay.mix = x
         22 => p.reverb.size = x, 23 => p.reverb.damping = x, 24 => p.reverb.mix = x
+        26 => p.cut.hz = x, 28 => p.echo.right_ms = x, 32 => p.room.decay_s = x, 33 => p.room.pre_ms = x
         _ => {}
     }
 }
@@ -138,8 +145,9 @@ pub fn fx_name(param: u32) -> str {
     match param {
         1 => "Low freq", 2 => "Low gain", 3 => "Low Q", 4 => "Mid freq", 5 => "Mid gain", 6 => "Mid Q", 7 => "High freq", 8 => "High gain", 9 => "High Q"
         11 => "Threshold", 12 => "Ratio", 13 => "Attack", 14 => "Release", 15 => "Makeup"
-        17 => "Time", 18 => "Feedback", 19 => "Filter", 20 => "Mix"
-        22 => "Room size", 23 => "Damping", 24 => "Mix"
+        17 => "Time", 18 => "Feedback", 19 => "Hi Cut", 20 => "Mix"
+        22 => "Size", 23 => "Damping", 24 => "Mix"
+        26 => "HPF freq", 28 => "Time R", 32 => "Decay", 33 => "Pre Delay"
         _ => ""
     }
 }
@@ -150,7 +158,7 @@ pub fn fx_short(param: u32) -> str {
         1 => "Low", 4 => "Mid", 7 => "High"
         2 | 5 | 8 => "Gain"
         3 | 6 | 9 => "Q"
-        11 => "Thresh", 22 => "Room"
+        11 => "Thresh", 18 => "Feedb", 23 => "Damp", 26 => "HPF", 33 => "Pre"
         _ => fx_name(param)
     }
 }
@@ -189,7 +197,7 @@ pub fn target_name(s: State, t: Target) -> str {
     if t.kind == PAN { return "Pan" }
     if t.kind == SEND { return if t.param.to_u64() < s.auxes.len() { "Send ${s.auxes[t.param.to_u64()].name}" } else { "Send ${t.param + 1}" } }
     if t.kind == FX {
-        let unit = if t.param < 10 { "EQ" } else if t.param < 16 { "Comp" } else if t.param < 21 { "Delay" } else { "Reverb" }
+        let unit = if t.param < 10 || t.param == CUT_IX { "EQ" } else if t.param < 16 { "Comp" } else if t.param < 21 || t.param == RIGHT_IX { "Delay" } else { "Reverb" }
         return "$unit ${fx_name(t.param)}"
     }
     if t.kind == SYNTH { return "Synth ${if t.param >= LFO_HZ_IX { "LFO " } else if t.param == SEMITONES_IX || t.param == FINE_IX { "Osc 2 " } else if t.param >= SEMITONES_IX { "" } else if t.param >= FILTER_ENV_IX { "Filter " } else if t.param >= AMP_IX { "Amp " } else { "" }}${synth_name(t.param)}" }
@@ -207,11 +215,12 @@ pub fn target_text(t: Target, height: f32) -> str {
 
 pub fn fx_text(param: u32, x: f32) -> str {
     match param {
-        1 | 4 | 7 | 19 => hz_text(x)
+        1 | 4 | 7 | 19 | 26 => hz_text(x)
         2 | 5 | 8 | 11 | 15 => gain_text(x)
         3 | 6 | 9 => std.text.fmt_f32_fixed(x, 2)
         12 => "${std.text.fmt_f32_fixed(x, 1)} : 1"
-        13 | 14 | 17 => ms_text(x)
+        13 | 14 | 17 | 28 | 33 => ms_text(x)
+        32 => "${std.text.fmt_f32_fixed(x, if x < 10.0 { 2 } else { 1 })} s"
         _ => percent_text(x)
     }
 }

@@ -186,12 +186,13 @@ typedef struct {
     uint64_t from, to; // timeline frames
     uint32_t format;
     uint32_t bits;     // 16, 24, or 32 for float
-    uint32_t kbps;     // MP3 only; 0 for its best variable bit rate
+    uint32_t kbps;     // MP3 only; 0 and 2 for the variable bit rates V0 and V2
     uint32_t dither;
     uint32_t tail;
     float tail_seconds;
     uint32_t normalize;
     float target_db;   // the highest peak of all files together
+    float gap_seconds; // the longest silence the racks' delays may leave between two echoes
 } DawBounceSpec;
 
 typedef struct {

@@ -12,7 +12,9 @@
 #define DAW_BUS_MASTER (DAW_BUS_AUX + DAW_MAX_AUX)
 #define DAW_BUSES (DAW_BUS_MASTER + 1)
 #define DAW_METER_INPUT DAW_BUSES
-#define DAW_INSERTS 4 // plugin slots per bus
+#define DAW_INSERTS 4 // effect plugin slots per bus
+#define DAW_INSTRUMENT_SLOT DAW_INSERTS // one more slot, for the Audio Unit instrument of a MIDI track
+#define DAW_LIVE UINT32_MAX // as a track number: the one live input goes to, or none
 #define DAW_PEAK_FRAMES 512 // frames summarised by one waveform bin
 
 enum {
@@ -39,6 +41,7 @@ typedef struct {
     uint32_t playing;
     uint32_t recording;
     uint32_t input_open;
+    uint32_t midi_sources; // connected CoreMIDI sources
 } DawStatus;
 
 typedef struct {
@@ -52,9 +55,22 @@ typedef struct {
     int32_t id;
 } DawClip;
 
-// The sizes come from src/dsp.blood, which alone knows what is in a strip's state, settings and
-// `space` (delay and reverb lines, in floats).
-int32_t daw_audio_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
+// What sounds on a track besides its audio clips.
+enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT };
+
+typedef struct {
+    uint64_t start, end; // timeline frames, end exclusive
+    uint32_t pitch, velocity;
+} DawNote;
+
+typedef struct {
+    uint64_t frame;
+    uint8_t status, a, b, spare;
+} DawTakeEvent;
+
+// The sizes come from src/dsp.blood and src/synth.blood, which alone know what is in a strip's or a
+// synth's state and settings, and in a strip's `space` (delay and reverb lines, in floats).
+int32_t daw_audio_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats, uint64_t synth_bytes, uint64_t synth_params_bytes);
 void daw_audio_shutdown(void);
 void daw_audio_poll(DawStatus *out);
 
@@ -75,7 +91,7 @@ void daw_audio_take_levels(uint32_t meter, DawLevels *out);
 // Text fields of a catalog entry.
 enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND };
 
-// Finds the installed Audio Unit and VST3 effects and returns how many there are. Call it once.
+// Finds the installed Audio Unit and VST3 effects and Audio Unit instruments, and returns how many there are. Call it once.
 uint32_t daw_plugin_scan(void);
 // Returns the text's length, having written it only if it fits in `cap`.
 int64_t daw_plugin_text(uint32_t ix, uint32_t field, uint8_t *out, size_t cap);
@@ -98,6 +114,25 @@ int32_t daw_audio_record_stop(uint32_t track, const uint8_t *path, size_t path_l
 
 int32_t daw_audio_clip_load(uint32_t track, uint64_t start, const uint8_t *path, size_t path_len, DawClip *out);
 void daw_audio_clip_remove(int32_t id);
+// Moves a clip and shows only its first `frames`, which may not exceed what was loaded.
+void daw_audio_clip_place(int32_t id, uint32_t track, uint64_t start, uint64_t frames);
 // Both write one absolute peak per DAW_PEAK_FRAMES frames and return how many were written.
 uint64_t daw_audio_clip_peaks(int32_t id, float *out, size_t cap);
 uint64_t daw_audio_take_peaks(uint64_t first_bin, float *out, size_t cap);
+
+int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);
+void daw_midi_set_synth(uint32_t track, const void *params);
+// Replaces a track's notes, which must be sorted by start.
+int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count);
+// Chooses the track that hears CoreMIDI and musical typing.
+void daw_midi_set_live(uint32_t track);
+// Sends one event to a track, or with DAW_LIVE as if it came from a keyboard.
+void daw_midi_send(uint32_t track, uint32_t status, uint32_t a, uint32_t b);
+// Plays a key of the computer keyboard until it is let go.
+void daw_midi_type(uint32_t ch, uint32_t pitch, uint32_t velocity);
+void daw_midi_type_stop(void);
+int32_t daw_midi_record_start(void);
+// Stops the transport. `out` gets the take's span; its events are still to be collected.
+void daw_midi_record_stop(DawClip *out);
+// Hands over the notes played since the previous call and returns how many there are.
+uint64_t daw_midi_take_events(DawTakeEvent *out, size_t cap);

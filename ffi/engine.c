@@ -60,9 +60,11 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     }
     uint64_t from = atomic_load(&loop_start), to = atomic_load(&loop_end);
     bool looping = rolling && !rec && atomic_load(&loop_on) && to > from;
+    midi_begin_block(pos, frames, host_time);
     for (uint32_t done = 0; done < frames;) {
         uint32_t n = frames - done < CHUNK ? frames - done : CHUNK;
         if (looping && pos < to && to - pos < n) n = (uint32_t)(to - pos);
+        midi_begin_chunk(done);
         render_chunk(pos, stereo ? stereo + 2 * done : NULL, n, rolling);
         done += n;
         if (rolling) pos += n;
@@ -88,6 +90,10 @@ void engine_wait_quiescent(void) {
 bool engine_recording(void) { return atomic_load(&recording); }
 uint64_t engine_roll_host_time(void) { return atomic_load(&roll_host); }
 uint64_t engine_roll_frame(void) { return atomic_load(&roll_frame); }
+uint64_t engine_take_length(void) {
+    uint64_t from = engine_roll_frame(), to = atomic_load(&position);
+    return engine_roll_host_time() != 0 && to > from ? to - from : 0;
+}
 
 void engine_begin_take(void) {
     atomic_store(&roll_host, 0);
@@ -100,16 +106,22 @@ void engine_end_take(void) {
     atomic_store(&recording, false);
 }
 
-int32_t daw_audio_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats) {
-    int32_t st = buses_init(state_bytes, params_bytes, space_floats);
-    return st != 0 ? st : output_start();
+int32_t daw_audio_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats, uint64_t synth_bytes, uint64_t synth_params_bytes) {
+    int32_t st = midi_init(synth_bytes, synth_params_bytes);
+    if (st == 0) st = buses_init(state_bytes, params_bytes, space_floats);
+    if (st != 0) return st;
+    midi_input_start();
+    return output_start();
 }
 
 void daw_audio_shutdown(void) {
     atomic_store(&playing, false);
     daw_audio_input_close();
+    daw_midi_type_stop();
+    midi_input_stop();
     output_stop();
     plugins_free();
+    midi_free();
     clips_clear();
     buses_free();
 }
@@ -118,15 +130,17 @@ void daw_audio_poll(DawStatus *out) {
     output_watch();
     buses_report_faults();
     plugins_poll();
+    midi_poll();
     int64_t seek = atomic_load(&seek_to);
     *out = (DawStatus){
         .position = seek >= 0 ? (uint64_t)seek : atomic_load(&position),
         .rec_start = atomic_load(&roll_frame),
-        .rec_frames = input_take_frames(),
+        .rec_frames = input_take_open() ? input_take_frames() : engine_recording() ? engine_take_length() : 0,
         .output_status = output_status(),
         .playing = atomic_load(&playing),
         .recording = atomic_load(&recording),
         .input_open = input_is_open(),
+        .midi_sources = midi_input_sources(),
     };
 }
 

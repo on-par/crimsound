@@ -10,9 +10,14 @@ pub const DB_TOP: f32 = 6.0
 @derive(Copy)
 pub struct Send { db: f32 = DB_FLOOR, pre: bool = false }
 
+/// What a track holds: takes, or notes for its instrument.
+@derive(Copy, Eq)
+pub enum TrackKind { Audio, Midi }
+
 /// A mixer strip. The aux returns and the master are strips too: they never arm and have no sends.
 pub struct Track {
     name: str
+    kind: TrackKind = .Audio
     db: f32 = 0.0
     pan: f32 = 0.0
     mute: bool = false
@@ -21,7 +26,9 @@ pub struct Track {
     fx: FxParams = FxParams {}
     /// One per aux return, in the same order.
     sends: Vec<Send> = []
-    /// Plugins that follow the rack, in slot order.
+    /// The built-in instrument of a MIDI track, silent while an Audio Unit is in `INSTRUMENT_SLOT`.
+    synth: SynthParams = SynthParams {}
+    /// Plugins that follow the rack, and a MIDI track's Audio Unit instrument.
     inserts: Vec<Insert> = []
     meter: Levels = Levels {}
 }
@@ -33,6 +40,8 @@ pub struct Clip {
     file: str
     start: u64
     frames: u64
+    /// Frames in the file, all of which `peaks` covers; the clip shows the first `frames`.
+    loaded: u64
     id: i32
     peaks: Vec<f32>
 }
@@ -42,10 +51,19 @@ pub struct State {
     auxes: Vec<Track>
     master: Track
     clips: Vec<Clip> = []
+    midi_clips: Vec<MidiClip> = []
     /// The bus whose rack is open.
     rack: Option<u64> = .Some(0)
     selected_track: u64 = 0
-    selected_clip: Option<u64> = .None
+    selected: Option<ClipRef> = .None
+    /// For a MIDI track's rack: its effects instead of its instrument.
+    show_fx: bool = false
+    roll: Roll = Roll {}
+    drag: Drag = .Nothing
+    audition: Option<Audition> = .None
+    /// Musical typing, and the MIDI octave its A key plays in.
+    typing: bool = false
+    octave: u32 = 5
     bpm: f32 = 120.0
     metronome: bool = false
     loop_on: bool = false
@@ -56,18 +74,20 @@ pub struct State {
     view_start: u64 = 0
     pps: f32 = 48.0
     lane_w: f32 = lane_width(WINDOW_W)
+    window_h: f32 = WINDOW_H
     engine: EngineStatus = EngineStatus {}
     /// Installed effects, sorted by maker, and the slot one is being picked for.
     plugins: Vec<PluginInfo> = []
     picker: Option<Picker> = .None
-    /// Waveform of the take being recorded.
+    /// Waveform, or notes, of the take being recorded.
     take_peaks: Vec<f32> = []
+    take_notes: Vec<TakeNote> = []
     message: str
 }
 
 pub enum Msg {
     Tick
-    Resized { width: f32 }
+    Resized { width: f32, height: f32 }
     TogglePlay
     Stop
     Record
@@ -79,10 +99,33 @@ pub enum Msg {
     Bpm { value: f32 }
     Save
     Load
-    AddTrack
-    Pick { track: u64, frame: u64 }
+    AddTrack { kind: TrackKind }
+    Lane { track: u64, p: Pointer }
+    NewClip
+    SplitClip
+    LoopClip
+    DuplicateClip
+    ToggleRoll
+    RollTool { tool: Tool }
+    RollSnap { ticks: u64 }
+    RollZoom { factor: f32 }
+    /// In points.
+    RollScroll { dx: f32, dy: f32 }
+    Grid { p: Pointer }
+    Velocity { p: Pointer }
+    SelectAllNotes
+    /// Holds a key of the piano roll's keyboard, or lets go.
+    PianoKey { pitch: Option<u32> }
+    ToggleTyping
+    TypeKey { ix: u64 }
+    Octave { by: i32 }
+    Synth { track: u64, synth: SynthParams }
+    /// Replaces a track's Audio Unit with the built-in synth.
+    UseSynth { track: u64 }
+    ShowFx { on: bool }
     SelectTrack { track: u64 }
-    DeleteClip
+    /// The selected notes if the piano roll has any, else the selected clip.
+    Delete
     Arm { track: u64 }
     Mute { bus: u64 }
     Solo { bus: u64 }
@@ -110,7 +153,8 @@ pub enum Msg {
 pub fn State.new() -> State {
     let tracks: Vec<Track> = []
     let auxes = default_auxes()
-    for i in 1..=4u64 { tracks.push(new_track("Audio $i", auxes.len())) }
+    for i in 1..=2u64 { tracks.push(new_track(.Audio, i, auxes.len())) }
+    tracks.push(new_track(.Midi, 1, auxes.len()))
     State { tracks, auxes, master: Track { name: "Master" }, message: "Ready" }
 }
 
@@ -124,7 +168,16 @@ pub fn default_auxes() -> Vec<Track> {
     ]
 }
 
-pub fn new_track(name: str, auxes: u64) -> Track { Track { name: name.clone(), sends: Vec.filled<Send>(auxes, Send {}) } }
+pub fn new_track(kind: TrackKind, number: u64, auxes: u64) -> Track {
+    Track { name: "${if kind == .Midi { "MIDI" } else { "Audio" }} $number", kind, sends: Vec.filled<Send>(auxes, Send {}) }
+}
+
+/// The number for the next new track of a kind.
+pub fn State.next_number(s: State, kind: TrackKind) -> u64 {
+    let n: u64 = 1
+    for t in s.tracks { if t.kind == kind { n += 1 } }
+    n
+}
 
 pub fn State.strip(s: State, bus: u64) -> view Track from { s } {
     if bus == MASTER_BUS { s.master } else if bus >= AUX_BUS { s.auxes[bus - AUX_BUS] } else { s.tracks[bus] }
@@ -154,6 +207,7 @@ pub fn State.bar_start(s: State, bar: u64) -> u64 { std.f64.round(s.bar_frames()
 pub fn State.song_frames(s: State) -> u64 {
     let end = std.num.max(s.bar_start(32), s.engine.position)
     for c in s.clips { end = std.num.max(end, c.start + c.frames) }
+    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
     end
 }
 

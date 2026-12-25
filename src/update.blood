@@ -30,9 +30,17 @@ priv fn sync_bus(t: Track, bus: u64) needs { Audio, std.sys.Stdio } {
     if status != 0 { log("warn", "fx.sync", "status=$status bus=$bus has no delay or reverb") }
 }
 
-priv fn sync_tempo(s: State) needs { Audio } {
+/// Also what a MIDI track sounds with.
+priv fn sync_track(t: Track, track: u64) needs { Audio, std.sys.Stdio } {
+    sync_bus(t, track)
+    let status = sync_instrument(t, track)
+    if status != 0 { log("warn", "instrument.sync", "status=$status track=$track has no instrument") }
+}
+
+priv fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
     Audio.set_tempo(s.bpm)
     Audio.set_loop(flag(s.loop_on), s.bar_start(s.loop_from), s.bar_start(s.loop_to))
+    sync_all_notes(s)
 }
 
 pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
@@ -40,7 +48,8 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     let unused = Track { name: "" }
     for i in 0..MAX_TRACKS {
         let used = i < s.tracks.len()
-        sync_bus(if used { s.tracks[i] } else { unused }, i)
+        sync_track(if used { s.tracks[i] } else { unused }, i)
+        if !used || !s.tracks[i].is_midi() { let _ = Audio.midi_set_notes(i.to_u32(), []) }
         for a in 0..MAX_AUXES {
             if used && a < s.auxes.len() { sync_send(s, i, a) } else { Audio.set_send(i.to_u32(), a.to_u32(), 0.0, 0) }
         }
@@ -49,6 +58,7 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     sync_bus(s.master, MASTER_BUS)
     Audio.set_metronome(flag(s.metronome))
     sync_tempo(s)
+    sync_live(s)
 }
 
 /// Peaks jump up at once and fall back smoothly.
@@ -76,7 +86,7 @@ priv fn tick(mut s: State) needs { Audio } {
     let input = if e.input_open != 0 { levels_of(METER_INPUT) } else { Levels {} }
     for i in 0..s.tracks.len() {
         let now = levels_of(i)
-        if s.tracks[i].arm {
+        if s.tracks[i].arm && !s.tracks[i].is_midi() {
             now = Levels {
                 peak_l: std.f32.max(now.peak_l, input.peak_l), peak_r: std.f32.max(now.peak_r, input.peak_r)
                 rms_l: std.f32.max(now.rms_l, input.rms_l), rms_r: std.f32.max(now.rms_r, input.rms_r)
@@ -87,8 +97,11 @@ priv fn tick(mut s: State) needs { Audio } {
     }
     for a in 0..s.auxes.len() { s.auxes[a].meter = falling(s.auxes[a].meter, levels_of(AUX_BUS + a)) }
     s.master.meter = falling(s.master.meter, levels_of(MASTER_BUS))
-    if e.recording != 0 { read_take(mut s) }
+    if e.recording != 0 { if s.takes_notes() { read_midi_take(mut s) } else { read_take(mut s) } }
 }
+
+/// True while a take, if there is one, goes to a MIDI track.
+pub fn State.takes_notes(s: State) -> bool { if s.armed() is .Some(i) { s.tracks[i].is_midi() } else { false } }
 
 priv fn read_take(mut s: State) needs { Audio } {
     let bins = Vec.filled<f32>(LIVE_BINS, 0.0)
@@ -105,19 +118,24 @@ priv fn input_problem(status: i32) -> str {
     "No usable audio input (status $status)"
 }
 
-/// There is one input, so one track at a time records it.
-priv fn arm_only(mut s: State, track: u64, on: bool) {
+/// One track at a time records, whether that is the input or notes.
+priv fn arm_only(mut s: State, track: u64, on: bool) needs { Audio } {
     for t in mut s.tracks { t.arm = false }
     s.tracks[track].arm = on
     s.selected_track = track
+    sync_live(s)
 }
 
-priv fn toggle_arm(mut s: State, track: u64) needs { Audio } {
-    let on = !s.tracks[track].arm
+pub fn arm_track(mut s: State, track: u64, on: bool) needs { Audio } {
     arm_only(mut s, track, on)
     if !on {
         Audio.input_close()
         s.message = "${s.tracks[track].name} disarmed"
+        return
+    }
+    if s.tracks[track].is_midi() {
+        Audio.input_close()
+        s.message = "${s.tracks[track].name} armed: play a MIDI keyboard${if s.typing { ", or A to '" } else { ", or turn on Keys" }}"
         return
     }
     let status = Audio.input_open()
@@ -130,13 +148,18 @@ priv fn start_take(mut s: State) needs { Audio } {
         arm_only(mut s, track, true)
     }
     s.take_peaks.clear()
-    let status = Audio.record_start()
+    s.take_notes.clear()
+    let status = if s.takes_notes() { Audio.midi_record_start() } else { Audio.record_start() }
     s.message = if status == 0 { "Recording" } else { input_problem(status) }
 }
 
 /// Stops the transport, writes the take and puts it on the armed track.
 pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let track = s.armed() ?? s.selected_track
+    if s.tracks[track].is_midi() {
+        finish_midi_take(mut s, track)
+        return
+    }
     let file = try { next_take()? } catch {
         std.sys.IoError { .. } => {
             log("error", "take.name", "status=io cannot create $PROJECT_DIR/audio")
@@ -152,8 +175,8 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         return
     }
     s.message = if status == 0 { "Recorded $file" } else { "Take kept in memory, but $file was not written (status $status)" }
-    s.clips.push(Clip { track, file, start: got.start, frames: got.frames, id: got.id, peaks: clip_peaks(got) })
-    s.selected_clip = .Some(s.clips.len() - 1)
+    s.clips.push(Clip { track, file, start: got.start, frames: got.frames, loaded: got.frames, id: got.id, peaks: clip_peaks(got) })
+    s.selected = .Some(.Audio { ix: s.clips.len() - 1 })
 }
 
 priv fn seek(mut s: State, frame: u64) needs { Audio } {
@@ -161,20 +184,13 @@ priv fn seek(mut s: State, frame: u64) needs { Audio } {
     Audio.seek(frame)
 }
 
-/// A click in a lane selects the clip under it, or moves the playhead on empty space.
-priv fn pick(mut s: State, track: u64, frame: u64) needs { Audio } {
-    select_track(mut s, track)
-    s.selected_clip = .None
-    for i in 0..s.clips.len() {
-        let c = s.clips[i]
-        if c.track == track && frame >= c.start && frame < c.start + c.frames { s.selected_clip = .Some(i) }
-    }
-    if s.selected_clip is .None { seek(mut s, frame) }
-}
-
 priv fn delete_clip(mut s: State) needs { Audio, std.sys.Stdio } {
-    let .Some(ix) = s.selected_clip else { return }
-    s.selected_clip = .None
+    let .Some(clip) = std.mem.take(mut s.selected) else { return }
+    s.drag = .Nothing
+    let .Audio { ix } = clip else {
+        delete_midi_clip(mut s, clip)
+        return
+    }
     try {
         let c = s.clips.remove(ix)?
         if c.id >= 0 { Audio.clip_remove(c.id) }
@@ -184,12 +200,23 @@ priv fn delete_clip(mut s: State) needs { Audio, std.sys.Stdio } {
     }
 }
 
+priv fn delete_midi_clip(mut s: State, clip: ClipRef) needs { Audio, std.sys.Stdio } {
+    let .Midi { ix } = clip else { return }
+    try {
+        let c = s.midi_clips.remove(ix)?
+        sync_notes(s, c.track)
+        s.message = "Removed a clip from ${s.tracks[c.track].name}"
+    } catch {
+        std.NotFound {} => log("warn", "clip.delete", "status=not_found midi index=$ix")
+    }
+}
+
 priv fn save_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     collect_states(mut s)
     try {
         save(s)?
         s.message = "Saved $PROJECT_DIR"
-        log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()}")
+        log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()}")
     } catch {
         e => {
             s.message = "Save failed: $e"
@@ -212,7 +239,7 @@ priv fn load_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         s.view_start = 0
         sync_engine(s)
         let silent = silent_inserts(s)
-        log("info", "project.load", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} missing=$missing silent_plugins=$silent")
+        log("info", "project.load", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()} missing=$missing silent_plugins=$silent")
         s.message = if missing > 0 { "Loaded, but $missing clip(s) have no readable audio" } else if silent > 0 { "Loaded, but $silent plugin(s) did not start" } else { "Loaded $PROJECT_DIR" }
         return
     } catch {
@@ -241,16 +268,19 @@ priv fn add_insert(mut s: State, plugin: u64) needs { Audio } {
     let .Some(to) = std.mem.take(mut s.picker) else { return }
     if plugin >= s.plugins.len() { return }
     let info = s.plugins[plugin].clone()
+    let instrument = to.slot == INSTRUMENT_SLOT
     let fresh = Insert { slot: to.slot, id: info.id, name: info.name }
     fresh.status = start_insert(to.bus, fresh)
     let status = fresh.status
     drop_insert(mut s, to.bus, to.slot)
+    if instrument { let _ = sync_instrument(s.tracks[to.bus], to.bus) }
     if status != 0 && status != PLUGIN_LOADING {
         s.message = "${fresh.name}: ${status_text(status)}"
         return
     }
     s.message = "${fresh.name} added to ${s.strip(to.bus).name}"
     change_strip(mut s, to.bus) { mut t => t.inserts.push(fresh.clone()) }
+    if instrument { let _ = sync_instrument(s.tracks[to.bus], to.bus) }
     if status == 0 { edit_insert(mut s, to.bus, to.slot) }
 }
 
@@ -303,23 +333,32 @@ priv fn collect_states(mut s: State) needs { Audio, std.sys.Stdio } {
 }
 
 /// Selecting a track also shows it in the rack, if that is open.
-priv fn select_track(mut s: State, track: u64) {
+pub fn select_track(mut s: State, track: u64) {
     s.selected_track = track
     if s.rack.is_some() { s.rack = .Some(track) }
 }
 
-/// Pages the arrange view along with the playhead.
+/// Pages the arrange view and the piano roll along with the playhead.
 priv fn follow(mut s: State) {
     if s.engine.playing == 0 { return }
     let x = s.x_of(s.engine.position)
     if x < 0.0 || x > s.lane_w { s.view_start = s.engine.position }
+    if !s.roll.open { return }
+    let .Some(ix) = s.roll_clip() else { return }
+    let .Some(at) = s.midi_clips[ix].content_at(s.ticks_at(s.engine.position)) else { return }
+    let roll_x = s.roll_x(at)
+    if s.drag is .Nothing && (roll_x < 0.0 || roll_x > s.lane_w + HEAD_W - KEY_W) { s.roll.view = at.to_f64() }
 }
 
 pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let recording = s.engine.recording != 0
     match msg {
         .Tick => {}
-        .Resized { width } => s.lane_w = lane_width(width)
+        .Resized { width, height } => {
+            s.lane_w = lane_width(width)
+            s.window_h = height
+            clamp_roll(mut s)
+        }
         .TogglePlay => {
             if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { Audio.play() }
         }
@@ -338,19 +377,51 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Load => {
             if recording { s.message = "Stop recording before loading" } else { Audio.stop(); load_project(mut s) }
         }
-        .AddTrack => {
+        .AddTrack { kind } => {
             if s.tracks.len() < MAX_TRACKS {
                 let track = s.tracks.len()
-                s.tracks.push(new_track("Audio ${track + 1}", s.auxes.len()))
+                s.tracks.push(new_track(kind, s.next_number(kind), s.auxes.len()))
                 select_track(mut s, track)
-                sync_bus(s.tracks[track], track)
+                sync_track(s.tracks[track], track)
                 for a in 0..s.auxes.len() { sync_send(s, track, a) }
+                if kind == .Midi && !recording { arm_track(mut s, track, true) }
             } else { s.message = "$MAX_TRACKS tracks is the limit" }
         }
         .SelectTrack { track } => select_track(mut s, track)
-        .Pick { track, frame } => pick(mut s, track, frame)
-        .DeleteClip => delete_clip(mut s)
-        .Arm { track } => if recording { s.message = "Stop recording before changing the armed track" } else { toggle_arm(mut s, track) }
+        .Lane { track, p } => lane_pointer(mut s, track, p)
+        .NewClip => if s.tracks[s.selected_track].is_midi() { new_clip(mut s, s.selected_track, s.engine.position) } else { s.message = "Select a MIDI track to add a clip" }
+        .SplitClip => split_clip(mut s)
+        .LoopClip => loop_clip(mut s)
+        .DuplicateClip => duplicate_clip(mut s)
+        .Delete => if !delete_notes(mut s) { delete_clip(mut s) }
+        .ToggleRoll => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None) }
+        .RollTool { tool } => s.roll.tool = tool
+        .RollSnap { ticks } => s.roll.snap = ticks
+        .RollZoom { factor } => s.roll.per_beat = std.f32.clamp(s.roll.per_beat * factor, 12.0, 400.0)
+        .RollScroll { dx, dy } => {
+            s.roll.view += (dx / s.roll.per_beat).to_f64() * PPQ.to_f64()
+            s.roll.top -= dy / ROW
+            clamp_roll(mut s)
+        }
+        .Grid { p } => grid_pointer(mut s, p)
+        .Velocity { p } => velocity_pointer(mut s, p)
+        .SelectAllNotes => select_all_notes(mut s)
+        .PianoKey { pitch } => audition(mut s, pitch)
+        .ToggleTyping => toggle_typing(mut s)
+        .TypeKey { ix } => type_key(mut s, ix)
+        .Octave { by } => {
+            s.octave = std.num.clamp(s.octave.to_i32() + by, 0, 9).to_u32()
+            s.message = "Musical typing plays from C${s.octave.to_i32() - 1}"
+        }
+        .Synth { track, synth } => { s.tracks[track].synth = synth; Audio.midi_set_synth(track.to_u32(), synth) }
+        .UseSynth { track } => {
+            Audio.plugin_remove(track.to_u32(), INSTRUMENT_SLOT.to_u32())
+            drop_insert(mut s, track, INSTRUMENT_SLOT)
+            let status = sync_instrument(s.tracks[track], track)
+            s.message = if status == 0 { "${s.tracks[track].name} plays the Blood synth" } else { "No memory for a synth (status $status)" }
+        }
+        .ShowFx { on } => s.show_fx = on
+        .Arm { track } => if recording { s.message = "Stop recording before changing the armed track" } else { arm_track(mut s, track, !s.tracks[track].arm) }
         .Mute { bus } => edit_strip(mut s, bus) { mut t => t.mute = !t.mute }
         .Solo { bus } => edit_strip(mut s, bus) { mut t => t.solo = !t.solo }
         .Fader { bus, db } => edit_strip(mut s, bus) { mut t => t.db = db }

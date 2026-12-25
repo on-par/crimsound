@@ -471,7 +471,7 @@ static void vst3_destroy(Plugin *base) {
     free(p);
 }
 
-static const PluginKind VST3_KIND = {vst3_render, vst3_save, vst3_restore, vst3_open_view, vst3_close_view, vst3_destroy};
+static const PluginKind VST3_KIND = {vst3_render, vst3_save, vst3_restore, vst3_open_view, vst3_close_view, vst3_destroy, NULL};
 
 // A plugin without a usable controller still processes audio, so nothing here is fatal.
 static void set_up_controller(Vst3 *p, IPluginFactory *factory) {

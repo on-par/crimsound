@@ -17,19 +17,33 @@ Run it from the repository root: projects are read from and written to `projects
 | R | Start or finish a take on the armed track (or the selected one) |
 | Enter | Go to the start |
 | C, K | Loop, metronome |
-| E | Open or close the effects rack |
-| Backspace | Remove the selected clip |
+| E | Open or close the rack |
+| N | Switch between piano roll and mixer |
+| Q | Musical typing on or off |
+| Cmd+T, Cmd+L, Cmd+D | Split the selected MIDI clip at the playhead, loop it, duplicate it |
+| Cmd+A | Select all notes of the clip in the piano roll |
+| Backspace | Delete the selected notes, or else the selected clip |
 | Cmd+S, Cmd+O | Save, load |
 
 Every strip has an effects rack (its **FX** button): 3-band EQ, compressor, stereo delay and reverb, in that order. Each track has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar sets it.
 
 Below the rack are four plugin slots per strip, processed after it. **+ Plugin** lists the installed Audio Unit and VST3 effects, **Edit** opens the plugin's own window. VST3 bundles are read from `~/Library/Audio/Plug-Ins/VST3` and `/Library/Audio/Plug-Ins/VST3`. Plugins run inside this process, so one that crashes takes the DAW with it; the last `vst3.load` or `plugin.insert` line on stderr names it. Their latency is not compensated.
 
+## MIDI
+
+**+ MIDI Track** adds a track, and **+ Clip** or a double click in its lane adds a clip. Drag a clip to move it (to another track of its kind too), or its right edge to resize it; audio clips work the same way. A looped clip repeats as far as its right edge is dragged. Notes follow the tempo, audio does not.
+
+In the piano roll, **Draw** adds a note where you click and stretches it as you drag, **Select** draws a box. Drag a note to move it, its right end to resize it, double-click to delete it, Shift-click to add it to the selection. Drag in the lane below to set velocities, and in the ruler to move the playhead.
+
+Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave; C, K and E then lose their shortcuts. Recording adds the notes to the clip under the playhead, or makes one.
+
+The rack of a MIDI track has an **Instrument** page: the built-in synth (16 voices, unison, sub-oscillator, resonant low-pass, two envelopes) or any installed Audio Unit instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
+
 Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Recording ignores the loop.
 
-- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog and inserts), `*_view` and `theme` (drawing).
-- `ffi/`: `engine.c` (transport), `buses.c` (strips, sends, solo logic, meters), `clips.c` (clip store, WAV files), `output.c` (device or software clock), `input.m` (microphone and takes), `plugins.m` (insert slots), `plugin_au.m` and `plugin_vst3.m` (the two formats), `vst3_abi.h` and `vst3_host.m` (the VST3 interface and the host's side of it), `plugin_window.m` (editors).
+- `src/`: `state` (session model), `update` (messages to state and engine calls), `project` (save and load), `audio` (C ABI), `fx` (effect settings and ranges), `dsp` and `dsp_space` (the effects themselves), `plugins` (catalog and inserts), `synth` (the built-in instrument), `midi` (clips and notes), `midi_edit` (editing, takes, musical typing), `*_view` and `theme` (drawing).
+- `ffi/`: `engine.c` (transport), `buses.c` (strips, sends, solo logic, meters), `clips.c` (clip store, WAV files), `output.c` (device or software clock), `input.m` (microphone and takes), `midi.c` (note playback and live MIDI on the audio thread), `midi_input.m` (CoreMIDI and typed keys), `plugins.m` (insert and instrument slots), `plugin_au.m` and `plugin_vst3.m` (the two formats), `vst3_abi.h` and `vst3_host.m` (the VST3 interface and the host's side of it), `plugin_window.m` (editors).
 
 A plugin leaves its slot through one atomic pointer and is destroyed only after the audio thread has finished a block begun without it. A plugin that is missing or refuses its saved state keeps its slot and that state, so saving again loses nothing.
 
-CoreAudio calls C, which mixes and calls one Blood function per strip, `daw_dsp_strip`. That function runs on the audio thread, so code it reaches must not allocate, lock, use a service or trap. To add a return, add a track to `default_auxes` in `src/state.blood` (up to four).
+CoreAudio calls C, which mixes and calls two Blood functions: `daw_synth_render` per MIDI track and `daw_dsp_strip` per strip. They run on the audio thread, so code they reach must not allocate, lock, use a service or trap. To add a return, add a track to `default_auxes` in `src/state.blood` (up to four).

@@ -21,6 +21,7 @@ typedef struct {
     void (*open_view)(Plugin *p, PluginShowView show);
     void (*close_view)(Plugin *p);
     void (*destroy)(Plugin *p);
+    OSStatus (*midi)(Plugin *p, const DawMidi *event); // audio thread, before `render`; instruments only
 } PluginKind;
 
 // The first member of every hosted plugin.
@@ -39,6 +40,9 @@ void plugin_log(const char *level, const char *op, OSStatus status, const char *
 typedef struct {
     NSString *id, *name, *maker, *kind;
 } PluginEntry;
+
+// How the ids of Audio Unit instruments begin.
+#define INSTRUMENT_ID "au:61756d75:"
 typedef void (^PluginFound)(PluginEntry entry);
 
 // Ids are `au:<type>:<subtype>:<manufacturer>` in hex and `vst3:<class id>` in hex.

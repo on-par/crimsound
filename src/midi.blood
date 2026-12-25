@@ -1,0 +1,149 @@
+/// MIDI clips: notes in musical time, and how they turn into what the engine plays.
+namespace daw
+
+/// Ticks per beat. Clips and notes are kept in ticks, so they follow the tempo.
+pub const PPQ: u64 = 960
+pub const BAR_TICKS: u64 = PPQ * BEATS_PER_BAR
+/// The shortest note or clip: a 1/64.
+pub const MIN_TICKS: u64 = PPQ / 16
+/// Bars a project may span, and the most notes a track may play.
+pub const MAX_BARS: u64 = 100_000
+priv const MAX_SOUNDS: u64 = 100_000
+
+/// `start` counts from the start of the clip's content.
+@derive(Copy)
+pub struct Note { start: u64, len: u64, pitch: u32, velocity: u32, selected: bool = false }
+
+/// A window of `len` ticks at `start` on the timeline onto `notes`, which it enters at `offset`.
+/// With `loop_len` above 0 the content's first `loop_len` ticks repeat to fill the window.
+pub struct MidiClip { track: u64, start: u64, len: u64, offset: u64 = 0, loop_len: u64 = 0, notes: Vec<Note> = [] }
+
+/// A note as heard, in ticks on the timeline.
+@derive(Copy)
+pub struct Sound { start: u64, end: u64, pitch: u32, velocity: u32 }
+
+/// A note of the take being recorded, in frames; `end` is 0 while its key is down.
+@derive(Copy)
+pub struct TakeNote { start: u64, end: u64 = 0, pitch: u32, velocity: u32 }
+
+pub fn MidiClip.end(c: MidiClip) -> u64 { c.start + c.len }
+
+/// The part of the content that can be heard, as `from` and `to`.
+pub fn MidiClip.region(c: MidiClip) -> (u64, u64) { if c.loop_len > 0 { (0, c.loop_len) } else { (c.offset, c.offset + c.len) } }
+
+/// Everything the clip plays, repeats included, at most `MAX_SOUNDS`.
+pub fn MidiClip.sounds(c: MidiClip) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    let last = c.offset + c.len
+    let round = if c.loop_len > 0 { c.offset / c.loop_len * c.loop_len } else { 0 }
+    while round < last && out.len() < MAX_SOUNDS && !c.notes.is_empty() {
+        for n in c.notes {
+            if c.loop_len > 0 && n.start >= c.loop_len { continue }
+            let from = round + n.start
+            if from < c.offset || from >= last { continue }
+            let to = std.num.min(from + n.len, last)
+            if c.loop_len > 0 { to = std.num.min(to, round + c.loop_len) }
+            out.push(Sound { start: c.start + from - c.offset, end: c.start + to - c.offset, pitch: n.pitch, velocity: n.velocity })
+        }
+        if c.loop_len == 0 { break }
+        round += c.loop_len
+    }
+    out
+}
+
+/// Where in the content the clip is when the timeline is at `tick`, or nothing outside the clip.
+pub fn MidiClip.content_at(c: MidiClip, tick: u64) -> Option<u64> {
+    if tick < c.start || tick >= c.end() { return .None }
+    let at = c.offset + tick - c.start
+    .Some(if c.loop_len > 0 { at % c.loop_len } else { at })
+}
+
+/// Cuts the clip at `tick`, which must lie inside it, and returns the right half. Both halves keep
+/// all the notes, so lengthening one brings back what the cut hid.
+pub fn MidiClip.split(mut c: MidiClip, tick: u64) -> MidiClip {
+    let left = tick - c.start
+    let offset = c.offset + left
+    if c.loop_len > 0 { offset = offset % c.loop_len }
+    let right = MidiClip { track: c.track, start: tick, len: c.len - left, offset, loop_len: c.loop_len, notes: [Note { selected: false, ..n } for n in c.notes] }
+    c.len = left
+    right
+}
+
+/// Starts repeating what the clip now shows, with one repeat to begin with, or stops repeating.
+/// The clip grows no longer than `room`.
+pub fn MidiClip.toggle_loop(mut c: MidiClip, room: u64) {
+    if c.loop_len > 0 {
+        c.len = std.num.min(c.len, c.loop_len)
+        c.loop_len = 0
+        return
+    }
+    let from = c.offset
+    let to = c.offset + c.len
+    c.notes = [Note { start: n.start - from, ..n } for n in c.notes if n.start >= from && n.start < to]
+    c.offset = 0
+    c.loop_len = c.len
+    c.len = std.num.max(c.len, std.num.min(c.len * 2, room))
+}
+
+pub fn MidiClip.select_only(mut c: MidiClip, ix: Option<u64>) {
+    for i in 0..c.notes.len() { c.notes[i].selected = ix == .Some(i) }
+}
+
+pub fn MidiClip.any_selected(c: MidiClip) -> bool {
+    for n in c.notes { if n.selected { return true } }
+    false
+}
+
+/// Lengthens a clip that does not loop to the end of the bar its selected notes reach.
+pub fn MidiClip.make_room(mut c: MidiClip) {
+    if c.loop_len > 0 { return }
+    let reach: u64 = 0
+    for n in c.notes { if n.selected { reach = std.num.max(reach, n.start + n.len) } }
+    if reach > c.offset + c.len { c.len = up_to(reach, BAR_TICKS) - c.offset }
+}
+
+/// `x` rounded up, and to the nearest, multiple of `step`.
+pub fn up_to(x: u64, step: u64) -> u64 { (x + step - 1) / step * step }
+
+pub fn nearest(x: f64, step: u64) -> u64 { (std.f64.max(0.0, x) / step.to_f64() + 0.5).to_u64() * step }
+
+pub fn State.frames_of(s: State, ticks: u64) -> u64 { std.f64.round(ticks.to_f64() * s.beat_frames() / PPQ.to_f64()).to_u64() }
+
+pub fn State.ticks_at(s: State, frame: u64) -> u64 { std.f64.round(frame.to_f64() / s.beat_frames() * PPQ.to_f64()).to_u64() }
+
+pub fn Track.is_midi(t: Track) -> bool { t.kind == .Midi }
+
+/// Passes everything a track plays on to the engine.
+pub fn sync_notes(s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    let notes: Vec<EngineNote> = []
+    for c in s.midi_clips {
+        if c.track != track { continue }
+        for n in c.sounds() {
+            let start = s.frames_of(n.start)
+            notes.push(EngineNote { start, end: std.num.max(s.frames_of(n.end), start + 1), pitch: n.pitch, velocity: n.velocity })
+        }
+    }
+    notes.sort_by { a, b => a.start.cmp(b.start) }
+    if notes.len() > MAX_SOUNDS {
+        log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS notes")
+        while notes.len() > MAX_SOUNDS { let _ = notes.pop() ?? EngineNote {} }
+    }
+    // The shim logs a failure, and the track then keeps what it had.
+    let _ = Audio.midi_set_notes(track.to_u32(), notes.view_of())
+}
+
+pub fn sync_all_notes(s: State) needs { Audio, std.sys.Stdio } {
+    for i in 0..s.tracks.len() { if s.tracks[i].is_midi() { sync_notes(s, i) } }
+}
+
+/// The track plays its Audio Unit if it has one, else the built-in synth.
+pub fn sync_instrument(t: Track, track: u64) -> i32 needs { Audio } {
+    Audio.midi_set_synth(track.to_u32(), t.synth)
+    let plays = if !t.is_midi() { NO_INSTRUMENT } else if t.insert_in(INSTRUMENT_SLOT).is_some() { PLUGIN_INSTRUMENT } else { SYNTH_INSTRUMENT }
+    Audio.midi_set_instrument(track.to_u32(), plays)
+}
+
+/// Live input goes to the armed track, if that is a MIDI track.
+pub fn sync_live(s: State) needs { Audio } {
+    Audio.midi_set_live(match s.armed() { .Some(i) if s.tracks[i].is_midi() => i.to_u32(), _ => LIVE_TRACK })
+}

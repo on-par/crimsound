@@ -1,9 +1,9 @@
 // The mixer. Every track, aux return and the master is one Bus: rack (in Blood), plugin
 // inserts, sends, fader, meter.
 //
-//   clips -> rack -> inserts -> gate -+-> pre-fader sends
-//                                     +-> fader, pan -+-> post-fader sends
-//                                                     +-> master
+//   clips, instrument -> rack -> inserts -> gate -+-> pre-fader sends
+//                                                 +-> fader, pan -+-> post-fader sends
+//                                                                 +-> master
 //   sends -> rack -> inserts -> fader, pan -> master -> rack -> inserts -> fader -> output
 #include "internal.h"
 #include <math.h>
@@ -118,6 +118,7 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
         memset(l, 0, n * sizeof *l);
         memset(r, 0, n * sizeof *r);
         if (rolling) clips_mix(t, pos, l, r, n);
+        midi_render(t, &now, l, r, n);
         run_rack(t, &now, l, r, n);
         bool solo = GET(b->solo), open = !GET(b->mute) && (!track_solo || solo);
         scale_ramped(r, &(float){b->cur_open}, open, n);

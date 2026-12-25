@@ -23,15 +23,24 @@ pub fn draw_arrange(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_tools(s: State, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 0.0) })
-    v.row("tools", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, align: .Center, style: st }) { mut v =>
-        chip(mut v, "add", "+ Track", false, BLUE, 60.0, .AddTrack)
-        v.space()
-        let page = s.lane_w.to_f64() / s.pps.to_f64() * 0.5
-        chip(mut v, "left", "<", false, BLUE, 22.0, .Scroll { seconds: -page })
-        chip(mut v, "right", ">", false, BLUE, 22.0, .Scroll { seconds: page })
-        chip(mut v, "out", "-", false, BLUE, 22.0, .Zoom { factor: 0.7 })
-        chip(mut v, "in", "+", false, BLUE, 22.0, .Zoom { factor: 1.4 })
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 2.0) })
+    let h: f32 = 17.0
+    v.col("tools", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 2.0, style: st }) { mut v =>
+        v.row("add", ui.Box { h: .Fixed { pt: h }, gap: 4.0 }) { mut v =>
+            small_chip(mut v, "audio", "+ Audio Track", false, BLUE, 90.0, h, .AddTrack { kind: .Audio })
+            small_chip(mut v, "midi", "+ MIDI Track", false, BLUE, 90.0, h, .AddTrack { kind: .Midi })
+        }
+        v.row("view", ui.Box { h: .Fixed { pt: h }, gap: 3.0 }) { mut v =>
+            let page = s.lane_w.to_f64() / s.pps.to_f64() * 0.5
+            small_chip(mut v, "left", "<", false, BLUE, 17.0, h, .Scroll { seconds: -page })
+            small_chip(mut v, "right", ">", false, BLUE, 17.0, h, .Scroll { seconds: page })
+            small_chip(mut v, "out", "-", false, BLUE, 17.0, h, .Zoom { factor: 0.7 })
+            small_chip(mut v, "in", "+", false, BLUE, 17.0, h, .Zoom { factor: 1.4 })
+            let loops = if s.roll_clip() is .Some(ix) { s.midi_clips[ix].loop_len > 0 } else { false }
+            small_chip(mut v, "clip", "+ Clip", false, BLUE, 34.0, h, .NewClip)
+            small_chip(mut v, "split", "Split", false, BLUE, 30.0, h, .SplitClip)
+            small_chip(mut v, "loop", "Loop", loops, YELLOW, 30.0, h, .LoopClip)
+        }
     }
 }
 
@@ -107,17 +116,21 @@ pub fn track_buttons(t: Track, i: u64, mut v: ui.View<Msg>) {
 priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { clip_children: true, ..filled(LANE) })
     v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
-        v.on_drag { ev => if ev.kind is .Start { .Some(.Pick { track: i, frame: s.frame_at(ev.x - ev.rect.x) }) } else { .None } }
         for l in bar_lines(s, 24.0) { fill(mut v, l.x, 0.0, 1.0, LANE_H, rgb(0x303034)) }
         for c in 0..s.clips.len() {
             let clip = s.clips[c]
             if clip.track != i { continue }
             let color = if clip.id < 0 { 0x6b6b70 } else { track_color(i) }
             let name = if clip.id < 0 { "${clip.file} (missing)" } else { clip.file.clone() }
-            draw_clip_box(s, clip.start, clip.frames, name, color, s.selected_clip == .Some(c), mut v)
+            draw_clip_box(s, clip.start, clip.frames, name, color, s.selected == .Some(.Audio { ix: c }), mut v)
         }
+        for c in 0..s.midi_clips.len() { if s.midi_clips[c].track == i { draw_midi_clip(s, c, mut v) } }
         let live = s.engine.recording != 0 && s.tracks[i].arm
-        if live { draw_clip_box(s, s.engine.rec_start, s.engine.rec_frames, "Recording", RED, false, mut v) }
+        if live {
+            draw_clip_box(s, s.engine.rec_start, s.engine.rec_frames, "Recording", RED, false, mut v)
+            let now = s.engine.rec_start + s.engine.rec_frames
+            for n in s.take_notes { draw_note(s, n.start, if n.end == 0 { now } else { n.end }, n.pitch, mut v) }
+        }
         fill(mut v, 0.0, LANE_H - 1.0, s.lane_w, 1.0, rgb(LINE))
         draw_waves(s, i, live, mut v)
         v.col("playhead", ui.Box { h: .Fill }) { mut v =>
@@ -125,6 +138,35 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
             fill(mut v, s.x_of(s.engine.position), 0.0, 1.0, LANE_H, rgb(TEXT))
         }
     }
+    v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.Lane { track: i, p }) } else { .Pass } }
+}
+
+/// A MIDI clip: its notes as short strokes, and a line where each repeat begins.
+priv fn draw_midi_clip(s: State, ix: u64, mut v: ui.View<Msg>) {
+    let c = s.midi_clips[ix]
+    let start = s.frames_of(c.start)
+    let end = s.frames_of(c.end())
+    if s.x_of(end) < 0.0 || s.x_of(start) > s.lane_w { return }
+    draw_clip_box(s, start, end - start, "${s.tracks[c.track].name}${if c.loop_len > 0 { " (loop)" } else { "" }}", track_color(c.track), s.selected == .Some(.Midi { ix }), mut v)
+    if c.loop_len > 0 {
+        let at = c.start + c.loop_len - c.offset
+        while at < c.end() {
+            let x = s.x_of(s.frames_of(at))
+            if x > s.lane_w { break }
+            fill(mut v, x, 4.0, 1.0, LANE_H - 9.0, rgb(LANE))
+            at += c.loop_len
+        }
+    }
+    for n in c.sounds() { draw_note(s, s.frames_of(n.start), s.frames_of(n.end), n.pitch, mut v) }
+}
+
+/// Eight octaves from C1 share the clip's height below its name.
+priv fn draw_note(s: State, start: u64, end: u64, pitch: u32, mut v: ui.View<Msg>) {
+    let x0 = std.f32.max(s.x_of(start), 0.0)
+    let x1 = std.f32.min(s.x_of(end), s.lane_w)
+    if x1 <= x0 { return }
+    let up = std.f32.clamp((pitch.to_f32() - 24.0) / 84.0, 0.0, 1.0)
+    fill(mut v, x0, 20.0 + (1.0 - up) * (LANE_H - 30.0), std.f32.max(x1 - x0 - 0.5, 1.5), 2.5, rgb(0xf2f4f8).with_alpha(0.9), 1.0)
 }
 
 priv fn draw_clip_box(s: State, start: u64, frames: u64, name: str, color: u32, selected: bool, mut v: ui.View<Msg>) {

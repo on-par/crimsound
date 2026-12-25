@@ -1,0 +1,132 @@
+/// The rack's first page for a MIDI track: its instrument, and the built-in synth's settings.
+namespace daw
+
+/// Takes the place of the effects panels, whose bars are `wide`.
+pub fn draw_instrument(t: Track, track: u64, wide: f32, mut v: ui.View<Msg>) {
+    let own = t.insert_in(INSTRUMENT_SLOT)
+    // Five panels stand where the effects have four.
+    let w = wide - 2.0
+    draw_source(t, track, own, w, mut v)
+    if own is .Some(ix) {
+        draw_unit(t.inserts[ix], w, mut v)
+        return
+    }
+    let p = t.synth
+    draw_oscillators(p, track, w, mut v)
+    draw_filter(p, track, w, mut v)
+    draw_envelope(p, track, true, w, mut v)
+    draw_envelope(p, track, false, w, mut v)
+}
+
+priv fn draw_source(t: Track, track: u64, own: Option<u64>, w: f32, mut v: ui.View<Msg>) {
+    section(mut v, "source", "Instrument", 1.0, w) { mut v =>
+        column(mut v, "choice", w) { mut v =>
+            small_chip(mut v, "synth", "Blood Poly Synth", own.is_none(), GREEN, w, ROW_H, .UseSynth { track })
+            small_chip(mut v, "unit", "Audio Unit...", own.is_some(), GREEN, w, ROW_H, .PickPlugin { bus: track, slot: INSTRUMENT_SLOT })
+            let runs = if own is .Some(ix) { t.inserts[ix].status == 0 } else { false }
+            if runs { small_chip(mut v, "edit", "Open Editor", false, BLUE, w, ROW_H, .EditInsert { bus: track, slot: INSTRUMENT_SLOT }) }
+        }
+    }
+}
+
+priv fn draw_unit(x: Insert, w: f32, mut v: ui.View<Msg>) {
+    section(mut v, "unit", x.name, 7.0, w) { mut v =>
+        column(mut v, "text", 500.0) { mut v =>
+            let runs = x.status == 0
+            let line = if runs { "Audio Unit instrument, running" } else { "Audio Unit instrument: ${status_text(x.status)}" }
+            v.text("state", line, v.style(ink(12.0, ui.FACE_MEDIUM, if runs { GREEN } else { YELLOW }, .Left)))
+            v.text("help", "Its sound is set in its own window. The project keeps those settings.", v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+        }
+    }
+}
+
+priv fn draw_oscillators(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let d = SynthParams {}
+    section(mut v, "osc", "Oscillators", 2.0, w) { mut v =>
+        column(mut v, "shape", w) { mut v =>
+            draw_waves_row(p, track, w, mut v)
+            knob(mut v, "Unison", "${p.unison}", w, UNISON, p.unison.to_f32(), d.unison.to_f32(), 1.0) { x => Msg.Synth { track, synth: SynthParams { unison: std.f32.round(x).to_u32(), ..p } } }
+            knob(mut v, "Sub", percent_text(p.sub), w, UNIT, p.sub, d.sub, 0.0) { x => Msg.Synth { track, synth: SynthParams { sub: x, ..p } } }
+        }
+        column(mut v, "width", w) { mut v =>
+            knob(mut v, "Detune", "${std.text.fmt_f32_fixed(p.detune, 0)} ct", w, DETUNE, p.detune, d.detune, 0.0) { x => Msg.Synth { track, synth: SynthParams { detune: x, ..p } } }
+            knob(mut v, "Spread", percent_text(p.spread), w, UNIT, p.spread, d.spread, 0.0) { x => Msg.Synth { track, synth: SynthParams { spread: x, ..p } } }
+            knob(mut v, "Level", gain_text(p.level_db), w, LEVEL_DB, p.level_db, 0.0, 0.0) { x => Msg.Synth { track, synth: SynthParams { level_db: x, ..p } } }
+        }
+    }
+}
+
+priv fn draw_waves_row(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+    v.row("waves", ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0 }) { mut v =>
+        let each = (w - 9.0) / 4.0
+        small_chip(mut v, "saw", "Saw", p.wave == 0, GREEN, each, ROW_H, .Synth { track, synth: SynthParams { wave: 0, ..p } })
+        small_chip(mut v, "square", "Sqr", p.wave == 1, GREEN, each, ROW_H, .Synth { track, synth: SynthParams { wave: 1, ..p } })
+        small_chip(mut v, "triangle", "Tri", p.wave == 2, GREEN, each, ROW_H, .Synth { track, synth: SynthParams { wave: 2, ..p } })
+        small_chip(mut v, "sine", "Sin", p.wave == 3, GREEN, each, ROW_H, .Synth { track, synth: SynthParams { wave: 3, ..p } })
+    }
+}
+
+priv fn draw_filter(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let d = SynthParams {}
+    section(mut v, "filter", "Low-Pass", 1.0, w) { mut v =>
+        column(mut v, "bars", w) { mut v =>
+            knob(mut v, "Cutoff", hz_text(p.cutoff_hz), w, CUTOFF_HZ, p.cutoff_hz, d.cutoff_hz, CUTOFF_HZ.min) { x => Msg.Synth { track, synth: SynthParams { cutoff_hz: x, ..p } } }
+            knob(mut v, "Resonance", percent_text(p.resonance), w, UNIT, p.resonance, d.resonance, 0.0) { x => Msg.Synth { track, synth: SynthParams { resonance: x, ..p } } }
+            knob(mut v, "Envelope", "${std.text.fmt_f32_fixed(p.filter_octaves, 1)} oct", w, ENV_OCTAVES, p.filter_octaves, d.filter_octaves, 0.0) { x => Msg.Synth { track, synth: SynthParams { filter_octaves: x, ..p } } }
+        }
+    }
+}
+
+/// The filter's envelope if `filter`, else the amp's.
+priv fn SynthParams.envelope(p: SynthParams, filter: bool) -> Envelope { if filter { p.filter } else { p.amp } }
+
+priv fn envelope_msg(track: u64, p: SynthParams, filter: bool, e: Envelope) -> Msg {
+    .Synth { track, synth: if filter { SynthParams { filter: e, ..p } } else { SynthParams { amp: e, ..p } } }
+}
+
+priv fn draw_envelope(p: SynthParams, track: u64, filter: bool, w: f32, mut v: ui.View<Msg>) {
+    section(mut v, if filter { "filter_env" } else { "amp_env" }, if filter { "Filter Envelope" } else { "Amp Envelope" }, 2.0, w) { mut v =>
+        draw_stages(p, track, filter, w, mut v)
+    }
+}
+
+priv fn draw_stages(p: SynthParams, track: u64, filter: bool, w: f32, mut v: ui.View<Msg>) {
+    let e = p.envelope(filter)
+    let d = SynthParams {}.envelope(filter)
+    v.col("rows", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("first", ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP }) { mut v =>
+            knob(mut v, "Attack", ms_text(e.attack_ms), w, ENV_ATTACK, e.attack_ms, d.attack_ms, ENV_ATTACK.min) { x => envelope_msg(track, p, filter, Envelope { attack_ms: x, ..e }) }
+            knob(mut v, "Decay", ms_text(e.decay_ms), w, ENV_FALL, e.decay_ms, d.decay_ms, ENV_FALL.min) { x => envelope_msg(track, p, filter, Envelope { decay_ms: x, ..e }) }
+        }
+        v.row("second", ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP }) { mut v =>
+            knob(mut v, "Sustain", percent_text(e.sustain), w, UNIT, e.sustain, d.sustain, 0.0) { x => envelope_msg(track, p, filter, Envelope { sustain: x, ..e }) }
+            knob(mut v, "Release", ms_text(e.release_ms), w, ENV_FALL, e.release_ms, d.release_ms, ENV_FALL.min) { x => envelope_msg(track, p, filter, Envelope { release_ms: x, ..e }) }
+        }
+        draw_shape(mut v, e, 2.0 * w + GAP)
+    }
+}
+
+/// The envelope's outline. Each stage's width follows its control, not its time.
+priv fn draw_shape(mut v: ui.View<Msg>, e: Envelope, w: f32) {
+    v.canvas_static("shape", ui.Size { w, h: ROW_H }) { mut c =>
+        let line = ui.canvas.StrokeStyle { width: 1.5, ink: rgb(GREEN), caps: 1u32 }
+        let low = ROW_H - 2.0
+        let level = low - e.sustain * (low - 2.0)
+        let a = 2.0 + ENV_ATTACK.ratio(e.attack_ms) * w * 0.28
+        let d = a + 4.0 + ENV_FALL.ratio(e.decay_ms) * w * 0.28
+        let r = w - 6.0 - ENV_FALL.ratio(e.release_ms) * w * 0.28
+        c.line(ui.canvas.Pt.new(2.0, low), ui.canvas.Pt.new(a, 2.0), line)
+        c.quad_bezier(ui.canvas.Pt.new(a, 2.0), ui.canvas.Pt.new(std.f32.lerp(a, d, 0.25), level), ui.canvas.Pt.new(d, level), line)
+        c.line(ui.canvas.Pt.new(d, level), ui.canvas.Pt.new(r, level), line)
+        c.quad_bezier(ui.canvas.Pt.new(r, level), ui.canvas.Pt.new(std.f32.lerp(r, w - 2.0, 0.25), low), ui.canvas.Pt.new(w - 2.0, low), line)
+    }
+}
+
+/// A rack panel without a bypass button.
+priv fn section(mut v: ui.View<Msg>, key: str, title: str, columns: f32, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 5.0, pad: ui.Insets.xy(PAD, PAD) })
+    v.col(key, ui.Box { w: .Fixed { pt: columns * w + (columns - 1.0) * GAP + 2.0 * PAD }, h: .Fill, gap: 6.0, style: st }) { mut v =>
+        v.text_box("title", title, .Fill, .Fixed { pt: 18.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+        v.row("bars", ui.Box { h: .Fixed { pt: 3.0 * ROW_H + 8.0 }, gap: GAP }) { mut v => body(mut v) }
+    }
+}

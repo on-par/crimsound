@@ -8,8 +8,15 @@ pub const AUX_BUS: u64 = 32
 pub const MAX_AUXES: u64 = 4
 pub const MASTER_BUS: u64 = AUX_BUS + MAX_AUXES
 pub const METER_INPUT: u64 = MASTER_BUS + 1
-/// Plugin slots per bus, and `plugin_insert`'s answer while a plugin starts in the background.
+/// Effect plugin slots per bus, the slot after them for a MIDI track's Audio Unit instrument, and `plugin_insert`'s answer while a plugin starts in the background.
 pub const INSERTS: u64 = 4
+pub const INSTRUMENT_SLOT: u64 = INSERTS
+/// What `midi_set_instrument` takes.
+pub const NO_INSTRUMENT: u32 = 0
+pub const SYNTH_INSTRUMENT: u32 = 1
+pub const PLUGIN_INSTRUMENT: u32 = 2
+/// As a track number: no track, or for `midi_send` the one live input goes to.
+pub const LIVE_TRACK: u32 = std.u32.MAX
 pub const PLUGIN_LOADING: i32 = 1
 pub const ERR_NO_MEMORY: i32 = -20004
 pub const ERR_LIMIT: i32 = -20005
@@ -26,6 +33,7 @@ pub struct EngineStatus {
     playing: u32 = 0
     recording: u32 = 0
     input_open: u32 = 0
+    midi_sources: u32 = 0
 }
 
 @repr(C) @derive(Copy)
@@ -35,9 +43,17 @@ pub struct Levels { peak_l: f32 = 0.0, peak_r: f32 = 0.0, rms_l: f32 = 0.0, rms_
 @repr(C) @derive(Copy)
 pub struct EngineClip { start: u64 = 0, frames: u64 = 0, id: i32 = -1 }
 
+/// A note in timeline frames, `end` exclusive.
+@repr(C) @derive(Copy)
+pub struct EngineNote { start: u64 = 0, end: u64 = 0, pitch: u32 = 0, velocity: u32 = 0 }
+
+/// A note-on or note-off as it was played, at the frame that was being heard.
+@repr(C) @derive(Copy)
+pub struct TakeEvent { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
+
 /// Results are 0, an `OSStatus` or a `DAW_ERR_*`; the shim has already logged any failure.
 pub extern service Audio {
-    fn init(state_bytes: u64, params_bytes: u64, space_floats: u64) -> i32 = "daw_audio_init"
+    fn init(state_bytes: u64, params_bytes: u64, space_floats: u64, synth_bytes: u64, synth_params_bytes: u64) -> i32 = "daw_audio_init"
     fn shutdown() = "daw_audio_shutdown"
     fn poll(mut out: EngineStatus) = "daw_audio_poll"
     fn play() = "daw_audio_play"
@@ -57,6 +73,7 @@ pub extern service Audio {
     fn record_stop(track: u32, path: [u8], mut out: EngineClip) -> i32 = "daw_audio_record_stop"
     fn clip_load(track: u32, start: u64, path: [u8], mut out: EngineClip) -> i32 = "daw_audio_clip_load"
     fn clip_remove(id: i32) = "daw_audio_clip_remove"
+    fn clip_place(id: i32, track: u32, start: u64, frames: u64) = "daw_audio_clip_place"
     fn clip_peaks(id: i32, mut out: [f32]) -> u64 = "daw_audio_clip_peaks"
     fn take_peaks(first_bin: u64, mut out: [f32]) -> u64 = "daw_audio_take_peaks"
     fn plugin_scan() -> u32 = "daw_plugin_scan"
@@ -67,4 +84,14 @@ pub extern service Audio {
     fn plugin_set_bypass(bus: u32, slot: u32, on: u32) = "daw_plugin_set_bypass"
     fn plugin_state(bus: u32, slot: u32, mut out: [u8]) -> i64 = "daw_plugin_state"
     fn plugin_edit(bus: u32, slot: u32, title: [u8]) -> i32 = "daw_plugin_edit"
+    fn midi_set_instrument(track: u32, instrument: u32) -> i32 = "daw_midi_set_instrument"
+    fn midi_set_synth(track: u32, params: SynthParams) = "daw_midi_set_synth"
+    fn midi_set_notes(track: u32, notes: [EngineNote]) -> i32 = "daw_midi_set_notes"
+    fn midi_set_live(track: u32) = "daw_midi_set_live"
+    fn midi_send(track: u32, status: u32, a: u32, b: u32) = "daw_midi_send"
+    fn midi_type(ch: u32, pitch: u32, velocity: u32) = "daw_midi_type"
+    fn midi_type_stop() = "daw_midi_type_stop"
+    fn midi_record_start() -> i32 = "daw_midi_record_start"
+    fn midi_record_stop(mut out: EngineClip) = "daw_midi_record_stop"
+    fn midi_take_events(mut out: [TakeEvent]) -> u64 = "daw_midi_take_events"
 }

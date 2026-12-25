@@ -7,8 +7,10 @@
 
 typedef struct {
     _Atomic bool active; // published last, cleared first: the audio thread reads the rest only while set
-    uint32_t track, channels;
-    uint64_t start, frames;
+    uint32_t channels;
+    uint64_t loaded;                 // frames in `samples`
+    _Atomic uint32_t track;
+    _Atomic uint64_t start, frames;  // `frames` <= `loaded`. They change one by one while a clip is dragged.
     float *samples; // interleaved
 } Clip;
 
@@ -17,13 +19,13 @@ static Clip clips[MAX_CLIPS];
 void clips_mix(uint32_t track, uint64_t pos, float *l, float *r, uint32_t frames) {
     for (int c = 0; c < MAX_CLIPS; c++) {
         Clip *k = &clips[c];
-        if (!atomic_load(&k->active) || k->track != track) continue;
-        uint64_t end = k->start + k->frames;
-        if (pos >= end || pos + frames <= k->start) continue;
-        uint64_t from = pos > k->start ? pos : k->start;
+        if (!atomic_load(&k->active) || atomic_load(&k->track) != track) continue;
+        uint64_t start = atomic_load(&k->start), end = start + atomic_load(&k->frames);
+        if (pos >= end || pos + frames <= start) continue;
+        uint64_t from = pos > start ? pos : start;
         uint64_t to = pos + frames < end ? pos + frames : end;
         for (uint64_t f = from; f < to; f++) {
-            const float *s = k->samples + (f - k->start) * k->channels;
+            const float *s = k->samples + (f - start) * k->channels;
             l[f - pos] += s[0];
             r[f - pos] += s[k->channels - 1];
         }
@@ -34,10 +36,11 @@ int32_t clips_add(uint32_t track, uint64_t start, float *samples, uint64_t frame
     for (int c = 0; c < MAX_CLIPS; c++) {
         Clip *k = &clips[c];
         if (atomic_load(&k->active)) continue;
-        k->track = track;
+        atomic_store(&k->track, track);
         k->channels = channels;
-        k->start = start;
-        k->frames = frames;
+        k->loaded = frames;
+        atomic_store(&k->start, start);
+        atomic_store(&k->frames, frames);
         k->samples = samples;
         atomic_store(&k->active, true);
         *out = (DawClip){.start = start, .frames = frames, .id = c};
@@ -54,6 +57,15 @@ void daw_audio_clip_remove(int32_t id) {
     engine_wait_quiescent();
     free(clips[id].samples);
     clips[id].samples = NULL;
+}
+
+void daw_audio_clip_place(int32_t id, uint32_t track, uint64_t start, uint64_t frames) {
+    if (id < 0 || id >= MAX_CLIPS || track >= DAW_MAX_TRACKS || !atomic_load(&clips[id].active))
+        return daw_log("warn", "clip.place", DAW_ERR_LIMIT, "no such clip or track");
+    Clip *k = &clips[id];
+    atomic_store(&k->track, track);
+    atomic_store(&k->start, start);
+    atomic_store(&k->frames, frames < k->loaded ? frames : k->loaded);
 }
 
 // Only for shutdown, once nothing renders any more.
@@ -78,8 +90,8 @@ uint64_t daw_audio_clip_peaks(int32_t id, float *out, size_t cap) {
     }
     const Clip *k = &clips[id];
     uint64_t n = 0;
-    for (uint64_t f = 0; f < k->frames && n < cap; f += DAW_PEAK_FRAMES, n++) {
-        uint64_t span = k->frames - f < DAW_PEAK_FRAMES ? k->frames - f : DAW_PEAK_FRAMES;
+    for (uint64_t f = 0; f < k->loaded && n < cap; f += DAW_PEAK_FRAMES, n++) {
+        uint64_t span = k->loaded - f < DAW_PEAK_FRAMES ? k->loaded - f : DAW_PEAK_FRAMES;
         out[n] = clips_abs_peak(k->samples + f * k->channels, span * k->channels);
     }
     return n;

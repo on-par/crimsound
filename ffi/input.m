@@ -23,6 +23,7 @@ static pthread_mutex_t take_lock = PTHREAD_MUTEX_INITIALIZER; // guards `take` b
 static float *take;
 static bool take_started;
 static _Atomic uint64_t take_frames;
+static _Atomic bool take_open;
 
 // Lines the first captured sample up with the timeline: input heard before the take began is
 // skipped, and the gap up to a later first buffer stays silent (`take` is zero-filled).
@@ -110,6 +111,7 @@ static OSStatus open_queue(void) {
 }
 
 bool input_is_open(void) { return queue != NULL; }
+bool input_take_open(void) { return atomic_load(&take_open); }
 uint64_t input_take_frames(void) { return atomic_load(&take_frames); }
 
 int32_t daw_audio_input_open(void) {
@@ -151,6 +153,7 @@ int32_t daw_audio_record_start(void) {
     take_started = false;
     atomic_store(&take_frames, 0);
     pthread_mutex_unlock(&take_lock);
+    atomic_store(&take_open, true);
     engine_begin_take();
     daw_log("info", "record.start", 0, "rolling");
     return 0;
@@ -158,6 +161,7 @@ int32_t daw_audio_record_start(void) {
 
 int32_t daw_audio_record_stop(uint32_t track, const uint8_t *path, size_t path_len, DawClip *out) {
     engine_end_take();
+    atomic_store(&take_open, false);
     pthread_mutex_lock(&take_lock);
     float *samples = take;
     uint64_t frames = atomic_load(&take_frames);

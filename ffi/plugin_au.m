@@ -38,7 +38,8 @@ uint32_t au_scan(PluginFound found) {
         }
         // Converters are left out: they may ask for more or less input than they give back.
         bool music = d.componentType == kAudioUnitType_MusicEffect;
-        if (!music && d.componentType != kAudioUnitType_Effect) continue;
+        bool instrument = d.componentType == kAudioUnitType_MusicDevice;
+        if (!music && !instrument && d.componentType != kAudioUnitType_Effect) continue;
         NSString *full = component_name(c); // "Maker: Name" by convention
         NSRange split = [full rangeOfString:@": "];
         bool has_maker = split.location != NSNotFound;
@@ -46,7 +47,7 @@ uint32_t au_scan(PluginFound found) {
             .id = [NSString stringWithFormat:@"au:%08x:%08x:%08x", d.componentType, d.componentSubType, d.componentManufacturer],
             .name = has_maker ? [full substringFromIndex:NSMaxRange(split)] : full,
             .maker = has_maker ? [full substringToIndex:split.location] : @"Other",
-            .kind = music ? @"AU music effect" : @"AU effect",
+            .kind = instrument ? @"AU instrument" : music ? @"AU music effect" : @"AU effect",
         });
     }
     return count;
@@ -104,6 +105,10 @@ static OSStatus au_render(Plugin *p, const PluginTime *now, const float *const i
     for (int s = 0; st == noErr && s < 2; s++)
         if (list.bufs[s].mData != out[s]) memcpy(out[s], list.bufs[s].mData, n * sizeof(float));
     return st;
+}
+
+static OSStatus au_midi(Plugin *p, const DawMidi *e) {
+    return MusicDeviceMIDIEvent(((AuPlugin *)p)->unit, e->status, e->a, e->b, e->offset);
 }
 
 static NSDictionary *au_save(Plugin *p, OSStatus *status) {
@@ -186,7 +191,7 @@ static void au_destroy(Plugin *p) {
     free(au);
 }
 
-static const PluginKind AU_KIND = {au_render, au_save, au_restore, au_open_view, au_close_view, au_destroy};
+static const PluginKind AU_KIND = {au_render, au_save, au_restore, au_open_view, au_close_view, au_destroy, au_midi};
 
 static OSStatus set_up(AuPlugin *au) {
     AudioUnit unit = au->unit;
@@ -194,10 +199,12 @@ static OSStatus set_up(AuPlugin *au) {
                                        4, 1, 4, 2, 32, 0};
     UInt32 most = CHUNK;
     AURenderCallbackStruct input = {feed, au};
-    OSStatus st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
+    // An instrument is played, not fed. Any inputs it has are optional and stay unconnected.
+    bool fed = strncmp(au->base.id, INSTRUMENT_ID, strlen(INSTRUMENT_ID)) != 0;
+    OSStatus st = fed ? AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt) : noErr;
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &fmt, sizeof fmt);
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &most, sizeof most);
-    if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &input, sizeof input);
+    if (st == noErr && fed) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &input, sizeof input);
     if (st != noErr) return st;
     HostCallbackInfo host = {.hostUserData = au, .beatAndTempoProc = beat_and_tempo, .transportStateProc = transport_state};
     OSStatus told = AudioUnitSetProperty(unit, kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global, 0, &host, sizeof host);

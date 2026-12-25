@@ -14,7 +14,9 @@ typedef struct {
     uint32_t ticket;        // tells a late asynchronous instance that its slot has moved on
 } Slot;
 
-static Slot slots[DAW_BUSES][DAW_INSERTS];
+#define SLOTS (DAW_INSTRUMENT_SLOT + 1)
+
+static Slot slots[DAW_BUSES][SLOTS];
 static Plugin *retired;
 static NSArray<NSArray<NSString *> *> *catalog; // in DAW_PLUGIN_ID.. order
 
@@ -51,6 +53,31 @@ void plugins_run(uint32_t bus, const PluginTime *now, float *l, float *r, uint32
     }
 }
 
+// Audio thread.
+void plugins_play(uint32_t track, const PluginTime *now, const DawMidi *events, uint32_t count, float *l, float *r, uint32_t n) {
+    static const float silence[CHUNK];
+    Plugin *p = atomic_load_explicit(&slots[track][DAW_INSTRUMENT_SLOT].live, memory_order_acquire);
+    if (!p) return;
+    float out_l[CHUNK], out_r[CHUNK];
+    OSStatus refused = noErr;
+    for (uint32_t i = 0; i < count; i++) {
+        OSStatus st = p->kind->midi(p, &events[i]);
+        if (st != noErr) refused = st;
+    }
+    OSStatus st = p->kind->render(p, now, (const float *const[2]){silence, silence}, (float *const[2]){out_l, out_r}, n);
+    if (st == noErr) {
+        float sum = 0;
+        for (uint32_t i = 0; i < n; i++) sum += out_l[i] + out_r[i];
+        if (!isfinite(sum)) st = DAW_ERR_NOT_FINITE;
+    }
+    if (st != noErr || refused != noErr) atomic_store_explicit(&p->fault, st != noErr ? st : refused, memory_order_relaxed);
+    if (st != noErr) return;
+    for (uint32_t i = 0; i < n; i++) {
+        l[i] += out_l[i];
+        r[i] += out_r[i];
+    }
+}
+
 static void retire(Plugin *p) {
     plugin_window_close(p);
     p->retired_at = engine_epoch();
@@ -76,12 +103,12 @@ void plugins_poll(void) {
             destroy(p);
         }
         for (int b = 0; b < DAW_BUSES; b++) {
-            for (int s = 0; s < DAW_INSERTS; s++) {
+            for (int s = 0; s < SLOTS; s++) {
                 Plugin *p = atomic_load(&slots[b][s].live);
                 if (!p) continue;
                 OSStatus fault = atomic_exchange(&p->fault, noErr);
                 if (fault != noErr && !p->fault_logged)
-                    plugin_log("warn", "plugin.render", fault, p->id, [NSString stringWithFormat:@"bus=%d slot=%d is passed dry", b, s]);
+                    plugin_log("warn", "plugin.render", fault, p->id, [NSString stringWithFormat:s == DAW_INSTRUMENT_SLOT ? @"track=%d instrument (slot %d) refused events or audio" : @"bus=%d slot=%d is passed dry", b, s]);
                 p->fault_logged = fault != noErr;
             }
         }
@@ -91,7 +118,7 @@ void plugins_poll(void) {
 void plugins_free(void) {
     @autoreleasepool {
         for (int b = 0; b < DAW_BUSES; b++)
-            for (int s = 0; s < DAW_INSERTS; s++) {
+            for (int s = 0; s < SLOTS; s++) {
                 slots[b][s].ticket++;
                 Plugin *p = atomic_exchange(&slots[b][s].live, NULL);
                 if (p) retire(p);
@@ -106,7 +133,7 @@ void plugins_free(void) {
 }
 
 static Slot *slot_at(const char *op, uint32_t bus, uint32_t slot) {
-    if (bus < DAW_BUSES && slot < DAW_INSERTS) return &slots[bus][slot];
+    if (bus < DAW_BUSES && (slot < DAW_INSERTS || (slot == DAW_INSTRUMENT_SLOT && bus < DAW_MAX_TRACKS))) return &slots[bus][slot];
     daw_log("warn", op, DAW_ERR_LIMIT, "no such insert slot");
     return NULL;
 }
@@ -116,15 +143,21 @@ uint32_t daw_plugin_scan(void) {
         NSMutableArray<NSArray<NSString *> *> *found = [NSMutableArray array];
         PluginFound add = ^(PluginEntry e) { [found addObject:@[e.id, e.name, e.maker, e.kind]]; };
         uint32_t units = au_scan(add);
-        NSUInteger au_effects = found.count;
+        NSUInteger instruments = 0;
+        for (NSArray<NSString *> *e in found)
+            if ([e[DAW_PLUGIN_ID] hasPrefix:@INSTRUMENT_ID]) {
+                instruments++;
+                daw_log("info", "plugins.instrument", 0, [NSString stringWithFormat:@"%@: %@", e[DAW_PLUGIN_MAKER], e[DAW_PLUGIN_NAME]].UTF8String);
+            }
+        NSUInteger au_effects = found.count - instruments;
         uint32_t bundles = vst3_scan(add);
         [found sortUsingComparator:^NSComparisonResult(NSArray<NSString *> *a, NSArray<NSString *> *b) {
             NSComparisonResult by_maker = [a[DAW_PLUGIN_MAKER] localizedCaseInsensitiveCompare:b[DAW_PLUGIN_MAKER]];
             return by_maker != NSOrderedSame ? by_maker : [a[DAW_PLUGIN_NAME] localizedCaseInsensitiveCompare:b[DAW_PLUGIN_NAME]];
         }];
         catalog = found;
-        daw_log("info", "plugins.scan", 0, [NSString stringWithFormat:@"au=%u au_effects=%lu vst3_bundles=%u vst3_effects=%lu", units,
-                                            au_effects, bundles, found.count - au_effects].UTF8String);
+        daw_log("info", "plugins.scan", 0, [NSString stringWithFormat:@"au=%u au_effects=%lu aumu_instruments=%lu vst3_bundles=%u vst3_effects=%lu", units,
+                                            au_effects, instruments, bundles, found.count - au_effects - instruments].UTF8String);
         return (uint32_t)found.count;
     }
 }
@@ -169,6 +202,10 @@ int32_t daw_plugin_insert(uint32_t bus, uint32_t slot, const uint8_t *id, size_t
             return at->status = DAW_ERR_LIMIT;
         }
         memcpy(name, id, id_len);
+        if ((slot == DAW_INSTRUMENT_SLOT) != (strncmp(name, INSTRUMENT_ID, strlen(INSTRUMENT_ID)) == 0)) {
+            plugin_log("warn", "plugin.insert", DAW_ERR_NO_PLUGIN, name, @"instruments go in the instrument slot, effects in the others");
+            return at->status = DAW_ERR_NO_PLUGIN;
+        }
         NSDictionary *saved = state_len ? decode_state(state, state_len) : nil;
         if (state_len && !saved) {
             plugin_log("warn", "plugin.state", DAW_ERR_STATE, name, @"saved state is not a base64 property list");

@@ -10,6 +10,7 @@ typedef char TUID[16];
 typedef uint16_t String128[128];
 enum { kResultOk = 0, kResultFalse = 1, kInvalidArgument = 2, kNotImplemented = 3, kNoInterface = -1 };
 
+// The four words of an id in reading order. Only Windows, whose ids are COM's, swaps bytes in them.
 #define UID_BYTES(x) (char)((uint32_t)(x) >> 24), (char)((uint32_t)(x) >> 16), (char)((uint32_t)(x) >> 8), (char)(x)
 #define DECLARE_UID(name, a, b, c, d) static const TUID name = {UID_BYTES(a), UID_BYTES(b), UID_BYTES(c), UID_BYTES(d)}
 DECLARE_UID(IID_FUnknown, 0x00000000, 0x00000000, 0xC0000000, 0x00000046);
@@ -28,6 +29,7 @@ DECLARE_UID(IID_IAttributeList, 0x1E5F0AEB, 0xCC7F4533, 0xA2544011, 0x38AD5EE4);
 DECLARE_UID(IID_IParameterChanges, 0xA4779663, 0x0BB64A56, 0xB44384A8, 0x466FEB9D);
 DECLARE_UID(IID_IParamValueQueue, 0x01263A18, 0xED074F6F, 0x98C9D356, 0x4686F9BA);
 DECLARE_UID(IID_IEventList, 0x3A2C4214, 0x346349FE, 0xB2C4F397, 0xB9695A44);
+DECLARE_UID(IID_IMidiMapping, 0xDF0FF9F7, 0x49B74669, 0xB63AB732, 0x7ADBF5E5);
 
 // Every table starts with these three.
 #define UNKNOWN_METHODS                                        \
@@ -115,7 +117,10 @@ typedef struct {
     float **buffers;
 } AudioBusBuffers;
 
-enum { kPlaying = 1 << 1, kProjectTimeMusicValid = 1 << 9, kTempoValid = 1 << 10, kTimeSigValid = 1 << 13, kContTimeValid = 1 << 17 };
+enum {
+    kPlaying = 1 << 1, kCycleActive = 1 << 2, kRecording = 1 << 3, kSystemTimeValid = 1 << 8, kProjectTimeMusicValid = 1 << 9,
+    kTempoValid = 1 << 10, kBarPositionValid = 1 << 11, kCycleValid = 1 << 12, kTimeSigValid = 1 << 13, kContTimeValid = 1 << 17
+};
 typedef struct {
     uint32_t state;
     double sample_rate;
@@ -133,6 +138,20 @@ typedef struct {
     void *in_params, *out_params, *in_events, *out_events;
     ProcessContext *context;
 } ProcessData;
+
+// One entry of an event list. `flags` and `type` are 16 bits wide, and the union starts at 24.
+enum { kNoteOnEvent = 0, kNoteOffEvent = 1, kPolyPressureEvent = 3 };
+typedef struct {
+    int32_t bus, offset;
+    double beats;
+    uint16_t flags, type;
+    union {
+        struct { int16_t channel, pitch; float tuning, velocity; int32_t length, note_id; } on;
+        struct { int16_t channel, pitch; float velocity; int32_t note_id; float tuning; } off;
+        struct { int16_t channel, pitch; float pressure; int32_t note_id; } poly_pressure;
+        struct { uint32_t type_id; int32_t note_id; uint32_t text_len; const uint16_t *text; } text; // the largest
+    };
+} Event;
 
 INTERFACE(IAudioProcessor) {
     UNKNOWN_METHODS;
@@ -172,6 +191,14 @@ INTERFACE(IEditController) {
     void *(*create_view)(void *self, const char *name);
 };
 
+// Another face of the edit controller. Controllers past MIDI's 128 are channel pressure and pitch bend.
+enum { kAfterTouch = 128, kPitchBend = 129, kCountCtrlNumber = 130 };
+#define kNoParamId UINT32_MAX
+INTERFACE(IMidiMapping) {
+    UNKNOWN_METHODS;
+    tresult (*get_assignment)(void *self, int32_t bus, int16_t channel, int16_t controller, uint32_t *id);
+};
+
 INTERFACE(IConnectionPoint) {
     UNKNOWN_METHODS;
     tresult (*connect)(void *self, void *other);
@@ -209,6 +236,7 @@ INTERFACE(IComponentHandler) {
     tresult (*end_edit)(void *self, uint32_t id);
     tresult (*restart_component)(void *self, int32_t flags);
 };
+enum { kReloadComponent = 1 << 0, kIoChanged = 1 << 1, kParamValuesChanged = 1 << 2, kLatencyChanged = 1 << 3, kMidiCCAssignmentChanged = 1 << 5 };
 INTERFACE(IPlugFrame) {
     UNKNOWN_METHODS;
     tresult (*resize_view)(void *self, IPlugView *view, ViewRect *size);
@@ -246,10 +274,14 @@ INTERFACE(IParamValueQueue) {
 INTERFACE(IEventList) {
     UNKNOWN_METHODS;
     int32_t (*get_count)(void *self);
-    tresult (*get_event)(void *self, int32_t ix, void *out);
-    tresult (*add_event)(void *self, void *event);
+    tresult (*get_event)(void *self, int32_t ix, Event *out);
+    tresult (*add_event)(void *self, Event *event);
 };
 
 _Static_assert(sizeof(PClassInfo) == 116 && sizeof(PClassInfo2) == 440, "class info layout");
 _Static_assert(sizeof(BusInfo) == 276 && sizeof(ParameterInfo) == 792, "info layout");
 _Static_assert(sizeof(ProcessSetup) == 24 && sizeof(AudioBusBuffers) == 24 && sizeof(ProcessData) == 80, "process layout");
+_Static_assert(sizeof(ProcessContext) == 112 && offsetof(ProcessContext, project_beats) == 40 && offsetof(ProcessContext, tempo) == 72, "context layout");
+_Static_assert(sizeof(Event) == 48 && offsetof(Event, type) == 18 && offsetof(Event, on) == 24, "event layout");
+_Static_assert(offsetof(Event, on.velocity) == 32 && offsetof(Event, on.note_id) == 40 && offsetof(Event, off.velocity) == 28 && offsetof(Event, off.note_id) == 32, "note layout");
+_Static_assert(offsetof(ParameterInfo, step_count) == 772 && offsetof(ParameterInfo, default_value) == 776 && offsetof(ParameterInfo, flags) == 788, "parameter layout");

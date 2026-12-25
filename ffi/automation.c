@@ -6,6 +6,9 @@
 
 static _Atomic(Autos *) live[DAW_MAX_TRACKS];
 static Autos *retired;
+static uint64_t serial; // main thread
+
+uint64_t autos_serial(void) { return serial; }
 
 const Autos *autos_of(uint32_t track) { return atomic_load_explicit(&live[track], memory_order_acquire); }
 
@@ -37,6 +40,7 @@ int32_t daw_audio_set_autos(uint32_t track, const DawLane *lanes, size_t lane_co
             daw_log("error", "auto.set", DAW_ERR_NO_MEMORY, "no room for a track's automation: it keeps its previous one");
             return DAW_ERR_NO_MEMORY;
         }
+        fresh->serial = ++serial;
         memcpy(fresh->points, points, point_count * sizeof *points);
         for (size_t i = 0; i < lane_count; i++) {
             const DawLane *lane = &lanes[i];

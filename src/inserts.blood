@@ -1,0 +1,456 @@
+/// The plugins in the strips' slots: picking, moving and removing them, following what they do on their
+/// own, and bringing them back when a step is undone.
+namespace daw
+
+/// A picked plugin that is still loading. Until it is ready, its slot keeps what it has.
+pub struct Arrival { bus: u64, insert: Insert }
+
+/// An insert being dragged, and the slot it would go to, if that can take it.
+@derive(Copy, Eq)
+pub struct Carry { bus: u64, slot: u64, to: Option<(u64, u64)> = .None }
+
+/// An insert and the strip it is in.
+pub struct Seat { bus: u64, insert: Insert }
+
+/// How long after undoing a plugin's change its word alone does not count as another one.
+priv const ECHO_MS: u64 = 1500
+
+pub fn State.seats(s: State) -> Vec<Seat> {
+    let all: Vec<Seat> = []
+    for bus in s.buses() { for x in s.strip(bus).inserts { all.push(Seat { bus, insert: x.clone() }) } }
+    all
+}
+
+// Undo
+
+/// What stands for an insert's state in the text of a step. No base64 looks like it.
+pub fn Insert.mark(x: Insert) -> str { "@${x.uid}:${x.key}" }
+
+/// The insert and the state a mark names.
+priv fn read_mark(mark: str) -> Option<(u64, u64)> {
+    if !mark.starts_with("@") { return .None }
+    let parts = mark[1..mark.len()].clone().split(":")
+    if parts.len() != 2 { return .None }
+    try { .Some((std.num.parse_u64(parts[0])?, std.num.parse_u64(parts[1])?)) } catch { _ => .None }
+}
+
+/// Drops the states that only `gone` names, given the text next to it in the history, and returns how
+/// large they were. A plugin's state is in use from one step to another without a break.
+pub fn forget_states(mut states: Vec<str>, gone: str, next: str) -> u64 {
+    let freed: u64 = 0
+    for text in gone.split("\"@") {
+        let end = try { text.find("\"")? } catch { std.NotFound {} => continue }
+        let mark = "@${text[0..end]}"
+        let .Some((_, key)) = read_mark(mark) else { continue }
+        if key == 0 || key > states.len() || next.contains("\"$mark\"") { continue }
+        freed += states[key - 1].len()
+        states[key - 1] = ""
+    }
+    freed
+}
+
+priv fn remember(mut s: State, state: str) -> u64 {
+    s.history.states.push(state.clone())
+    s.history.states.len()
+}
+
+priv fn new_uid(mut s: State) -> u64 {
+    s.last_uid += 1
+    s.last_uid
+}
+
+/// Names every insert and its state anew, for an empty history.
+pub fn mark_inserts(mut s: State) {
+    for bus in s.buses() {
+        for ix in 0..s.strip(bus).inserts.len() {
+            let state = s.strip(bus).inserts[ix].state.clone()
+            let key = remember(mut s, state)
+            let uid = new_uid(mut s)
+            change_strip(mut s, bus) { mut t => { t.inserts[ix].uid = uid; t.inserts[ix].key = key } }
+        }
+    }
+}
+
+/// Asks a running plugin for its state; one that gives none keeps its last. `change` if the user made it
+/// another one, which is then a state of its own. Otherwise it takes the place of the last, also in the
+/// steps that name that: automation or a control in the lanes had moved it since.
+priv fn collect_state(mut s: State, bus: u64, ix: u64, change: bool) needs { Audio, std.sys.Stdio } {
+    if s.strip(bus).inserts[ix].status != 0 { return }
+    let slot = s.strip(bus).inserts[ix].slot
+    match insert_state(bus, slot) {
+        .Ok(text) => {
+            if text == s.strip(bus).inserts[ix].state { return }
+            let key = s.strip(bus).inserts[ix].key
+            if change || key == 0 { key = remember(mut s, text) } else { s.history.states[key - 1] = text.clone() }
+            change_strip(mut s, bus) { mut t => { t.inserts[ix].state = text.clone(); t.inserts[ix].key = key } }
+        }
+        .Err(status) => log("warn", "insert.state", "status=$status bus=$bus slot=$slot keeps its last saved state")
+    }
+}
+
+/// Notes where a plugin's controls stand, for its lanes that have no points.
+priv fn read_hands(mut s: State, bus: u64, slot: u64) needs { Audio } {
+    if bus >= AUX_BUS { return }
+    for l in mut s.tracks[bus].autos {
+        if l.target.kind == PLUGIN && l.target.slot.to_u64() == slot && l.points.is_empty() { l.hand = Audio.plugin_param_get(bus.to_u32(), l.target.slot, l.target.param) }
+    }
+}
+
+/// Refreshes the stored state of every running plugin.
+pub fn collect_states(mut s: State) needs { Audio, std.sys.Stdio } {
+    for bus in s.buses() { for ix in 0..s.strip(bus).inserts.len() { collect_state(mut s, bus, ix, false) } }
+}
+
+/// The same for those that are not in the session `text` describes.
+pub fn keep_leaving(mut s: State, text: str) needs { Audio, std.sys.Stdio } {
+    for bus in s.buses() {
+        for ix in 0..s.strip(bus).inserts.len() { if !text.contains("\"@${s.strip(bus).inserts[ix].uid}:") { collect_state(mut s, bus, ix, false) } }
+    }
+}
+
+/// Makes a step of what the user did in a plugin's editor, once it is over or at once with `now`.
+priv fn take_change(mut s: State, bus: u64, ix: u64, now: bool) needs { Audio, std.sys.Stdio } {
+    if s.strip(bus).inserts[ix].status != 0 { return }
+    let slot = s.strip(bus).inserts[ix].slot
+    let how = Audio.plugin_settled(bus.to_u32(), slot.to_u32(), if now { 1 } else { 0 })
+    if how == 0 { return }
+    if Audio.plugin_changed(bus.to_u32(), slot.to_u32()) == 0 { return }
+    if how == 1 && s.engine.now_ms < s.strip(bus).inserts[ix].calm_ms {
+        collect_state(mut s, bus, ix, false)
+        return
+    }
+    commit(mut s)
+    collect_state(mut s, bus, ix, true)
+    read_hands(mut s, bus, slot)
+    commit(mut s)
+}
+
+/// Does not wait for gestures in editors to end.
+pub fn flush_inserts(mut s: State) needs { Audio, std.sys.Stdio } {
+    release(mut s)
+    finish_passes(mut s)
+    for bus in s.buses() { for ix in 0..s.strip(bus).inserts.len() { take_change(mut s, bus, ix, true) } }
+    read_plugin_edits(mut s)
+}
+
+/// Gives the strips, just taken from a step, their plugins. `was` is where those were, and `before` the
+/// tracks they were on. One that is in both runs on, moved if need be and with its state put back if that
+/// was another one.
+pub fn reseat(mut s: State, was: Vec<Seat>, before: Vec<Track>) needs { Audio } {
+    for bus in s.buses() {
+        for ix in 0..s.strip(bus).inserts.len() {
+            let (uid, key) = read_mark(s.strip(bus).inserts[ix].state) ?? (0, 0)
+            let state = if key > 0 && key <= s.history.states.len() { s.history.states[key - 1].clone() } else { "" }
+            change_strip(mut s, bus) { mut t => { t.inserts[ix].uid = uid; t.inserts[ix].key = key; t.inserts[ix].state = state.clone() } }
+        }
+    }
+    let wanted = s.seats()
+    let stays = [seat_of(wanted, w.insert.uid).is_some() for w in was]
+    let at = [(w.bus, w.insert.slot) for w in was]
+    for i in 0..was.len() { if !stays[i] { Audio.plugin_remove(at[i].0.to_u32(), at[i].1.to_u32()) } }
+    if !shuffle(mut s, wanted, was, stays, mut at) {
+        for i in 0..was.len() {
+            if stays[i] { Audio.plugin_remove(at[i].0.to_u32(), at[i].1.to_u32()) }
+            stays[i] = false
+        }
+    }
+    for w in wanted {
+        let old = seat_of(was, w.insert.uid)
+        let x = w.insert.clone()
+        let put_back = false
+        if old is .Some(i) && stays[i] {
+            let o = was[i].insert
+            x.status = o.status
+            x.editing = o.editing
+            x.calm_ms = o.calm_ms
+            if x.key == o.key || x.state == "" { x.state = o.state.clone(); x.key = o.key }
+            else if x.status == 0 && x.state != o.state {
+                // The shim logs it if the plugin refuses, and it goes on as it is.
+                put_back = Audio.plugin_restore(w.bus.to_u32(), x.slot.to_u32(), std.bytes.of_str(x.state)) == 0
+                x.calm_ms = s.engine.now_ms + ECHO_MS
+            }
+            Audio.plugin_set_bypass(w.bus.to_u32(), x.slot.to_u32(), if x.bypass { 1 } else { 0 })
+            if w.bus < AUX_BUS { put_hands(s, w, was[i], before, put_back) }
+        } else { x.status = start_insert(w.bus, x) }
+        let ix = s.strip(w.bus).insert_in(x.slot) ?? 0
+        change_strip(mut s, w.bus) { mut t => t.inserts[ix] = x.clone() }
+    }
+}
+
+priv fn seat_of(seats: Vec<Seat>, uid: u64) -> Option<u64> {
+    for i in 0..seats.len() { if seats[i].insert.uid == uid { return .Some(i) } }
+    .None
+}
+
+/// Moves the plugins that stay to where they are wanted, and keeps `at` up to date. False if one cannot
+/// be moved.
+priv fn shuffle(mut s: State, wanted: Vec<Seat>, was: Vec<Seat>, stays: Vec<bool>, mut at: Vec<(u64, u64)>) -> bool needs { Audio } {
+    let hushed = false
+    for w in wanted {
+        let .Some(i) = seat_of(was, w.insert.uid) else { continue }
+        let to = (w.bus, w.insert.slot)
+        if at[i] == to { continue }
+        if !hushed { for t in 0..s.tracks.len() { hush_lanes(mut s, t) } }
+        hushed = true
+        if Audio.plugin_move(at[i].0.to_u32(), at[i].1.to_u32(), to.0.to_u32(), to.1.to_u32(), 0) != 0 { return false }
+        for j in 0..at.len() { if stays[j] && at[j] == to { at[j] = at[i] } }
+        at[i] = to
+    }
+    true
+}
+
+/// Takes a track's lanes off its plugins until `sync_autos`, so that none drives one that passes by.
+priv fn hush_lanes(mut s: State, track: u64) needs { Audio } {
+    let held = [l.held for l in s.tracks[track].autos]
+    for l in mut s.tracks[track].autos { if l.target.kind == PLUGIN { l.held = true } }
+    sync_autos(s, track)
+    for i in 0..held.len() { s.tracks[track].autos[i].held = held[i] }
+}
+
+/// Moves a plugin's controls to where its restored lanes have them. After its whole state was `put_back`
+/// that is all of them, as the state may be from before they were last moved.
+priv fn put_hands(s: State, now: Seat, old: Seat, before: Vec<Track>, put_back: bool) needs { Audio } {
+    for l in s.tracks[now.bus].autos {
+        if l.target.kind != PLUGIN || l.target.slot.to_u64() != now.insert.slot { continue }
+        let stood = l.hand
+        if old.bus < AUX_BUS {
+            let t = before[old.bus]
+            if t.lane_of(Target { slot: old.insert.slot.to_u32(), ..l.target }) is .Some(ix) { stood = t.autos[ix].hand }
+        }
+        if stood != l.hand || (put_back && l.points.is_empty()) { Audio.plugin_param_set(now.bus.to_u32(), l.target.slot, l.target.param, l.hand) }
+    }
+}
+
+// Picking and removing
+
+/// Before a plugin goes: ends what is being recorded, and takes its state, so that undo brings it back
+/// as it was.
+priv fn keep_state(mut s: State, bus: u64, slot: u64) needs { Audio, std.sys.Stdio } {
+    flush_inserts(mut s)
+    commit(mut s)
+    if s.strip(bus).insert_in(slot) is .Some(ix) { collect_state(mut s, bus, ix, false) }
+}
+
+priv fn drop_insert(mut s: State, bus: u64, slot: u64) {
+    change_strip(mut s, bus) { mut t => t.inserts = [x.clone() for x in t.inserts if x.slot != slot] }
+}
+
+/// Takes the lanes of the plugin in a slot off its track: they mean nothing to another one.
+priv fn drop_lanes(mut s: State, bus: u64, slot: u64) needs { Audio } {
+    if bus >= AUX_BUS { return }
+    let n = s.tracks[bus].autos.len()
+    s.tracks[bus].autos = [l.clone() for l in s.tracks[bus].autos if l.target.kind != PLUGIN || l.target.slot.to_u64() != slot]
+    if s.tracks[bus].autos.len() == n { return }
+    s.point = .None
+    s.drag = .Nothing
+    sync_autos(s, bus)
+}
+
+pub fn remove_insert(mut s: State, bus: u64, slot: u64) needs { Audio, std.sys.Stdio } {
+    s.carry = .None
+    keep_state(mut s, bus, slot)
+    s.arriving = [Arrival { bus: a.bus, insert: a.insert.clone() } for a in s.arriving if a.bus != bus || a.insert.slot != slot]
+    Audio.plugin_remove(bus.to_u32(), slot.to_u32())
+    drop_insert(mut s, bus, slot)
+    drop_lanes(mut s, bus, slot)
+}
+
+/// Loads the picked plugin for the picker's slot.
+pub fn add_insert(mut s: State, plugin: u64) needs { Audio, std.sys.Stdio } {
+    let .Some(to) = std.mem.take(mut s.picker) else { return }
+    if plugin >= s.plugins.len() { return }
+    keep_state(mut s, to.bus, to.slot)
+    s.arriving = [Arrival { bus: a.bus, insert: a.insert.clone() } for a in s.arriving if a.bus != to.bus || a.insert.slot != to.slot]
+    let fresh = Insert { slot: to.slot, id: s.plugins[plugin].id.clone(), name: s.plugins[plugin].name.clone() }
+    let status = Audio.plugin_insert(to.bus.to_u32(), to.slot.to_u32(), std.bytes.of_str(fresh.id), [])
+    if status == PLUGIN_LOADING {
+        s.message = "Loading ${fresh.name}"
+        s.arriving.push(Arrival { bus: to.bus, insert: fresh })
+    } else { arrive(mut s, to.bus, fresh, status) }
+}
+
+/// Puts a picked plugin on its strip and opens its editor, or says why it did not start. Then what was in
+/// the slot plays on.
+priv fn arrive(mut s: State, bus: u64, move x: Insert, status: i32) needs { Audio, std.sys.Stdio } {
+    let slot = x.slot
+    let old = s.strip(bus).insert_in(slot)
+    if status != 0 {
+        let stays = if old is .Some(ix) { ", ${s.strip(bus).inserts[ix].name} stays" } else { "" }
+        s.message = "${x.name}: ${status_text(status)}$stays"
+        return
+    }
+    release(mut s)
+    finish_passes(mut s)
+    commit(mut s)
+    let same = if old is .Some(ix) { s.strip(bus).inserts[ix].id == x.id } else { false }
+    if !same { drop_lanes(mut s, bus, slot) }
+    drop_insert(mut s, bus, slot)
+    x.uid = new_uid(mut s)
+    x.key = remember(mut s, "")
+    s.message = "${x.name} added to ${s.strip(bus).name}"
+    change_strip(mut s, bus) { mut t => t.inserts.push(x.clone()) }
+    Audio.plugin_set_bypass(bus.to_u32(), slot.to_u32(), 0)
+    collect_state(mut s, bus, s.strip(bus).inserts.len() - 1, false)
+    if slot == INSTRUMENT_SLOT { let _ = sync_instrument(s.tracks[bus], bus) }
+    // A plugin follows only lanes that are set after it.
+    if bus < AUX_BUS { sync_autos(s, bus) }
+    commit(mut s)
+    edit_insert(mut s, bus, slot)
+}
+
+/// Forgets the picked plugins that are still loading.
+pub fn cancel_arrivals(mut s: State) needs { Audio } {
+    for a in s.arriving { Audio.plugin_cancel(a.bus.to_u32(), a.insert.slot.to_u32()) }
+    s.arriving.clear()
+}
+
+priv fn State.editor_title(s: State, bus: u64, ix: u64) -> str {
+    let t = s.strip(bus)
+    "${t.inserts[ix].name} - ${t.name}"
+}
+
+pub fn edit_insert(mut s: State, bus: u64, slot: u64) needs { Audio } {
+    s.carry = .None
+    let .Some(ix) = s.strip(bus).insert_in(slot) else { return }
+    let status = Audio.plugin_edit(bus.to_u32(), slot.to_u32(), std.bytes.of_str(s.editor_title(bus, ix)))
+    if status != 0 { s.message = "This plugin has no editor to open: ${status_text(status)}" }
+}
+
+pub fn bypass_insert(mut s: State, bus: u64, slot: u64) needs { Audio } {
+    let .Some(ix) = s.strip(bus).insert_in(slot) else { return }
+    let on = !s.strip(bus).inserts[ix].bypass
+    change_strip(mut s, bus) { mut t => t.inserts[ix].bypass = on }
+    Audio.plugin_set_bypass(bus.to_u32(), slot.to_u32(), if on { 1 } else { 0 })
+}
+
+// Moving
+
+/// Whether the effect in a slot can go to another one: anywhere on its strip, or to a free slot elsewhere.
+pub fn State.takes_insert(s: State, bus: u64, to_bus: u64, to_slot: u64) -> bool {
+    to_slot < INSERTS && (bus == to_bus || s.strip(to_bus).insert_in(to_slot).is_none())
+}
+
+/// Where the plugin in `x` is once the one in `from` went to `to`. With `shift` those between make room.
+priv fn moved(x: u64, from: u64, to: u64, shift: bool) -> u64 {
+    if x == from { return to }
+    if shift && from < x && x <= to { return x - 1 }
+    if shift && to <= x && x < from { return x + 1 }
+    x
+}
+
+pub fn move_insert(mut s: State, bus: u64, slot: u64, to_bus: u64, to_slot: u64) needs { Audio, std.sys.Stdio } {
+    s.carry = .None
+    let .Some(ix) = s.strip(bus).insert_in(slot) else { return }
+    if (bus == to_bus && slot == to_slot) || slot >= INSERTS { return }
+    if !s.takes_insert(bus, to_bus, to_slot) {
+        s.message = "That slot is taken: move the plugin to a free one"
+        return
+    }
+    for a in s.arriving {
+        if a.bus == bus || a.bus == to_bus {
+            s.message = "Wait until ${a.insert.name} has loaded"
+            return
+        }
+    }
+    flush_inserts(mut s)
+    commit(mut s)
+    let name = s.strip(bus).inserts[ix].name.clone()
+    let shift = s.strip(to_bus).insert_in(to_slot).is_some()
+    // No lane may meet the wrong plugin on the way.
+    for b in [bus, to_bus] { if b < AUX_BUS { hush_lanes(mut s, b) } }
+    let status = Audio.plugin_move(bus.to_u32(), slot.to_u32(), to_bus.to_u32(), to_slot.to_u32(), if shift { 1 } else { 0 })
+    let lost: u64 = 0
+    if status != 0 {
+        s.message = "$name could not be moved while plugins load"
+    } else {
+        s.point = .None
+        s.drag = .Nothing
+        s.message = "$name moved to slot ${to_slot + 1} of ${s.strip(to_bus).name}"
+        if bus == to_bus {
+            change_strip(mut s, bus) { mut t =>
+                for x in mut t.inserts { x.slot = moved(x.slot, slot, to_slot, shift) }
+                for l in mut t.autos { if l.target.kind == PLUGIN { l.target.slot = moved(l.target.slot.to_u64(), slot, to_slot, shift).to_u32() } }
+            }
+        } else {
+            let x = s.strip(bus).inserts[ix].clone()
+            x.slot = to_slot
+            drop_insert(mut s, bus, slot)
+            change_strip(mut s, to_bus) { mut t => t.inserts.push(x.clone()) }
+            lost = move_lanes(mut s, bus, slot, to_bus, to_slot)
+        }
+        for b in [bus, to_bus] { for k in 0..s.strip(b).inserts.len() { Audio.plugin_retitle(b.to_u32(), s.strip(b).inserts[k].slot.to_u32(), std.bytes.of_str(s.editor_title(b, k))) } }
+    }
+    if lost > 0 { s.message = "${s.message}, without $lost automation ${if lost == 1 { "lane" } else { "lanes" }}: ${if to_bus < AUX_BUS { "that track is full" } else { "only tracks have them" }}" }
+    for b in [bus, to_bus] { if b < AUX_BUS { sync_autos(s, b) } }
+}
+
+/// Takes a plugin's lanes along to another strip, and returns how many had no place there.
+priv fn move_lanes(mut s: State, bus: u64, slot: u64, to_bus: u64, to_slot: u64) -> u64 needs { Audio } {
+    if bus >= AUX_BUS { return 0 }
+    let lost: u64 = 0
+    // Lanes left behind there by a plugin that is gone would meet this one.
+    drop_lanes(mut s, to_bus, to_slot)
+    for l in s.tracks[bus].autos.clone() {
+        if l.target.kind != PLUGIN || l.target.slot.to_u64() != slot { continue }
+        if to_bus >= AUX_BUS || s.tracks[to_bus].autos.len() >= MAX_AUTO_LANES {
+            lost += 1
+            continue
+        }
+        let own = l.clone()
+        own.target.slot = to_slot.to_u32()
+        s.tracks[to_bus].autos.push(own)
+    }
+    s.tracks[bus].autos = [l.clone() for l in s.tracks[bus].autos if l.target.kind != PLUGIN || l.target.slot.to_u64() != slot]
+    lost
+}
+
+// Following
+
+/// True until every plugin of the session, and every picked one, has started or failed.
+pub fn State.loads_plugins(s: State) -> bool {
+    if !s.arriving.is_empty() { return true }
+    for bus in s.buses() { for x in s.strip(bus).inserts { if x.status == PLUGIN_LOADING { return true } } }
+    false
+}
+
+/// Learns how plugins that start in the background turned out, and what users did in their editors.
+pub fn watch_inserts(mut s: State) needs { Audio, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < s.arriving.len() {
+        let bus = s.arriving[i].bus
+        let x = s.arriving[i].insert.clone()
+        let status = Audio.plugin_status(bus.to_u32(), x.slot.to_u32())
+        if status == PLUGIN_LOADING {
+            i += 1
+            continue
+        }
+        let _ = s.arriving.remove(i) ?? Arrival { bus, insert: x.clone() }
+        arrive(mut s, bus, x, status)
+    }
+    let idle = !s.export.running() && s.history.open.is_none() && s.touch.is_none() && !s.writes_autos()
+    for bus in s.buses() {
+        for ix in 0..s.strip(bus).inserts.len() {
+            let x = s.strip(bus).inserts[ix]
+            if x.status == PLUGIN_LOADING { finish_start(mut s, bus, ix) }
+            else if x.status == 0 {
+                let editing = Audio.plugin_editing(bus.to_u32(), x.slot.to_u32()) != 0
+                if editing != x.editing { change_strip(mut s, bus) { mut t => t.inserts[ix].editing = editing } }
+                if idle { take_change(mut s, bus, ix, false) }
+            }
+        }
+    }
+}
+
+/// For a plugin of a loaded project, or one that undo brings back.
+priv fn finish_start(mut s: State, bus: u64, ix: u64) needs { Audio, std.sys.Stdio } {
+    let status = Audio.plugin_status(bus.to_u32(), s.strip(bus).inserts[ix].slot.to_u32())
+    if status == PLUGIN_LOADING { return }
+    change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
+    if status != 0 {
+        s.message = "${s.strip(bus).inserts[ix].name}: ${status_text(status)}"
+        return
+    }
+    // What its lanes drive exists only now.
+    if bus < AUX_BUS { sync_autos(s, bus) }
+    collect_state(mut s, bus, ix, false)
+}

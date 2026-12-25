@@ -14,7 +14,7 @@ priv const MAX_FRAMES: u64 = 4_147_200_000
 @derive(Copy, std.Json)
 priv struct SendFile { db: f32, pre: bool = false }
 
-/// Slot `INSTRUMENT_SLOT` holds a MIDI track's Audio Unit instrument. `state` is the plugin's own, a property list in base64. `name` is only for show.
+/// Slot `INSTRUMENT_SLOT` holds a MIDI track's plugin instrument. `state` is the plugin's own, a property list in base64. `name` is only for show.
 @derive(std.Json)
 priv struct InsertFile { slot: u64, id: str, name: str, bypass: bool = false, state: str = "" }
 
@@ -338,8 +338,14 @@ pub fn session_text(s: State) -> str {
         t.show_auto = false
         t.show_takes = false
     }
+    for i in 0..p.tracks.len() { name_states(mut p.tracks[i].inserts, s.tracks[i].inserts) }
+    for i in 0..p.auxes.len() { name_states(mut p.auxes[i].inserts, s.auxes[i].inserts) }
+    name_states(mut p.master_inserts, s.master.inserts)
     std.json.encode(p)
 }
+
+/// Puts marks in the place of plugins' states.
+priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in 0..files.len() { files[i].state = inserts[i].mark() } }
 
 pub fn save(s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.json.encode(ProjectFile.of(s))
@@ -354,6 +360,8 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
     if !p.valid() { fail std.Malformed { at: 0 } }
 
     for bus in s.buses() { for x in s.strip(bus).inserts { Audio.plugin_remove(bus.to_u32(), x.slot.to_u32()) } }
+    s.arriving.clear()
+    s.carry = .None
     Audio.sources_clear()
     s.sources.clear()
     s.selected_track = 0
@@ -377,10 +385,12 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
     take_clips(mut s, p)
 }
 
-/// Goes back to a state `session_text` described. Plugins that stay in their slot run on as they are,
-/// and nothing that text leaves out changes.
+/// Goes back to a state `session_text` described. Plugins that stay run on, even in another slot, and
+/// nothing that text leaves out changes.
 pub fn restore(mut s: State, text: str) needs { Audio } fails { std.json.Bad } {
     let p = std.json.decode<ProjectFile>(text)?
+    let seats = s.seats()
+    cancel_arrivals(mut s)
     let before = std.mem.take(mut s.tracks)
     let returns = std.mem.take(mut s.auxes)
     let master = std.mem.replace(mut s.master, Track { name: "Master" })
@@ -390,17 +400,10 @@ pub fn restore(mut s: State, text: str) needs { Audio } fails { std.json.Bad } {
         s.tracks[i].keep_levels(before[i])
         s.tracks[i].show_auto = before[i].show_auto
         s.tracks[i].show_takes = before[i].show_takes
-        keep_hands(before[i], s.tracks[i], i)
     }
-    for i in 0..before.len() {
-        if i < s.tracks.len() { swap_inserts(before[i], mut s.tracks[i], i) } else { swap_inserts(before[i], mut Track { name: "" }, i) }
-    }
-    for i in 0..s.auxes.len() {
-        s.auxes[i].keep_levels(returns[i])
-        swap_inserts(returns[i], mut s.auxes[i], AUX_BUS + i)
-    }
+    for i in 0..s.auxes.len() { s.auxes[i].keep_levels(returns[i]) }
     s.master.keep_levels(master)
-    swap_inserts(master, mut s.master, MASTER_BUS)
+    reseat(mut s, seats, before)
     let _ = take_clips(mut s, p)
 
     s.selected_track = std.num.min(s.selected_track, s.tracks.len() - 1)
@@ -508,34 +511,4 @@ pub fn add_source(mut s: State, move file: str, got: EngineClip) -> u64 needs { 
     }
     s.sources.push(Source { file, frames: got.frames, id: got.id, peaks })
     s.sources.len() - 1
-}
-
-/// Leaves running what is in both strips, stops what is only in `old`, and starts what is new.
-priv fn swap_inserts(old: Track, mut now: Track, bus: u64) needs { Audio } {
-    for x in old.inserts {
-        let stays = if now.insert_in(x.slot) is .Some(ix) { now.inserts[ix].id == x.id } else { false }
-        if !stays { Audio.plugin_remove(bus.to_u32(), x.slot.to_u32()) }
-    }
-    for x in mut now.inserts {
-        let stays = false
-        if old.insert_in(x.slot) is .Some(ix) {
-            let was = old.inserts[ix]
-            if was.id == x.id {
-                stays = true
-                x.status = was.status
-                x.state = was.state.clone()
-                Audio.plugin_set_bypass(bus.to_u32(), x.slot.to_u32(), if x.bypass { 1 } else { 0 })
-            }
-        }
-        if !stays { x.status = start_insert(bus, x) }
-    }
-}
-
-/// Moves the controls of plugins that stay to where the restored lanes have them.
-priv fn keep_hands(old: Track, now: Track, bus: u64) needs { Audio } {
-    for a in old.autos {
-        if a.target.kind != PLUGIN { continue }
-        let .Some(ix) = now.lane_of(a.target) else { continue }
-        if now.autos[ix].hand != a.hand { Audio.plugin_param_set(bus.to_u32(), a.target.slot, a.target.param, now.autos[ix].hand) }
-    }
 }

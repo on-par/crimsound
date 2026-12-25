@@ -14,6 +14,7 @@ static _Atomic bool playing, metronome, recording, count_in, interrupted;
 static _Atomic float tempo = 120.0f;
 static _Atomic uint64_t position, epoch, roll_host, roll_frame;
 static _Atomic uint64_t cycle_start, cycle_end; // the loop as it was when the take began
+static _Atomic uint64_t repeats_from, repeats_to; // what the last block repeated, for plugins
 static _Atomic uint64_t take_rolled; // frames since the take began, every pass counted
 static _Atomic int64_t seek_to = -1;
 static _Atomic uint64_t heard; // the playhead less what the graph delays
@@ -195,6 +196,8 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     if (read_loop(&now)) loop = now; // else it changes with the next block
     uint64_t from = rec ? atomic_load(&cycle_start) : loop.from, to = rec ? atomic_load(&cycle_end) : loop.to;
     bool looping = rolling && (rec || loop.on) && to > from;
+    atomic_store_explicit(&repeats_from, rec || loop.on ? from : 0, memory_order_relaxed);
+    atomic_store_explicit(&repeats_to, rec || loop.on ? to : 0, memory_order_relaxed);
     bool taking = rec && rolling && atomic_load(&roll_host) != 0;
     midi_begin_block((taking ? atomic_load(&roll_frame) + atomic_load(&take_rolled) : pos) - still, frames, host_time); // the place this block's first frame would have
     const bool plays = rolling;
@@ -256,6 +259,12 @@ double engine_tempo(void) { return atomic_load_explicit(&tempo, memory_order_rel
 uint64_t engine_epoch(void) { return atomic_load(&epoch); }
 
 uint64_t engine_position(void) { return atomic_load(&position); }
+
+bool engine_cycle(uint64_t *from, uint64_t *to) {
+    *from = atomic_load_explicit(&repeats_from, memory_order_relaxed);
+    *to = atomic_load_explicit(&repeats_to, memory_order_relaxed);
+    return *to > *from;
+}
 
 bool engine_wait_quiescent(void) {
     uint64_t start = engine_epoch();

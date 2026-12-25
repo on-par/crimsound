@@ -4,6 +4,9 @@
 @interface PluginWindow : NSObject <NSWindowDelegate>
 - (instancetype)initWithPlugin:(Plugin *)plugin title:(NSString *)title;
 - (void)open;
+- (void)close;
+- (void)retitle:(NSString *)title;
+- (Plugin *)keyPlugin;
 @end
 
 static NSMutableDictionary<NSValue *, PluginWindow *> *windows;
@@ -95,6 +98,7 @@ static NSValue *key_of(Plugin *p) { return [NSValue valueWithPointer:p]; }
     Plugin *p = _plugin;
     _plugin = NULL;
     [keep stopFollowing];
+    plugin_stir(p, true); // the last look at what was done in it
     p->kind->close_view(p);
     _panel.contentView = [[NSView alloc] init];
     _view = nil;
@@ -103,6 +107,8 @@ static NSValue *key_of(Plugin *p) { return [NSValue valueWithPointer:p]; }
 }
 
 - (void)close { [_panel close]; }
+- (void)retitle:(NSString *)title { _panel.title = title; }
+- (Plugin *)keyPlugin { return _panel.isKeyWindow ? _plugin : NULL; }
 @end
 
 int32_t plugin_window_open(Plugin *p, NSString *title) {
@@ -124,4 +130,12 @@ bool plugin_window_showing(Plugin *p) { return windows[key_of(p)] != nil; }
 void plugin_window_close(Plugin *p) {
     // Views hold on to their plugin, so they must be gone before it is destroyed.
     @autoreleasepool { [windows[key_of(p)] close]; }
+}
+
+void plugin_window_retitle(Plugin *p, NSString *title) { [windows[key_of(p)] retitle:title]; }
+
+Plugin *plugin_window_key(void) {
+    for (PluginWindow *w in windows.objectEnumerator)
+        if (w.keyPlugin) return w.keyPlugin;
+    return NULL;
 }

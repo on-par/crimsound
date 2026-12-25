@@ -440,6 +440,7 @@ void input_poll(void) {
         if (why) daw_log(broken ? "warn" : "info", "input.watch", 0, why);
         stale = stale || why != NULL;
         if (broken && why && record_open()) record_fail(DAW_ERR_INPUT_LOST);
+        atomic_store(&in->one_clock, output_shares_clock(in->device));
         if ((!stale && wanted) || record_open()) return;
         bool again = wanted;
         close_input();

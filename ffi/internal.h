@@ -248,7 +248,6 @@ uint64_t engine_take_length(void); // every pass of the loop counted
 // Which frame of the take the latest block began with, and when that is heard. False before the first,
 // or if it just changes. Any thread.
 bool engine_take_clock(uint64_t *frame, uint64_t *host_time);
-uint32_t engine_block(void); // the frames of the latest block
 // Repeats the loop, if `cycle` and it is on. Counts a bar in first, if that is on and nothing plays.
 void engine_begin_take(bool cycle);
 void engine_end_take(void);
@@ -323,5 +322,6 @@ int32_t record_status(void);
 void record_quit(void);
 
 // monitor.c, on the audio thread: reads the input for a chunk, then adds it to a track that wants it.
+void monitor_begin_block(uint32_t frames, uint64_t host_time); // before the chunks of a block that is heard then
 void monitor_begin(const Clock *c, uint32_t n);
 void monitor_mix(uint32_t track, const Clock *c, float *l, float *r, uint32_t n);

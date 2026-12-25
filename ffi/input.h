@@ -35,6 +35,7 @@ typedef struct {
     double rate;
     uint32_t channels, block; // as many frames come at a time
     uint32_t size;            // of the ring in frames, a power of two
+    _Atomic bool one_clock;   // with the output
     uint64_t late;            // host ticks from the socket to the time stamps
     Kernel *kernel;
     double next_sample;       // callback only

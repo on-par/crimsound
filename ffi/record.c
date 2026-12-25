@@ -230,10 +230,11 @@ static void follow(void) {
     double since = (double)(w.done - w.followed) / DAW_SAMPLE_RATE;
     w.followed = w.done;
     if (w.one_clock) return;
-    // A loop slow enough to be deaf to the jitter of the time stamps, and critically damped.
+    // A loop of about a second: deaf to the jitter of the time stamps, and quick to learn how far the
+    // clocks differ, so even a bad pair stays well within a millisecond.
     w.apart += (apart - w.apart) * fmin(1, since / 0.5);
-    w.sum += w.apart * since / 64;
-    w.drift = fmax(-MOST_DRIFT, fmin(MOST_DRIFT, w.apart / 4 + w.sum));
+    w.sum += w.apart * since / 8;
+    w.drift = fmax(-MOST_DRIFT, fmin(MOST_DRIFT, w.apart + w.sum));
 }
 
 static float sample(int64_t at, uint32_t channel) {

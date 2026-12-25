@@ -211,6 +211,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     bool taking = rec && rolling && atomic_load(&roll_host) != 0;
     if (taking) tell_take_clock(atomic_load(&take_rolled), host_time + frames_to_host((uint64_t)still + latency));
     midi_begin_block((taking ? atomic_load(&roll_frame) + atomic_load(&take_rolled) : pos) - still, frames, host_time); // the place this block's first frame would have
+    monitor_begin_block(frames, host_time);
     const bool plays = rolling;
     for (uint32_t done = 0; done < frames;) {
         uint32_t n = frames - done < CHUNK ? frames - done : CHUNK;
@@ -297,7 +298,6 @@ bool engine_take_open(void) { return atomic_load(&recording); }
 bool engine_recording(void) { return atomic_load(&recording) && atomic_load(&playing) && atomic_load(&roll_host) != 0; }
 uint64_t engine_roll_host_time(void) { return atomic_load(&roll_host); }
 uint64_t engine_roll_frame(void) { return atomic_load(&roll_frame); }
-uint32_t engine_block(void) { return atomic_load_explicit(&block_frames, memory_order_relaxed); }
 
 bool engine_take_clock(uint64_t *frame, uint64_t *host) {
     uint32_t edits = atomic_load_explicit(&take_edits, memory_order_acquire);

@@ -1,78 +1,108 @@
 // Lets the input be heard through its tracks, on the audio thread.
 //
-// It is read from the input's ring as close behind the callback as it can be without running dry. How
-// close that is shows by itself: over every second the least that was left is measured, and the speed of
-// reading is changed by a hair until that is SPARE. The same makes up for the drift between two devices.
+// It is read from the input's ring a fixed time behind the moment it is heard at. That time is as short
+// as can be: it is found by watching, for a moment after the input opens, how much has come in whenever
+// a block is due. After that the time stamps of both devices steer it. How full the ring is could not:
+// it depends on where the blocks of the two happen to lie, which wanders when their clocks differ.
 #include "input.h"
 
-#define SPARE 48.0         // frames of input left at the tightest moment
+#define SPARE 48.0         // frames of input to be left at the tightest moment, twice as many after each gap
+#define MOST_SPARE 1536.0
+#define WATCH 9600         // frames
 #define MOST_BEND 0.003    // of the speed, a twentieth of a semitone
-#define SETTLING 4.0       // seconds in which the rest of a difference falls to a third
+#define JUMP 0.01          // seconds the output may be off before the time is found anew
+#define STALLED 0.1        // seconds without input after which its time stamps say nothing
 #define FADE 256
 
 static const Input *source;
-static bool running, starved;
-static double at, bend, least;
-static uint64_t restart_at;  // a head to wait for after running dry
-static uint32_t since;
+static bool running;
+static double at, behind;    // the place to be read next, and how far it is to stay behind
+static double apart, learned, bend; // seconds off, and what is done about it: see `follow` in record.c
+static double most, least, spare;
+static uint32_t watched;
 static float gains[DAW_MAX_TRACKS];
 static float heard[INPUT_CHANNELS][CHUNK];
 static uint64_t ready;       // a bit per channel in `heard`
 static bool idle = true;
+
+static double seconds(uint64_t from, uint64_t to) {
+    return to >= from ? (double)AudioConvertHostTimeToNanos(to - from) / 1e9 : -(double)AudioConvertHostTimeToNanos(from - to) / 1e9;
+}
+
+static void watch_again(void) {
+    running = false;
+    watched = 0;
+    most = -1e12;
+    least = 1e12;
+}
+
+void monitor_begin_block(uint32_t frames, uint64_t host) {
+    const Input *in = input_now();
+    if (in != source) {
+        source = in;
+        learned = 0;
+        spare = SPARE;
+        watch_again();
+    }
+    uint32_t block = in ? atomic_load_explicit(&in->block_head, memory_order_acquire) : 0;
+    if (block == 0 || frames == 0) return;
+    const InputBlock *b = &in->blocks[(block - 1) & (INPUT_BLOCKS - 1)];
+    double step = in->rate / DAW_SAMPLE_RATE, now = (double)b->at + seconds(b->host, host) * in->rate;
+    if (running) {
+        double off = (now - behind - at) / in->rate, since = (double)frames / DAW_SAMPLE_RATE;
+        if (fabs(off) < JUMP) {
+            apart += (off - apart) * fmin(1, since / 0.5);
+            learned = fmax(-MOST_BEND, fmin(MOST_BEND, learned + apart * since / 8));
+            bend = fmax(-MOST_BEND, fmin(MOST_BEND, apart + learned));
+            return;
+        }
+        watch_again();
+    }
+    if (seconds(b->host, AudioGetCurrentHostTime()) > STALLED + 2 * in->block / in->rate) {
+        watch_again();
+        return;
+    }
+    // How far behind it has to be for all of this block to have come in.
+    double need = now + frames * step + in->kernel->taps / 2 + 1 - (double)(b->at + b->frames);
+    most = fmax(most, need);
+    least = fmin(least, need);
+    if ((watched += frames) < WATCH) return;
+    // With one clock the blocks stay where they lie. Otherwise the worst will come sooner or later.
+    behind = (atomic_load(&in->one_clock) ? most : fmax(most, least + in->block)) + spare;
+    at = now - behind;
+    running = at > in->kernel->taps;
+    apart = 0;
+    bend = learned;
+}
 
 static bool wants(uint32_t track, const Clock *c) {
     TrackInput t = input_of(track);
     return t.monitor == MONITOR_ON || (t.monitor == MONITOR_AUTO && t.armed && (!c->rolling || engine_take_open()));
 }
 
-static void begin(const Input *in, uint64_t head, uint32_t n) {
-    uint32_t block = engine_block() > n ? engine_block() : n;
-    double behind = block * in->rate / DAW_SAMPLE_RATE + in->kernel->taps / 2 + in->block + SPARE;
-    if ((double)head < behind + in->kernel->taps) return;
-    at = (double)head - behind;
-    bend = 0;
-    least = 1e9;
-    since = 0;
-    running = true;
-    starved = false;
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) gains[t] = 0;
-}
-
 void monitor_begin(const Clock *c, uint32_t n) {
-    const Input *in = input_now();
+    const Input *in = source;
     ready = 0;
     uint64_t need = 0;
     idle = true;
-    if (in != source) {
-        source = in;
-        running = starved = false;
-        restart_at = 0;
-    }
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
         if (!wants(t, c) && gains[t] == 0) continue;
         TrackInput k = input_of(t);
         idle = false;
         need |= 1ull << k.channel | 1ull << (k.channel + k.stereo) % INPUT_CHANNELS;
     }
-    if (idle || !in) {
-        running = false;
-        return;
-    }
-    uint64_t head = atomic_load_explicit(&in->head, memory_order_acquire);
-    if (!running && head >= restart_at) begin(in, head, n);
     if (!running) return;
+    uint64_t head = atomic_load_explicit(&in->head, memory_order_acquire);
     const Kernel *k = in->kernel;
     double step = in->rate / DAW_SAMPLE_RATE * (1 + bend);
     double left = (double)head - (at + (n - 1) * step + k->taps / 2 + 1);
-    if (left < 0 || at < k->taps || (double)head - at > in->size / 2) {
-        if (!starved) daw_note(NOTE_RENDER, "warn", "monitor.read", (int32_t)left, "the input came too late: a gap in what is monitored");
-        starved = true;
-        running = false;
-        restart_at = head + in->block; // until the device is back
+    if (left < 0 || (double)head - at > in->size / 2) {
+        if (!idle) daw_note(NOTE_RENDER, "warn", "monitor.read", (int32_t)left, "the input came too late: a gap in what is monitored");
+        if (!idle) spare = fmin(MOST_SPARE, spare * 2);
+        watch_again();
         return;
     }
-    if (left < least) least = left;
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; need && i < n; i++) {
         double place = at + i * step, whole = floor(place);
         float weight[MOST_TAPS];
         kernel_weights(k, place - whole, weight);
@@ -86,10 +116,6 @@ void monitor_begin(const Clock *c, uint32_t n) {
     }
     at += n * step;
     ready = need;
-    if ((since += n) < DAW_SAMPLE_RATE) return;
-    bend = fmax(-MOST_BEND, fmin(MOST_BEND, (least - SPARE) / (in->rate * SETTLING)));
-    since = 0;
-    least = 1e9;
 }
 
 void monitor_mix(uint32_t track, const Clock *c, float *l, float *r, uint32_t n) {
@@ -102,7 +128,7 @@ void monitor_mix(uint32_t track, const Clock *c, float *l, float *r, uint32_t n)
         gains[track] = 0;
         return;
     }
-    float by = to > g ? 1.0f / FADE : -1.0f / FADE;
+    float by = to == g ? 0 : to > g ? 1.0f / FADE : -1.0f / FADE;
     for (uint32_t i = 0; i < n; i++) {
         g = fmaxf(0, fminf(1, g + by));
         l[i] += heard[left][i] * g;

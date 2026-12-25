@@ -2,9 +2,12 @@ PATH := $(HOME)/.blood/bin:$(PATH)
 export PATH
 
 # Joined to its command with &&: macOS's make 3.81 runs simple commands itself, without the PATH above.
-need_blood = command -v blood >/dev/null || { echo "Blood not found: it is expected at ~/.blood/bin" >&2; exit 1; }
+need_blood = command -v blood >/dev/null || { echo "Blood not found: run make setup, which installs it in ~/.blood/bin" >&2; exit 1; }
 
-.PHONY: check build run bundle app clean
+.PHONY: setup check build run bundle app clean
+
+setup:
+	./scripts/setup.sh
 
 check:
 	@$(need_blood) && blood check

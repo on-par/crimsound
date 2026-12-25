@@ -25,8 +25,7 @@ priv struct PointFile { at: u64, value: f32, curve: f32 = 0.0 }
 @derive(std.Json)
 priv struct AutoFile { kind: u32, slot: u32 = 0, param: u32 = 0, name: str = "", hand: f32 = 0.0, points: Vec<PointFile> = [] }
 
-/// A track, or an aux return, which has no sends and no automation. `kind` is `audio` or `midi`,
-/// `auto_mode` is `read`, `touch`, `latch` or `write`.
+/// A track, or an aux return, which has no sends. `kind` is `audio` or `midi`, `auto_mode` is `off`, `read`, `touch`, `latch` or `write`.
 @derive(std.Json)
 priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false }
 
@@ -74,6 +73,10 @@ priv struct ProjectFile {
     master_db: f32
     master_fx: FxParams = FxParams {}
     master_inserts: Vec<InsertFile> = []
+    master_pan: f32 = 0.0
+    master_autos: Vec<AutoFile> = []
+    master_auto_mode: str = "read"
+    master_show_auto: bool = false
     limiter: LimiterParams = LimiterParams {}
     export: ExportSettings = ExportSettings {}
     /// Empty in version 1, which gets the default returns.
@@ -95,10 +98,11 @@ priv fn ProjectFile.valid(p: ProjectFile) -> bool {
     for c in p.midi_clips { if c.track >= p.tracks.len() || p.tracks[c.track].kind != "midi" || !c.valid() { return false } }
     for t in p.tracks {
         if t.kind != "audio" && t.kind != "midi" { return false }
-        if !autos_valid(t.autos) || mode_named(t.auto_mode) is .None { return false }
+        if !autos_valid(t.autos, 0) || mode_named(t.auto_mode) is .None { return false }
         if !slots_valid(t.inserts, if t.kind == "midi" { INSTRUMENT_SLOT + 1 } else { INSERTS }) { return false }
     }
-    for t in p.auxes { if !slots_valid(t.inserts, INSERTS) { return false } }
+    for t in p.auxes { if !slots_valid(t.inserts, INSERTS) || !autos_valid(t.autos, AUX_BUS) || mode_named(t.auto_mode) is .None { return false } }
+    if !autos_valid(p.master_autos, MASTER_BUS) || mode_named(p.master_auto_mode) is .None { return false }
     slots_valid(p.master_inserts, INSERTS)
 }
 
@@ -115,18 +119,19 @@ priv fn ClipFile.valid(c: ClipFile) -> bool {
     true
 }
 
-/// Every lane drives something automation can, once, with its points in order. The audio thread
-/// relies on it.
-priv fn autos_valid(autos: Vec<AutoFile>) -> bool {
+/// Every lane drives something automation can on a bus like `bus`, once, with its points in order. The
+/// audio thread relies on it.
+priv fn autos_valid(autos: Vec<AutoFile>, bus: u64) -> bool {
     if autos.len() > MAX_AUTO_LANES { return false }
     for i in 0..autos.len() {
         let a = autos[i]
         let known = match a.kind {
             VOLUME | PAN => a.param == 0
-            SEND => a.param.to_u64() < MAX_AUXES
+            SEND => bus < AUX_BUS && a.param.to_u64() < MAX_AUXES
             FX => fx_name(a.param) != ""
-            SYNTH => synth_name(a.param) != ""
-            PLUGIN => a.slot.to_u64() <= INSTRUMENT_SLOT
+            SYNTH => bus < AUX_BUS && synth_name(a.param) != ""
+            PLUGIN => a.slot.to_u64() < INSERTS || (bus < AUX_BUS && a.slot.to_u64() == INSTRUMENT_SLOT)
+            LIMITER => bus == MASTER_BUS && (a.param == DRIVE_IX || a.param == CEILING_IX)
             _ => false
         }
         if !known || (a.kind != PLUGIN && a.slot != 0) { return false }
@@ -141,11 +146,11 @@ priv fn autos_valid(autos: Vec<AutoFile>) -> bool {
 }
 
 priv fn mode_named(name: str) -> Option<AutoMode> {
-    for m in [AutoMode.Read, AutoMode.Touch, AutoMode.Latch, AutoMode.Write] { if mode_key(m) == name { return .Some(m) } }
+    for m in [AutoMode.Off, AutoMode.Read, AutoMode.Touch, AutoMode.Latch, AutoMode.Write] { if mode_key(m) == name { return .Some(m) } }
     .None
 }
 
-priv fn mode_key(m: AutoMode) -> str { match m { .Read => "read", .Touch => "touch", .Latch => "latch", .Write => "write" } }
+priv fn mode_key(m: AutoMode) -> str { match m { .Off => "off", .Read => "read", .Touch => "touch", .Latch => "latch", .Write => "write" } }
 
 priv fn MidiClipFile.valid(c: MidiClipFile) -> bool {
     let most = MAX_BARS * BAR_TICKS
@@ -263,6 +268,10 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         master_db: s.master.db
         master_fx: s.master.fx
         master_inserts: InsertFile.all_of(s.master.inserts)
+        master_pan: s.master.pan
+        master_autos: AutoFile.all_of(s.master.autos)
+        master_auto_mode: mode_key(s.master.auto_mode)
+        master_show_auto: s.master.show_auto
         limiter: s.limiter
         export: s.export.settings.clone()
         auxes: [TrackFile.of(t) for t in s.auxes]
@@ -280,6 +289,8 @@ pub fn session_text(s: State) -> str {
     p.loop_from = 0
     p.loop_to = 0
     p.export = ExportSettings {}
+    p.master_show_auto = false
+    for t in mut p.auxes { t.show_auto = false }
     for t in mut p.tracks {
         t.show_auto = false
         t.show_takes = false
@@ -288,9 +299,40 @@ pub fn session_text(s: State) -> str {
 }
 
 pub fn save(s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = std.json.encode(ProjectFile.of(s))
+    let p = ProjectFile.of(s)
+    // A pass that is still being recorded is saved as far as it has come, and goes on.
+    for i in 0..s.tracks.len() { save_passes(mut p.tracks[i].autos, s.tracks[i].autos) }
+    for i in 0..s.auxes.len() { save_passes(mut p.auxes[i].autos, s.auxes[i].autos) }
+    save_passes(mut p.master_autos, s.master.autos)
+    let text = std.json.encode(p)
     std.sys.Fs.make_dir_all("$PROJECT_DIR/audio")?
     std.sys.Fs.write_atomic(project_path(), std.bytes.of_str(text))?
+}
+
+priv fn save_passes(mut files: Vec<AutoFile>, autos: Vec<AutoLane>) {
+    for k in 0..autos.len() { if autos[k].writing { files[k].points = [PointFile { at: p.at, value: p.value, curve: p.curve } for p in autos[k].with_pass(0)] } }
+}
+
+/// What the engine has been told, in parts that `sync_changes` can compare: per bus its strip, per
+/// track its clips. A bus the session does not have is empty.
+pub struct Parts { strips: Vec<str>, clips: Vec<str>, bpm: f32, limiter: LimiterParams }
+
+pub fn parts_of(s: State) -> Parts {
+    let strips = Vec.filled<str>(MASTER_BUS + 1, "")
+    for bus in s.buses() {
+        let t = TrackFile.of(s.strip(bus))
+        t.name = ""
+        t.show_auto = false
+        t.show_takes = false
+        // Plugins see to themselves; only whether there is an instrument counts here.
+        for x in mut t.inserts { x.state = "" }
+        strips[bus] = std.json.encode(t)
+    }
+    let clips = Vec.filled<str>(MAX_TRACKS, "")
+    let p = ProjectFile.of(s)
+    for c in p.clips { clips[c.track].push(std.json.encode(c)) }
+    for c in p.midi_clips { clips[c.track].push(std.json.encode(c)) }
+    Parts { strips, clips, bpm: s.bpm, limiter: s.limiter }
 }
 
 /// Replaces the session with the one on disk and returns how many clips have no readable audio.
@@ -341,9 +383,13 @@ pub fn restore(mut s: State, text: str) needs { Audio } fails { std.json.Bad } {
     }
     for i in 0..s.auxes.len() {
         s.auxes[i].meter = returns[i].meter
+        s.auxes[i].show_auto = returns[i].show_auto
+        keep_hands(returns[i], s.auxes[i], AUX_BUS + i)
         swap_inserts(returns[i], mut s.auxes[i], AUX_BUS + i)
     }
     s.master.meter = master.meter
+    s.master.show_auto = master.show_auto
+    keep_hands(master, s.master, MASTER_BUS)
     swap_inserts(master, mut s.master, MASTER_BUS)
     let _ = take_clips(mut s, p)
 
@@ -366,8 +412,9 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.base = .None
     s.touch = .None
     s.point = .None
+    s.hover = .None
     s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
-    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), fx: p.master_fx.clamped(), inserts: InsertFile.inserts(p.master_inserts) }
+    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), pan: std.f32.clamp(p.master_pan, -1.0, 1.0), fx: p.master_fx.clamped(), inserts: InsertFile.inserts(p.master_inserts), autos: AutoFile.lanes(p.master_autos), auto_mode: mode_named(p.master_auto_mode) ?? .Read, show_auto: p.master_show_auto }
     s.limiter = p.limiter.clamped()
     s.auxes = if p.auxes.is_empty() { default_auxes() } else { [t.strip(0) for t in p.auxes] }
     s.tracks = [t.strip(s.auxes.len()) for t in p.tracks]

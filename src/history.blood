@@ -7,13 +7,28 @@ namespace daw
 
 /// A stretch of messages that make up one step, such as a fader's drag.
 @derive(Copy, Eq)
-pub enum Gesture { Control { bus: u64, target: Target }, Tempo, Pointer, ClipGain, ClipFade { out: bool }, Synth { track: u64 }, Limiter }
+pub enum Gesture { Control { bus: u64, target: Target }, Tempo, Pointer, ClipGain, ClipFade { out: bool }, Synth { track: u64, param: u32 }, Limiter { param: u32 } }
 
-/// `now` is the session as of the last step.
+/// A button that says more than its picture when the pointer rests on it.
+@derive(Copy, Eq)
+pub enum Tip { Undo, Redo }
+
+/// `now` is the session as of the last step. Beside every text there is what the step did, in
+/// `undo_names` and `redo_names`, and a number no other state has, in `undo_ids` and `redo_ids`.
 pub struct History {
     undo: Vec<str> = []
     redo: Vec<str> = []
     now: str = ""
+    undo_names: Vec<str> = []
+    redo_names: Vec<str> = []
+    undo_ids: Vec<u64> = []
+    redo_ids: Vec<u64> = []
+    now_id: u64 = 0
+    last_id: u64 = 0
+    /// The state on disk.
+    saved_id: u64 = 0
+    /// What the changes since the last step are called.
+    label: str = ""
     open: Option<Gesture> = .None
     /// When the open gesture last did something, in `EngineStatus.now_ms`.
     last_ms: u64 = 0
@@ -21,8 +36,8 @@ pub struct History {
     due: bool = false
 }
 
-priv const MAX_STEPS: u64 = 200
-priv const MAX_BYTES: u64 = 64_000_000
+priv const MAX_STEPS: u64 = 500
+priv const MAX_BYTES: u64 = 256_000_000
 /// A gesture without an end of its own is over once nothing has happened for this long.
 priv const SETTLE_MS: u64 = 400
 
@@ -44,15 +59,49 @@ pub fn commit(mut s: State) {
     }
     s.history.due = false
     let text = session_text(s)
-    if text == s.history.now { return }
+    if text == s.history.now {
+        s.history.label = ""
+        return
+    }
     s.history.undo.push(std.mem.replace(mut s.history.now, text))
+    s.history.undo_names.push(std.mem.take(mut s.history.label))
+    s.history.undo_ids.push(s.history.now_id)
+    s.history.last_id += 1
+    s.history.now_id = s.history.last_id
     s.history.redo.clear()
+    s.history.redo_names.clear()
+    s.history.redo_ids.clear()
     let bytes: u64 = 0
     for t in s.history.undo { bytes += t.len() }
     while s.history.undo.len() > 1 && (s.history.undo.len() > MAX_STEPS || bytes > MAX_BYTES) {
         bytes -= s.history.undo[0].len()
         s.history.undo.drop_front(1)
+        s.history.undo_names.drop_front(1)
+        s.history.undo_ids.drop_front(1)
     }
+}
+
+/// Marks the session as it is on disk.
+pub fn mark_saved(mut s: State) { s.history.saved_id = s.history.now_id }
+
+/// Whether anything undo covers differs from what is on disk. The loop, the metronome, export settings
+/// and which panels are open are saved too, but do not count.
+pub fn State.edited(s: State) -> bool { s.history.now_id != s.history.saved_id || s.writes_autos() }
+
+/// For a menu, a button and its tip: what Undo and Redo would do now.
+pub fn State.undo_label(s: State) -> str { step_label("Undo", s.history.undo_names) }
+pub fn State.redo_label(s: State) -> str { step_label("Redo", s.history.redo_names) }
+
+priv fn step_label(what: str, names: Vec<str>) -> str {
+    let name = if names.is_empty() { "" } else { names[names.len() - 1].clone() }
+    if name == "" { what.clone() } else { "$what $name" }
+}
+
+/// Goes on with a gesture, or ends the open one and begins another.
+pub fn begin_gesture(mut s: State, g: Gesture) {
+    if s.history.open.is_some() && s.history.open != .Some(g) { commit(mut s) }
+    s.history.open = .Some(g)
+    s.history.last_ms = s.engine.now_ms
 }
 
 /// Ends the open gesture if it has gone quiet.
@@ -76,6 +125,10 @@ pub fn step(mut s: State, forward: bool) needs { Audio, std.sys.Fs, std.sys.Stdi
         s.message = "Nothing to $what"
         return
     }
+    let name = (if forward { last_of(mut s.history.redo_names) } else { last_of(mut s.history.undo_names) }) ?? ""
+    let title = name.clone()
+    let id = (if forward { last_of(mut s.history.redo_ids) } else { last_of(mut s.history.undo_ids) }) ?? 0
+    let was = parts_of(s)
     try {
         restore(mut s, text)?
     } catch {
@@ -86,11 +139,22 @@ pub fn step(mut s: State, forward: bool) needs { Audio, std.sys.Fs, std.sys.Stdi
         }
     }
     let old = std.mem.take(mut s.history.now)
-    if forward { s.history.undo.push(old) } else { s.history.redo.push(old) }
-    sync_engine(s)
+    if forward {
+        s.history.undo.push(old)
+        s.history.undo_names.push(name)
+        s.history.undo_ids.push(s.history.now_id)
+    } else {
+        s.history.redo.push(old)
+        s.history.redo_names.push(name)
+        s.history.redo_ids.push(s.history.now_id)
+    }
+    s.history.now_id = id
+    s.history.label = ""
+    sync_changes(s, was)
+    let left = leave_write(mut s)
     // Not `text`: plugins kept their present settings.
     rebase(mut s)
-    s.message = if forward { "Redone" } else { "Undone" }
+    s.message = "${if forward { "Redone" } else { "Undone" }}${if title == "" { "" } else { ": $title" }}${if left { ". Write is now Read" } else { "" }}"
 }
 
-priv fn last_of(mut steps: Vec<str>) -> Option<str> { try { .Some(steps.pop()?) } catch { std.NotFound {} => .None } }
+priv fn last_of<T>(mut steps: Vec<T>) -> Option<T> { try { .Some(steps.pop()?) } catch { std.NotFound {} => .None } }

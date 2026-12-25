@@ -226,8 +226,8 @@ void daw_plugin_set_bypass(uint32_t bus, uint32_t slot, uint32_t on);
 int64_t daw_plugin_state(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap);
 // Gives a running plugin a state that daw_plugin_state returned earlier.
 int32_t daw_plugin_restore(uint32_t bus, uint32_t slot, const uint8_t *state, size_t state_len);
-// True once after somebody did something to the plugin that may have changed its state, and has let
-// go of it. With `now`, without waiting for that.
+// Not 0 once after something may have changed the plugin's state and is over: 1 if only the plugin says
+// so, 2 if the user did something in its editor. With `now`, without waiting for the end.
 uint32_t daw_plugin_settled(uint32_t bus, uint32_t slot, uint32_t now);
 // Whether its state is another one than daw_plugin_state returned last.
 uint32_t daw_plugin_changed(uint32_t bus, uint32_t slot);

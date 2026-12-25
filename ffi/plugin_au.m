@@ -457,6 +457,17 @@ static const PluginKind AU_KIND = {
     .open_view = au_open_view, .close_view = au_close_view, .destroy = au_destroy,
 };
 
+// Some take a stereo format although they fill one channel, so what they say they can do comes first.
+static bool gives_stereo(AudioUnit unit) {
+    AUChannelInfo can[64] = {{0}};
+    UInt32 size = 0; // asked for first: not every unit says how much of a larger room it filled
+    if (AudioUnitGetPropertyInfo(unit, kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, 0, &size, NULL) != noErr || size > sizeof can) return true;
+    if (AudioUnitGetProperty(unit, kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, 0, can, &size) != noErr || size < sizeof *can) return true;
+    for (UInt32 i = 0; i < size / sizeof *can; i++)
+        if (can[i].outChannels == 2 || can[i].outChannels < 0) return true; // below 0 is any number
+    return false;
+}
+
 static OSStatus set_up(AuPlugin *au) {
     AudioUnit unit = au->unit;
     AudioStreamBasicDescription fmt = {DAW_SAMPLE_RATE, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
@@ -467,6 +478,7 @@ static OSStatus set_up(AuPlugin *au) {
     bool fed = !au->base.instrument;
     OSStatus st = fed ? AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt) : noErr;
     au->channels = 2;
+    if (!fed && !gives_stereo(unit)) st = kAudioUnitErr_FormatNotSupported;
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &fmt, sizeof fmt);
     if (st != noErr && !fed) { // some give one channel only
         AudioStreamBasicDescription mono = fmt;

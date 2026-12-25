@@ -89,7 +89,7 @@ struct Plugin {
     _Atomic uint32_t slot;
     // Main thread only: whether its state may have changed unseen, since when, and until when that means
     // nothing because we did it; and the state handed over last.
-    bool stirred, fickle;
+    bool stirred, by_hand, fickle;
     uint64_t stirred_ms, deaf_until_ms;
     CFDictionaryRef known;
     // Never change once the plugin is live. `by_id` lists the places in `params` by rising id.
@@ -114,7 +114,7 @@ void plugin_free(Plugin *p); // what the functions above allocated, and `p`
 // Any thread, never waits: a parameter was moved in the plugin's own editor. The value of a beginning
 // or an end does not matter.
 void plugin_edited(Plugin *p, uint32_t param, uint32_t phase, double value);
-void plugin_stir(Plugin *p); // main thread: something may have changed its state
+void plugin_stir(Plugin *p, bool by_hand); // main thread: something, or the user, may have changed its state
 uint64_t plugin_now_ms(void);
 
 void plugin_log(const char *level, const char *op, OSStatus status, const char *id, NSString *detail);

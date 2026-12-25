@@ -98,7 +98,7 @@ static NSValue *key_of(Plugin *p) { return [NSValue valueWithPointer:p]; }
     Plugin *p = _plugin;
     _plugin = NULL;
     [keep stopFollowing];
-    plugin_stir(p); // the last look at what was done in it
+    plugin_stir(p, true); // the last look at what was done in it
     p->kind->close_view(p);
     _panel.contentView = [[NSView alloc] init];
     _view = nil;

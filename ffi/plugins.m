@@ -129,8 +129,9 @@ void plugin_edited(Plugin *p, uint32_t param, uint32_t phase, double value) { ri
 
 uint64_t plugin_now_ms(void) { return AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()) / 1000000; }
 
-void plugin_stir(Plugin *p) {
+void plugin_stir(Plugin *p, bool by_hand) {
     p->stirred = true;
+    p->by_hand = p->by_hand || by_hand;
     p->stirred_ms = plugin_now_ms();
 }
 
@@ -142,11 +143,11 @@ const Autos *plugin_lanes(const Plugin *p, const PluginTime *now) {
 // Collects what plugins reported, for daw_plugin_take_edits.
 static void hear(Plugin *p, uint32_t bus, uint32_t slot, uint64_t now) {
     bool deaf = now < p->deaf_until_ms;
-    if (atomic_exchange(&p->changed, false) && !deaf) plugin_stir(p);
+    if (atomic_exchange(&p->changed, false) && !deaf) plugin_stir(p, false);
     PluginEdit e;
     for (uint32_t i = 0; i < EDIT_RING && ring_pop(&p->to_main, &e); i++) {
         if (deaf) continue;
-        plugin_stir(p);
+        plugin_stir(p, true);
         const PluginParam *param = plugin_param(p, e.id);
         if (!param) continue;
         if (e.phase != DAW_EDIT_CHANGE) e.value = p->kind->get(p, param);
@@ -174,7 +175,7 @@ static void watch_editors(void) {
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++)
         for (uint32_t s = 0; s < SLOTS; s++)
             if (atomic_load(&slots[t][s].live) == p && autos_of(t) && autos_of(t)->slots & 1u << s) return;
-    plugin_stir(p);
+    plugin_stir(p, true);
 }
 
 static bool finite(const float *l, const float *r, uint32_t n) {
@@ -752,7 +753,7 @@ int32_t daw_plugin_restore(uint32_t bus, uint32_t slot, const uint8_t *text, siz
         OSStatus st = state ? p->kind->restore(p, state) : DAW_ERR_STATE;
         OSStatus asked = noErr;
         if (st == noErr) know(p, p->kind->save(p, &asked)); // it may put it a little differently
-        p->stirred = false;
+        p->stirred = p->by_hand = false;
         p->deaf_until_ms = plugin_now_ms() + SETTLES_MS;
         plugin_log(st == noErr ? "info" : "warn", "plugin.restore", st, p->id, st == noErr ? @"" : @"it refused an earlier state of its own");
         return st;
@@ -767,8 +768,9 @@ uint32_t daw_plugin_settled(uint32_t bus, uint32_t slot, uint32_t now) {
         if (!p->stirred) return false;
         bool held = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft);
         if (!now && (held || plugin_now_ms() < p->stirred_ms + QUIET_MS)) return false;
-        p->stirred = false;
-        return true;
+        uint32_t how = p->by_hand ? 2 : 1;
+        p->stirred = p->by_hand = false;
+        return how;
     }
 }
 

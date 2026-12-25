@@ -8,7 +8,7 @@ pub struct ExportSettings {
     stems: bool = false
     format: u32 = WAV
     bits: u32 = 24
-    /// Of an MP3, 0 for its best variable bit rate.
+    /// Of an MP3. Below 10 it is the quality of a variable bit rate: 0 the best, 2 a smaller file.
     kbps: u32 = 320
     /// For 16 bits only.
     dither: bool = true
@@ -45,7 +45,7 @@ pub fn ExportSettings.clamped(p: ExportSettings) -> ExportSettings {
     if q.format > MP3 { q.format = WAV }
     if q.bits != 16 && !(q.bits == 32 && q.format == WAV) { q.bits = 24 }
     if q.kbps > 320 { q.kbps = 320 }
-    if q.kbps != 0 && q.kbps < 128 { q.kbps = 128 }
+    if q.kbps != 0 && q.kbps != 2 && q.kbps < 128 { q.kbps = 128 }
     if q.tail > TAIL_FIXED { q.tail = TAIL_AUTO }
     q.tail_seconds = TAIL_SECONDS.clamp(q.tail_seconds)
     if q.normalize > NORMALIZE_TRUE_PEAK { q.normalize = KEEP_LEVEL }
@@ -72,9 +72,11 @@ priv fn file_name(name: str, otherwise: str) -> str {
     if text == "" { otherwise.clone() } else { text }
 }
 
-/// Where the last clip ends, or 0.
+/// Where the last clip ends or the last breakpoint lies, whichever is later. 0 without clips.
 priv fn State.last_frame(s: State) -> u64 {
+    if s.clips.is_empty() && s.midi_clips.is_empty() { return 0 }
     let end: u64 = 0
+    for t in s.tracks { for l in t.autos { if !l.points.is_empty() { end = std.num.max(end, s.frames_of(l.points[l.points.len() - 1].at)) } } }
     for c in s.clips { end = std.num.max(end, c.end()) }
     for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
     end
@@ -86,20 +88,53 @@ priv fn State.has_clips(s: State, track: u64) -> bool {
     false
 }
 
+/// The longest silence a rack can leave between a sound and its next echo, in seconds, wherever its
+/// lanes take it.
+priv fn rack_gap(fx: FxParams, bpm: f32, lanes: Vec<AutoLane>) -> f32 {
+    let gap: f32 = 0.0
+    if fx.delay.on {
+        let now = fx.at_tempo(bpm)
+        let left = if fx.echo.sync_l != 0 { now.left_ms } else { longest(fx.delay.time_ms, TIME_IX, lanes) }
+        let right = if !fx.echo.split { left } else if fx.echo.sync_r != 0 { now.right_ms } else { longest(fx.echo.right_ms, RIGHT_IX, lanes) }
+        gap = std.f32.max(left, right)
+    }
+    if fx.reverb.on { gap = gap + longest(fx.room.pre_ms, PRE_IX, lanes) }
+    gap / 1000.0
+}
+
+/// The most a setting comes to, by hand or from its lane.
+priv fn longest(set: f32, param: u32, lanes: Vec<AutoLane>) -> f32 {
+    let most = set
+    for l in lanes { if l.target == Target.fx(param) { for p in l.points { most = std.f32.max(most, fx_range(param).at(p.value)) } } }
+    most
+}
+
+/// The longest silence that may still be followed by an echo: a track's echo can go on through a
+/// return's delay, and that through the master's.
+priv fn State.echo_gap(s: State) -> f32 {
+    let none: Vec<AutoLane> = []
+    let track: f32 = 0.0
+    for t in s.tracks { track = std.f32.max(track, rack_gap(t.fx, s.bpm, t.autos)) }
+    let aux: f32 = 0.0
+    for a in s.auxes { aux = std.f32.max(aux, rack_gap(a.fx, s.bpm, none)) }
+    track + aux + rack_gap(s.master.fx, s.bpm, none)
+}
+
 /// The buses worth a file of their own: tracks with clips, and the returns they feed, as far as mute
-/// and solo let them be heard.
+/// and solo let them be heard. They sum to what goes into the master: with a return soloed, its
+/// tracks still feed it but are not heard themselves, so they get no file.
 priv fn State.stem_buses(s: State) -> Vec<u64> {
     let solo = false
     for t in s.tracks { solo = solo || t.solo }
-    let found = [i for i in 0..s.tracks.len() if !s.tracks[i].mute && (!solo || s.tracks[i].solo) && s.has_clips(i)]
-    let tracks = found.len()
+    let open = [i for i in 0..s.tracks.len() if !s.tracks[i].mute && (!solo || s.tracks[i].solo) && s.has_clips(i)]
     let aux_solo = false
     for a in s.auxes { aux_solo = aux_solo || a.solo }
+    let found = [i for i in open if !aux_solo || s.tracks[i].solo]
     for a in 0..s.auxes.len() {
         if s.auxes[a].mute || (aux_solo && !s.auxes[a].solo) { continue }
         let fed = false
-        for k in 0..tracks {
-            let t = s.tracks[found[k]]
+        for k in open {
+            let t = s.tracks[k]
             fed = fed || t.sends[a].db > DB_FLOOR || t.lane_of(Target { kind: SEND, param: a.to_u32() }).is_some()
         }
         if fed { found.push(AUX_BUS + a) }
@@ -177,11 +212,21 @@ pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         }
     }
     Audio.bounce_clear()
-    for f in files { let _ = Audio.bounce_add(f.0.to_u32(), std.bytes.of_str(f.1)) }
+    for f in files {
+        let status = Audio.bounce_add(f.0.to_u32(), std.bytes.of_str(f.1))
+        if status == 0 { continue }
+        log("error", "export.add", "status=$status ${f.1}")
+        Audio.bounce_clear()
+        s.export.status = BounceStatus { state: BOUNCE_FAILED, status }
+        s.export.note = export_failure(status)
+        s.message = s.export.note.clone()
+        remove_stems_dir(mut s)
+        return
+    }
     if files.len() > 0 { s.export.file = files[0].1.clone() }
     let _ = Audio.bounce_start(BounceSpec {
         from, to, format: p.format, bits: p.bits, kbps: p.kbps, dither: if p.dither && p.bits == 16 { 1 } else { 0 }
-        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db
+        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db, gap_seconds: s.echo_gap()
     })
     log("info", "export.start", "files=${files.len()} from=$from to=$to ${s.export.file}")
     s.export.status = BounceStatus { state: BOUNCE_RUNNING }
@@ -207,6 +252,7 @@ pub fn follow_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 priv fn export_failure(status: i32) -> str {
     match status {
         ERR_TOO_LONG => "Too long for a WAV file, which ends at 4 GB: choose FLAC"
+        ERR_LIMIT => "The folder and file names are too long together, nothing was written"
         ERR_NO_ENCODER => "The MP3 encoder refused, nothing was written"
         // POSIX: EACCES, EROFS and ENOSPC.
         13 | 30 => "The folder cannot be written to"

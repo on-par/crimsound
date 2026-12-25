@@ -43,11 +43,19 @@ typedef struct {
 
 static const Lame *lame(void) {
     static Lame found;
-    static int state; // 1 found, -1 not
-    if (state) return state > 0 ? &found : NULL;
-    static const char *places[] = {"@executable_path/libmp3lame.dylib", "/opt/homebrew/lib/libmp3lame.dylib", "/usr/local/lib/libmp3lame.dylib", "libmp3lame.dylib"};
+    static bool ready; // if not, it is looked for again: it may have been installed since
+    if (ready) return &found;
+    static const char *places[] = {
+        "@executable_path/../Frameworks/libmp3lame.dylib", "@executable_path/../Frameworks/libmp3lame.0.dylib", "@executable_path/libmp3lame.dylib",
+        "/opt/homebrew/lib/libmp3lame.dylib", "/usr/local/lib/libmp3lame.dylib", "libmp3lame.dylib",
+    };
     void *lib = NULL;
-    for (size_t i = 0; !lib && i < sizeof places / sizeof *places; i++) lib = dlopen(places[i], RTLD_LAZY | RTLD_LOCAL);
+    const char *place = "";
+    for (size_t i = 0; !lib && i < sizeof places / sizeof *places; i++) lib = dlopen(place = places[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        daw_log("info", "mp3.load", DAW_ERR_NO_ENCODER, "libmp3lame is neither in the app's Frameworks nor installed: no MP3 export");
+        return NULL;
+    }
     const struct { const char *name; void *at; } wanted[] = {
         {"lame_init", &found.init}, {"lame_set_num_channels", &found.channels}, {"lame_set_in_samplerate", &found.rate_in},
         {"lame_set_out_samplerate", &found.rate_out}, {"lame_set_brate", &found.kbps}, {"lame_set_mode", &found.mode},
@@ -56,17 +64,21 @@ static const Lame *lame(void) {
         {"lame_encode_buffer_interleaved_ieee_float", &found.encode}, {"lame_encode_flush", &found.flush},
         {"lame_get_lametag_frame", &found.tag}, {"lame_close", &found.close},
     };
-    state = lib ? 1 : -1;
-    for (size_t i = 0; state > 0 && i < sizeof wanted / sizeof *wanted; i++) {
+    ready = true;
+    for (size_t i = 0; ready && i < sizeof wanted / sizeof *wanted; i++) {
         void *symbol = dlsym(lib, wanted[i].name);
         if (!symbol) {
             daw_log("warn", "mp3.load", DAW_ERR_NO_ENCODER, wanted[i].name);
-            state = -1;
+            ready = false;
         }
         memcpy(wanted[i].at, &symbol, sizeof symbol);
     }
-    daw_log("info", "mp3.load", state > 0 ? 0 : DAW_ERR_NO_ENCODER, state > 0 ? "libmp3lame found" : "libmp3lame is not installed: no MP3 export");
-    return state > 0 ? &found : NULL;
+    if (!ready) {
+        dlclose(lib);
+        return NULL;
+    }
+    daw_log("info", "mp3.load", 0, place);
+    return &found;
 }
 
 bool mp3_available(void) { return lame() != NULL; }
@@ -96,11 +108,11 @@ static int32_t open_mp3(Sink *s, uint32_t kbps) {
     m->rate_out(s->lame, DAW_SAMPLE_RATE);
     m->mode(s->lame, 1); // joint stereo
     m->quality(s->lame, 2);
-    if (kbps) {
+    if (kbps >= 10) {
         m->kbps(s->lame, (int)kbps);
     } else {
         m->vbr(s->lame, 4); // vbr_mtrh
-        m->vbr_quality(s->lame, 0);
+        m->vbr_quality(s->lame, (float)kbps);
     }
     m->write_tag(s->lame, 1);
     int r = m->begin(s->lame);

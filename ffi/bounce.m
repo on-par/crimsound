@@ -11,9 +11,12 @@
 
 #define SETTLE_FRAMES DAW_SAMPLE_RATE // before the range, stopped, for every gliding setting to arrive
 #define QUIET 3.1623e-5f              // -90 dBFS
-// Silence has to last longer than the built-in delay's longest echo before a tail counts as over.
-#define LEAST_QUIET 2.5
-#define MOST_QUIET 10.0
+// A tail is over once every file has been quiet for this long, in seconds. An echo may take longer
+// to come than that, so it is never less than the longest gap the racks' delays can leave, a little
+// room added, nor than the tail a plugin asks for, up to 10 s.
+#define LEAST_QUIET 1.0
+#define GAP_ROOM 0.25
+#define MOST_PLUGIN_QUIET 10.0
 #define MOST_TAIL (30ull * DAW_SAMPLE_RATE)
 #define FADE_FRAMES 4800 // on a tail that is cut off at the longest
 
@@ -137,7 +140,10 @@ static int32_t keep_tail(uint32_t from, uint32_t n, uint64_t *held) {
     return st ? st : keep_all(from, n);
 }
 
-static uint64_t quiet_frames(void) { return (uint64_t)(fmax(LEAST_QUIET, fmin(plugin_tail, MOST_QUIET)) * DAW_SAMPLE_RATE); }
+static uint64_t quiet_frames(void) {
+    double gap = spec.gap_seconds > 0 ? spec.gap_seconds + GAP_ROOM : 0;
+    return (uint64_t)(fmax(LEAST_QUIET, fmax(gap, fmin(plugin_tail, MOST_PLUGIN_QUIET))) * DAW_SAMPLE_RATE);
+}
 
 static uint64_t most_tail(void) {
     if (spec.tail == DAW_TAIL_AUTO) return MOST_TAIL;
@@ -297,7 +303,8 @@ static int32_t check(void) {
         return DAW_ERR_BUSY;
     }
     bool sane = file_count > 0 && spec.to > spec.from && spec.format <= DAW_MP3 && spec.tail <= DAW_TAIL_FIXED && spec.normalize <= DAW_NORMALIZE_TRUE_PEAK
-                && spec.tail_seconds >= 0 && spec.tail_seconds <= 600 && isfinite(spec.target_db);
+                && spec.tail_seconds >= 0 && spec.tail_seconds <= 600 && isfinite(spec.target_db)
+                && spec.gap_seconds >= 0 && spec.gap_seconds <= MOST_TAIL / DAW_SAMPLE_RATE;
     if (!sane) {
         daw_log("warn", "bounce.start", kAudio_ParamError, "nothing to write, an empty range or unusable settings");
         return kAudio_ParamError;

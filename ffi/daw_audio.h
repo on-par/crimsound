@@ -115,12 +115,20 @@ enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT };
 
 typedef struct {
     uint64_t start, end; // timeline frames, end exclusive
-    uint32_t pitch, velocity;
+    uint32_t pitch, velocity, channel, spare;
 } DawNote;
 
+// A controller, pitch bend or channel pressure on a track, as its MIDI message.
 typedef struct {
     uint64_t frame;
     uint8_t status, a, b, spare;
+} DawControl;
+
+// What was played into a take. `frame` counts on from the take's first frame through every pass of the
+// loop. `source` tells players apart; a status of 0xff says that one was unplugged.
+typedef struct {
+    uint64_t frame;
+    uint8_t status, a, b, source;
 } DawTakeEvent;
 
 // Sizes from the Blood sources, which alone know what is in these: the state and settings of a strip
@@ -248,10 +256,18 @@ uint64_t daw_audio_take_peaks(uint64_t first_bin, float *out, size_t cap);
 
 int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);
 void daw_midi_set_synth(uint32_t track, const void *params);
-// Replaces a track's notes, which must be sorted by start.
-int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count);
+// Replaces a track's notes and controllers, each sorted by time.
+int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count, const DawControl *controls, size_t control_count);
 // Chooses the track that hears CoreMIDI and musical typing.
 void daw_midi_set_live(uint32_t track);
+// What of CoreMIDI a track listens to: sources with this name, or all if it is empty, and a channel from
+// 1, or all if that is 0. Musical typing always gets through.
+void daw_midi_set_filter(uint32_t track, const uint8_t *source, size_t source_len, uint32_t channel);
+// The name of a connected source, by its place among them, as daw_plugin_text gives texts, or -1.
+int64_t daw_midi_source_name(uint32_t ix, uint8_t *out, size_t cap);
+uint32_t daw_midi_setup(void); // changes whenever a source comes or goes
+// Ends every note, puts controllers to rest and stops what rings in the racks.
+void daw_midi_panic(void);
 // Sends one event to a track, or with DAW_LIVE as if it came from a keyboard.
 void daw_midi_send(uint32_t track, uint32_t status, uint32_t a, uint32_t b);
 // Plays a key of the computer keyboard until it is let go.
@@ -260,5 +276,5 @@ void daw_midi_type_stop(void);
 int32_t daw_midi_record_start(void);
 // Stops the transport. `out` gets the take's span; its events are still to be collected.
 void daw_midi_record_stop(DawClip *out);
-// Hands over the notes played since the previous call and returns how many there are.
+// Hands over the events played since the previous call and returns how many there are.
 uint64_t daw_midi_take_events(DawTakeEvent *out, size_t cap);

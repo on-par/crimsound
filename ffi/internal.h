@@ -88,6 +88,7 @@ void autos_free(void);
 int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
 void buses_free(void);           // once nothing renders any more
 void buses_reset(void);          // to silence, while nothing renders
+void buses_hush(void);           // to silence, while it renders: the racks forget what still rings
 void buses_report_faults(void);
 // Where a bounce wants tracks and returns copied to, as they leave their faders. NULL for the others.
 typedef struct {
@@ -167,6 +168,8 @@ void plugins_reset(bool offline);
 double plugins_tail(void);   // the longest that any plugin rings on, in seconds
 // Plays a track's Audio Unit instrument, adding to `l` and `r`.
 void plugins_play(uint32_t track, const PluginTime *now, const DawMidi *events, uint32_t count, float *l, float *r, uint32_t n);
+// Which plugin that is now, to tell one from the next, or NULL while there is none. Audio thread.
+const void *plugins_instrument(uint32_t track);
 void plugins_poll(void); // destroys plugins the renderer has let go of, and logs render failures
 void plugins_free(void); // once nothing renders any more
 
@@ -174,13 +177,20 @@ void plugins_free(void); // once nothing renders any more
 int32_t midi_init(uint64_t state_bytes, uint64_t params_bytes);
 void midi_poll(void); // frees note lists the renderer has let go of, and logs faults
 void midi_free(void); // once nothing renders any more
-// Audio thread: first the block, then each chunk of it, then each track.
+// Audio thread: first the block, then each chunk of it, then each track. In a take, `pos` counts on
+// through the passes of the loop.
 void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time);
 void midi_begin_offline(void); // instead of the two above: live events are ignored
 void midi_reset(void);         // to silence, while nothing renders
 void midi_begin_chunk(uint32_t from);
-void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint32_t n);
-void midi_device_event(uint64_t host_time, uint8_t status, uint8_t a, uint8_t b); // CoreMIDI's thread only
+void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, float *r, uint32_t n);
+#define DAW_MIDI_DEVICES 64 // CoreMIDI sources that can be connected at once, numbered from 0
+void midi_device_event(uint32_t source, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b); // CoreMIDI's thread only
+// Main thread: a source was unplugged, so what it holds is let go.
+void midi_device_gone(uint32_t source);
+// Which sources, a bit each, and which channel, from 1 or 0 for all, a track listens to. `release` lets
+// go of what it has been hearing.
+void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool release);
 
 // midi_input.m
 void midi_input_start(void);
@@ -207,7 +217,7 @@ uint64_t engine_position(void);
 bool engine_recording(void);
 uint64_t engine_roll_host_time(void); // host time at which the take's first frame is heard, 0 until then
 uint64_t engine_roll_frame(void);
-uint64_t engine_take_length(void);
+uint64_t engine_take_length(void); // every pass of the loop counted
 void engine_begin_take(bool cycle); // repeats the loop, if `cycle` and it is on
 void engine_end_take(void);
 

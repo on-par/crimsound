@@ -14,6 +14,7 @@ static _Atomic bool playing, metronome, loop_on, recording;
 static _Atomic float tempo = 120.0f;
 static _Atomic uint64_t position, loop_start, loop_end, epoch, roll_host, roll_frame;
 static _Atomic uint64_t cycle_start, cycle_end; // the loop as it was when the take began
+static _Atomic uint64_t take_rolled; // frames since the take began, every pass counted
 static _Atomic int64_t seek_to = -1;
 static _Atomic uint64_t heard; // the playhead less what the graph delays
 static _Atomic uint64_t callbacks;
@@ -134,12 +135,14 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     bool rec = atomic_load(&recording);
     if (rolling && rec && atomic_load(&roll_host) == 0) {
         atomic_store(&roll_frame, pos);
+        atomic_store(&take_rolled, 0);
         // The player follows what they hear, which is late by the graph's delay.
         atomic_store(&roll_host, host_time + AudioConvertNanosToHostTime((uint64_t)latency * 1000000 / (DAW_SAMPLE_RATE / 1000)));
     }
     uint64_t from = atomic_load(rec ? &cycle_start : &loop_start), to = atomic_load(rec ? &cycle_end : &loop_end);
     bool looping = rolling && (rec || atomic_load(&loop_on)) && to > from;
-    midi_begin_block(pos, frames, host_time);
+    bool taking = rec && atomic_load(&roll_host) != 0;
+    midi_begin_block(taking ? atomic_load(&roll_frame) + atomic_load(&take_rolled) : pos, frames, host_time);
     for (uint32_t done = 0; done < frames;) {
         uint32_t n = frames - done < CHUNK ? frames - done : CHUNK;
         if (looping && pos < to && to - pos < n) n = (uint32_t)(to - pos);
@@ -151,6 +154,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         if (rolling) pos += n;
         if (looping && pos == to) pos = from;
     }
+    if (taking && rolling) atomic_fetch_add(&take_rolled, frames);
     atomic_store(&position, pos);
     atomic_store(&heard, rolling ? clock_behind(&live, latency).pos : pos);
     atomic_fetch_add(&epoch, 1);
@@ -206,10 +210,7 @@ bool engine_wait_quiescent(void) {
 bool engine_recording(void) { return atomic_load(&recording); }
 uint64_t engine_roll_host_time(void) { return atomic_load(&roll_host); }
 uint64_t engine_roll_frame(void) { return atomic_load(&roll_frame); }
-uint64_t engine_take_length(void) {
-    uint64_t from = engine_roll_frame(), to = atomic_load(&position);
-    return engine_roll_host_time() != 0 && to > from ? to - from : 0;
-}
+uint64_t engine_take_length(void) { return engine_roll_host_time() != 0 ? atomic_load(&take_rolled) : 0; }
 
 void engine_begin_take(bool cycle) {
     uint64_t from = atomic_load(&loop_start), to = atomic_load(&loop_end);

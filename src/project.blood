@@ -28,7 +28,7 @@ priv struct AutoFile { kind: u32, slot: u32 = 0, param: u32 = 0, name: str = "",
 /// A track, or an aux return, which has no sends and no automation. `kind` is `audio` or `midi`,
 /// `auto_mode` is `read`, `touch`, `latch` or `write`.
 @derive(std.Json)
-priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false }
+priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, midi_from: str = "", midi_channel: u32 = 0 }
 
 @derive(std.Json)
 priv struct TakeFile { file: str, src: u64 = 0, frames: u64, at: u64 = 0, gain_db: f32 = 0.0 }
@@ -58,10 +58,18 @@ priv struct ClipFile {
 
 /// Times are in ticks, `PPQ` to a beat.
 @derive(Copy, std.Json)
-priv struct NoteFile { start: u64, len: u64, pitch: u32, velocity: u32 }
+priv struct NoteFile { start: u64, len: u64, pitch: u32, velocity: u32, channel: u32 = 0, mute: bool = false }
+
+/// `status` is the kind of MIDI message: 176, 208 or 224.
+@derive(Copy, std.Json)
+priv struct ControlFile { at: u64, status: u32, channel: u32 = 0, a: u32, b: u32 = 0 }
 
 @derive(std.Json)
-priv struct MidiClipFile { track: u64, start: u64, len: u64, offset: u64 = 0, loop_len: u64 = 0, notes: Vec<NoteFile> = [] }
+priv struct MidiTakeFile { notes: Vec<NoteFile> = [], controls: Vec<ControlFile> = [] }
+
+/// The take that plays is in `notes` and `controls`, and its place in `takes` is empty.
+@derive(std.Json)
+priv struct MidiClipFile { track: u64, start: u64, len: u64, offset: u64 = 0, loop_len: u64 = 0, notes: Vec<NoteFile> = [], controls: Vec<ControlFile> = [], takes: Vec<MidiTakeFile> = [], take: u64 = 0 }
 
 @derive(std.Json)
 priv struct ProjectFile {
@@ -81,6 +89,8 @@ priv struct ProjectFile {
     tracks: Vec<TrackFile>
     clips: Vec<ClipFile>
     midi_clips: Vec<MidiClipFile> = []
+    record_offset_ms: f32 = 0.0
+    loop_merge: bool = false
 }
 
 /// The file may have been edited by hand, so everything later used as an index, a file name or
@@ -94,7 +104,7 @@ priv fn ProjectFile.valid(p: ProjectFile) -> bool {
     }
     for c in p.midi_clips { if c.track >= p.tracks.len() || p.tracks[c.track].kind != "midi" || !c.valid() { return false } }
     for t in p.tracks {
-        if t.kind != "audio" && t.kind != "midi" { return false }
+        if (t.kind != "audio" && t.kind != "midi") || t.midi_channel > 16 { return false }
         if !autos_valid(t.autos) || mode_named(t.auto_mode) is .None { return false }
         if !slots_valid(t.inserts, if t.kind == "midi" { INSTRUMENT_SLOT + 1 } else { INSERTS }) { return false }
     }
@@ -151,8 +161,35 @@ priv fn MidiClipFile.valid(c: MidiClipFile) -> bool {
     let most = MAX_BARS * BAR_TICKS
     if c.start > most || c.len == 0 || c.len > most || c.offset > most || c.loop_len > most { return false }
     if c.loop_len > 0 && (c.loop_len < MIN_TICKS || c.offset >= c.loop_len) { return false }
-    for n in c.notes { if n.start > most || n.len == 0 || n.len > most || n.pitch > 127 || n.velocity == 0 || n.velocity > 127 { return false } }
+    if c.takes.len() > MAX_TAKES || (c.take > 0 && c.take >= c.takes.len()) { return false }
+    for t in c.takes { if !NoteFile.valid(t.notes) || !ControlFile.valid(t.controls) { return false } }
+    NoteFile.valid(c.notes) && ControlFile.valid(c.controls)
+}
+
+priv fn NoteFile.valid(notes: Vec<NoteFile>) -> bool {
+    let most = MAX_BARS * BAR_TICKS
+    for n in notes { if n.start > most || n.len == 0 || n.len > most || n.pitch > 127 || n.velocity == 0 || n.velocity > 127 || n.channel > 15 { return false } }
     true
+}
+
+priv fn ControlFile.valid(controls: Vec<ControlFile>) -> bool {
+    for e in controls {
+        if e.status != CONTROL_CHANGE && e.status != PRESSURE && e.status != PITCH_BEND { return false }
+        if e.at > MAX_BARS * BAR_TICKS || e.channel > 15 || e.a > 127 || e.b > 127 || (e.status == CONTROL_CHANGE && e.a >= CC_MODES) { return false }
+    }
+    true
+}
+
+priv fn NoteFile.all_of(notes: Vec<Note>) -> Vec<NoteFile> { [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in notes] }
+
+priv fn NoteFile.notes(files: Vec<NoteFile>) -> Vec<Note> { [Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in files] }
+
+priv fn ControlFile.all_of(controls: Vec<Control>) -> Vec<ControlFile> { [ControlFile { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in controls] }
+
+priv fn ControlFile.controls(files: Vec<ControlFile>) -> Vec<Control> {
+    let out = [Control { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in files]
+    sort_controls(mut out)
+    out
 }
 
 /// Every slot is below `count` and filled once.
@@ -220,7 +257,7 @@ priv fn ClipFile.of(s: State, c: Clip) -> ClipFile {
 priv fn TrackFile.of(t: Track) -> TrackFile {
     let sends: Vec<SendFile> = []
     for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
-    TrackFile { name: t.name.clone(), db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes }
+    TrackFile { name: t.name.clone(), db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel }
 }
 
 /// The strip for a stored one, with exactly `auxes` sends whatever the file held.
@@ -244,14 +281,16 @@ priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
         auto_mode: mode_named(t.auto_mode) ?? .Read
         show_auto: t.show_auto
         show_takes: t.show_takes
+        midi_from: t.midi_from.clone()
+        midi_channel: t.midi_channel
     }
 }
 
 priv fn ProjectFile.of(s: State) -> ProjectFile {
     let midi_clips: Vec<MidiClipFile> = []
     for c in s.midi_clips {
-        let notes = [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity } for n in c.notes]
-        midi_clips.push(MidiClipFile { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes })
+        let takes = [MidiTakeFile { notes: NoteFile.all_of(t.notes), controls: ControlFile.all_of(t.controls) } for t in c.takes]
+        midi_clips.push(MidiClipFile { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: NoteFile.all_of(c.notes), controls: ControlFile.all_of(c.controls), takes, take: c.take })
     }
     ProjectFile {
         version: PROJECT_VERSION
@@ -269,6 +308,8 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         tracks: [TrackFile.of(t) for t in s.tracks]
         clips: [ClipFile.of(s, c) for c in s.clips]
         midi_clips
+        record_offset_ms: s.record_offset_ms
+        loop_merge: s.loop_merge
     }
 }
 
@@ -369,6 +410,8 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
     s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), fx: p.master_fx.clamped(), inserts: InsertFile.inserts(p.master_inserts) }
     s.limiter = p.limiter.clamped()
+    s.record_offset_ms = std.f32.clamp(p.record_offset_ms, -OFFSET_MOST, OFFSET_MOST)
+    s.loop_merge = p.loop_merge
     s.auxes = if p.auxes.is_empty() { default_auxes() } else { [t.strip(0) for t in p.auxes] }
     s.tracks = [t.strip(s.auxes.len()) for t in p.tracks]
 }
@@ -409,8 +452,8 @@ priv fn take_clips(mut s: State, p: ProjectFile) -> u64 needs { Audio } {
         s.clips.push(clip)
     }
     for c in p.midi_clips {
-        let notes = [Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity } for n in c.notes]
-        s.midi_clips.push(MidiClip { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes })
+        let takes = [MidiTake { notes: NoteFile.notes(t.notes), controls: ControlFile.controls(t.controls) } for t in c.takes]
+        s.midi_clips.push(MidiClip { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: NoteFile.notes(c.notes), controls: ControlFile.controls(c.controls), takes, take: c.take })
     }
     missing
 }

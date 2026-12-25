@@ -136,6 +136,8 @@ void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const
     }
 }
 
+const void *plugins_instrument(uint32_t track) { return atomic_load_explicit(&slots[track][DAW_INSTRUMENT_SLOT].live, memory_order_acquire); }
+
 // Audio thread.
 void plugins_play(uint32_t track, const PluginTime *now, const DawMidi *events, uint32_t count, float *l, float *r, uint32_t n) {
     static const float silence[CHUNK];

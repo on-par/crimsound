@@ -161,8 +161,9 @@ static OSStatus au_render(Plugin *p, const PluginTime *now, const float *const i
         UInt32 count;
         AudioBuffer bufs[2];
     } list = {2, {{1, n * sizeof(float), out[0]}, {1, n * sizeof(float), out[1]}}};
-    AudioTimeStamp ts = {.mSampleTime = au->sample_time, .mHostTime = AudioGetCurrentHostTime(),
-                         .mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid};
+    // A bounce has no place in real time.
+    AudioTimeStamp ts = {.mSampleTime = au->sample_time, .mHostTime = now->offline ? 0 : AudioGetCurrentHostTime(),
+                         .mFlags = kAudioTimeStampSampleTimeValid | (now->offline ? 0 : kAudioTimeStampHostTimeValid)};
     AudioUnitRenderActionFlags flags = 0;
     OSStatus st = AudioUnitRender(au->unit, &flags, &ts, 0, n, (AudioBufferList *)&list);
     au->sample_time += n;
@@ -174,6 +175,40 @@ static OSStatus au_render(Plugin *p, const PluginTime *now, const float *const i
 
 static OSStatus au_midi(Plugin *p, const DawMidi *e) {
     return MusicDeviceMIDIEvent(((AuPlugin *)p)->unit, e->status, e->a, e->b, e->offset);
+}
+
+// Latency, tail and reset, on the main thread
+
+// Zero for a unit that does not have the property. In seconds.
+static double seconds_of(AuPlugin *au, AudioUnitPropertyID property, const char *op) {
+    Float64 value = 0;
+    UInt32 size = sizeof value;
+    OSStatus st = AudioUnitGetProperty(au->unit, property, kAudioUnitScope_Global, 0, &value, &size);
+    if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", op, st, au->base.id, @"taken for 0");
+    return st == noErr && value > 0 ? value : 0;
+}
+
+static uint32_t au_latency(Plugin *p) {
+    return (uint32_t)fmin(round(seconds_of((AuPlugin *)p, kAudioUnitProperty_Latency, "au.latency") * DAW_SAMPLE_RATE), UINT32_MAX);
+}
+
+static double au_tail(Plugin *p) { return seconds_of((AuPlugin *)p, kAudioUnitProperty_TailTime, "au.tail"); }
+
+static void au_reset(Plugin *p, bool offline) {
+    AuPlugin *au = (AuPlugin *)p;
+    UInt32 on = offline;
+    OSStatus st = AudioUnitSetProperty(au->unit, kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global, 0, &on, sizeof on);
+    // Many units have no such property, because they render the same either way.
+    if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.offline", st, p->id, offline ? @"renders as in real time" : @"may still render as offline");
+    st = AudioUnitReset(au->unit, kAudioUnitScope_Global, 0);
+    if (st != noErr) plugin_log("warn", "au.reset", st, p->id, @"may carry sound over");
+    au->sample_time = 0;
+}
+
+// Called on any thread.
+static void latency_changed(void *ctx, AudioUnit unit, AudioUnitPropertyID property, AudioUnitScope scope, AudioUnitElement element) {
+    (void)unit, (void)property, (void)scope, (void)element;
+    atomic_store(&((AuPlugin *)ctx)->base.latency_changed, true);
 }
 
 // Parameters, on the main thread
@@ -335,6 +370,8 @@ static void au_destroy(Plugin *p) {
     AuPlugin *au = (AuPlugin *)p;
     OSStatus st = au->listener ? AUListenerDispose(au->listener) : noErr;
     if (st != noErr) plugin_log("warn", "au.unlisten", st, p->id, @"");
+    st = AudioUnitRemovePropertyListenerWithUserData(au->unit, kAudioUnitProperty_Latency, latency_changed, au);
+    if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.unlisten", st, p->id, @"latency");
     st = AudioUnitUninitialize(au->unit);
     if (st != noErr) plugin_log("warn", "au.uninitialize", st, p->id, @"");
     st = AudioComponentInstanceDispose(au->unit);
@@ -344,6 +381,7 @@ static void au_destroy(Plugin *p) {
 
 static const PluginKind AU_KIND = {
     .render = au_render, .midi = au_midi, .save = au_save, .restore = au_restore, .get = au_get, .show = au_show,
+    .latency = au_latency, .tail = au_tail, .reset = au_reset,
     .open_view = au_open_view, .close_view = au_close_view, .destroy = au_destroy,
 };
 
@@ -388,6 +426,8 @@ static void finish(AudioUnit unit, OSStatus st, const char *id, PluginCreated cr
     }
     describe_params(au);
     watch_params(au);
+    st = AudioUnitAddPropertyListener(unit, kAudioUnitProperty_Latency, latency_changed, au);
+    if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.listen", st, id, @"a change of its latency goes unnoticed");
     created(&au->base, noErr);
 }
 

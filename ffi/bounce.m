@@ -1,0 +1,400 @@
+// Bouncing: a worker thread renders the detached graph in blocks of one size from a silent start, so
+// the same session gives the same bytes every time.
+#include "sink.h"
+#import <Foundation/Foundation.h>
+#include <CoreAudio/HostTime.h>
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <string.h>
+#include <unistd.h>
+
+#define SETTLE_FRAMES DAW_SAMPLE_RATE // before the range, stopped, for every gliding setting to arrive
+#define QUIET 3.1623e-5f              // -90 dBFS
+// Silence has to last longer than the built-in delay's longest echo before a tail counts as over.
+#define LEAST_QUIET 2.5
+#define MOST_QUIET 10.0
+#define MOST_TAIL (30ull * DAW_SAMPLE_RATE)
+#define FADE_FRAMES 4800 // on a tail that is cut off at the longest
+
+typedef struct {
+    uint32_t bus;
+    char path[1024], raw_path[1024];
+    Sink *sink;
+    FILE *raw;       // the audio before normalizing
+    Line wait;       // brings a stem as late as the full mix
+    void *tap, *stats;
+    float *held;     // the silence that may turn out to be the end, interleaved
+    float l[CHUNK], r[CHUNK], stereo[2 * CHUNK];
+} File;
+
+static File *files[DAW_BUSES];
+static uint32_t file_count;
+static DawBounceSpec spec;
+static double plugin_tail;
+static pthread_t worker;
+static bool running; // main thread
+static DawBounce result;
+static _Atomic float progress;
+static _Atomic bool cancelled, finished;
+
+static void free_files(void) {
+    for (uint32_t i = 0; i < file_count; i++) {
+        File *f = files[i];
+        sink_free(f->sink);
+        if (f->raw) {
+            fclose(f->raw);
+            if (unlink(f->raw_path) != 0) daw_log("warn", "bounce.delete", errno, f->raw_path);
+        }
+        free(atomic_load(&f->wait.frames));
+        free(f->tap);
+        free(f->stats);
+        free(f->held);
+        free(f);
+        files[i] = NULL;
+    }
+    file_count = 0;
+}
+
+static void silence_graph(bool offline) {
+    plugins_reset(offline);
+    buses_reset();
+    clips_reset();
+    midi_reset();
+    master_reset();
+    delays_reset();
+}
+
+// The worker thread
+
+static int32_t emit(File *f, const float *stereo, uint32_t n) {
+    if (!f->raw) return sink_write(f->sink, stereo, n);
+    if (fwrite(stereo, 2 * sizeof(float), n, f->raw) == n) return 0;
+    daw_log("error", "bounce.write", errno, f->raw_path);
+    return errno ? errno : EIO;
+}
+
+// Measures what is written, too, so the numbers are those of the file.
+static int32_t keep(File *f, const float *stereo, uint32_t n) {
+    for (uint32_t done = 0; done < n;) {
+        uint32_t m = n - done < CHUNK ? n - done : CHUNK;
+        float l[CHUNK], r[CHUNK];
+        for (uint32_t i = 0; i < m; i++) {
+            l[i] = stereo[2 * (done + i)];
+            r[i] = stereo[2 * (done + i) + 1];
+        }
+        LoudnessBlock block;
+        if (daw_loudness_tap(f->tap, l, m, r, m, &block)) daw_loudness_add(f->stats, &block);
+        done += m;
+    }
+    return emit(f, stereo, n);
+}
+
+// Renders a chunk into every file's `stereo`, all of them equally late.
+static void render(Clock *c, uint32_t n) {
+    Taps taps = {0};
+    float l[CHUNK], r[CHUNK];
+    for (uint32_t i = 0; i < file_count; i++) {
+        if (files[i]->bus == DAW_BUS_MASTER) continue;
+        taps.l[files[i]->bus] = files[i]->l;
+        taps.r[files[i]->bus] = files[i]->r;
+    }
+    engine_render_offline(c, &taps, l, r, n);
+    const Plan *plan = plan_now();
+    for (uint32_t i = 0; i < file_count; i++) {
+        File *f = files[i];
+        bool mix = f->bus == DAW_BUS_MASTER;
+        if (!mix) line_run(&f->wait, plan->total - (f->bus < DAW_BUS_AUX ? plan->tracks : plan->returns), f->l, f->r, n);
+        for (uint32_t k = 0; k < n; k++) {
+            f->stereo[2 * k] = mix ? l[k] : f->l[k];
+            f->stereo[2 * k + 1] = mix ? r[k] : f->r[k];
+        }
+    }
+}
+
+static float loudest(uint32_t from, uint32_t to) {
+    float peak = 0;
+    for (uint32_t i = 0; i < file_count; i++) peak = fmaxf(peak, clips_abs_peak(files[i]->stereo + 2 * from, 2 * (uint64_t)(to - from)));
+    return peak;
+}
+
+static int32_t keep_all(uint32_t from, uint32_t n) {
+    int32_t st = 0;
+    for (uint32_t i = 0; st == 0 && i < file_count; i++) st = keep(files[i], files[i]->stereo + 2 * from, n);
+    return st;
+}
+
+// Silence is held back until something follows it, and dropped if nothing does.
+static int32_t keep_tail(uint32_t from, uint32_t n, uint64_t *held) {
+    if (loudest(from, from + n) < QUIET) {
+        for (uint32_t i = 0; i < file_count; i++) memcpy(files[i]->held + 2 * *held, files[i]->stereo + 2 * from, 2 * n * sizeof(float));
+        *held += n;
+        return 0;
+    }
+    int32_t st = 0;
+    for (uint32_t i = 0; st == 0 && i < file_count; i++) st = keep(files[i], files[i]->held, (uint32_t)*held);
+    *held = 0;
+    return st ? st : keep_all(from, n);
+}
+
+static uint64_t quiet_frames(void) { return (uint64_t)(fmax(LEAST_QUIET, fmin(plugin_tail, MOST_QUIET)) * DAW_SAMPLE_RATE); }
+
+static uint64_t most_tail(void) {
+    if (spec.tail == DAW_TAIL_AUTO) return MOST_TAIL;
+    return spec.tail == DAW_TAIL_FIXED ? (uint64_t)llroundf(spec.tail_seconds * DAW_SAMPLE_RATE) : 0;
+}
+
+static int32_t render_range(uint64_t *written) {
+    Clock c = {.pos = spec.from, .was_pos = spec.from, .offline = true};
+    for (uint32_t done = 0; done < SETTLE_FRAMES; done += CHUNK) render(&c, CHUNK);
+
+    // The first frames out are still from before the range.
+    const uint64_t late = plan_now()->total, length = spec.to - spec.from, tail = most_tail(), quiet = quiet_frames();
+    const double whole = (double)(late + length + (spec.tail == DAW_TAIL_AUTO ? quiet : tail));
+    uint64_t rendered = 0, held = 0;
+    clock_set(&c, spec.from, true);
+    while (rendered < late + length + tail && held < quiet) {
+        if (atomic_load(&cancelled)) return DAW_ERR_CANCELLED;
+        uint32_t n = CHUNK;
+        if (rendered < length && length - rendered < n) n = (uint32_t)(length - rendered);
+        @autoreleasepool { render(&c, n); }
+        uint64_t first = rendered;
+        rendered += n;
+        if (rendered == length) clock_set(&c, spec.to, false);
+        atomic_store(&progress, (float)fmin((double)rendered / whole, 0.99) * (spec.normalize ? 0.8f : 1));
+        if (rendered <= late) continue;
+        // `at` counts frames of the file.
+        uint32_t from = first < late ? (uint32_t)(late - first) : 0;
+        uint64_t at = first + from - late;
+        int32_t st = 0;
+        if (at < length) {
+            uint32_t m = length - at < n - from ? (uint32_t)(length - at) : n - from;
+            st = keep_all(from, m);
+            from += m;
+            at += m;
+        }
+        if (st == 0 && from < n && at < length + tail) {
+            uint32_t m = length + tail - at < n - from ? (uint32_t)(length + tail - at) : n - from;
+            for (uint32_t k = 0; spec.tail == DAW_TAIL_AUTO && k < m; k++) {
+                uint64_t left = length + tail - at - k;
+                if (left > FADE_FRAMES) continue;
+                for (uint32_t i = 0; i < file_count; i++) {
+                    files[i]->stereo[2 * (from + k)] *= (float)(left - 1) / FADE_FRAMES;
+                    files[i]->stereo[2 * (from + k) + 1] *= (float)(left - 1) / FADE_FRAMES;
+                }
+            }
+            st = spec.tail == DAW_TAIL_AUTO ? keep_tail(from, m, &held) : keep_all(from, m);
+            at += m;
+        }
+        if (st != 0) return st;
+        *written = at - held;
+    }
+    return 0;
+}
+
+// One gain for all files, so stems keep their balance.
+static float normal_gain(void) {
+    float peak = 0;
+    for (uint32_t i = 0; i < file_count; i++) {
+        Loudness l;
+        daw_loudness_read(files[i]->stats, &l);
+        float db = spec.normalize == DAW_NORMALIZE_PEAK ? l.sample_peak : l.true_peak;
+        peak = i ? fmaxf(peak, db) : db;
+    }
+    if (peak <= -119) {
+        daw_log("warn", "bounce.normalize", 0, "there is only silence: nothing to bring to a level");
+        return 0;
+    }
+    return spec.target_db - peak;
+}
+
+static int32_t write_normal(float gain_db, uint64_t frames) {
+    float gain = powf(10, gain_db / 20), stereo[2 * CHUNK];
+    for (uint32_t i = 0; i < file_count; i++) {
+        File *f = files[i];
+        rewind(f->raw);
+        for (uint64_t done = 0; done < frames;) {
+            if (atomic_load(&cancelled)) return DAW_ERR_CANCELLED;
+            size_t n = fread(stereo, 2 * sizeof(float), CHUNK, f->raw);
+            if (n == 0) {
+                daw_log("error", "bounce.read", errno ? errno : EIO, f->raw_path);
+                return errno ? errno : EIO;
+            }
+            for (size_t k = 0; k < 2 * n; k++) stereo[k] *= gain;
+            int32_t st = sink_write(f->sink, stereo, (uint32_t)n);
+            if (st != 0) return st;
+            done += n;
+            atomic_store(&progress, 0.8f + 0.19f * ((float)i + (float)done / (float)frames) / (float)file_count);
+        }
+    }
+    return 0;
+}
+
+// All files get their names, or none is left behind.
+static int32_t commit(void) {
+    int32_t st = 0;
+    for (uint32_t i = 0; st == 0 && i < file_count; i++) st = sink_finish(files[i]->sink);
+    if (st == 0 && atomic_load(&cancelled)) st = DAW_ERR_CANCELLED;
+    for (uint32_t i = 0; st == 0 && i < file_count; i++) {
+        st = sink_commit(files[i]->sink);
+        for (uint32_t k = 0; st != 0 && k < i; k++)
+            if (unlink(files[k]->path) != 0) daw_log("warn", "bounce.delete", errno, files[k]->path);
+    }
+    return st;
+}
+
+static void *work(void *ctx) {
+    (void)ctx;
+    uint64_t begun = AudioGetCurrentHostTime(), frames = 0;
+    int32_t st = render_range(&frames);
+    float gain = 0;
+    for (uint32_t i = 0; i < file_count; i++) daw_loudness_end(files[i]->tap, files[i]->stats);
+    if (st == 0 && spec.normalize) {
+        gain = normal_gain();
+        st = write_normal(gain, frames);
+    }
+    if (st == 0) st = commit();
+    Loudness l;
+    daw_loudness_read(files[0]->stats, &l);
+    double took = (double)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime() - begun) / 1e9;
+    result = (DawBounce){
+        .state = st == 0 ? DAW_BOUNCE_DONE : st == DAW_ERR_CANCELLED ? DAW_BOUNCE_CANCELLED : DAW_BOUNCE_FAILED,
+        .status = st, .progress = 1, .files = file_count, .frames = frames, .gain_db = gain,
+        .speed = (float)((double)frames / DAW_SAMPLE_RATE / fmax(took, 1e-6)),
+        .momentary = l.momentary + gain, .short_term = l.short_term + gain, .integrated = l.integrated + gain,
+        .true_peak = l.true_peak + gain, .sample_peak = l.sample_peak + gain,
+    };
+    free_files();
+    atomic_store(&finished, true);
+    return NULL;
+}
+
+// The main thread
+
+static int32_t prepare(File *f) {
+    f->tap = calloc(1, master_tap_bytes());
+    f->stats = calloc(1, master_stats_bytes());
+    if (spec.tail == DAW_TAIL_AUTO) f->held = malloc((quiet_frames() + CHUNK) * 2 * sizeof(float));
+    if (!f->tap || !f->stats || (spec.tail == DAW_TAIL_AUTO && !f->held) || (f->bus != DAW_BUS_MASTER && !line_prepare(&f->wait))) {
+        daw_log("error", "bounce.start", DAW_ERR_NO_MEMORY, f->path);
+        return DAW_ERR_NO_MEMORY;
+    }
+    if (spec.normalize) {
+        if (!sink_temporary(f->raw_path, sizeof f->raw_path, f->path, ".raw.partial")) return kAudio_ParamError;
+        f->raw = fopen(f->raw_path, "wb+");
+        if (!f->raw) {
+            int32_t st = errno;
+            daw_log("error", "bounce.start", st, f->raw_path);
+            return st;
+        }
+    }
+    return sink_open(&f->sink, f->path, &spec);
+}
+
+static int32_t check(void) {
+    if (running || engine_recording()) {
+        daw_log("warn", "bounce.start", DAW_ERR_BUSY, "recording or bouncing already");
+        return DAW_ERR_BUSY;
+    }
+    bool sane = file_count > 0 && spec.to > spec.from && spec.format <= DAW_MP3 && spec.tail <= DAW_TAIL_FIXED && spec.normalize <= DAW_NORMALIZE_TRUE_PEAK
+                && spec.tail_seconds >= 0 && spec.tail_seconds <= 600 && isfinite(spec.target_db);
+    if (!sane) {
+        daw_log("warn", "bounce.start", kAudio_ParamError, "nothing to write, an empty range or unusable settings");
+        return kAudio_ParamError;
+    }
+    uint64_t bytes = (spec.to - spec.from + most_tail()) * 2 * spec.bits / 8;
+    if (spec.format == DAW_WAV && bytes > UINT32_MAX - 4096) {
+        daw_log("warn", "bounce.start", DAW_ERR_TOO_LONG, "a WAV file ends at 4 GB");
+        return DAW_ERR_TOO_LONG;
+    }
+    return 0;
+}
+
+void daw_bounce_clear(void) {
+    if (!running) free_files();
+}
+
+int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len) {
+    if (running || bus >= DAW_BUSES || file_count == DAW_BUSES || path_len == 0 || path_len >= sizeof files[0]->path) {
+        daw_log("warn", "bounce.add", running ? DAW_ERR_BUSY : DAW_ERR_LIMIT, "no such bus, or an unusable path");
+        return running ? DAW_ERR_BUSY : DAW_ERR_LIMIT;
+    }
+    File *f = calloc(1, sizeof *f);
+    if (!f) {
+        daw_log("error", "bounce.add", DAW_ERR_NO_MEMORY, "");
+        return DAW_ERR_NO_MEMORY;
+    }
+    f->bus = bus;
+    memcpy(f->path, path, path_len);
+    files[file_count++] = f;
+    return 0;
+}
+
+int32_t daw_bounce_start(const DawBounceSpec *wanted) {
+    if (running) return DAW_ERR_BUSY;
+    spec = *wanted;
+    plugin_tail = plugins_tail();
+    int32_t st = check();
+    for (uint32_t i = 0; st == 0 && i < file_count; i++) st = prepare(files[i]);
+    daw_audio_stop();
+    if (st == 0 && !engine_detach()) st = DAW_ERR_BUSY;
+    if (st != 0) {
+        free_files();
+        result = (DawBounce){.state = DAW_BOUNCE_FAILED, .status = st};
+        return st;
+    }
+    silence_graph(true);
+    atomic_store(&cancelled, false);
+    atomic_store(&finished, false);
+    atomic_store(&progress, 0);
+    result = (DawBounce){.state = DAW_BOUNCE_RUNNING, .files = file_count};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 << 20); // plugins may expect as much as on a main thread
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    int err = pthread_create(&worker, &attr, work, NULL);
+    pthread_attr_destroy(&attr);
+    if (err) {
+        daw_log("error", "bounce.start", err, "no thread to render on");
+        free_files();
+        silence_graph(false);
+        engine_attach();
+        result = (DawBounce){.state = DAW_BOUNCE_FAILED, .status = err};
+        return err;
+    }
+    running = true;
+    app_keep_awake(true);
+    daw_log("info", "bounce.start", 0, "rendering");
+    return 0;
+}
+
+void daw_bounce_cancel(void) { atomic_store(&cancelled, true); }
+
+void bounce_poll(void) {
+    if (!running || !atomic_load(&finished)) return;
+    pthread_join(worker, NULL);
+    running = false;
+    silence_graph(false);
+    engine_attach();
+    app_keep_awake(false);
+    char line[160];
+    snprintf(line, sizeof line, "files=%u frames=%llu speed=%.1fx integrated=%.1f LUFS true_peak=%.1f dBTP", result.files, result.frames, result.speed, result.integrated, result.true_peak);
+    bool done = result.state == DAW_BOUNCE_DONE;
+    daw_log(done || result.state == DAW_BOUNCE_CANCELLED ? "info" : "error", "bounce.end", result.status, done ? line : "no file was kept");
+}
+
+void bounce_stop(void) {
+    if (!running) {
+        free_files();
+        return;
+    }
+    daw_bounce_cancel();
+    while (!atomic_load(&finished)) usleep(1000);
+    bounce_poll();
+}
+
+void daw_bounce_status(DawBounce *out) {
+    *out = running ? (DawBounce){.state = DAW_BOUNCE_RUNNING, .progress = atomic_load(&progress)} : result;
+}
+
+uint32_t daw_bounce_has_mp3(void) { return mp3_available(); }

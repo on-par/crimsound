@@ -1,63 +1,116 @@
-/// The top bar: transport buttons, clock, scrubber, tempo, project buttons and audio status.
+/// The bar at the top, with brand, panels, transport and clock, and the status line at the bottom.
 namespace daw
 
 pub fn draw_transport(s: State, mut v: ui.View<Msg>) {
     let e = s.engine
     // The window's close, minimize and zoom buttons lie over the bar's left end.
-    let bar = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets { left: 76.0, right: 12.0 } })
-    v.row("transport", ui.Box { h: .Fixed { pt: 64.0 }, gap: 6.0, align: .Center, style: bar }) { mut v =>
-        symbol_button(mut v, "rewind", "Go to start", "backward.end.fill", false, BLUE, .Rewind)
-        symbol_button(mut v, "stop", "Stop", "stop.fill", false, BLUE, .Stop)
-        symbol_button(mut v, "play", "Play", "play.fill", e.playing != 0, 0x2f9e4c, .TogglePlay)
-        symbol_button(mut v, "record", "Record", "record.circle", e.recording != 0, RED, .Record)
-        symbol_button(mut v, "loop", "Loop", "repeat", s.loop_on, 0xb8952a, .ToggleLoop)
-        symbol_button(mut v, "click", "Metronome", "metronome", s.metronome, PURPLE, .ToggleMetronome)
-        v.spacer("s1", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
-        draw_clock(s, mut v)
-        v.spacer("s2", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
-        v.col("scrub", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-            v.text("cap", "POSITION", v.style(ink(9.0, ui.FACE_MEDIUM, MUTED, .Left)))
-            let song = s.song_frames().to_f64()
-            let at = (e.position.to_f64() / song).to_f32()
-            ui.kit.slider(mut v, "slider", "Playhead", at, ui.kit.SliderSpec { width: 136.0 }, .Dark) { r => Msg.Seek { frame: (r.to_f64() * song).to_u64() } }
-        }
-        v.col("tempo", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-            v.text("cap", "TEMPO  ${std.text.fmt_f32_fixed(s.bpm, 0)} BPM", v.style(ink(9.0, ui.FACE_MEDIUM, MUTED, .Left)))
-            ui.kit.slider(mut v, "slider", "Tempo", s.bpm, ui.kit.SliderSpec { min: BPM_MIN, max: BPM_MAX, step: 1.0, width: 110.0 }, .Dark) { b => Msg.Bpm { value: b } }
-        }
+    let bar = v.style(ui.Style { bg: .Some(rgb(0x1f2229)), pad: ui.Insets { left: 78.0, right: 10.0 } })
+    v.row("transport", ui.Box { h: .Fixed { pt: TOP_H }, gap: 3.0, align: .Center, style: bar }) { mut v =>
+        draw_brand(mut v)
+        space_by(mut v, "g1", 4.0)
+        symbol_button(mut v, "inspector", "Inspector", Symbol { name: "sidebar.left", on: s.show_inspector }, .ToggleInspector)
+        symbol_button(mut v, "mixer", "Mixer", Symbol { name: "slider.vertical.3", on: s.show_mixer && !s.roll.open }, .ToggleMixer)
+        symbol_button(mut v, "rack", "FX rack", Symbol { name: "dial.medium", on: s.show_rack }, .ToggleRack)
+        symbol_button(mut v, "roll", "Piano roll", Symbol { name: "pianokeys", on: s.roll.open }, .ToggleRoll)
+        space_by(mut v, "g2", 4.0)
+        symbol_button(mut v, "undo", "Undo", Symbol { name: "arrow.uturn.backward", w: 24.0, alpha: if s.history.undo.is_empty() { 0.35 } else { 1.0 } }, .Undo)
+        symbol_button(mut v, "redo", "Redo", Symbol { name: "arrow.uturn.forward", w: 24.0, alpha: if s.history.redo.is_empty() { 0.35 } else { 1.0 } }, .Redo)
         v.space()
-        v.col("status", ui.Box { w: .Fixed { pt: 200.0 }, gap: 4.0 }) { mut v =>
-            v.row("device", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                let ok = e.output_status == 0
-                v.rect("lamp", ui.Box { style: v.style(ui.Style { radius: 4.0, ..filled(if ok { GREEN } else { YELLOW }) }), ..fixed(8.0, 8.0) })
-                let out = if ok { if e.midi_sources > 0 { "48 kHz, ${e.midi_sources} MIDI in" } else { "Audio on, 48 kHz" } } else { "No output (${e.output_status}), silent clock" }
-                v.text("label", if e.input_open != 0 { "$out, input live" } else { out }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
-            }
-            v.text_box("message", s.message, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+        symbol_button(mut v, "rewind", "Go to start", Symbol { name: "backward.end.fill" }, .Rewind)
+        symbol_button(mut v, "stop", "Stop", Symbol { name: "stop.fill" }, .Stop)
+        symbol_button(mut v, "play", "Play", Symbol { name: "play.fill", on: e.playing != 0, lit: 0x15803d }, .TogglePlay)
+        symbol_button(mut v, "record", "Record", Symbol { name: "record.circle", on: e.recording != 0, lit: CRIMSON, tint: CRIMSON }, .Record)
+        symbol_button(mut v, "loop", "Loop", Symbol { name: "repeat", tint: if s.loop_on { AMBER } else { MUTED } }, .ToggleLoop)
+        symbol_button(mut v, "click", "Metronome", Symbol { name: "metronome", tint: if s.metronome { AMBER } else { MUTED } }, .ToggleMetronome)
+        space_by(mut v, "g3", 4.0)
+        draw_lcd(s, mut v)
+        space_by(mut v, "g4", 4.0)
+        draw_mini_meter(s.master, mut v)
+        v.space()
+        chip(mut v, "load", "Open", false, LIT, 42.0, .Load)
+        chip(mut v, "save", "Save", false, LIT, 42.0, .Save)
+        chip(mut v, "export", "Export", true, CRIMSON, 56.0, .OpenExport)
+    }
+}
+
+/// The app's mark, a meter arc with its needle, and its name.
+priv fn draw_brand(mut v: ui.View<Msg>) {
+    v.stack("mark", fixed(22.0, 22.0)) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 22.0, 22.0), fill: rgb(LCD), radius: 5.5, border_w: 1.0, border_color: rgb(EDGE) })
+        v.canvas_static("dial", ui.Size { w: 22.0, h: 22.0 }) { mut c =>
+            let middle = ui.canvas.Pt.new(11.0, 15.0)
+            c.arc(middle, 7.5, std.f32.PI * 1.12, std.f32.PI * 1.88, ui.canvas.StrokeStyle { width: 1.8, ink: rgb(TEXT), caps: 1u32 })
+            c.line(middle, ui.canvas.Pt.new(15.0, 8.5), ui.canvas.StrokeStyle { width: 1.8, ink: rgb(CRIMSON), caps: 1u32 })
         }
-        v.col("editors", ui.Box { w: .Fixed { pt: 52.0 }, gap: 4.0 }) { mut v =>
-            chip(mut v, "roll", "Piano", s.roll.open, 0x8fd0ff, 52.0, .ToggleRoll)
-            chip(mut v, "typing", if s.typing { "Keys C${s.octave.to_i32() - 1}" } else { "Keys" }, s.typing, GREEN, 52.0, .ToggleTyping)
+    }
+    v.text_box("brand", "CrimSound", .Fixed { pt: 74.0 }, .Fixed { pt: 18.0 }, v.style(ink(13.5, ui.FACE_BOLD, TEXT, .Left)))
+}
+
+/// One reading: large over its unit.
+priv fn cell(mut v: ui.View<Msg>, key: str, value: str, unit: str, w: f32, size: f32) {
+    v.stack(key, fixed(w, 34.0)) { mut v => cell_text(mut v, value, unit, w, size) }
+}
+
+priv fn cell_text(mut v: ui.View<Msg>, value: str, unit: str, w: f32, size: f32) {
+    let _ = v.paint_text(value, ui.PaintText { at: ui.Rect.new(0.0, 2.0, w, 20.0), color: rgb(LCD_TEXT), font: ui.Font.aligned(size, ui.FACE_TABULAR_MONO, .Left) })
+    write_at(mut v, unit, 0.0, 21.0, w, 7.5, rgb(FAINT))
+}
+
+/// Two small readings, one over the other.
+priv fn pair(mut v: ui.View<Msg>, key: str, upper: str, lower: str, w: f32) {
+    v.stack(key, fixed(w, 34.0)) { mut v =>
+        let _ = v.paint_text(upper, ui.PaintText { at: ui.Rect.new(0.0, 3.0, w, 14.0), color: rgb(0xf3c7a6), font: ui.Font.aligned(9.5, ui.FACE_TABULAR_MONO, .Left) })
+        let _ = v.paint_text(lower, ui.PaintText { at: ui.Rect.new(0.0, 17.0, w, 14.0), color: rgb(0xf3c7a6), font: ui.Font.aligned(9.5, ui.FACE_TABULAR_MONO, .Left) })
+    }
+}
+
+priv fn draw_lcd(s: State, mut v: ui.View<Msg>) {
+    let e = s.engine
+    let well = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 1.0), bg: .Some(rgb(LCD)), border_w: 1.0, border: .Some(rgb(0x2a2e36)) })
+    v.row("lcd", ui.Box { w: .Fixed { pt: 378.0 }, h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, style: well }) { mut v =>
+        cell(mut v, "bars", s.bar_text(e.position), "BAR  BEAT  DIV", 92.0, 16.0)
+        cell(mut v, "time", time_text(e.position), "MIN  SEC", 84.0, 14.0)
+        v.stack("tempo", fixed(48.0, 34.0)) { mut v =>
+            cell_text(mut v, std.text.fmt_f32_fixed(s.bpm, 1), "BPM", 48.0, 14.0)
+            clear_button(mut v, "hit", "Tempo", .Bpm { value: 120.0 })
+            v.describe(0u8, "${std.text.fmt_f32_fixed(s.bpm, 1)} beats per minute")
+            // Up is faster, two points to a beat.
+            v.on_drag { ev => if ev.kind is .Cancel | .End { .Some(.Release) } else { .Some(.DragBpm { begins: ev.kind is .Start, by: -ev.dy * 0.5 }) } }
+            v.on_key(.Up, ui.Mods {}, .Bpm { value: s.bpm + 1.0 })
+            v.on_key(.Down, ui.Mods {}, .Bpm { value: s.bpm - 1.0 })
         }
-        v.col("files", ui.Box { w: .Fixed { pt: 46.0 }, gap: 4.0 }) { mut v =>
-            chip(mut v, "load", "Load", false, BLUE, 46.0, .Load)
-            chip(mut v, "save", "Save", false, BLUE, 46.0, .Save)
+        pair(mut v, "format", "4/4", "48 kHz", 40.0)
+        pair(mut v, "load", "${e.block} smp", "CPU ${std.text.fmt_f32_fixed(s.load * 100.0, 0)}%", 54.0)
+    }
+}
+
+/// The master's level, lying on its side.
+priv fn draw_mini_meter(t: Track, mut v: ui.View<Msg>) {
+    let w: f32 = 64.0
+    v.stack("mini", fixed(w, 16.0)) { mut v =>
+        for side in 0..2u64 {
+            let y = side.to_f32() * 8.0 + 1.0
+            let level = scale_of(if side == 0 { t.meter.peak_l } else { t.meter.peak_r })
+            fill(mut v, 0.0, y, w, 6.0, rgb(LCD), 2.0)
+            for z in ZONES { fill(mut v, z.from * w, y, (std.f32.min(level, z.to) - z.from) * w, 6.0, rgb(z.color)) }
+            let hold = scale_of(if side == 0 { t.hold_l } else { t.hold_r })
+            if hold > 0.0 { fill(mut v, std.f32.min(hold * w, w - 1.5), y, 1.5, 6.0, rgb(0xffffff)) }
         }
     }
 }
 
-priv fn draw_clock(s: State, mut v: ui.View<Msg>) {
-    let well = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(12.0, 5.0), bg: .Some(rgb(WELL)) })
-    v.row("clock", ui.Box { w: .Fixed { pt: 230.0 }, h: .Fixed { pt: 46.0 }, gap: 8.0, style: well }) { mut v =>
-        let big = v.style(ink(18.0, ui.FACE_MONO, 0x8fd0ff, .Left))
-        let cap = v.style(ink(9.0, ui.FACE_MEDIUM, MUTED, .Left))
-        v.col("bars", ui.Box { w: .Fixed { pt: 96.0 } }) { mut v =>
-            v.text("value", s.bar_text(s.engine.position), big)
-            v.text("cap", "BAR . BEAT . DIV", cap)
-        }
-        v.col("time", ui.Box {}) { mut v =>
-            v.text("value", time_text(s.engine.position), big)
-            v.text("cap", "MIN : SEC", cap)
-        }
+pub fn draw_status(s: State, mut v: ui.View<Msg>) {
+    let e = s.engine
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("status", ui.Box { h: .Fixed { pt: STATUS_H }, gap: 6.0, align: .Center, style: st }) { mut v =>
+        let ok = e.output_status == 0
+        let small = v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left))
+        v.rect("lamp", ui.Box { style: v.style(ui.Style { radius: 3.5, ..filled(if ok { GREEN } else { AMBER }) }), ..fixed(7.0, 7.0) })
+        let out = if ok { "Audio on, 48 kHz stereo" } else { "No output device (${e.output_status}), silent clock" }
+        let midi = if e.midi_sources > 0 { ", ${e.midi_sources} MIDI in" } else { "" }
+        v.text_box("device", "$out$midi${if e.input_open != 0 { ", input live" } else { "" }}", .Fixed { pt: 252.0 }, .Fixed { pt: 14.0 }, small)
+        v.text_box("message", s.message, .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        let late = if e.latency == 0 { "No latency to compensate" } else { "PDC ${e.latency} samples, ${ms_text(e.latency.to_f32() / 48.0)}" }
+        v.text_box("latency", late, .Fixed { pt: 190.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Right)))
     }
 }

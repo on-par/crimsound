@@ -79,6 +79,23 @@ priv fn coefs(shape: Shape, hz: f32, db: f32, q: f32) -> Coefs {
     }
 }
 
+/// How much a filter with these coefficients raises a frequency, in dB. For the UI, which draws it.
+priv fn Coefs.response_db(c: Coefs, hz: f32) -> f32 {
+    let g = c.a2 / c.a1
+    let k = (1.0 / c.a1 - 1.0) / g - g
+    let w = std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32()) / g
+    // m0 + (m1 s + m2) / (s s + k s + 1), with s = iw
+    let (re, im) = (1.0 - w * w, k * w)
+    let square = re * re + im * im
+    let x = c.m0 + (c.m2 * re + c.m1 * w * im) / square
+    let y = (c.m1 * w * re - c.m2 * im) / square
+    10.0 * std.f32.log10(std.f32.max(x * x + y * y, 0.000001))
+}
+
+pub fn EqParams.response_db(p: EqParams, hz: f32) -> f32 {
+    coefs(.LowShelf, p.low_hz, p.low_db, p.low_q).response_db(hz) + coefs(.Peak, p.mid_hz, p.mid_db, p.mid_q).response_db(hz) + coefs(.HighShelf, p.high_hz, p.high_db, p.high_q).response_db(hz)
+}
+
 @inline
 priv fn filter(mut s: Svf, c: Coefs, x: f32) -> f32 {
     let v3 = x - s.b
@@ -127,26 +144,31 @@ priv const KNEE_DB: f32 = 6.0
 priv const LN_PER_DB: f32 = 0.115129255
 priv const DB_PER_LN: f32 = 8.685889638
 
+/// The gain reduction a steady level leads to.
+@inline
+priv fn CompParams.reduction_at(p: CompParams, level_db: f32) -> f32 {
+    let into = level_db - p.threshold_db + KNEE_DB * 0.5
+    if into <= 0.0 { return 0.0 }
+    (1.0 - 1.0 / p.ratio) * (if into < KNEE_DB { into * into / (2.0 * KNEE_DB) } else { into - KNEE_DB * 0.5 })
+}
+
+/// What a steady level leaves the compressor at. For the UI, which draws it.
+pub fn CompParams.level_after(p: CompParams, level_db: f32) -> f32 { level_db - p.reduction_at(level_db) + p.makeup_db }
+
 /// A feed-forward compressor with a soft knee. Both sides share one detector, so the image holds still.
 priv fn run_comp(mut s: CompState, p: CompParams, mut l: [f32], mut r: [f32]) -> f32 {
     if !p.on && s.reduction < 0.01 && s.makeup < 0.01 {
         s = CompState {}
         return 0.0
     }
-    let slope = 1.0 - 1.0 / p.ratio
-    let knee_from = p.threshold_db - KNEE_DB * 0.5
-    let quiet = std.f32.exp(knee_from * LN_PER_DB)
+    let quiet = std.f32.exp((p.threshold_db - KNEE_DB * 0.5) * LN_PER_DB)
     let attack = glide(p.attack_ms)
     let release = glide(if p.on { p.release_ms } else { 20.0 })
     let makeup = if p.on { p.makeup_db } else { 0.0 }
     let most: f32 = 0.0
     for i in 0..l.len() {
         let level = std.f32.max(l[i].abs(), r[i].abs())
-        let wanted: f32 = 0.0
-        if p.on && level > quiet {
-            let into = std.f32.ln(level) * DB_PER_LN - knee_from
-            wanted = slope * (if into < KNEE_DB { into * into / (2.0 * KNEE_DB) } else { into - KNEE_DB * 0.5 })
-        }
+        let wanted = if p.on && level > quiet { p.reduction_at(std.f32.ln(level) * DB_PER_LN) } else { 0.0 }
         s.held = std.f32.max(wanted, s.held + (wanted - s.held) * release)
         s.reduction += (s.held - s.reduction) * attack
         s.makeup += (makeup - s.makeup) * 0.002

@@ -1,0 +1,255 @@
+// WAV and FLAC through ExtAudioFile, MP3 through libmp3lame if that is installed. Samples are turned
+// into whole numbers here, not by the system, so equal audio gives equal bytes.
+#include "sink.h"
+#include <dlfcn.h>
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define MAX_PATH_BYTES 1024
+#define PIECE 1024 // frames converted at a time
+
+struct Sink {
+    char path[MAX_PATH_BYTES], partial[MAX_PATH_BYTES];
+    uint32_t bits, dither;
+    uint64_t noise; // the dither's generator, begun alike for every file
+    ExtAudioFileRef file;
+    FILE *mp3;
+    void *lame;
+    bool created, committed;
+};
+
+// libmp3lame, as far as it is used. It is looked up when the first MP3 is asked for.
+typedef struct {
+    void *(*init)(void);
+    int (*channels)(void *, int);
+    int (*rate_in)(void *, int);
+    int (*rate_out)(void *, int);
+    int (*kbps)(void *, int);
+    int (*mode)(void *, int);
+    int (*quality)(void *, int);
+    int (*vbr)(void *, int);
+    int (*vbr_quality)(void *, float);
+    int (*write_tag)(void *, int);
+    int (*begin)(void *);
+    int (*encode)(void *, const float *, int, unsigned char *, int);
+    int (*flush)(void *, unsigned char *, int);
+    size_t (*tag)(void *, unsigned char *, size_t);
+    int (*close)(void *);
+} Lame;
+
+static const Lame *lame(void) {
+    static Lame found;
+    static int state; // 1 found, -1 not
+    if (state) return state > 0 ? &found : NULL;
+    static const char *places[] = {"@executable_path/libmp3lame.dylib", "/opt/homebrew/lib/libmp3lame.dylib", "/usr/local/lib/libmp3lame.dylib", "libmp3lame.dylib"};
+    void *lib = NULL;
+    for (size_t i = 0; !lib && i < sizeof places / sizeof *places; i++) lib = dlopen(places[i], RTLD_LAZY | RTLD_LOCAL);
+    const struct { const char *name; void *at; } wanted[] = {
+        {"lame_init", &found.init}, {"lame_set_num_channels", &found.channels}, {"lame_set_in_samplerate", &found.rate_in},
+        {"lame_set_out_samplerate", &found.rate_out}, {"lame_set_brate", &found.kbps}, {"lame_set_mode", &found.mode},
+        {"lame_set_quality", &found.quality}, {"lame_set_VBR", &found.vbr}, {"lame_set_VBR_quality", &found.vbr_quality},
+        {"lame_set_bWriteVbrTag", &found.write_tag}, {"lame_init_params", &found.begin},
+        {"lame_encode_buffer_interleaved_ieee_float", &found.encode}, {"lame_encode_flush", &found.flush},
+        {"lame_get_lametag_frame", &found.tag}, {"lame_close", &found.close},
+    };
+    state = lib ? 1 : -1;
+    for (size_t i = 0; state > 0 && i < sizeof wanted / sizeof *wanted; i++) {
+        void *symbol = dlsym(lib, wanted[i].name);
+        if (!symbol) {
+            daw_log("warn", "mp3.load", DAW_ERR_NO_ENCODER, wanted[i].name);
+            state = -1;
+        }
+        memcpy(wanted[i].at, &symbol, sizeof symbol);
+    }
+    daw_log("info", "mp3.load", state > 0 ? 0 : DAW_ERR_NO_ENCODER, state > 0 ? "libmp3lame found" : "libmp3lame is not installed: no MP3 export");
+    return state > 0 ? &found : NULL;
+}
+
+bool mp3_available(void) { return lame() != NULL; }
+
+bool sink_temporary(char *out, size_t cap, const char *path, const char *suffix) {
+    const char *slash = strrchr(path, '/');
+    int folder = slash ? (int)(slash - path) + 1 : 0;
+    int n = snprintf(out, cap, "%.*s.%s%s", folder, path, path + folder, suffix);
+    return n > 0 && (size_t)n < cap;
+}
+
+static int32_t file_error(const char *op, const char *path) {
+    int32_t st = errno ? errno : EIO;
+    daw_log("error", op, st, path);
+    return st;
+}
+
+static int32_t open_mp3(Sink *s, uint32_t kbps) {
+    const Lame *m = lame();
+    if (!m) return DAW_ERR_NO_ENCODER;
+    if (!(s->lame = m->init())) {
+        daw_log("error", "mp3.open", DAW_ERR_NO_MEMORY, "");
+        return DAW_ERR_NO_MEMORY;
+    }
+    m->channels(s->lame, 2);
+    m->rate_in(s->lame, DAW_SAMPLE_RATE);
+    m->rate_out(s->lame, DAW_SAMPLE_RATE);
+    m->mode(s->lame, 1); // joint stereo
+    m->quality(s->lame, 2);
+    if (kbps) {
+        m->kbps(s->lame, (int)kbps);
+    } else {
+        m->vbr(s->lame, 4); // vbr_mtrh
+        m->vbr_quality(s->lame, 0);
+    }
+    m->write_tag(s->lame, 1);
+    int r = m->begin(s->lame);
+    if (r < 0) {
+        daw_log("error", "mp3.open", r, "the encoder refuses these settings");
+        return DAW_ERR_NO_ENCODER;
+    }
+    s->mp3 = fopen(s->partial, "wb+");
+    s->created = s->mp3 != NULL;
+    return s->mp3 ? 0 : file_error("mp3.open", s->partial);
+}
+
+static int32_t open_pcm(Sink *s, bool flac) {
+    bool floats = s->bits == 32;
+    uint32_t frame = s->bits / 8 * 2;
+    // What is handed over is what a WAV file holds, so nothing is converted on the way.
+    AudioStreamBasicDescription pcm = {
+        .mSampleRate = DAW_SAMPLE_RATE, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsPacked | (floats ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger),
+        .mBytesPerPacket = frame, .mFramesPerPacket = 1, .mBytesPerFrame = frame, .mChannelsPerFrame = 2, .mBitsPerChannel = s->bits,
+    };
+    AudioStreamBasicDescription in_file = pcm;
+    if (flac) in_file = (AudioStreamBasicDescription){
+        .mSampleRate = DAW_SAMPLE_RATE, .mFormatID = kAudioFormatFLAC, .mChannelsPerFrame = 2,
+        .mFormatFlags = s->bits == 16 ? kAppleLosslessFormatFlag_16BitSourceData : kAppleLosslessFormatFlag_24BitSourceData,
+    };
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const uint8_t *)s->partial, (CFIndex)strlen(s->partial), false);
+    if (!url) {
+        daw_log("error", "export.url", kAudio_ParamError, s->partial);
+        return kAudio_ParamError;
+    }
+    OSStatus st = ExtAudioFileCreateWithURL(url, flac ? kAudioFileFLACType : kAudioFileWAVEType, &in_file, NULL, kAudioFileFlags_EraseFile, &s->file);
+    CFRelease(url);
+    s->created = st == noErr;
+    if (st == noErr) st = ExtAudioFileSetProperty(s->file, kExtAudioFileProperty_ClientDataFormat, sizeof pcm, &pcm);
+    if (st != noErr) daw_log("error", "export.open", st, s->partial);
+    return st;
+}
+
+int32_t sink_open(Sink **out, const char *path, const DawBounceSpec *spec) {
+    Sink *s = calloc(1, sizeof *s);
+    if (!s) {
+        daw_log("error", "export.open", DAW_ERR_NO_MEMORY, path);
+        return DAW_ERR_NO_MEMORY;
+    }
+    *out = s;
+    s->bits = spec->format == DAW_MP3 ? 32 : spec->bits;
+    s->dither = spec->dither && s->bits < 32;
+    s->noise = 0x9e3779b97f4a7c15u;
+    bool known = spec->format <= DAW_MP3 && (s->bits == 16 || s->bits == 24 || (s->bits == 32 && spec->format != DAW_FLAC));
+    if (!known || strlcpy(s->path, path, sizeof s->path) >= sizeof s->path || !sink_temporary(s->partial, sizeof s->partial, path, ".partial")) {
+        daw_log("error", "export.open", kAudio_ParamError, "no such format, or the path is too long");
+        return kAudio_ParamError;
+    }
+    return spec->format == DAW_MP3 ? open_mp3(s, spec->kbps) : open_pcm(s, spec->format == DAW_FLAC);
+}
+
+// Evenly spread over 0 to 1 (xorshift64*).
+static double noise(Sink *s) {
+    s->noise ^= s->noise >> 12;
+    s->noise ^= s->noise << 25;
+    s->noise ^= s->noise >> 27;
+    return (double)(s->noise * 0x2545f4914f6cdd1du >> 11) * 0x1p-53;
+}
+
+// One sample as a whole number, with triangular noise of a step either way if dithered.
+static int32_t whole(Sink *s, float x) {
+    double top = s->bits == 16 ? 32768.0 : 8388608.0, v = (double)x * top;
+    if (s->dither) v += noise(s) - noise(s);
+    return (int32_t)lrint(fmax(-top, fmin(top - 1, v)));
+}
+
+static int32_t write_pcm(Sink *s, const float *stereo, uint32_t frames) {
+    uint8_t bytes[PIECE * 2 * 4];
+    if (s->bits == 32) {
+        memcpy(bytes, stereo, frames * 8);
+    } else {
+        for (uint32_t i = 0; i < frames * 2; i++) {
+            int32_t v = whole(s, stereo[i]);
+            for (uint32_t b = 0; b < s->bits / 8; b++) bytes[i * (s->bits / 8) + b] = (uint8_t)((uint32_t)v >> (8 * b));
+        }
+    }
+    AudioBufferList list = {1, {{2, frames * s->bits / 4, bytes}}};
+    OSStatus st = ExtAudioFileWrite(s->file, frames, &list);
+    if (st != noErr) daw_log("error", "export.write", st, s->partial);
+    return st;
+}
+
+static int32_t put_mp3(Sink *s, const uint8_t *bytes, int n) {
+    if (n < 0) {
+        daw_log("error", "mp3.encode", n, s->partial);
+        return DAW_ERR_NO_ENCODER;
+    }
+    errno = 0;
+    return fwrite(bytes, 1, (size_t)n, s->mp3) == (size_t)n ? 0 : file_error("mp3.write", s->partial);
+}
+
+int32_t sink_write(Sink *s, const float *stereo, uint32_t frames) {
+    int32_t st = 0;
+    for (uint32_t done = 0; st == 0 && done < frames;) {
+        uint32_t n = frames - done < PIECE ? frames - done : PIECE;
+        if (s->mp3) {
+            uint8_t bytes[PIECE * 5 / 4 + 7200]; // as much as lame.h says it may take
+            st = put_mp3(s, bytes, lame()->encode(s->lame, stereo + 2 * done, (int)n, bytes, sizeof bytes));
+        } else {
+            st = write_pcm(s, stereo + 2 * done, n);
+        }
+        done += n;
+    }
+    return st;
+}
+
+static int32_t finish_mp3(Sink *s) {
+    uint8_t bytes[7200];
+    int32_t st = put_mp3(s, bytes, lame()->flush(s->lame, bytes, sizeof bytes));
+    // The first frame was left empty for the lengths and delays players need.
+    size_t n = st == 0 ? lame()->tag(s->lame, bytes, sizeof bytes) : 0;
+    if (n > 0 && n <= sizeof bytes) {
+        errno = 0;
+        st = fseek(s->mp3, 0, SEEK_SET) == 0 ? put_mp3(s, bytes, (int)n) : file_error("mp3.tag", s->partial);
+    }
+    errno = 0;
+    if (fclose(s->mp3) != 0 && st == 0) st = file_error("mp3.close", s->partial);
+    s->mp3 = NULL;
+    return st;
+}
+
+int32_t sink_finish(Sink *s) {
+    if (s->mp3) return finish_mp3(s);
+    OSStatus st = ExtAudioFileDispose(s->file);
+    s->file = NULL;
+    if (st != noErr) daw_log("error", "export.close", st, s->partial);
+    return st;
+}
+
+int32_t sink_commit(Sink *s) {
+    if (rename(s->partial, s->path) != 0) return file_error("export.rename", s->path);
+    s->committed = true;
+    return 0;
+}
+
+void sink_free(Sink *s) {
+    if (!s) return;
+    if (s->file) {
+        OSStatus st = ExtAudioFileDispose(s->file);
+        if (st != noErr) daw_log("warn", "export.close", st, s->partial);
+    }
+    if (s->mp3 && fclose(s->mp3) != 0) file_error("mp3.close", s->partial);
+    if (s->lame) lame()->close(s->lame);
+    if (s->created && !s->committed && unlink(s->partial) != 0) file_error("export.delete", s->partial);
+    free(s);
+}

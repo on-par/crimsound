@@ -21,6 +21,8 @@ pub const PLUGIN_LOADING: i32 = 1
 pub const ERR_NO_MEMORY: i32 = -20004
 pub const ERR_LIMIT: i32 = -20005
 pub const ERR_NO_PLUGIN: i32 = -20007
+pub const ERR_NO_ENCODER: i32 = -20013
+pub const ERR_TOO_LONG: i32 = -20014
 pub const ERR_MIC_DENIED: i32 = -20001
 pub const ERR_MIC_PENDING: i32 = -20002
 
@@ -41,7 +43,58 @@ pub struct EngineStatus {
     cycle_to: u64 = 0
     /// A clock, from no particular beginning.
     now_ms: u64 = 0
+    /// Frames by which plugins and the limiter delay the output, and the device's block size.
+    latency: u32 = 0
+    block: u32 = 0
+    /// Share of its time the renderer has needed lately.
+    load: f32 = 0.0
 }
+
+/// How the shim learns the size of what only Blood looks into.
+@repr(C) @derive(Copy)
+pub struct EngineSizes { strip: u64, strip_params: u64, space_floats: u64, synth: u64, synth_params: u64, limiter: u64, limiter_params: u64, loudness_tap: u64, loudness_stats: u64 }
+
+pub fn engine_sizes() -> EngineSizes {
+    return EngineSizes {
+        strip: std.mem.size_of<StripDsp>()
+        strip_params: std.mem.size_of<FxParams>()
+        space_floats: SPACE_LEN
+        synth: std.mem.size_of<SynthState>()
+        synth_params: std.mem.size_of<SynthParams>()
+        limiter: std.mem.size_of<LimiterState>()
+        limiter_params: std.mem.size_of<LimiterParams>()
+        loudness_tap: std.mem.size_of<LoudnessTap>()
+        loudness_stats: std.mem.size_of<LoudnessStats>()
+    }
+}
+
+/// The master's loudness, and the limiter's most gain reduction since the last look.
+@repr(C) @derive(Copy)
+pub struct MasterReadout { loudness: Loudness = Loudness {}, limiter_db: f32 = 0.0 }
+
+pub const WAV: u32 = 0
+pub const FLAC: u32 = 1
+pub const MP3: u32 = 2
+pub const TAIL_NONE: u32 = 0
+pub const TAIL_AUTO: u32 = 1
+pub const TAIL_FIXED: u32 = 2
+pub const KEEP_LEVEL: u32 = 0
+pub const NORMALIZE_PEAK: u32 = 1
+pub const NORMALIZE_TRUE_PEAK: u32 = 2
+
+/// Timeline frames, and the format and options as `ExportSettings` has them.
+@repr(C) @derive(Copy)
+pub struct BounceSpec { from: u64 = 0, to: u64 = 0, format: u32 = WAV, bits: u32 = 24, kbps: u32 = 320, dither: u32 = 0, tail: u32 = TAIL_AUTO, tail_seconds: f32 = 0.0, normalize: u32 = KEEP_LEVEL, target_db: f32 = -1.0 }
+
+pub const BOUNCE_IDLE: u32 = 0
+pub const BOUNCE_RUNNING: u32 = 1
+pub const BOUNCE_DONE: u32 = 2
+pub const BOUNCE_CANCELLED: u32 = 3
+pub const BOUNCE_FAILED: u32 = 4
+
+/// `frames` is the length of each file, `speed` in seconds of audio per second, `loudness` the first file's.
+@repr(C) @derive(Copy)
+pub struct BounceStatus { state: u32 = BOUNCE_IDLE, status: i32 = 0, progress: f32 = 0.0, files: u32 = 0, frames: u64 = 0, speed: f32 = 0.0, gain_db: f32 = 0.0, loudness: Loudness = Loudness {} }
 
 @repr(C) @derive(Copy)
 pub struct Levels { peak_l: f32 = 0.0, peak_r: f32 = 0.0, rms_l: f32 = 0.0, rms_r: f32 = 0.0, reduction_db: f32 = 0.0 }
@@ -80,7 +133,7 @@ pub struct TakeEvent { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spa
 
 /// Results are 0, an `OSStatus` or a `DAW_ERR_*`; the shim has already logged any failure.
 pub extern service Audio {
-    fn init(state_bytes: u64, params_bytes: u64, space_floats: u64, synth_bytes: u64, synth_params_bytes: u64) -> i32 = "daw_audio_init"
+    fn init(sizes: EngineSizes) -> i32 = "daw_audio_init"
     fn shutdown() = "daw_audio_shutdown"
     fn poll(mut out: EngineStatus) = "daw_audio_poll"
     fn play() = "daw_audio_play"
@@ -94,6 +147,19 @@ pub extern service Audio {
     fn set_fx(bus: u32, params: FxParams) = "daw_audio_set_fx"
     fn prepare_space(bus: u32) -> i32 = "daw_audio_prepare_space"
     fn take_levels(meter: u32, mut out: Levels) = "daw_audio_take_levels"
+    fn set_limiter(params: LimiterParams) = "daw_audio_set_limiter"
+    fn take_master(mut out: MasterReadout) = "daw_audio_take_master"
+    fn reset_loudness() = "daw_audio_reset_loudness"
+    fn bounce_clear() = "daw_bounce_clear"
+    fn bounce_add(bus: u32, path: [u8]) -> i32 = "daw_bounce_add"
+    fn bounce_start(spec: BounceSpec) -> i32 = "daw_bounce_start"
+    fn bounce_cancel() = "daw_bounce_cancel"
+    fn bounce_status(mut out: BounceStatus) = "daw_bounce_status"
+    fn bounce_has_mp3() -> u32 = "daw_bounce_has_mp3"
+    fn app_setup() = "daw_app_setup"
+    fn app_choose_folder() = "daw_app_choose_folder"
+    fn app_chosen_folder(mut out: [u8]) -> i64 = "daw_app_chosen_folder"
+    fn app_reveal(path: [u8]) = "daw_app_reveal"
     fn input_open() -> i32 = "daw_audio_input_open"
     fn input_close() = "daw_audio_input_close"
     fn record_start() -> i32 = "daw_audio_record_start"

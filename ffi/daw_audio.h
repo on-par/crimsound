@@ -29,12 +29,15 @@ enum {
     DAW_ERR_NOT_FINITE = -20009, // a plugin returned NaN or infinity
     DAW_ERR_LAYOUT = -20010,     // a plugin has no stereo in and out
     DAW_ERR_VST3 = -20011,       // a VST3 call failed; the log line before it has its result
+    DAW_ERR_CANCELLED = -20012,
+    DAW_ERR_NO_ENCODER = -20013, // libmp3lame is not installed
+    DAW_ERR_TOO_LONG = -20014,   // more than a WAV file can hold
 
     DAW_PLUGIN_LOADING = 1,
 };
 
 typedef struct {
-    uint64_t position;   // playhead, in frames
+    uint64_t position;   // what is being heard: the playhead less the engine's own delay, in frames
     uint64_t rec_start;  // timeline frame where the current take began
     uint64_t rec_frames; // frames captured so far
     int32_t output_status; // 0 while a device is playing, otherwise the software transport runs
@@ -45,7 +48,16 @@ typedef struct {
     uint32_t mouse_down;   // the left button is held, anywhere on screen
     uint64_t cycle_from, cycle_to; // what the current take repeats, or 0 and 0
     uint64_t now_ms;       // a clock for the UI, from no particular beginning
+    uint32_t latency;      // frames by which plugins and the limiter delay the output
+    uint32_t block;        // frames the device asks for at a time
+    float load;            // share of its time the renderer has needed lately
 } DawStatus;
+
+// Loudness of the master in LUFS, its highest true peak in dBTP and sample peak in dBFS since the
+// last reset, and the limiter's most gain reduction since the previous call.
+typedef struct {
+    float momentary, short_term, integrated, true_peak, sample_peak, limiter_db;
+} DawMaster;
 
 typedef struct {
     float peak_l, peak_r, rms_l, rms_r;
@@ -111,9 +123,17 @@ typedef struct {
     uint8_t status, a, b, spare;
 } DawTakeEvent;
 
-// The sizes come from src/dsp.blood and src/synth.blood, which alone know what is in a strip's or a
-// synth's state and settings, and in a strip's `space` (delay and reverb lines, in floats).
-int32_t daw_audio_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats, uint64_t synth_bytes, uint64_t synth_params_bytes);
+// Sizes from the Blood sources, which alone know what is in these: the state and settings of a strip
+// (with the floats its delay and reverb lines take), of a synth and of the limiter, and the two
+// halves of the loudness meter.
+typedef struct {
+    uint64_t strip, strip_params, space_floats;
+    uint64_t synth, synth_params;
+    uint64_t limiter, limiter_params;
+    uint64_t loudness_tap, loudness_stats;
+} DawSizes;
+
+int32_t daw_audio_init(const DawSizes *sizes);
 void daw_audio_shutdown(void);
 void daw_audio_poll(DawStatus *out);
 
@@ -130,6 +150,56 @@ void daw_audio_set_fx(uint32_t bus, const void *params);
 int32_t daw_audio_prepare_space(uint32_t bus);
 // Peaks are the maximum since the previous call for the same meter.
 void daw_audio_take_levels(uint32_t meter, DawLevels *out);
+
+void daw_audio_set_limiter(const void *params);
+void daw_audio_take_master(DawMaster *out);
+void daw_audio_reset_loudness(void);
+
+// Bouncing: add the files to write, then start. The graph is taken from the device while a worker
+// thread renders it as fast as it can, so nothing else may change the engine until it has ended.
+enum { DAW_WAV, DAW_FLAC, DAW_MP3 };
+enum { DAW_TAIL_NONE, DAW_TAIL_AUTO, DAW_TAIL_FIXED };
+enum { DAW_KEEP_LEVEL, DAW_NORMALIZE_PEAK, DAW_NORMALIZE_TRUE_PEAK };
+enum { DAW_BOUNCE_IDLE, DAW_BOUNCE_RUNNING, DAW_BOUNCE_DONE, DAW_BOUNCE_CANCELLED, DAW_BOUNCE_FAILED };
+
+typedef struct {
+    uint64_t from, to; // timeline frames
+    uint32_t format;
+    uint32_t bits;     // 16, 24, or 32 for float
+    uint32_t kbps;     // MP3 only; 0 for its best variable bit rate
+    uint32_t dither;
+    uint32_t tail;
+    float tail_seconds;
+    uint32_t normalize;
+    float target_db;   // the highest peak of all files together
+} DawBounceSpec;
+
+typedef struct {
+    uint32_t state;
+    int32_t status;
+    float progress;    // 0 to 1
+    uint32_t files;
+    uint64_t frames;   // the length of each file
+    float speed;       // seconds of audio per second of work
+    float gain_db;     // what normalizing added
+    float momentary, short_term, integrated, true_peak, sample_peak; // of the first file, as written
+} DawBounce;
+
+// Also forgets files added earlier but never started. `bus` DAW_BUS_MASTER is the full mix; a track or
+// return is taken after its fader, before the master.
+void daw_bounce_clear(void);
+int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len);
+int32_t daw_bounce_start(const DawBounceSpec *spec);
+void daw_bounce_cancel(void);
+void daw_bounce_status(DawBounce *out);
+uint32_t daw_bounce_has_mp3(void);
+
+// Names the app and gives it its icon, looked for in ./assets and beside the program.
+void daw_app_setup(void);
+// Shows the system's folder chooser. daw_app_chosen_folder hands the choice over once there is one.
+void daw_app_choose_folder(void);
+int64_t daw_app_chosen_folder(uint8_t *out, size_t cap);
+void daw_app_reveal(const uint8_t *path, size_t path_len);
 
 // Text fields of a catalog entry.
 enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND };

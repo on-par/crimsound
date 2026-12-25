@@ -64,6 +64,7 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     }
     for a in 0..MAX_AUXES { sync_bus(if a < s.auxes.len() { s.auxes[a] } else { unused }, AUX_BUS + a) }
     sync_bus(s.master, MASTER_BUS)
+    Audio.set_limiter(s.limiter)
     Audio.set_metronome(flag(s.metronome))
     sync_tempo(s)
     sync_live(s)
@@ -79,6 +80,12 @@ priv fn falling(old: Levels, now: Levels) -> Levels {
         rms_r: now.rms_r
         reduction_db: std.f32.max(now.reduction_db, old.reduction_db * keep)
     }
+}
+
+/// The white ticks of the meters: up at once, down over some seconds.
+priv fn Track.hold_peaks(mut t: Track) {
+    t.hold_l = std.f32.max(t.meter.peak_l, t.hold_l * 0.975)
+    t.hold_r = std.f32.max(t.meter.peak_r, t.hold_r * 0.975)
 }
 
 priv fn levels_of(meter: u64) -> Levels needs { Audio } {
@@ -109,6 +116,14 @@ priv fn tick(mut s: State) needs { Audio } {
     }
     for a in 0..s.auxes.len() { s.auxes[a].meter = falling(s.auxes[a].meter, levels_of(AUX_BUS + a)) }
     s.master.meter = falling(s.master.meter, levels_of(MASTER_BUS))
+    for t in mut s.tracks { t.hold_peaks() }
+    for t in mut s.auxes { t.hold_peaks() }
+    s.master.hold_peaks()
+    let readout = MasterReadout {}
+    Audio.take_master(mut readout)
+    readout.limiter_db = std.f32.max(readout.limiter_db, s.readout.limiter_db * 0.86)
+    s.readout = readout
+    s.load = std.f32.max(e.load, s.load * 0.95)
     if e.recording != 0 { if s.takes_notes() { read_midi_take(mut s) } else { read_take(mut s) } }
 }
 
@@ -134,7 +149,7 @@ priv fn input_problem(status: i32) -> str {
 priv fn arm_only(mut s: State, track: u64, on: bool) needs { Audio } {
     for t in mut s.tracks { t.arm = false }
     s.tracks[track].arm = on
-    s.selected_track = track
+    select_track(mut s, track)
     sync_live(s)
 }
 
@@ -263,6 +278,7 @@ priv fn load_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         let missing = load(mut s)?
         Audio.input_close()
         Audio.seek(0)
+        Audio.reset_loudness()
         s.view_start = 0
         sync_engine(s)
         forget_history(mut s)
@@ -391,7 +407,8 @@ priv fn keep_state(mut s: State, bus: u64, slot: u64) needs { Audio, std.sys.Std
 priv fn gesture_of(msg: Msg) -> Option<Gesture> {
     match msg {
         .Set { bus, target, .. } => .Some(.Control { bus, target })
-        .Bpm { .. } => .Some(.Tempo)
+        .Bpm { .. } | .DragBpm { .. } => .Some(.Tempo)
+        .Limiter { .. } => .Some(.Limiter)
         .ClipGain { .. } => .Some(.ClipGain)
         .ClipFade { out, .. } => .Some(.ClipFade { out })
         .Synth { track, .. } => .Some(.Synth { track })
@@ -404,15 +421,38 @@ priv fn gesture_of(msg: Msg) -> Option<Gesture> {
 priv fn aside(msg: Msg) -> bool {
     match msg {
         .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } => true
+        .ResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } => true
+        .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
         .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
         _ => false
     }
 }
 
-/// Selecting a track also shows it in the rack, if that is open.
+/// Selecting a track also shows it in the inspector, the rack and the mixer.
 pub fn select_track(mut s: State, track: u64) {
     s.selected_track = track
-    if s.rack.is_some() { s.rack = .Some(track) }
+    s.focus = track
+    let shown = s.strips_shown()
+    if track < s.first_strip { s.first_strip = track } else if track >= s.first_strip + shown { s.first_strip = track + 1 - shown }
+}
+
+priv fn lay_out(mut s: State) {
+    s.lane_w = lane_width(s.window_w, s.show_inspector)
+    clamp_roll(mut s)
+}
+
+priv fn set_bpm(mut s: State, value: f32) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 {
+        s.message = "Stop recording before changing the tempo"
+        return
+    }
+    s.bpm = std.f32.clamp(value, BPM_MIN, BPM_MAX)
+    sync_tempo(s)
+}
+
+/// While a bounce renders, the engine is its own: nothing may change what it plays.
+priv fn waits_for_export(s: State, msg: Msg) -> bool {
+    s.export.running() && match msg { .Tick | .Resized { .. } | .CancelExport => false, _ => true }
 }
 
 /// Pages the arrange view and the piano roll along with the playhead.
@@ -428,6 +468,7 @@ priv fn follow(mut s: State) {
 }
 
 pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if waits_for_export(s, msg) { return }
     let recording = s.engine.recording != 0
     let gesture = gesture_of(msg)
     let records = !aside(msg)
@@ -436,9 +477,9 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     match msg {
         .Tick => {}
         .Resized { width, height } => {
-            s.lane_w = lane_width(width)
+            s.window_w = width
             s.window_h = height
-            clamp_roll(mut s)
+            lay_out(mut s)
         }
         .TogglePlay => {
             if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { Audio.play() }
@@ -452,7 +493,11 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .ToggleLoop => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_on = !s.loop_on; sync_loop(s) }
         .LoopBars { from, to } => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_from = from; s.loop_to = to; s.loop_on = true; sync_loop(s) }
         .ToggleMetronome => { s.metronome = !s.metronome; Audio.set_metronome(flag(s.metronome)) }
-        .Bpm { value } => if recording { s.message = "Stop recording before changing the tempo" } else { s.bpm = value; sync_tempo(s) }
+        .Bpm { value } => set_bpm(mut s, value)
+        .DragBpm { begins, by } => {
+            if begins { s.dragged_bpm = s.bpm }
+            set_bpm(mut s, std.f32.round(s.dragged_bpm + by))
+        }
         .Seek { frame } => seek(mut s, frame)
         .Save => if recording { s.message = "Stop recording before saving" } else { save_project(mut s) }
         .Load => {
@@ -499,7 +544,13 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Undo => step(mut s, false)
         .Redo => step(mut s, true)
         .Delete => if !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clip(mut s) }
-        .ToggleRoll => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None) }
+        .ToggleRoll => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None); clamp_roll(mut s) }
+        .ToggleMixer => {
+            s.show_mixer = s.roll.open || !s.show_mixer
+            s.roll.open = false
+            s.drag = .Nothing
+            audition(mut s, .None)
+        }
         .RollTool { tool } => s.roll.tool = tool
         .RollSnap { ticks } => s.roll.snap = ticks
         .RollZoom { factor } => s.roll.per_beat = std.f32.clamp(s.roll.per_beat * factor, 12.0, 400.0)
@@ -524,7 +575,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             Audio.plugin_remove(track.to_u32(), INSTRUMENT_SLOT.to_u32())
             drop_insert(mut s, track, INSTRUMENT_SLOT)
             let status = sync_instrument(s.tracks[track], track)
-            s.message = if status == 0 { "${s.tracks[track].name} plays the Blood synth" } else { "No memory for a synth (status $status)" }
+            s.message = if status == 0 { "${s.tracks[track].name} plays CrimSound Poly16" } else { "No memory for a synth (status $status)" }
         }
         .ShowFx { on } => s.show_fx = on
         .Arm { track } => if recording { s.message = "Stop recording before changing the armed track" } else { arm_track(mut s, track, !s.tracks[track].arm) }
@@ -534,8 +585,22 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Release => release(mut s)
         .SendPre { track, aux } => { s.tracks[track].sends[aux].pre = !s.tracks[track].sends[aux].pre; sync_send(s, track, aux) }
         .Fx { bus, fx } => set_fx(mut s, bus, fx)
-        .ToggleRack { bus } => s.rack = if s.rack == .Some(bus) { .None } else { .Some(bus) }
-        .Inspect { bus } => if s.rack.is_some() { s.rack = .Some(bus) }
+        .Limiter { params } => { s.limiter = params; Audio.set_limiter(params) }
+        .ResetLoudness => Audio.reset_loudness()
+        .ToggleInspector => { s.show_inspector = !s.show_inspector; lay_out(mut s) }
+        .ToggleRack => { s.show_rack = !s.show_rack; lay_out(mut s) }
+        .Inspect { bus } => s.focus = bus
+        .PageMixer { by } => {
+            let most = s.tracks.len().saturating_sub(s.strips_shown()).to_i64()
+            s.first_strip = std.num.clamp(s.first_strip.to_i64() + by, 0, most).to_u64()
+        }
+        .OpenExport => open_export(mut s)
+        .CloseExport => s.export.open = false
+        .SetExport { settings } => s.export.settings = settings
+        .ChooseFolder => Audio.app_choose_folder()
+        .StartExport => start_export(mut s)
+        .CancelExport => Audio.bounce_cancel()
+        .RevealExport => reveal_export(s)
         .PickPlugin { bus, slot } => s.picker = .Some(Picker { bus, slot })
         .SearchPlugins { query } => if s.picker is .Some(at) { s.picker = .Some(Picker { bus: at.bus, slot: at.slot, query }) }
         .ClosePicker => { s.picker = .None; s.targets = .None }
@@ -555,6 +620,8 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         } else { commit(mut s) }
     }
     tick(mut s)
+    follow_export(mut s)
+    poll_folder(mut s)
     poll_inserts(mut s)
     follow(mut s)
 }

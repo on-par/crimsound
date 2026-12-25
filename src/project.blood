@@ -4,9 +4,9 @@ namespace daw
 pub const PROJECT_DIR: str = "projects/default"
 
 /// Version 2 added sends, returns and racks, version 3 plugin inserts, version 4 MIDI tracks and
-/// clips, instruments and shortened audio clips, version 5 trims, fades, takes and automation. Every
-/// field they added has a default, so older projects still load.
-priv const PROJECT_VERSION: u64 = 5
+/// clips, instruments and shortened audio clips, version 5 trims, fades, takes and automation, version 6
+/// the master limiter and the export settings. Every field they added has a default, so older projects still load.
+priv const PROJECT_VERSION: u64 = 6
 /// A day at 48 kHz.
 priv const MAX_FRAMES: u64 = 4_147_200_000
 
@@ -73,6 +73,8 @@ priv struct ProjectFile {
     master_db: f32
     master_fx: FxParams = FxParams {}
     master_inserts: Vec<InsertFile> = []
+    limiter: LimiterParams = LimiterParams {}
+    export: ExportSettings = ExportSettings {}
     /// Empty in version 1, which gets the default returns.
     auxes: Vec<TrackFile> = []
     tracks: Vec<TrackFile>
@@ -260,6 +262,8 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         master_db: s.master.db
         master_fx: s.master.fx
         master_inserts: InsertFile.all_of(s.master.inserts)
+        limiter: s.limiter
+        export: s.export.settings.clone()
         auxes: [TrackFile.of(t) for t in s.auxes]
         tracks: [TrackFile.of(t) for t in s.tracks]
         clips: [ClipFile.of(s, c) for c in s.clips]
@@ -274,6 +278,7 @@ pub fn session_text(s: State) -> str {
     p.loop_on = false
     p.loop_from = 0
     p.loop_to = 0
+    p.export = ExportSettings {}
     for t in mut p.tracks {
         t.show_auto = false
         t.show_takes = false
@@ -303,7 +308,9 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
     s.loop_from = p.loop_from
     s.loop_to = std.num.max(p.loop_to, p.loop_from + 1)
     take_strips(mut s, p)
-    if s.rack.is_some() { s.rack = .Some(0) }
+    s.focus = 0
+    s.first_strip = 0
+    s.export.settings = p.export.clamped()
     for bus in s.buses() {
         for ix in 0..s.strip(bus).inserts.len() {
             let status = start_insert(bus, s.strip(bus).inserts[ix])
@@ -340,7 +347,8 @@ pub fn restore(mut s: State, text: str) needs { Audio } fails { std.json.Bad } {
     let _ = take_clips(mut s, p)
 
     s.selected_track = std.num.min(s.selected_track, s.tracks.len() - 1)
-    if s.rack is .Some(bus) && bus < AUX_BUS && bus >= s.tracks.len() { s.rack = .Some(s.selected_track) }
+    if s.focus < AUX_BUS && s.focus >= s.tracks.len() { s.focus = s.selected_track }
+    s.first_strip = std.num.min(s.first_strip, s.tracks.len() - 1)
     let kept = match s.selected {
         .Some(.Audio { ix }) => ix < s.clips.len()
         .Some(.Midi { ix }) => ix < s.midi_clips.len()
@@ -359,6 +367,7 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.point = .None
     s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
     s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), fx: p.master_fx.clamped(), inserts: InsertFile.inserts(p.master_inserts) }
+    s.limiter = p.limiter.clamped()
     s.auxes = if p.auxes.is_empty() { default_auxes() } else { [t.strip(0) for t in p.auxes] }
     s.tracks = [t.strip(s.auxes.len()) for t in p.tracks]
 }

@@ -14,8 +14,6 @@ typedef struct {
     uint32_t ticket;        // tells a late asynchronous instance that its slot has moved on
 } Slot;
 
-#define SLOTS (DAW_INSTRUMENT_SLOT + 1)
-
 static Slot slots[DAW_BUSES][SLOTS];
 static Plugin *retired;
 static NSArray<NSArray<NSString *> *> *catalog; // in DAW_PLUGIN_ID.. order
@@ -105,13 +103,18 @@ void plugin_edited(Plugin *p, uint32_t param, uint32_t phase, double value) {
 }
 
 // Audio thread. A bypassed plugin keeps running, so its tails and parameters stay current.
-void plugins_run(uint32_t bus, const PluginTime *now, float *l, float *r, uint32_t n) {
+void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const Autos *autos, float *l, float *r, uint32_t n) {
+    const Plan *plan = plan_now();
     for (int s = 0; s < DAW_INSERTS; s++) {
         Slot *slot = &slots[bus][s];
         Plugin *p = atomic_load_explicit(&slot->live, memory_order_acquire);
         if (!p) continue;
+        PluginTime now = time_behind(c, lag, tempo, autos);
         float out_l[CHUNK], out_r[CHUNK];
-        OSStatus st = p->kind->render(p, now, (const float *const[2]){l, r}, (float *const[2]){out_l, out_r}, n);
+        OSStatus st = p->kind->render(p, &now, (const float *const[2]){l, r}, (float *const[2]){out_l, out_r}, n);
+        // The dry signal waits as long as the plugin takes, so the two never comb, whatever is heard.
+        line_run(&dry_lines[bus][s], plan->slots[bus][s], l, r, n);
+        lag += plan->slots[bus][s];
         if (st == noErr) {
             float sum = 0;
             for (uint32_t i = 0; i < n; i++) sum += out_l[i] + out_r[i];
@@ -183,8 +186,63 @@ static void show_automation(uint32_t track) {
     }
 }
 
+uint32_t plugins_latency(uint32_t bus, uint32_t slot) {
+    Plugin *p = atomic_load(&slots[bus][slot].live);
+    return p ? p->latency : 0;
+}
+
+static void ask_latency(Plugin *p) {
+    atomic_store(&p->latency_changed, false);
+    uint32_t was = p->latency;
+    p->latency = p->kind->latency(p);
+    if (p->latency != was) plugin_log("info", "plugin.latency", (OSStatus)p->latency, p->id, @"frames");
+}
+
+// Asks again wherever a plugin has said that its latency changed.
+static void renew_latencies(void) {
+    for (uint32_t b = 0; b < DAW_BUSES; b++)
+        for (uint32_t s = 0; s < SLOTS; s++) {
+            Slot *slot = &slots[b][s];
+            Plugin *p = atomic_load(&slot->live);
+            if (!p || !atomic_load(&p->latency_changed)) continue;
+            if (p->kind->rests) { // out of its slot for the moment, which is a short dropout
+                atomic_store(&slot->live, NULL);
+                if (engine_wait_quiescent()) p->kind->reset(p, false);
+                atomic_store(&slot->live, p);
+            }
+            ask_latency(p);
+        }
+    plan_update();
+}
+
+void plugins_reset(bool offline) {
+    @autoreleasepool {
+        for (uint32_t b = 0; b < DAW_BUSES; b++)
+            for (uint32_t s = 0; s < SLOTS; s++) {
+                Plugin *p = atomic_load(&slots[b][s].live);
+                if (!p) continue;
+                p->kind->reset(p, offline);
+                ask_latency(p); // it may differ between the two
+            }
+        plan_update();
+    }
+}
+
+double plugins_tail(void) {
+    @autoreleasepool {
+        double longest = 0;
+        for (uint32_t b = 0; b < DAW_BUSES; b++)
+            for (uint32_t s = 0; s < SLOTS; s++) {
+                Plugin *p = atomic_load(&slots[b][s].live);
+                if (p) longest = fmax(longest, p->kind->tail(p));
+            }
+        return longest;
+    }
+}
+
 void plugins_poll(void) {
     @autoreleasepool {
+        if (!engine_detached()) renew_latencies();
         uint64_t epoch = engine_epoch();
         for (Plugin **at = &retired; *at;) {
             Plugin *p = *at;
@@ -276,7 +334,9 @@ void daw_plugin_remove(uint32_t bus, uint32_t slot) {
     at->status = 0;
     atomic_store(&at->bypass, false);
     Plugin *p = atomic_exchange(&at->live, NULL);
-    if (p) retire(p);
+    if (!p) return;
+    retire(p);
+    plan_update();
 }
 
 static NSDictionary *decode_state(const uint8_t *text, size_t len) {
@@ -326,8 +386,10 @@ int32_t daw_plugin_insert(uint32_t bus, uint32_t slot, const uint8_t *id, size_t
             if (p) {
                 p->slot = slot;
                 sort_params(p);
+                ask_latency(p);
+                atomic_store_explicit(&at->live, p, memory_order_release);
+                plan_update();
             }
-            if (p) atomic_store_explicit(&at->live, p, memory_order_release);
             plugin_log(p ? "info" : "warn", "plugin.insert", st, who, [NSString stringWithFormat:@"bus=%u slot=%u %s", bus, slot, p ? "live" : "unavailable"]);
         };
         if (strncmp(name, "au:", 3) == 0) au_create(name, created);

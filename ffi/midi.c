@@ -102,7 +102,7 @@ static int64_t frames_between(uint64_t from, uint64_t to) {
 
 // Stamps a note with the timeline frame the player was hearing when they played it.
 static void add_to_take(const LiveEvent *e, uint64_t pos, uint64_t output_time) {
-    int64_t frame = (int64_t)pos + frames_between(output_time, e->host_time);
+    int64_t frame = (int64_t)pos + frames_between(output_time, e->host_time) - (int64_t)plan_now()->total;
     int64_t first = (int64_t)engine_roll_frame();
     uint32_t head = GET(take_head);
     if (head - atomic_load_explicit(&take_tail, memory_order_acquire) == RING) {
@@ -152,6 +152,24 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time) {
 }
 
 void midi_begin_chunk(uint32_t from) { chunk_from = from; }
+
+void midi_begin_offline(void) { block_count = chunk_from = 0; }
+
+void midi_reset(void) {
+    for (int i = 0; i < DAW_MAX_TRACKS; i++) {
+        MidiTrack *t = &tracks[i];
+        void *synth = atomic_load(&t->synth);
+        if (synth) memset(synth, 0, synth_bytes);
+        t->next = 0;
+        t->rolling = t->pedal = t->release_live = false;
+        memset(t->sounding, 0, sizeof t->sounding);
+        memset(t->held, 0, sizeof t->held);
+        t->seen_instrument = DAW_NO_INSTRUMENT;
+    }
+    // Keys pressed meanwhile are not played late.
+    atomic_store(&from_ui.tail, atomic_load(&from_ui.head));
+    atomic_store(&from_devices.tail, atomic_load(&from_devices.head));
+}
 
 static void add(Batch *out, uint32_t offset, uint8_t status, uint32_t a, uint32_t b) {
     if (out->count < MAX_EVENTS) out->events[out->count++] = (DawMidi){offset, status, (uint8_t)a, (uint8_t)b, 0};

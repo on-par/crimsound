@@ -1,10 +1,13 @@
 // The mixer. Every track, aux return and the master is one Bus: rack (in Blood), plugin
 // inserts, sends, fader, meter.
 //
-//   clips, instrument -> rack -> inserts -> gate -+-> pre-fader sends
-//                                                 +-> fader, pan -+-> post-fader sends
-//                                                                 +-> master
-//   sends -> rack -> inserts -> fader, pan -> master -> rack -> inserts -> fader -> output
+//   clips, instrument -> rack -> inserts -> wait -> gate -+-> pre-fader sends
+//                                                         +-> fader, pan -+-> post-fader sends
+//                                                                         +-> wait -> master
+//   sends -> rack -> inserts -> fader, pan -> wait -> master
+//   master -> rack -> inserts -> fader -> limiter -> loudness -> output
+//
+// The waits make up for what plugins delay on the paths beside them (delays.c).
 #include "internal.h"
 #include <math.h>
 #include <stdlib.h>
@@ -35,7 +38,7 @@ typedef struct {
 static Bus buses[DAW_BUSES];
 static Meter meters[DAW_BUSES + 1];
 static uint32_t param_words;
-static uint64_t space_len;
+static uint64_t space_len, strip_bytes;
 
 #define GET(x) atomic_load_explicit(&(x), memory_order_relaxed)
 
@@ -87,8 +90,10 @@ static void scale_ramped(float *x, float *cur, float target, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) x[i] *= from + step * (float)(i + 1);
 }
 
-static void run_rack(uint32_t bus, const PluginTime *now, float *l, float *r, uint32_t n) {
+// `lag` is how late the audio already is.
+static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const Autos *autos, float *l, float *r, uint32_t n) {
     Bus *b = &buses[bus];
+    const PluginTime then = time_behind(c, lag, tempo, autos), *now = &then;
     uint32_t params[MAX_PARAM_WORDS];
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(b->params[i]);
     float *space = atomic_load_explicit(&b->space, memory_order_acquire);
@@ -105,7 +110,7 @@ static void run_rack(uint32_t bus, const PluginTime *now, float *l, float *r, ui
         if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
         else raise_peak(&meters[bus].reduction, reduction);
     }
-    plugins_run(bus, now, l, r, n);
+    plugins_run(bus, c, lag, tempo, autos, l, r, n);
 }
 
 static void run_fader(Bus *b, float gain, float pan, float *l, float *r, uint32_t n) {
@@ -146,11 +151,18 @@ static bool any_solo(uint32_t from, uint32_t count) {
     return false;
 }
 
-void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *mix_r, uint32_t n) {
+static void tap(const Taps *taps, uint32_t bus, const float *l, const float *r, uint32_t n) {
+    if (!taps || !taps->l[bus]) return;
+    memcpy(taps->l[bus], l, n * sizeof *l);
+    memcpy(taps->r[bus], r, n * sizeof *r);
+}
+
+void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, float *mix_r, uint32_t n) {
     float l[CHUNK], r[CHUNK], aux_l[DAW_MAX_AUX][CHUNK] = {{0}}, aux_r[DAW_MAX_AUX][CHUNK] = {{0}};
     memset(mix_l, 0, n * sizeof *mix_l);
     memset(mix_r, 0, n * sizeof *mix_r);
-    PluginTime now = {pos, rolling, engine_tempo(), NULL};
+    const Plan *plan = plan_now();
+    double tempo = engine_tempo();
     // A soloed track keeps its returns audible. A soloed return keeps its tracks feeding it, but
     // takes their direct sound away.
     bool track_solo = any_solo(0, DAW_MAX_TRACKS), aux_solo = any_solo(DAW_BUS_AUX, DAW_MAX_AUX);
@@ -159,34 +171,45 @@ void buses_render(uint64_t pos, bool rolling, bool click, float *mix_l, float *m
         Bus *b = &buses[t];
         memset(l, 0, n * sizeof *l);
         memset(r, 0, n * sizeof *r);
-        now.autos = autos_of(t);
-        clips_mix(t, pos, rolling, l, r, n);
+        const Autos *autos = autos_of(t);
+        PluginTime now = time_behind(c, 0, tempo, autos);
+        clips_mix(t, c->pos, c->rolling, l, r, n);
         midi_render(t, &now, l, r, n);
-        run_rack(t, &now, l, r, n);
+        run_rack(t, c, plan->slots[t][DAW_INSTRUMENT_SLOT], tempo, autos, l, r, n);
+        line_run(&pad_lines[t], plan->pads[t], l, r, n);
+        now = time_behind(c, plan->tracks, tempo, autos);
         bool solo = GET(b->solo), open = !GET(b->mute) && (!track_solo || solo);
         scale_ramped(r, &(float){b->cur_open}, open, n);
         scale_ramped(l, &b->cur_open, open, n);
         run_strip(b, &now, l, r, aux_l, aux_r, n);
         add_ramped(mix_l, mix_r, l, r, &b->cur_direct, !aux_solo || solo, n);
         buses_add_levels(t, l, r, n);
+        tap(taps, t, l, r, n);
     }
-    now.autos = NULL;
+    line_run(&direct_line, plan->direct, mix_l, mix_r, n);
 
     for (uint32_t a = 0; a < DAW_MAX_AUX; a++) {
         uint32_t bus = DAW_BUS_AUX + a;
         Bus *b = &buses[bus];
-        run_rack(bus, &now, aux_l[a], aux_r[a], n);
+        run_rack(bus, c, plan->tracks, tempo, NULL, aux_l[a], aux_r[a], n);
         bool audible = !GET(b->mute) && (!aux_solo || GET(b->solo));
         run_fader(b, audible ? GET(b->gain) : 0, GET(b->pan), aux_l[a], aux_r[a], n);
+        line_run(&pad_lines[bus], plan->pads[bus], aux_l[a], aux_r[a], n);
         add_ramped(mix_l, mix_r, aux_l[a], aux_r[a], &b->cur_direct, 1, n);
         buses_add_levels(bus, aux_l[a], aux_r[a], n);
+        tap(taps, bus, aux_l[a], aux_r[a], n);
     }
 
     Bus *master = &buses[DAW_BUS_MASTER];
-    run_rack(DAW_BUS_MASTER, &now, mix_l, mix_r, n);
-    if (click) engine_add_click(pos, mix_l, mix_r, n); // after the rack, so it never pumps the compressor
+    run_rack(DAW_BUS_MASTER, c, plan->returns, tempo, NULL, mix_l, mix_r, n);
     run_fader(master, GET(master->gain), GET(master->pan), mix_l, mix_r, n);
+    master_limit(mix_l, mix_r, n);
     buses_add_levels(DAW_BUS_MASTER, mix_l, mix_r, n);
+    if (c->offline) return; // a bounce measures what it writes
+    master_listen(mix_l, mix_r, n);
+    // Last, so the click neither works the limiter nor counts as loudness.
+    Clock now = clock_behind(c, plan->total);
+    if (click && now.rolling) engine_add_click(now.pos, GET(master->gain), mix_l, mix_r, n);
 }
 
 int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats) {
@@ -196,6 +219,7 @@ int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_f
     }
     param_words = (uint32_t)(params_bytes / 4);
     space_len = space_floats;
+    strip_bytes = state_bytes;
     for (int i = 0; i < DAW_BUSES; i++) {
         atomic_store(&buses[i].gain, 1.0f);
         buses[i].state = calloc(1, state_bytes);
@@ -213,6 +237,18 @@ void buses_free(void) {
         free(buses[i].state);
         buses[i].state = NULL;
         free(atomic_exchange(&buses[i].space, NULL));
+    }
+}
+
+// The delay and reverb lines keep their contents: a zeroed state never reads what it did not write.
+void buses_reset(void) {
+    for (int i = 0; i < DAW_BUSES; i++) {
+        Bus *b = &buses[i];
+        memset(b->state, 0, strip_bytes);
+        b->cur_open = b->cur_l = b->cur_r = b->cur_direct = 0;
+        memset(b->cur_pre, 0, sizeof b->cur_pre);
+        memset(b->cur_post, 0, sizeof b->cur_post);
+        memset(meters[i].mean_sq, 0, sizeof meters[i].mean_sq);
     }
 }
 

@@ -219,7 +219,7 @@ QUERY(host_query, IID_IHostApplication)
 static tresult host_name(void *self, String128 out) {
     (void)self;
     memset(out, 0, sizeof(String128));
-    [@"Blood DAW" getCharacters:out range:NSMakeRange(0, 9)];
+    [@"CrimSound" getCharacters:out range:NSMakeRange(0, 9)];
     return kResultOk;
 }
 

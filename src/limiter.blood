@@ -1,0 +1,152 @@
+/// CrimSound Limiter: the true-peak lookahead limiter at the end of the master bus.
+///
+/// Every frame needs its gain cut by some amount, 0 for none. The largest cut among the frames ahead
+/// is held, falls back at the release rate, and is then averaged over the lookahead, so the gain has
+/// come down smoothly by the time a peak leaves the delay. Like `dsp_strip` it runs on the audio
+/// thread: no heap, no locks, no services, and every index is masked.
+namespace daw
+
+pub const DRIVE_DB: Range = Range { min: 0.0, max: 24.0 }
+pub const CEILING_DB: Range = Range { min: -12.0, max: 0.0 }
+pub const LIMIT_RELEASE_MS: Range = Range { min: 5.0, max: 1000.0, log: true }
+pub const LOOKAHEAD_MS: Range = Range { min: 1.0, max: 5.0 }
+
+@repr(C) @derive(Copy, std.Json)
+pub struct LimiterParams {
+    on: bool = false
+    /// Gain into the limiter.
+    drive_db: f32 = 0.0
+    /// In dBTP.
+    ceiling_db: f32 = -1.0
+    release_ms: f32 = 100.0
+    lookahead_ms: f32 = 3.0
+}
+
+pub fn LimiterParams.clamped(p: LimiterParams) -> LimiterParams {
+    LimiterParams {
+        on: p.on
+        drive_db: DRIVE_DB.clamp(p.drive_db)
+        ceiling_db: CEILING_DB.clamp(p.ceiling_db)
+        release_ms: LIMIT_RELEASE_MS.clamp(p.release_ms)
+        lookahead_ms: LOOKAHEAD_MS.clamp(p.lookahead_ms)
+    }
+}
+
+/// A power of two above the longest lookahead and what `peak_between` looks back.
+priv const LEN: u64 = 512
+priv const MASK: u64 = LEN - 1
+/// Cuts are averaged as whole numbers, so that the running sum never drifts.
+priv const UNIT_CUT: f32 = 1073741824.0
+/// 0.1 dB kept free under the ceiling, for what the moving gain itself adds between frames and what
+/// other meters read higher.
+priv const MARGIN: f32 = 0.98855
+
+/// All zero is its state before any audio.
+@repr(C) @derive(Copy)
+pub struct LimiterState {
+    left: [f32; 512] = [0.0f32; 512]
+    right: [f32; 512] = [0.0f32; 512]
+    /// The cut each frame needs, and the places of those not yet exceeded by a later one, falling.
+    needed: [f32; 512] = [0.0f32; 512]
+    queue: [u64; 512] = [0u64; 512]
+    first: u64 = 0
+    last: u64 = 0
+    /// Held and released cuts, as whole numbers, and the sum of the last `window`.
+    held: [u32; 512] = [0u32; 512]
+    sum: u64 = 0
+    window: u64 = 0
+    cut: f32 = 0.0
+    drive: f32 = 0.0
+    wet: f32 = 0.0
+    at: u64 = 0
+}
+
+priv fn window_of(p: LimiterParams) -> u64 { std.f32.clamp(std.f32.round(p.lookahead_ms * SAMPLE_RATE.to_f32() / 1000.0), 48.0, 240.0).to_u64() }
+
+/// How many frames the limiter delays the master bus by.
+@export("daw_limiter_latency")
+pub fn limiter_latency(p: LimiterParams) -> u32 { if p.on { (window_of(p) + PEAK_LAG - 1).to_u32() } else { 0 } }
+
+/// Limits a block in place and returns the most gain reduction, in dB. Returns NaN after silencing the
+/// block and starting afresh if the audio was not finite. Switching on or off crossfades with the dry
+/// signal over a few milliseconds.
+@export("daw_limiter")
+pub fn run_limiter(mut s: LimiterState, p: LimiterParams, mut l: [f32], mut r: [f32]) -> f32 {
+    if !p.on && s.wet < 0.0001 {
+        if s.at != 0 { s = LimiterState {} }
+        return 0.0
+    }
+    let ceiling = std.f32.pow(10.0, p.ceiling_db / 20.0)
+    let target = ceiling * MARGIN
+    let drive = std.f32.pow(10.0, p.drive_db / 20.0)
+    let release = glide(p.release_ms)
+    let window = window_of(p)
+    if s.at == 0 {
+        s.at = LEN
+        s.first = LEN
+        s.last = LEN
+        s.drive = drive
+    }
+    if s.window != window { s.resize(window) }
+    let delay = window + PEAK_LAG - 1
+    let wet = if p.on { 1.0 } else { 0.0 }
+    let least: f32 = 1.0
+    let sum: f32 = 0.0
+    for i in 0..l.len() {
+        s.drive += (drive - s.drive) * 0.002
+        s.wet += (wet - s.wet) * 0.005
+        s.left[s.at & MASK] = l[i] * s.drive
+        s.right[s.at & MASK] = r[i] * s.drive
+        let peak = std.f32.max(peak_between(s.left, s.at), peak_between(s.right, s.at))
+        let gain = 1.0 - s.next_cut(if peak > target { 1.0 - target / peak } else { 0.0 }, release)
+        least = std.f32.min(least, gain)
+        // Rounding, and a ceiling that has just come down, are all that is left to clip.
+        let out_l = std.f32.clamp(s.left[(s.at - delay) & MASK] * gain, -ceiling, ceiling)
+        let out_r = std.f32.clamp(s.right[(s.at - delay) & MASK] * gain, -ceiling, ceiling)
+        l[i] = if s.wet > 0.9999 { out_l } else { std.f32.lerp(l[i], out_l, s.wet) }
+        r[i] = if s.wet > 0.9999 { out_r } else { std.f32.lerp(r[i], out_r, s.wet) }
+        sum += l[i] + r[i]
+        s.at += 1
+    }
+    if std.f32.is_finite(sum) && std.f32.is_finite(s.cut) { return if least >= 1.0 { 0.0 } else { -20.0 * std.f32.log10(least) } }
+    s = LimiterState {}
+    for i in 0..l.len() {
+        l[i] = 0.0
+        r[i] = 0.0
+    }
+    std.f32.NAN
+}
+
+/// Takes in what the newest frame needs, and returns how much the frame now leaving is cut.
+@inline
+priv fn LimiterState.next_cut(mut s: LimiterState, need: f32, release: f32) -> f32 {
+    s.needed[s.at & MASK] = need
+    while s.last > s.first && s.needed[s.queue[(s.last - 1) & MASK] & MASK] <= need { s.last -= 1 }
+    s.queue[s.last & MASK] = s.at
+    s.last += 1
+    // One frame more than is averaged: a peak between two frames must be down at both.
+    if s.queue[s.first & MASK] + s.window < s.at { s.first += 1 }
+    let most = s.needed[s.queue[s.first & MASK] & MASK]
+    s.cut = if most > s.cut { most } else { s.cut + (most - s.cut) * release }
+    s.sum -= s.held[(s.at - s.window) & MASK].to_u64()
+    s.held[s.at & MASK] = std.f32.ceil(s.cut * UNIT_CUT).to_u32()
+    s.sum += s.held[s.at & MASK].to_u64()
+    (s.sum.to_f64() / (s.window.to_f64() * UNIT_CUT.to_f64())).to_f32()
+}
+
+/// Another lookahead takes over at once: what it looks back on is still there.
+priv fn LimiterState.resize(mut s: LimiterState, window: u64) {
+    s.window = window
+    s.sum = 0
+    for k in 1..=window { s.sum += s.held[(s.at - k) & MASK].to_u64() }
+    s.first = s.last
+    let most: f32 = 0.0
+    // From the newest back, keeping each frame that needs more than all after it.
+    for k in 1..=window {
+        let need = s.needed[(s.at - k) & MASK]
+        if k > 1 && need <= most { continue }
+        most = need
+        s.first -= 1
+        s.queue[s.first & MASK] = s.at - k
+    }
+}

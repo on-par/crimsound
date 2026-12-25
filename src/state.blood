@@ -36,6 +36,9 @@ pub struct Track {
     show_auto: bool = false
     show_takes: bool = false
     meter: Levels = Levels {}
+    /// The meter's peaks, held for a while.
+    hold_l: f32 = 0.0
+    hold_r: f32 = 0.0
 }
 
 pub struct State {
@@ -45,8 +48,17 @@ pub struct State {
     sources: Vec<Source> = []
     clips: Vec<Clip> = []
     midi_clips: Vec<MidiClip> = []
-    /// The bus whose rack is open.
-    rack: Option<u64> = .Some(0)
+    limiter: LimiterParams = LimiterParams {}
+    readout: MasterReadout = MasterReadout {}
+    export: Export = Export {}
+    /// The bus in the inspector and the rack, and which panels are open. The piano roll takes the
+    /// mixer's place.
+    focus: u64 = 0
+    show_inspector: bool = true
+    show_rack: bool = true
+    show_mixer: bool = true
+    /// The first track in the mixer, when it has not room for all.
+    first_strip: u64 = 0
     selected_track: u64 = 0
     selected: Option<ClipRef> = .None
     /// For a MIDI track's rack: its effects instead of its instrument.
@@ -75,9 +87,14 @@ pub struct State {
     /// Left edge of the arrange view in frames, its zoom in points per second, and its width.
     view_start: u64 = 0
     pps: f32 = 48.0
-    lane_w: f32 = lane_width(WINDOW_W)
+    window_w: f32 = WINDOW_W
+    lane_w: f32 = lane_width(WINDOW_W, true)
     window_h: f32 = WINDOW_H
     engine: EngineStatus = EngineStatus {}
+    /// `engine.load`, falling slowly.
+    load: f32 = 0.0
+    /// The tempo when a drag on it began.
+    dragged_bpm: f32 = 0.0
     /// Installed effects, sorted by maker, and the slot one is being picked for.
     plugins: Vec<PluginInfo> = []
     picker: Option<Picker> = .None
@@ -99,6 +116,8 @@ pub enum Msg {
     Seek { frame: u64 }
     LoopBars { from: u64, to: u64 }
     Bpm { value: f32 }
+    /// A drag on the tempo, and by how many beats per minute it is from where it began.
+    DragBpm { begins: bool, by: f32 }
     Save
     Load
     AddTrack { kind: TrackKind }
@@ -154,10 +173,22 @@ pub enum Msg {
     Release
     SendPre { track: u64, aux: u64 }
     Fx { bus: u64, fx: FxParams }
-    /// Opens a bus's rack, or closes it if it is the one showing.
-    ToggleRack { bus: u64 }
-    /// Points an open rack at another bus.
+    Limiter { params: LimiterParams }
+    ResetLoudness
+    ToggleInspector
+    ToggleRack
+    ToggleMixer
+    /// Points the inspector and the rack at another bus.
     Inspect { bus: u64 }
+    /// Pages the mixer by this many tracks.
+    PageMixer { by: i64 }
+    OpenExport
+    CloseExport
+    SetExport { settings: ExportSettings }
+    ChooseFolder
+    StartExport
+    CancelExport
+    RevealExport
     PickPlugin { bus: u64, slot: u64 }
     SearchPlugins { query: str }
     ClosePicker
@@ -241,9 +272,9 @@ pub fn State.frame_at(s: State, x: f32) -> u64 {
 
 /// True while something on screen moves between user actions.
 pub fn State.animates(s: State) -> bool {
-    if s.engine.playing != 0 || s.engine.input_open != 0 || s.touch.is_some() || s.history.open.is_some() || s.master.meter.moves() { return true }
-    for t in s.tracks { if t.meter.moves() { return true } }
-    for t in s.auxes { if t.meter.moves() { return true } }
+    if s.engine.playing != 0 || s.engine.input_open != 0 || s.export.running() || s.readout.limiter_db > 0.05 || s.touch.is_some() || s.history.open.is_some() || s.master.moves() { return true }
+    for t in s.tracks { if t.moves() { return true } }
+    for t in s.auxes { if t.moves() { return true } }
     false
 }
 
@@ -256,15 +287,19 @@ pub fn State.buses(s: State) -> Vec<u64> {
     all
 }
 
-priv fn Levels.moves(l: Levels) -> bool { l.peak_l > 0.0005 || l.peak_r > 0.0005 || l.reduction_db > 0.05 }
+/// True while the strip's meters are above the bottom of their scales.
+priv fn Track.moves(t: Track) -> bool { t.hold_l > 0.003 || t.hold_r > 0.003 || t.meter.reduction_db > 0.05 }
 
-/// Fader and meter law: the bottom of the scale is silence, not -60 dB.
+/// Fader law: the bottom of the scale is silence, not -60 dB.
 pub fn gain_of(db: f32) -> f32 { if db <= DB_FLOOR { 0.0 } else { std.f32.pow(10.0, db / 20.0) } }
 
-/// Position of a linear level on the fader scale, 0 to 1.
+/// Meters run from -48 to 0 dB.
+pub fn meter_ratio(db: f32) -> f32 { std.f32.clamp((db + 48.0) / 48.0, 0.0, 1.0) }
+
+/// Position of a linear level on the meter scale, 0 to 1.
 pub fn scale_of(gain: f32) -> f32 {
     if gain <= 0.001 { return 0.0 }
-    db_ratio(20.0 * std.f32.log10(gain))
+    meter_ratio(20.0 * std.f32.log10(gain))
 }
 
 pub fn db_ratio(db: f32) -> f32 { std.f32.clamp((db - DB_FLOOR) / (DB_TOP - DB_FLOOR), 0.0, 1.0) }
@@ -282,11 +317,14 @@ pub fn time_text(frame: u64) -> str {
     s
 }
 
-/// Bar, beat and sixteenth, counted from 1.
+/// Bar, beat and sixteenth, counted from 1 and as wide as a bar number up to 999 needs.
 pub fn State.bar_text(s: State, frame: u64) -> str {
     let sixteenth = (frame.to_f64() / s.beat_frames() * 4.0 + 0.0001).to_u64()
     let beat = sixteenth / 4
-    "${beat / BEATS_PER_BAR + 1}.${beat % BEATS_PER_BAR + 1}.${sixteenth % 4 + 1}"
+    let text = ""
+    text.push_u64_pad_start(beat / BEATS_PER_BAR + 1, 3, std.text.Char('0'))
+    text.push(".0${beat % BEATS_PER_BAR + 1}.0${sixteenth % 4 + 1}")
+    text
 }
 
 /// One stderr line in the shim's own format.

@@ -78,7 +78,7 @@ static void on_setup(const MIDINotification *note, void *ctx) {
 
 void midi_input_start(void) {
     @autoreleasepool {
-        OSStatus st = MIDIClientCreate(CFSTR("Blood DAW"), on_setup, NULL, &client);
+        OSStatus st = MIDIClientCreate(CFSTR("CrimSound"), on_setup, NULL, &client);
         if (st == noErr) st = MIDIInputPortCreate(client, CFSTR("Input"), on_packets, NULL, &port);
         if (st != noErr) {
             daw_log("warn", "midi.start", st, "CoreMIDI is unavailable: only musical typing plays live");

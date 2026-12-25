@@ -1,0 +1,72 @@
+/// The end of the master bus: its loudness, and CrimSound Limiter. Shown by the mixer, and by the
+/// inspector while that is on the master.
+namespace daw
+
+priv const BAR_H: f32 = 17.0
+/// The gain reduction meter's length in dB.
+priv const LIMIT_SPAN: f32 = 12.0
+
+pub fn draw_mastering(s: State, w: f32, mut v: ui.View<Msg>) {
+    v.col("mastering", ui.Box { w: .Fixed { pt: w }, gap: 6.0 }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 5.0, border_w: 1.0, border: .Some(rgb(0x22262d)), pad: ui.Insets.xy(8.0, 7.0) })
+        v.col("loudness", ui.Box { gap: 4.0, style: st }) { mut v => draw_loudness(s.readout.loudness, w - 16.0, mut v) }
+        v.col("limiter", ui.Box { gap: 4.0, style: st }) { mut v => draw_limiter(s.limiter, s.readout.limiter_db, w - 16.0, mut v) }
+    }
+}
+
+priv fn draw_loudness(l: Loudness, w: f32, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { h: .Fixed { pt: 16.0 }, align: .Center }) { mut v =>
+        caption(mut v, "cap", "LOUDNESS")
+        small_chip(mut v, "reset", "Reset", false, LIT, 38.0, 16.0, .ResetLoudness)
+    }
+    let half = (w - 6.0) * 0.5
+    v.row("now", ui.Box { h: .Fixed { pt: 30.0 }, gap: 6.0 }) { mut v =>
+        reading(mut v, "momentary", l.momentary, "M  LUFS", half, LCD_TEXT)
+        reading(mut v, "short", l.short_term, "S  LUFS", half, LCD_TEXT)
+    }
+    v.row("whole", ui.Box { h: .Fixed { pt: 30.0 }, gap: 6.0 }) { mut v =>
+        reading(mut v, "integrated", l.integrated, "I  LUFS", half, LCD_TEXT)
+        reading(mut v, "peak", l.true_peak, "MAX  dBTP", half, if l.true_peak > 0.0 { CRIMSON } else { LCD_TEXT })
+    }
+}
+
+priv fn reading(mut v: ui.View<Msg>, key: str, level: f32, unit: str, w: f32, color: u32) {
+    v.stack(key, fixed(w, 30.0)) { mut v =>
+        fill(mut v, 0.0, 0.0, w, 30.0, rgb(LCD), 3.0)
+        let _ = v.paint_text(level_text(level), ui.PaintText { at: ui.Rect.new(5.0, 1.0, w - 10.0, 18.0), color: rgb(color), font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, .Left) })
+        write_at(mut v, unit, 5.0, 17.0, w - 10.0, 7.0, rgb(FAINT))
+    }
+}
+
+/// A level that may be silence, or not measured yet.
+pub fn level_text(db: f32) -> str { if db <= -99.0 { "--.-" } else { std.text.fmt_f32_fixed(db, 1) } }
+
+priv fn draw_limiter(p: LimiterParams, reduction: f32, w: f32, mut v: ui.View<Msg>) {
+    let d = LimiterParams {}
+    v.row("head", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center }) { mut v =>
+        v.text("title", "CrimSound Limiter", v.style(ink(10.5, ui.FACE_SEMIBOLD, TEXT, .Left)))
+        v.space()
+        small_chip(mut v, "on", if p.on { "ON" } else { "OFF" }, p.on, GREEN, 30.0, 18.0, .Limiter { params: LimiterParams { on: !p.on, ..p } })
+    }
+    let color = if p.on { CRIMSON } else { FAINT }
+    let drive = Bar { ratio: DRIVE_DB.ratio(p.drive_db), home: DRIVE_DB.ratio(d.drive_db), w, h: BAR_H, color }
+    value_bar(mut v, "drive", "Limiter drive", "Drive", gain_text(p.drive_db), drive) { r => Msg.Limiter { params: LimiterParams { drive_db: tenth(DRIVE_DB.at(r)), ..p } } }
+    let ceiling = Bar { ratio: CEILING_DB.ratio(p.ceiling_db), home: CEILING_DB.ratio(d.ceiling_db), w, h: BAR_H, color }
+    value_bar(mut v, "ceiling", "Limiter ceiling", "Ceiling", "${std.text.fmt_f32_fixed(p.ceiling_db, 1)} dBTP", ceiling) { r => Msg.Limiter { params: LimiterParams { ceiling_db: tenth(CEILING_DB.at(r)), ..p } } }
+    let release = Bar { ratio: LIMIT_RELEASE_MS.ratio(p.release_ms), home: LIMIT_RELEASE_MS.ratio(d.release_ms), w, h: BAR_H, color }
+    value_bar(mut v, "release", "Limiter release", "Release", ms_text(p.release_ms), release) { r => Msg.Limiter { params: LimiterParams { release_ms: tenth(LIMIT_RELEASE_MS.at(r)), ..p } } }
+    let lookahead = Bar { ratio: LOOKAHEAD_MS.ratio(p.lookahead_ms), home: LOOKAHEAD_MS.ratio(d.lookahead_ms), w, h: BAR_H, color }
+    value_bar(mut v, "lookahead", "Limiter lookahead", "Lookahead", ms_text(p.lookahead_ms), lookahead) { r => Msg.Limiter { params: LimiterParams { lookahead_ms: tenth(LOOKAHEAD_MS.at(r)), ..p } } }
+    v.stack("reduction", fixed(w, 14.0)) { mut v =>
+        let part = std.f32.min(reduction / LIMIT_SPAN, 1.0) * w
+        fill(mut v, 0.0, 0.0, w, 14.0, rgb(WELL), 3.0)
+        fill(mut v, w - part, 0.0, part, 14.0, rgb(AMBER).with_alpha(0.3), 3.0)
+        fill(mut v, w - part, 12.0, part, 2.0, rgb(AMBER), 1.0)
+        write_at(mut v, "GR", 5.0, 0.0, 30.0, 9.0, rgb(MUTED))
+        write_at(mut v, reduction_text(reduction), 5.0, 0.0, w - 10.0, 9.0, rgb(TEXT), .Right)
+    }
+}
+
+priv fn tenth(x: f32) -> f32 { std.f32.round(x * 10.0) / 10.0 }
+
+pub fn reduction_text(db: f32) -> str { "${if db >= 0.05 { "-" } else { "" }}${std.text.fmt_f32_fixed(db, 1)} dB" }

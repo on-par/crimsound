@@ -1,0 +1,233 @@
+/// Exporting: what to write and under which names, and following a bounce to its end.
+namespace daw
+
+/// `folder` is empty for the project's own. The numbers are those of `BounceSpec`.
+@derive(std.Json)
+pub struct ExportSettings {
+    mix: bool = true
+    stems: bool = false
+    format: u32 = WAV
+    bits: u32 = 24
+    /// Of an MP3, 0 for its best variable bit rate.
+    kbps: u32 = 320
+    /// For 16 bits only.
+    dither: bool = true
+    /// The loop region instead of the whole project.
+    loop_only: bool = false
+    tail: u32 = TAIL_AUTO
+    tail_seconds: f32 = 2.0
+    normalize: u32 = KEEP_LEVEL
+    target_db: f32 = -1.0
+    folder: str = ""
+    name: str = "CrimSound Mix"
+}
+
+pub const TAIL_SECONDS: Range = Range { min: 0.5, max: 30.0, log: true }
+pub const TARGET_DB: Range = Range { min: -12.0, max: 0.0 }
+priv const MAX_NAME: u64 = 80
+
+/// What the export dialog shows: nothing yet, or how the last export went.
+pub struct Export {
+    settings: ExportSettings = ExportSettings {}
+    open: bool = false
+    /// Whether libmp3lame is there, known once the dialog has been opened.
+    mp3: bool = false
+    status: BounceStatus = BounceStatus {}
+    /// The first file of the export, and the folder made for its stems.
+    file: str = ""
+    stems_dir: str = ""
+    /// Why it could not begin, or how it ended.
+    note: str = ""
+}
+
+pub fn ExportSettings.clamped(p: ExportSettings) -> ExportSettings {
+    let q = p.clone()
+    if q.format > MP3 { q.format = WAV }
+    if q.bits != 16 && !(q.bits == 32 && q.format == WAV) { q.bits = 24 }
+    if q.kbps > 320 { q.kbps = 320 }
+    if q.kbps != 0 && q.kbps < 128 { q.kbps = 128 }
+    if q.tail > TAIL_FIXED { q.tail = TAIL_AUTO }
+    q.tail_seconds = TAIL_SECONDS.clamp(q.tail_seconds)
+    if q.normalize > NORMALIZE_TRUE_PEAK { q.normalize = KEEP_LEVEL }
+    q.target_db = TARGET_DB.clamp(q.target_db)
+    q
+}
+
+pub fn ExportSettings.dir(p: ExportSettings) -> str { if p.folder == "" { "$PROJECT_DIR/exports" } else { p.folder.clone() } }
+
+priv fn ExportSettings.extension(p: ExportSettings) -> str { match p.format { FLAC => "flac", MP3 => "mp3", _ => "wav" } }
+
+pub fn Export.running(x: Export) -> bool { x.status.state == BOUNCE_RUNNING }
+
+/// `name` as part of a path: never hidden, without separators, and not too long.
+priv fn file_name(name: str, otherwise: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        out.push_byte(if b < 32 || b == 47 || b == 58 || b == 92 || b == 127 { 45 } else { b })
+    }
+    let text = (out.to_str() ?? "").trim()
+    while text.starts_with(".") { text = text[1..text.len()].clone() }
+    if text.len() > MAX_NAME { text = text[0..text.floor_char_boundary(MAX_NAME)].trim() }
+    if text == "" { otherwise.clone() } else { text }
+}
+
+/// Where the last clip ends, or 0.
+priv fn State.last_frame(s: State) -> u64 {
+    let end: u64 = 0
+    for c in s.clips { end = std.num.max(end, c.end()) }
+    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
+    end
+}
+
+priv fn State.has_clips(s: State, track: u64) -> bool {
+    for c in s.clips { if c.track == track { return true } }
+    for c in s.midi_clips { if c.track == track { return true } }
+    false
+}
+
+/// The buses worth a file of their own: tracks with clips, and the returns they feed, as far as mute
+/// and solo let them be heard.
+priv fn State.stem_buses(s: State) -> Vec<u64> {
+    let solo = false
+    for t in s.tracks { solo = solo || t.solo }
+    let found = [i for i in 0..s.tracks.len() if !s.tracks[i].mute && (!solo || s.tracks[i].solo) && s.has_clips(i)]
+    let tracks = found.len()
+    let aux_solo = false
+    for a in s.auxes { aux_solo = aux_solo || a.solo }
+    for a in 0..s.auxes.len() {
+        if s.auxes[a].mute || (aux_solo && !s.auxes[a].solo) { continue }
+        let fed = false
+        for k in 0..tracks {
+            let t = s.tracks[found[k]]
+            fed = fed || t.sends[a].db > DB_FLOOR || t.lane_of(Target { kind: SEND, param: a.to_u32() }).is_some()
+        }
+        if fed { found.push(AUX_BUS + a) }
+    }
+    found
+}
+
+/// The first of `name`, `name 2`, ... that neither a file nor a folder of stems in `dir` has.
+priv fn free_name(dir: str, name: str, extension: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 1
+    loop {
+        let candidate = if n == 1 { name.clone() } else { "$name $n" }
+        if !std.sys.Fs.exists("$dir/$candidate.$extension")? && !std.sys.Fs.exists("$dir/$candidate Stems")? { return candidate }
+        n += 1
+    }
+}
+
+/// The files to write, by bus. Makes the folders they go to.
+priv fn plan_files(mut s: State) -> Vec<(u64, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = s.export.settings.clone()
+    let dir = p.dir()
+    std.sys.Fs.make_dir_all(dir)?
+    let extension = p.extension()
+    let base = free_name(dir, file_name(p.name, "CrimSound Mix"), extension)?
+    let files: Vec<(u64, str)> = []
+    if p.mix { files.push((MASTER_BUS, "$dir/$base.$extension")) }
+    let buses = if p.stems { s.stem_buses() } else { [] }
+    if !buses.is_empty() {
+        s.export.stems_dir = "$dir/$base Stems"
+        std.sys.Fs.make_dir_all(s.export.stems_dir)?
+        for i in 0..buses.len() {
+            let number = ""
+            number.push_u64_pad_start(i + 1, 2, std.text.Char('0'))
+            files.push((buses[i], "${s.export.stems_dir}/$number ${file_name(s.strip(buses[i]).name, "Track")}.$extension"))
+        }
+    }
+    files
+}
+
+pub fn open_export(mut s: State) needs { Audio } {
+    s.export.open = true
+    s.export.mp3 = Audio.bounce_has_mp3() != 0
+    s.export.note = ""
+    if s.export.settings.format == MP3 && !s.export.mp3 { s.export.settings.format = WAV }
+}
+
+/// Why nothing can be exported now, or an empty text.
+priv fn State.export_problem(s: State, to: u64) -> str {
+    if s.engine.recording != 0 { return "Stop recording first" }
+    if !s.export.settings.mix && !s.export.settings.stems { return "Choose the full mix, stems or both" }
+    if s.last_frame() == 0 { return "There are no clips to export yet" }
+    if s.export.settings.stems && !s.export.settings.mix && s.stem_buses().is_empty() { return "No track with clips can be heard" }
+    if to == 0 { return "The loop is empty" }
+    ""
+}
+
+pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let p = s.export.settings.clamped()
+    let (from, to) = if p.loop_only { (s.bar_start(s.loop_from), s.bar_start(s.loop_to)) } else { (0u64, s.last_frame()) }
+    s.export.note = s.export_problem(to)
+    if s.export.note != "" {
+        log("warn", "export.start", "status=2 ${s.export.note}")
+        return
+    }
+    release(mut s)
+    finish_passes(mut s)
+    s.export.file = ""
+    s.export.stems_dir = ""
+    let files = try { plan_files(mut s)? } catch {
+        e => {
+            log("error", "export.start", "status=io $e")
+            s.export.note = "The folder cannot be written to"
+            remove_stems_dir(mut s)
+            return
+        }
+    }
+    Audio.bounce_clear()
+    for f in files { let _ = Audio.bounce_add(f.0.to_u32(), std.bytes.of_str(f.1)) }
+    if files.len() > 0 { s.export.file = files[0].1.clone() }
+    let _ = Audio.bounce_start(BounceSpec {
+        from, to, format: p.format, bits: p.bits, kbps: p.kbps, dither: if p.dither && p.bits == 16 { 1 } else { 0 }
+        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db
+    })
+    log("info", "export.start", "files=${files.len()} from=$from to=$to ${s.export.file}")
+    s.export.status = BounceStatus { state: BOUNCE_RUNNING }
+    follow_export(mut s)
+}
+
+/// Learns how far a running export is, and tidies up after it.
+pub fn follow_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !s.export.running() { return }
+    let now = BounceStatus {}
+    Audio.bounce_status(mut now)
+    s.export.status = now
+    if now.state == BOUNCE_RUNNING { return }
+    s.export.note = match now.state {
+        BOUNCE_DONE => "Exported ${now.files} ${if now.files == 1 { "file" } else { "files" }}"
+        BOUNCE_CANCELLED => "Export cancelled, nothing was written"
+        _ => export_failure(now.status)
+    }
+    s.message = s.export.note.clone()
+    if now.state != BOUNCE_DONE { remove_stems_dir(mut s) }
+}
+
+priv fn export_failure(status: i32) -> str {
+    match status {
+        ERR_TOO_LONG => "Too long for a WAV file, which ends at 4 GB: choose FLAC"
+        ERR_NO_ENCODER => "The MP3 encoder refused, nothing was written"
+        // POSIX: EACCES, EROFS and ENOSPC.
+        13 | 30 => "The folder cannot be written to"
+        28 => "The disk is full, nothing was written"
+        _ => "Export failed (status $status), nothing was written"
+    }
+}
+
+/// An export that wrote nothing leaves no folder either.
+priv fn remove_stems_dir(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = std.mem.take(mut s.export.stems_dir)
+    if dir == "" { return }
+    try { std.sys.Fs.remove(dir)? } catch { e => log("warn", "export.tidy", "status=io $dir stays: $e") }
+}
+
+pub fn reveal_export(s: State) needs { Audio } { Audio.app_reveal(std.bytes.of_str(s.export.file)) }
+
+/// Takes over the folder picked in the system's chooser, once there is one.
+pub fn poll_folder(mut s: State) needs { Audio } {
+    if !s.export.open { return }
+    let bytes = Vec.filled<u8>(1024, 0)
+    let n = Audio.app_chosen_folder(mut bytes.items.slice_mut(0, 1024))
+    if n > 0 { s.export.settings.folder = std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "" }
+}

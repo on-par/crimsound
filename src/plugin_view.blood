@@ -1,37 +1,47 @@
-/// The insert slots under the effects rack, and the picker that fills them.
+/// The insert slots of a strip, in the mixer and the inspector, and the picker that fills them.
 namespace daw
 
-pub const INSERT_H: f32 = 28.0
 priv const LIST_H: f32 = 380.0
 priv const PICKER_W: f32 = 380.0
+priv const SLOT_GAP: f32 = 2.0
 
-/// One cell per slot, `w` wide in all: the plugin's name, which opens its editor, and its buttons.
-pub fn draw_inserts(t: Track, bus: u64, w: f32, mut v: ui.View<Msg>) {
-    let gap: f32 = 6.0
-    let cell = std.f32.floor((w - gap * (INSERTS - 1).to_f32()) / INSERTS.to_f32())
-    v.row("inserts", ui.Box { h: .Fixed { pt: INSERT_H }, gap }) { mut v =>
+pub fn slots_height(h: f32) -> f32 { INSERTS.to_f32() * (h + SLOT_GAP) - SLOT_GAP }
+
+/// One row per slot, `h` high: a lamp that bypasses the plugin, its name, which opens its editor, and
+/// its format. Where there is room, also a button that removes it.
+pub fn draw_slots(t: Track, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    v.col("slots", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: slots_height(h) }, gap: SLOT_GAP }) { mut v =>
         for slot in 0..INSERTS {
-            let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 5.0, pad: ui.Insets.xy(4.0, 4.0) })
-            v.row_ix(slot, ui.Box { w: .Fixed { pt: cell }, h: .Fill, gap: 4.0, align: .Center, style: st }) { mut v =>
-                match t.insert_in(slot) {
-                    .Some(ix) => draw_insert(t.inserts[ix], bus, cell - 8.0, mut v)
-                    .None => chip(mut v, "add", "+ Plugin", false, BLUE, cell - 8.0, .PickPlugin { bus, slot })
+            let own = t.insert_in(slot)
+            let bg = rgb(if own.is_some() { CONTROL } else { WELL })
+            let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, rgb(0xffffff), 0.08)), radius: 3.0, border_w: 1.0, border: .Some(rgb(if own.is_some() { EDGE } else { 0x22262d })), pad: ui.Insets.xy(5.0, 0.0) })
+            v.row_ix(slot, ui.Box { h: .Fixed { pt: h }, gap: 4.0, align: .Center, style: st }) { mut v =>
+                let size: f32 = if h < 20.0 { 8.5 } else { 11.0 }
+                match own {
+                    .Some(ix) => draw_insert(t.inserts[ix], bus, w, size, mut v)
+                    .None => {
+                        v.on_click(.PickPlugin { bus, slot })
+                        v.text_box("add", "+ Insert", .Fill, .Fixed { pt: size + 4.0 }, v.style(ink(size, ui.FACE_MEDIUM, FAINT, .Left)))
+                    }
                 }
             }
         }
     }
 }
 
-priv fn draw_insert(x: Insert, bus: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_insert(x: Insert, bus: u64, w: f32, size: f32, mut v: ui.View<Msg>) {
     let slot = x.slot
     let runs = x.status == 0
+    v.on_click(if runs { Msg.EditInsert { bus, slot } } else { Msg.PickPlugin { bus, slot } })
+    v.stack("lamp", fixed(8.0, 12.0)) { mut v =>
+        fill(mut v, 1.0, 3.0, 6.0, 6.0, rgb(if !runs { AMBER } else if x.bypass { 0x4b515c } else { GREEN }), 3.0)
+        clear_button(mut v, "bypass", if x.bypass { "Switch ${x.name} on" } else { "Bypass ${x.name}" }, .BypassInsert { bus, slot })
+    }
     let text = if runs { x.name.clone() } else { "${x.name} (${status_text(x.status)})" }
-    let ink_color = if !runs { YELLOW } else if x.bypass { MUTED } else { TEXT }
-    v.spacer("inset", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
-    v.text_box("name", text, .Fixed { pt: w - (if runs { 126.0 } else { 84.0 }) }, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, ink_color, .Left)))
-    if runs { chip(mut v, "edit", "Edit", false, BLUE, 38.0, .EditInsert { bus, slot }) }
-    small_chip(mut v, "bypass", "BYPASS", x.bypass, YELLOW, 48.0, 19.0, .BypassInsert { bus, slot })
-    chip(mut v, "remove", "x", false, RED, 20.0, .RemoveInsert { bus, slot })
+    v.text_box("name", text, .Fill, .Fixed { pt: size + 4.0 }, v.style(ink(size, ui.FACE_MEDIUM, if !runs { AMBER } else if x.bypass { MUTED } else { TEXT }, .Left)))
+    if w < 150.0 { return }
+    v.text("format", if x.id.starts_with("vst3:") { "VST3" } else { "AU" }, v.style(ink(8.5, ui.FACE_MONO, FAINT, .Left)))
+    small_chip(mut v, "remove", "x", false, LIT, 16.0, 16.0, .RemoveInsert { bus, slot })
 }
 
 /// A dialog listing the installed effects, or instruments, by maker, narrowed by the search field.
@@ -51,7 +61,7 @@ priv fn draw_search(plugins: Vec<PluginInfo>, instruments: bool, query: str, mut
     v.row("foot", ui.Box { align: .Center }) { mut v =>
         v.text("count", count, v.style(ink(10.0, ui.FACE_REGULAR, MUTED, .Left)))
         v.space()
-        chip(mut v, "cancel", "Cancel", false, BLUE, 64.0, .ClosePicker)
+        chip(mut v, "cancel", "Cancel", false, LIT, 64.0, .ClosePicker)
     }
 }
 
@@ -74,7 +84,7 @@ priv fn draw_list(plugins: Vec<PluginInfo>, instruments: bool, query: str, mut v
 
 priv fn draw_choice(p: PluginInfo, i: u64, mut v: ui.View<Msg>) {
     let bg = rgb(PANEL_HI)
-    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(rgb(0x3f5f8a)), pressed_bg: .Some(rgb(BLUE)), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(rgb(0x343943)), pressed_bg: .Some(rgb(LIT)), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
     v.row_ix(i, ui.Box { w: .Fixed { pt: PICKER_W - 12.0 }, h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
         v.on_click(.AddInsert { plugin: i })
         v.text_box("name", p.name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_MEDIUM, TEXT, .Left)))

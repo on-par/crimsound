@@ -1,118 +1,174 @@
-/// The mixer: one channel strip per track, one per aux return, and the master.
+/// The mixer: one channel strip per track, one per aux return, and the master with its loudness meter
+/// and limiter.
 namespace daw
 
-priv const FADER_H: f32 = 126.0
-priv const CAP_H: f32 = 22.0
+priv const CAP_W: f32 = 26.0
+priv const CAP_H: f32 = 16.0
 priv const METER_BAR_W: f32 = 7.0
-priv const SEND_H: f32 = 18.0
-priv const SEND_GAP: f32 = 3.0
-priv const AUX_W: f32 = 78.0
-priv const MASTER_W: f32 = 96.0
+priv const REDUCTION_W: f32 = 4.0
+/// Fader, scale, meter and gain reduction side by side, with a gap of 3 between them.
+pub const LEVELS_W: f32 = CAP_W + 15.0 + 2.0 * METER_BAR_W + 1.0 + REDUCTION_W + 9.0
+priv const SLOT_H: f32 = 16.0
+priv const SEND_H: f32 = 17.0
+priv const SEND_GAP: f32 = 2.0
+priv const AUX_W: f32 = 80.0
+priv const LEAST_W: f32 = 78.0
+priv const MASTER_W: f32 = 84.0
+pub const MASTERING_W: f32 = 168.0
 priv const STRIP_GAP: f32 = 4.0
+priv const PAGER_W: f32 = 24.0
 /// Gain reduction at the bottom of its meter.
 priv const REDUCTION_SPAN: f32 = 20.0
 
-/// Every strip reserves one row per send, so faders line up across tracks, returns and the master.
-pub fn mixer_height(s: State) -> f32 { 268.0 + sends_height(s) }
+/// A part of the meter scale and its colour: green to -12 dB, amber to -3 dB, crimson above.
+@derive(Copy)
+pub struct Zone { from: f32, to: f32, color: u32 }
+pub const ZONES: [Zone; 3] = [Zone { from: 0.0, to: 0.75, color: GREEN }, Zone { from: 0.75, to: 0.9375, color: AMBER }, Zone { from: 0.9375, to: 1.0, color: CRIMSON }]
 
-priv fn sends_height(s: State) -> f32 { s.auxes.len().to_f32() * (SEND_H + SEND_GAP) - SEND_GAP }
+/// Every strip reserves one row per send, so faders line up across tracks, returns and the master.
+priv fn sends_height(s: State) -> f32 { std.f32.max(s.auxes.len().to_f32() * (SEND_H + SEND_GAP) - SEND_GAP, 0.0) }
+
+/// What the tracks have beside the returns and the master.
+priv fn State.tracks_room(s: State) -> f32 {
+    s.lane_w + HEAD_W - 12.0 - s.auxes.len().to_f32() * (AUX_W + STRIP_GAP) - MASTER_W - MASTERING_W - 2.0 * STRIP_GAP
+}
+
+/// How many tracks the mixer shows at once.
+pub fn State.strips_shown(s: State) -> u64 {
+    let room = s.tracks_room()
+    if s.tracks.len().to_f32() * (LEAST_W + STRIP_GAP) <= room { return s.tracks.len() }
+    std.num.max(((room - PAGER_W - STRIP_GAP) / (LEAST_W + STRIP_GAP)).to_u64(), 1)
+}
 
 pub fn draw_mixer(s: State, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 6.0), bg: .Some(rgb(LINE)) })
-    let returns_w = s.auxes.len().to_f32() * (AUX_W + STRIP_GAP) + MASTER_W
-    let room = s.lane_w + HEAD_W - returns_w - 12.0 - 2.0 * STRIP_GAP
-    let strip_w = std.f32.clamp(room / s.tracks.len().to_f32() - STRIP_GAP, 52.0, 92.0)
-    v.row("mixer", ui.Box { h: .Fixed { pt: mixer_height(s) }, gap: STRIP_GAP, style: st }) { mut v =>
-        for i in 0..s.tracks.len() { draw_strip(s, i, strip_w, mut v) }
+    let shown = s.strips_shown()
+    let paged = shown < s.tracks.len()
+    let room = s.tracks_room() - if paged { PAGER_W + STRIP_GAP } else { 0.0 }
+    let strip_w = std.f32.floor(std.f32.clamp(room / shown.to_f32() - STRIP_GAP, LEAST_W, 96.0))
+    let first = std.num.min(s.first_strip, s.tracks.len() - shown)
+    v.row("mixer", ui.Box { h: .Fixed { pt: s.dock_height() }, gap: STRIP_GAP, style: st }) { mut v =>
+        for i in first..first + shown { draw_strip(s, i, strip_w, mut v) }
+        if paged { draw_pager(first, shown, s.tracks.len(), mut v) }
         v.space()
         for a in 0..s.auxes.len() { draw_strip(s, AUX_BUS + a, AUX_W, mut v) }
         draw_strip(s, MASTER_BUS, MASTER_W, mut v)
+        draw_mastering(s, MASTERING_W, mut v)
+    }
+}
+
+priv fn draw_pager(first: u64, shown: u64, count: u64, mut v: ui.View<Msg>) {
+    v.col("pager", ui.Box { w: .Fixed { pt: PAGER_W }, h: .Fill, gap: 4.0, justify: .Center }) { mut v =>
+        small_chip(mut v, "next", ">", false, LIT, PAGER_W, 40.0, .PageMixer { by: shown.to_i64() })
+        v.text_box("range", "${first + shown}/$count", .Fill, .Fixed { pt: 11.0 }, v.style(ink(7.5, ui.FACE_MEDIUM, MUTED, .Center)))
+        small_chip(mut v, "back", "<", false, LIT, PAGER_W, 40.0, .PageMixer { by: -shown.to_i64() })
     }
 }
 
 /// Every row has a fixed height, so nothing shifts between kinds of strip.
 priv fn draw_strip(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let t = s.strip(bus)
-    let inner = w - 6.0
-    let shown = s.rack == .Some(bus) || (bus < AUX_BUS && s.selected_track == bus)
-    let st = v.style(ui.Style { bg: .Some(rgb(if shown { PANEL_HI } else { PANEL })), radius: 5.0, pad: ui.Insets.xy(0.0, 8.0) })
+    let inner = w - 8.0
+    let shown = s.focus == bus
+    let st = v.style(ui.Style { bg: .Some(rgb(if shown { PANEL_HI } else { PANEL })), radius: 5.0, border_w: 1.0, border: .Some(rgb(if shown { CRIMSON } else { 0x22262d })), pad: ui.Insets.xy(0.0, 6.0) })
+    let sends_h = sends_height(s)
+    // The slots, the sends, the rows of 16, 18, 12 and 18 below them, six gaps, and the padding.
+    let levels_h = s.dock_height() - 12.0 - slots_height(SLOT_H) - sends_h - 64.0 - 30.0 - 12.0
     v.col_ix(bus, ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 5.0, align: .Center, style: st }) { mut v =>
         v.on_click(if bus < AUX_BUS { Msg.SelectTrack { track: bus } } else { Msg.Inspect { bus } })
-        fill(mut v, 0.0, 0.0, w, 4.0, rgb(bus_color(bus)), 2.0)
-        let fx = t.fx
-        let active = fx.eq.on || fx.comp.on || fx.delay.on || fx.reverb.on || t.has_effects()
-        chip(mut v, "rack", "FX", active, if s.rack == .Some(bus) { 0x8fd0ff } else { BLUE }, inner, .ToggleRack { bus })
-        draw_sends(s, t, bus, inner, mut v)
-        draw_pan(s, t, bus, inner, mut v)
-        let db = DB_FLOOR + s.shown(bus, Target { kind: VOLUME }) * (DB_TOP - DB_FLOOR)
-        v.row("levels", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
-            draw_fader(mut v, "${t.name} volume", db) { db => Msg.Set { bus, target: Target { kind: VOLUME }, height: db_ratio(db) } }
-            draw_meter(mut v, t.meter)
-            draw_reduction(mut v, t.meter.reduction_db)
+        draw_slots(t, bus, inner, SLOT_H, mut v)
+        v.col("sends", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: sends_h }, gap: SEND_GAP }) { mut v =>
+            if bus >= AUX_BUS { v.text_box("kind", if bus == MASTER_BUS { "OUTPUT" } else { "RETURN" }, .Fill, .Fixed { pt: 12.0 }, v.style(ink(8.5, ui.FACE_SEMIBOLD, FAINT, .Center))) }
+            draw_sends(s, bus, inner, SEND_H, mut v)
         }
-        v.text("db", db_text(db), v.style(ink(10.0, ui.FACE_MONO, TEXT, .Center)))
-        v.row("buttons", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: 20.0 }, gap: 2.0 }) { mut v => strip_buttons(t, bus, inner, mut v) }
-        v.text_box("name", t.name, .Fixed { pt: inner }, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_SEMIBOLD, TEXT, .Center)))
+        draw_pan(s, bus, inner, mut v)
+        v.row("buttons", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: 18.0 }, gap: 2.0 }) { mut v => strip_buttons(t, bus, inner, mut v) }
+        draw_levels(s, bus, levels_h, mut v)
+        draw_db(s, bus, inner, mut v)
+        draw_scribble(t, bus, shown, inner, mut v)
     }
 }
 
-priv fn strip_buttons(t: Track, bus: u64, inner: f32, mut v: ui.View<Msg>) {
-    if bus == MASTER_BUS {
-        let clipped = std.f32.max(t.meter.peak_l, t.meter.peak_r) > 1.0
-        v.text_box("clip", if clipped { "CLIP" } else { "" }, .Fill, .Fill, v.style(ink(10.0, ui.FACE_BOLD, RED, .Center)))
-        return
+/// The strip's name on its colour.
+priv fn draw_scribble(t: Track, bus: u64, shown: bool, w: f32, mut v: ui.View<Msg>) {
+    let color = rgb(if bus == MASTER_BUS { LIT } else { bus_color(bus) })
+    v.stack("name", fixed(w, 18.0)) { mut v =>
+        fill(mut v, 0.0, 0.0, w, 18.0, if shown { color } else { ui.Color.over_srgb(rgb(PANEL), color, 0.72) }, 3.0)
+        let st = v.style(ui.Style { pad: ui.Insets.xy(3.0, 2.0), ..ink(10.0, ui.FACE_SEMIBOLD, LINE, .Center) })
+        v.text_box("text", t.name, .Fill, .Fill, st)
     }
-    let w = if bus < AUX_BUS { (inner - 4.0) / 3.0 } else { (inner - 2.0) / 2.0 }
-    if bus < AUX_BUS { chip(mut v, "arm", "R", t.arm, RED, w, .Arm { track: bus }) }
-    chip(mut v, "mute", "M", t.mute, BLUE, w, .Mute { bus })
-    chip(mut v, "solo", "S", t.solo, YELLOW, w, .Solo { bus })
+}
+
+/// What the volume stands at, in crimson once the strip has gone over 0 dB.
+pub fn draw_db(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let t = s.strip(bus)
+    let over = std.f32.max(t.hold_l, t.hold_r) > 1.0
+    v.text_box("db", db_text(volume_db(s, bus)), .Fixed { pt: w }, .Fixed { pt: 12.0 }, v.style(ink(9.5, ui.FACE_TABULAR_MONO, if over { CRIMSON } else { TEXT }, .Center)))
+}
+
+priv fn volume_db(s: State, bus: u64) -> f32 { DB_FLOOR + s.shown(bus, Target { kind: VOLUME }) * (DB_TOP - DB_FLOOR) }
+
+pub fn strip_buttons(t: Track, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    if bus == MASTER_BUS { return }
+    let each = if bus < AUX_BUS { (w - 4.0) / 3.0 } else { (w - 2.0) / 2.0 }
+    small_chip(mut v, "mute", "M", t.mute, BLUE, each, 18.0, .Mute { bus })
+    small_chip(mut v, "solo", "S", t.solo, AMBER, each, 18.0, .Solo { bus })
+    if bus < AUX_BUS { small_chip(mut v, "arm", "R", t.arm, CRIMSON, each, 18.0, .Arm { track: bus }) }
 }
 
 /// One row per return: the level in the return's colour, and where the send is tapped.
-priv fn draw_sends(s: State, t: Track, bus: u64, inner: f32, mut v: ui.View<Msg>) {
-    v.col("sends", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: sends_height(s) }, gap: SEND_GAP }) { mut v =>
-        if bus >= AUX_BUS {
-            v.text("kind", if bus == MASTER_BUS { "OUTPUT" } else { "RETURN" }, v.style(ink(9.0, ui.FACE_MEDIUM, MUTED, .Center)))
-        }
-        let wide = inner >= 70.0
-        let tap_w = if wide { 30.0 } else { 14.0 }
-        for a in 0..t.sends.len() {
-            let send = t.sends[a]
-            v.row_ix(a, ui.Box { h: .Fixed { pt: SEND_H }, gap: 2.0 }) { mut v =>
-                let target = Target { kind: SEND, param: a.to_u32() }
-                let at = s.shown(bus, target)
-                let bar = Bar { ratio: at, w: inner - tap_w - 2.0, h: SEND_H, color: aux_color(a) }
-                value_bar(mut v, "level", "${t.name} send to ${s.auxes[a].name}", if wide { "${a + 1}" } else { "" }, target_text(target, at), bar) { r =>
-                    Msg.Set { bus, target, height: r }
-                }
-                let tap = if wide { if send.pre { "PRE" } else { "POST" } } else if send.pre { "Pr" } else { "Po" }
-                small_chip(mut v, "tap", tap, send.pre, aux_color(a), tap_w, SEND_H, .SendPre { track: bus, aux: a })
+pub fn draw_sends(s: State, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let t = s.strip(bus)
+    let tap_w = if h < 20.0 { 26.0 } else { 36.0 }
+    for a in 0..t.sends.len() {
+        v.row_ix(a, ui.Box { h: .Fixed { pt: h }, gap: 2.0 }) { mut v =>
+            let target = Target { kind: SEND, param: a.to_u32() }
+            let at = s.shown(bus, target)
+            let bar = Bar { ratio: at, w: w - tap_w - 2.0, h, color: aux_color(a) }
+            let left = if w >= 150.0 { s.auxes[a].name.clone() } else { "" }
+            value_bar(mut v, "level", "${t.name} send to ${s.auxes[a].name}", left, target_text(target, at), bar) { r =>
+                Msg.Set { bus, target, height: r }
             }
+            tap_chip(mut v, t.sends[a].pre, tap_w, h, .SendPre { track: bus, aux: a })
         }
     }
 }
 
-priv fn draw_pan(s: State, t: Track, bus: u64, inner: f32, mut v: ui.View<Msg>) {
+pub fn draw_pan(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
     if bus == MASTER_BUS {
-        v.spacer("pan", .Fixed { pt: inner }, .Fixed { pt: 16.0 })
+        v.spacer("pan", .Fixed { pt: w }, .Fixed { pt: 16.0 })
         return
     }
     let at = s.shown(bus, Target { kind: PAN })
-    let bar = Bar { ratio: at, home: 0.5, from: 0.5, w: inner, h: 16.0, color: MUTED }
-    value_bar(mut v, "pan", "${t.name} pan", if inner >= 60.0 { "Pan" } else { "" }, pan_text(at * 2.0 - 1.0), bar) { r => Msg.Set { bus, target: Target { kind: PAN }, height: std.f32.round(r * 40.0) / 40.0 } }
+    let bar = Bar { ratio: at, home: 0.5, from: 0.5, w, h: 16.0, color: MUTED }
+    value_bar(mut v, "pan", "${s.strip(bus).name} pan", "Pan", pan_text(at * 2.0 - 1.0), bar) { r => Msg.Set { bus, target: Target { kind: PAN }, height: std.f32.round(r * 40.0) / 40.0 } }
+}
+
+/// Fader, meter scale, meter and gain reduction, `h` high.
+pub fn draw_levels(s: State, bus: u64, h: f32, mut v: ui.View<Msg>) {
+    let t = s.strip(bus)
+    v.row("levels", ui.Box { w: .Fixed { pt: LEVELS_W }, h: .Fixed { pt: h }, gap: 3.0 }) { mut v =>
+        draw_fader(mut v, "${t.name} volume", volume_db(s, bus), h) { db => Msg.Set { bus, target: Target { kind: VOLUME }, height: db_ratio(db) } }
+        draw_meter_scale(mut v, h)
+        draw_meter(mut v, t, h)
+        v.stack("reduction", fixed(REDUCTION_W, h)) { mut v =>
+            // Hanging from the top like the needle of a compressor.
+            fill(mut v, 0.0, 0.0, REDUCTION_W, h, rgb(WELL), 1.5)
+            fill(mut v, 0.0, 0.0, REDUCTION_W, std.f32.min(t.meter.reduction_db / REDUCTION_SPAN, 1.0) * h, rgb(AMBER), 1.5)
+        }
+    }
 }
 
 /// A vertical fader in dB. Up and Down move it by 1 dB, and activating it returns to 0 dB.
-priv fn draw_fader(mut v: ui.View<Msg>, label: str, db: f32, change: |f32| -> Msg) {
-    v.stack("fader", fixed(24.0, FADER_H)) { mut v =>
-        let travel = FADER_H - CAP_H
+priv fn draw_fader(mut v: ui.View<Msg>, label: str, db: f32, h: f32, change: |f32| -> Msg) {
+    v.stack("fader", fixed(CAP_W, h)) { mut v =>
+        let travel = h - CAP_H
         let y = (1.0 - db_ratio(db)) * travel
-        fill(mut v, 10.0, 0.0, 4.0, FADER_H, rgb(WELL), 2.0)
-        fill(mut v, 3.0, (1.0 - db_ratio(0.0)) * travel + CAP_H * 0.5, 18.0, 1.0, rgb(MUTED))
-        fill(mut v, 1.0, y, 22.0, CAP_H, rgb(0xb9b9c0), 4.0)
-        fill(mut v, 1.0, y + CAP_H * 0.5 - 1.0, 22.0, 2.0, rgb(0x2a2a2d))
-        let clear = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
-        v.button_box("hit", label, .Fill, .Fill, clear, change(0.0))
+        fill(mut v, 10.0, 0.0, 6.0, h, rgb(WELL), 3.0)
+        fill(mut v, 3.0, (1.0 - db_ratio(0.0)) * travel + CAP_H * 0.5, 20.0, 1.0, rgb(FAINT))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, CAP_W, CAP_H), fill: rgb(0x454b56), radius: 3.0, border_w: 1.0, border_color: rgb(0x6e7480) })
+        fill(mut v, 2.0, y + CAP_H * 0.5 - 1.0, CAP_W - 4.0, 2.0, rgb(CRIMSON))
+        clear_button(mut v, "hit", label, change(0.0))
         v.describe(0u8, "${db_text(db)} dB")
         v.on_drag { ev =>
             if ev.kind is .Cancel | .End { return .Some(.Release) }
@@ -124,36 +180,33 @@ priv fn draw_fader(mut v: ui.View<Msg>, label: str, db: f32, change: |f32| -> Ms
     }
 }
 
-/// Left and right bars: the solid part is RMS, the faint part and its tip are the peak.
-priv fn draw_meter(mut v: ui.View<Msg>, m: Levels) {
-    v.stack("meter", fixed(METER_BAR_W * 2.0 + 1.0, FADER_H)) { mut v =>
-        meter_bar(mut v, 0.0, m.peak_l, m.rms_l)
-        meter_bar(mut v, METER_BAR_W + 1.0, m.peak_r, m.rms_r)
+priv fn draw_meter_scale(mut v: ui.View<Msg>, h: f32) {
+    v.stack("scale", fixed(15.0, h)) { mut v =>
+        for db in [0.0f32, 6.0, 12.0, 24.0, 36.0, 48.0] {
+            let y = db / 48.0 * h
+            write_at(mut v, "${db.to_u32()}", 0.0, std.f32.clamp(y - 6.0, -2.0, h - 11.0), 12.0, 7.5, rgb(FAINT), .Right)
+            fill(mut v, 13.0, std.f32.min(y, h - 1.0), 2.0, 1.0, rgb(0x4b515c))
+        }
     }
 }
 
-priv fn meter_bar(mut v: ui.View<Msg>, x: f32, peak: f32, rms: f32) {
-    fill(mut v, x, 0.0, METER_BAR_W, FADER_H, rgb(WELL), 1.5)
-    let top = scale_of(peak)
-    let body = scale_of(rms)
-    // Green to -12 dB, yellow to 0 dB, red above.
-    meter_zone(mut v, x, 0.0, db_ratio(-12.0), top, body, GREEN)
-    meter_zone(mut v, x, db_ratio(-12.0), db_ratio(0.0), top, body, YELLOW)
-    meter_zone(mut v, x, db_ratio(0.0), 1.0, top, body, RED)
-    if top > 0.0 { fill(mut v, x, (1.0 - top) * FADER_H, METER_BAR_W, 1.5, rgb(0xffffff)) }
-}
-
-priv fn meter_zone(mut v: ui.View<Msg>, x: f32, lo: f32, hi: f32, peak: f32, rms: f32, color: u32) {
-    let faint = std.f32.min(peak, hi)
-    let solid = std.f32.min(rms, hi)
-    fill(mut v, x, (1.0 - faint) * FADER_H, METER_BAR_W, (faint - lo) * FADER_H, rgb(color).with_alpha(0.4))
-    fill(mut v, x, (1.0 - solid) * FADER_H, METER_BAR_W, (solid - lo) * FADER_H, rgb(color))
-}
-
-/// Gain reduction, hanging from the top like the needle of a compressor.
-priv fn draw_reduction(mut v: ui.View<Msg>, db: f32) {
-    v.stack("reduction", fixed(5.0, FADER_H)) { mut v =>
-        fill(mut v, 0.0, 0.0, 5.0, FADER_H, rgb(WELL), 1.5)
-        fill(mut v, 0.0, 0.0, 5.0, std.f32.min(db / REDUCTION_SPAN, 1.0) * FADER_H, rgb(ORANGE), 1.5)
+/// Left and right bars: the solid part is RMS, the faint part the peak, and the tick what it held.
+priv fn draw_meter(mut v: ui.View<Msg>, t: Track, h: f32) {
+    let m = t.meter
+    v.stack("meter", fixed(METER_BAR_W * 2.0 + 1.0, h)) { mut v =>
+        meter_bar(mut v, 0.0, h, scale_of(m.peak_l), scale_of(m.rms_l), scale_of(t.hold_l), t.mute)
+        meter_bar(mut v, METER_BAR_W + 1.0, h, scale_of(m.peak_r), scale_of(m.rms_r), scale_of(t.hold_r), t.mute)
     }
+}
+
+priv fn meter_bar(mut v: ui.View<Msg>, x: f32, h: f32, peak: f32, rms: f32, hold: f32, dim: bool) {
+    fill(mut v, x, 0.0, METER_BAR_W, h, rgb(WELL), 1.5)
+    let alpha: f32 = if dim { 0.4 } else { 1.0 }
+    for z in ZONES {
+        let faint = std.f32.min(peak, z.to)
+        let solid = std.f32.min(rms, z.to)
+        fill(mut v, x, (1.0 - faint) * h, METER_BAR_W, (faint - z.from) * h, rgb(z.color).with_alpha(0.4 * alpha))
+        fill(mut v, x, (1.0 - solid) * h, METER_BAR_W, (solid - z.from) * h, rgb(z.color).with_alpha(alpha))
+    }
+    if hold > 0.0 { fill(mut v, x, (1.0 - hold) * (h - 1.5), METER_BAR_W, 1.5, rgb(0xffffff).with_alpha(alpha)) }
 }

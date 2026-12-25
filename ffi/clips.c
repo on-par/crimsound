@@ -88,6 +88,14 @@ void clips_mix(uint32_t track, uint64_t pos, bool rolling, float *l, float *r, u
     p->next = pos + frames;
 }
 
+void clips_reset(void) {
+    for (int t = 0; t < DAW_MAX_TRACKS; t++) {
+        players[t].seen = NULL;
+        players[t].next = 0;
+        players[t].rolling = false;
+    }
+}
+
 int32_t clips_add(uint64_t start, float *samples, uint64_t frames, uint32_t channels, DawClip *out) {
     for (int s = 0; s < MAX_SOURCES; s++) {
         if (sources[s].samples) continue;

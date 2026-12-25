@@ -96,11 +96,11 @@ void output_stop(void) {
 }
 
 void output_watch(void) {
-    static uint64_t seen_epoch, seen_at;
+    static uint64_t seen_calls, seen_at;
     if (!unit) return;
-    uint64_t now = AudioGetCurrentHostTime(), epoch = engine_epoch();
-    if (epoch != seen_epoch || seen_at == 0) {
-        seen_epoch = epoch;
+    uint64_t now = AudioGetCurrentHostTime(), calls = engine_callbacks();
+    if (calls != seen_calls || seen_at == 0) {
+        seen_calls = calls;
         seen_at = now;
     } else if (AudioConvertHostTimeToNanos(now - seen_at) > 2000000000ull) {
         status = kAudioHardwareNotRunningError;

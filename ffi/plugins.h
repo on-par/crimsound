@@ -41,6 +41,11 @@ typedef struct {
     double (*get)(Plugin *p, const PluginParam *param);              // from 0 to 1
     void (*show)(Plugin *p, const PluginParam *param, double value); // tells the editor, not the audio
     OSStatus (*midi)(Plugin *p, const DawMidi *event); // audio thread, before `render`; instruments only
+    uint32_t (*latency)(Plugin *p); // in frames
+    double (*tail)(Plugin *p);      // in seconds, HUGE_VAL if it never ends
+    // While it is not rendered: back to silence, and ready for real time or for a bounce.
+    void (*reset)(Plugin *p, bool offline);
+    bool rests;                     // a new latency holds only after `reset`
 } PluginKind;
 
 // The first member of every hosted plugin.
@@ -49,6 +54,8 @@ struct Plugin {
     char id[64];
     _Atomic OSStatus fault; // last render failure not reported yet
     bool fault_logged;
+    uint32_t latency;               // main thread only
+    _Atomic bool latency_changed;   // set on any thread
     float wet;              // audio thread only: 0 dry, 1 processed
     uint64_t retired_at;
     Plugin *next_retired;

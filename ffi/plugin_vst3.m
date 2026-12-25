@@ -2,11 +2,14 @@
 #include "plugins.h"
 #include "vst3_host.h"
 #include <CoreAudio/HostTime.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MAX_BUSES 8
 #define MAX_SLIDERS 200
+
+enum { kRealtime = 0, kOffline = 2 }; // ProcessModes
 
 // A class found while scanning. Its bundle stays loaded until shutdown.
 typedef struct {
@@ -217,7 +220,8 @@ static tresult end_edit(void *self, uint32_t id) {
 }
 
 static tresult restart_component(void *self, int32_t flags) {
-    enum { kReloadComponent = 1, kIoChanged = 2 };
+    enum { kReloadComponent = 1, kIoChanged = 2, kLatencyChanged = 8 };
+    if (flags & kLatencyChanged) atomic_store(&owner_of_handler(self)->base.latency_changed, true);
     if (!(flags & (kReloadComponent | kIoChanged))) return kResultOk;
     plugin_log("warn", "vst3.restart", flags, owner_of_handler(self)->base.id, @"reload and bus changes are not supported");
     return kNotImplemented;
@@ -256,6 +260,7 @@ static void move_params(Vst3 *p, const PluginTime *now, uint32_t n) {
 
 static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n) {
     Vst3 *p = (Vst3 *)base;
+    if (!p->active) return DAW_ERR_VST3; // it did not come back from a reset
     // Copied, because the interface lets a plugin write to its input.
     for (int s = 0; s < 2; s++) memcpy(p->input[s], in[s], n * sizeof(float));
     p->io[kInput][0] = (AudioBusBuffers){2, 0, (float *[2]){p->input[0], p->input[1]}};
@@ -275,6 +280,7 @@ static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *co
     c->tempo = now->tempo;
     c->time_sig_num = c->time_sig_den = 4;
     ProcessData data = {
+        .process_mode = now->offline ? kOffline : kRealtime,
         .samples = (int32_t)n,
         .num_inputs = p->buses[kInput],
         .num_outputs = p->buses[kOutput],
@@ -289,6 +295,47 @@ static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *co
     tresult r = p->processor->v->process(p->processor, &data);
     c->continuous_samples += n;
     return r == kResultOk ? noErr : DAW_ERR_VST3;
+}
+
+// Latency, tail and reset, on the main thread
+
+static uint32_t vst3_latency(Plugin *base) {
+    IAudioProcessor *a = ((Vst3 *)base)->processor;
+    return a->v->get_latency(a);
+}
+
+static double vst3_tail(Plugin *base) {
+    IAudioProcessor *a = ((Vst3 *)base)->processor;
+    uint32_t frames = a->v->get_tail(a);
+    return frames == UINT32_MAX ? HUGE_VAL : (double)frames / DAW_SAMPLE_RATE;
+}
+
+static OSStatus start(Vst3 *p, bool offline) {
+    const char *id = p->base.id;
+    ProcessSetup setup = {.process_mode = offline ? kOffline : kRealtime, .max_samples = CHUNK, .sample_rate = DAW_SAMPLE_RATE};
+    tresult r = p->processor->v->setup_processing(p->processor, &setup);
+    if (!fine(r)) return failed(id, @"IAudioProcessor.setupProcessing", r);
+    r = p->component->v->set_active(p->component, 1);
+    if (!fine(r)) return failed(id, @"IComponent.setActive", r);
+    p->active = true;
+    r = p->processor->v->set_processing(p->processor, 1);
+    if (!fine(r)) return failed(id, @"IAudioProcessor.setProcessing", r);
+    p->context.continuous_samples = 0;
+    return noErr;
+}
+
+static void stop(Vst3 *p) {
+    if (!p->active) return;
+    p->active = false;
+    p->processor->v->set_processing(p->processor, 0);
+    tresult r = p->component->v->set_active(p->component, 0);
+    if (!fine(r)) failed(p->base.id, @"IComponent.setActive", r);
+}
+
+static void vst3_reset(Plugin *base, bool offline) {
+    stop((Vst3 *)base);
+    // If it fails it has logged why. The plugin then refuses to process, and the dry signal passes.
+    start((Vst3 *)base, offline);
 }
 
 // State: what the component and the controller each wrote, kept apart.
@@ -451,11 +498,7 @@ static void vst3_open_view(Plugin *base, PluginShowView show) {
 
 static void vst3_destroy(Plugin *base) {
     Vst3 *p = (Vst3 *)base;
-    if (p->active) {
-        p->processor->v->set_processing(p->processor, 0);
-        tresult r = p->component->v->set_active(p->component, 0);
-        if (!fine(r)) failed(base->id, @"IComponent.setActive", r);
-    }
+    stop(p);
     if (p->component_end && p->controller_end) {
         p->component_end->v->disconnect(p->component_end, p->controller_end);
         p->controller_end->v->disconnect(p->controller_end, p->component_end);
@@ -505,6 +548,7 @@ static void describe_params(Vst3 *p) {
 
 static const PluginKind VST3_KIND = {
     .render = vst3_render, .save = vst3_save, .restore = vst3_restore, .get = vst3_get, .show = vst3_show,
+    .latency = vst3_latency, .tail = vst3_tail, .reset = vst3_reset, .rests = true,
     .open_view = vst3_open_view, .close_view = vst3_close_view, .destroy = vst3_destroy,
 };
 
@@ -566,15 +610,7 @@ static OSStatus set_up_audio(Vst3 *p) {
             if (!fine(r) && b == 0) return failed(id, @"IComponent.activateBus", r);
         }
     }
-    ProcessSetup setup = {.max_samples = CHUNK, .sample_rate = DAW_SAMPLE_RATE};
-    tresult r = p->processor->v->setup_processing(p->processor, &setup);
-    if (!fine(r)) return failed(id, @"IAudioProcessor.setupProcessing", r);
-    r = p->component->v->set_active(p->component, 1);
-    if (!fine(r)) return failed(id, @"IComponent.setActive", r);
-    p->active = true;
-    r = p->processor->v->set_processing(p->processor, 1);
-    if (!fine(r)) return failed(id, @"IAudioProcessor.setProcessing", r);
-    return noErr;
+    return start(p, false);
 }
 
 void vst3_create(const char *id, PluginCreated created) {

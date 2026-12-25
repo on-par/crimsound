@@ -49,22 +49,50 @@ priv fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
     sync_all_autos(s)
 }
 
+/// All of a bus but what plays on it. Its automation follows with the tempo, unless there is none.
+priv fn sync_whole_strip(s: State, unused: Track, bus: u64) needs { Audio, std.sys.Stdio } {
+    let used = if bus < AUX_BUS { bus < s.tracks.len() } else { bus == MASTER_BUS || bus - AUX_BUS < s.auxes.len() }
+    if !used { let _ = Audio.set_autos(bus.to_u32(), [], []) }
+    if bus >= AUX_BUS {
+        if used { sync_bus(s.strip(bus), bus, s.bpm) } else { sync_bus(unused, bus, s.bpm) }
+        return
+    }
+    sync_track(if used { s.tracks[bus] } else { unused }, bus, s.bpm)
+    for a in 0..MAX_AUXES {
+        if used && a < s.auxes.len() { sync_send(s, bus, a) } else { Audio.set_send(bus.to_u32(), a.to_u32(), 0.0, 0) }
+    }
+}
+
+/// The audio and the notes of a track, also of one that is not there any more.
+priv fn sync_track_clips(s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    let used = track < s.tracks.len()
+    if used && s.tracks[track].is_midi() { sync_notes(s, track) } else { let _ = Audio.midi_set_notes(track.to_u32(), [], []) }
+    if used { sync_regions(s, track) } else { let _ = Audio.set_regions(track.to_u32(), [], []) }
+}
+
+/// Tells the engine only what has changed since `was`, so that what plays on is not disturbed.
+pub fn sync_changes(s: State, was: Parts) needs { Audio, std.sys.Stdio } {
+    let now = parts_of(s)
+    let unused = Track { name: "" }
+    for bus in 0..now.strips.len() {
+        if now.strips[bus] == was.strips[bus] { continue }
+        sync_whole_strip(s, unused, bus)
+        if now.strips[bus] != "" { sync_autos(s, bus) }
+    }
+    for i in 0..now.clips.len() { if now.clips[i] != was.clips[i] || (now.strips[i] == "") != (was.strips[i] == "") { sync_track_clips(s, i) } }
+    if s.limiter != was.limiter { Audio.set_limiter(s.limiter) }
+    if s.bpm != was.bpm { sync_tempo(s) }
+    sync_live(s)
+}
+
 pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     // Buses past the session's own must not keep a solo, a send or a rack from an earlier project.
     let unused = Track { name: "" }
     for i in 0..MAX_TRACKS {
-        let used = i < s.tracks.len()
-        sync_track(if used { s.tracks[i] } else { unused }, i, s.bpm)
-        if !used || !s.tracks[i].is_midi() { let _ = Audio.midi_set_notes(i.to_u32(), [], []) }
-        if used { sync_regions(s, i) } else {
-            let _ = Audio.set_regions(i.to_u32(), [], [])
-            let _ = Audio.set_autos(i.to_u32(), [], [])
-        }
-        for a in 0..MAX_AUXES {
-            if used && a < s.auxes.len() { sync_send(s, i, a) } else { Audio.set_send(i.to_u32(), a.to_u32(), 0.0, 0) }
-        }
+        sync_whole_strip(s, unused, i)
+        sync_track_clips(s, i)
     }
-    for a in 0..MAX_AUXES { sync_bus(if a < s.auxes.len() { s.auxes[a] } else { unused }, AUX_BUS + a, s.bpm) }
+    for a in 0..MAX_AUXES { sync_whole_strip(s, unused, AUX_BUS + a) }
     sync_bus(s.master, MASTER_BUS, s.bpm)
     Audio.set_limiter(s.limiter)
     Audio.set_metronome(flag(s.metronome))
@@ -282,13 +310,17 @@ pub fn seek(mut s: State, frame: u64) needs { Audio } {
 }
 
 priv fn save_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    flush_inserts(mut s)
-    release(mut s)
-    finish_passes(mut s)
-    commit(mut s)
+    // Whatever is being recorded or held goes on, and becomes a step of its own when it ends.
+    let busy = s.writes_autos() || s.touch.is_some()
+    if !busy {
+        flush_inserts(mut s)
+        commit(mut s)
+    }
     collect_states(mut s)
+    if !busy { rebase(mut s) }
     try {
         save(s)?
+        mark_saved(mut s)
         s.message = "Saved $PROJECT_DIR"
         log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()}")
     } catch {
@@ -343,8 +375,14 @@ pub fn set_fx(mut s: State, bus: u64, fx: FxParams) needs { Audio } {
 /// Puts a control at a height, in the session and in the engine.
 pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { Audio } {
     if target.kind == PLUGIN {
-        if s.tracks[bus].lane_of(target) is .Some(ix) { s.tracks[bus].autos[ix].hand = height }
+        if s.strip(bus).lane_of(target) is .Some(ix) { change_strip(mut s, bus) { mut t => t.autos[ix].hand = height } }
         Audio.plugin_param_set(bus.to_u32(), target.slot, target.param, height)
+        return
+    }
+    if target.kind == LIMITER {
+        let x = limiter_range(target.param).at(height)
+        if target.param == DRIVE_IX { s.limiter.drive_db = x } else { s.limiter.ceiling_db = x }
+        Audio.set_limiter(s.limiter)
         return
     }
     change_strip(mut s, bus) { mut t => t.set_height(target, height) }
@@ -358,19 +396,59 @@ pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { 
 }
 
 /// The gesture a message is part of, if it comes in streams.
-priv fn gesture_of(msg: Msg) -> Option<Gesture> {
+priv fn gesture_of(s: State, msg: Msg) -> Option<Gesture> {
     match msg {
         .Set { bus, target, .. } | .Turn { bus, target, .. } => .Some(.Control { bus, target })
         .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => .Some(.Control { bus, target: Target.fx(param) })
         .Bpm { .. } | .DragBpm { .. } => .Some(.Tempo)
-        .Limiter { .. } => .Some(.Limiter)
+        // A switch is a step of its own, and so is each of the other settings.
+        .Limiter { params } => if params.on != s.limiter.on { .None } else { .Some(.Limiter { param: if params.release_ms != s.limiter.release_ms { 3 } else if params.lookahead_ms != s.limiter.lookahead_ms { 4 } else { s.open_param() } }) }
         .ClipGain { .. } => .Some(.ClipGain)
         .ClipFade { out, .. } => .Some(.ClipFade { out })
-        .Synth { track, .. } => .Some(.Synth { track })
         .RecordOffset { .. } => .Some(.RecordOffset)
+        .Synth { track, synth } => .Some(.Synth { track, param: s.tracks[track].synth.changed(synth) ?? s.open_param() })
         .Lane { p, .. } | .TakeLane { p, .. } | .Head { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } | .Curve { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
         _ => .None
     }
+}
+
+/// The setting the open gesture moves, for a message that repeats what already is.
+priv fn State.open_param(s: State) -> u32 {
+    match s.history.open { .Some(.Limiter { param }) => param, .Some(.Synth { param, .. }) => param, _ => 0 }
+}
+
+/// What undo calls the change a message makes. Nothing if the message says too little: then whoever
+/// handles it sets the name, or it only ends what an earlier one began.
+priv fn step_name(s: State, msg: Msg) -> Option<str> {
+    let name = match msg {
+        .Set { bus, target, .. } => s.control_name(bus, target)
+        .Bpm { .. } | .DragBpm { .. } => "Tempo"
+        .Limiter { .. } => "Limiter"
+        .Fx { .. } => "Effect Switch"
+        .Synth { .. } | .SynthPreset { .. } | .UseSynth { .. } => "Instrument"
+        .Mute { .. } => "Mute", .Solo { .. } => "Solo", .SendPre { .. } => "Send Tap"
+        .AddTrack { .. } => "Add Track"
+        .NewClip => "Add Clip", .SplitClip => "Split Clip", .LoopClip => "Loop Clip", .DuplicateClip => "Duplicate Clip"
+        .ClipGain { .. } => "Clip Gain", .ClipFade { .. } => "Clip Fade", .ClipCurve { .. } => "Fade Curve", .Crossfade => "Crossfade"
+        .TogglePlay | .Stop | .Record => if s.engine.recording != 0 { "Record" } else { return .None }
+        .TakeLane { .. } | .UseTake { .. } => "Comp Takes", .Flatten => "Flatten Takes", .Pack => "Pack Takes", .PasteClips => "Paste Clips"
+        .MidiTake { .. } => "Choose Take", .MidiFrom { .. } | .MidiChannel { .. } => "MIDI Input", .RecordOffset { .. } => "Record Offset", .ToggleLoopMerge => "Loop Recording"
+        .Head { .. } | .MoveTrack { .. } => "Move Track", .DeleteTrack => "Delete Track", .DuplicateTrack => "Duplicate Track", .EndRename { .. } => "Rename Track"
+        .Turn { bus, target, .. } => s.control_name(bus, target)
+        .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => s.control_name(bus, Target.fx(param))
+        .Curve { .. } => "EQ Curve", .MoveInsert { .. } => "Move Plugin"
+        .Grid { .. } => "Edit Notes", .Velocity { .. } => "Velocity"
+        .NextAutoMode { .. } => "Automation Mode", .AddLane { .. } | .ToggleAuto { .. } => "Add Lane", .RemoveLane { .. } => "Remove Lane"
+        .AddInsert { .. } => "Add Plugin", .RemoveInsert { .. } => "Remove Plugin", .BypassInsert { .. } => "Bypass Plugin"
+        .Delete => if s.point.is_none() && s.roll.open && s.roll_clip() is .Some(ix) && s.midi_clips[ix].any_selected() { "Delete Notes" } else { "Delete Clip" }
+        .Lane { p, .. } => match p.kind {
+            .Down => "Add Clip"
+            .Move => if s.drag is .Clip { grip, .. } { match grip { .Body => "Move Clip", .Left | .Right => "Trim Clip", .FadeIn | .FadeOut => "Clip Fade" } } else { return .None }
+            .Up => return .None
+        }
+        _ => return .None
+    }
+    .Some(name)
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
@@ -380,7 +458,7 @@ priv fn aside(msg: Msg) -> bool {
         .ResetLoudness | .AutoResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } | .ShowSynth { .. } => true
         .ResetClip { .. } | .ToggleHud | .ResetDiag | .ToggleCountIn => true
         .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
-        .CarryInsert { .. } | .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
+        .CarryInsert { .. } | .HoverPoint { .. } | .HoverTip { .. } | .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
         _ => false
     }
 }
@@ -431,14 +509,17 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     // Doing anything else gives a track the name typed so far.
     if s.rename.is_some() && !match msg { .Tick | .Resized { .. } | .FocusName | .TypeName { .. } | .EndRename { .. } | .Wheel { .. } => true, .Head { p, .. } => p.kind == .Up, _ => false } {
         end_rename(mut s, true)
+        s.history.label = "Rename Track"
         commit(mut s)
     }
     let recording = s.engine.recording != 0
-    let gesture = gesture_of(msg)
+    let gesture = gesture_of(s, msg)
     let records = !aside(msg)
     let ticked = msg is .Tick
     let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Head { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } | .Curve { .. } => gesture.is_none(), _ => false }
     if records && !ends && s.history.open.is_some() && s.history.open != gesture { commit(mut s) }
+    let named = if records { step_name(s, msg) ?? "" } else { "" }
+    if named != "" { s.history.label = named.clone() }
     match msg {
         .Tick => {}
         .Resized { width, height } => {
@@ -520,6 +601,8 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .EndRename { keep } => end_rename(mut s, keep)
         .Auto { track, lane, p } => auto_pointer(mut s, track, lane, p)
         .NextAutoMode { track } => next_mode(mut s, track)
+        .HoverPoint { at } => s.hover = at
+        .HoverTip { tip } => s.tip = tip
         .PickTarget { track } => open_targets(mut s, track)
         .SearchTargets { query } => if std.mem.take(mut s.targets) is .Some(at) { s.targets = .Some(TargetPicker { query, ..at }) }
         .AddLane { choice } => add_lane(mut s, choice)
@@ -620,6 +703,8 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Scroll { seconds } => scroll_by(mut s, (seconds * s.pps.to_f64()).to_f32())
     }
     clamp_lanes(mut s)
+    // What had to become a step first has used up the name.
+    if s.history.label == "" { s.history.label = named }
     if records {
         if gesture.is_some() {
             s.history.open = gesture

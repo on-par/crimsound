@@ -9,16 +9,23 @@ pub struct Arrival { bus: u64, insert: Insert }
 @derive(Copy, Eq)
 pub struct Carry { bus: u64, slot: u64, to: Option<(u64, u64)> = .None }
 
-/// An insert and the strip it is in.
-pub struct Seat { bus: u64, insert: Insert }
+/// An insert and the strip it is in, and where its controls that have lanes there stand.
+pub struct Seat { bus: u64, insert: Insert, hands: Vec<(u32, f32)> = [] }
 
 /// How long after undoing a plugin's change its word alone does not count as another one.
 priv const ECHO_MS: u64 = 1500
 
 pub fn State.seats(s: State) -> Vec<Seat> {
     let all: Vec<Seat> = []
-    for bus in s.buses() { for x in s.strip(bus).inserts { all.push(Seat { bus, insert: x.clone() }) } }
+    for bus in s.buses() { take_seats(mut all, s.strip(bus), bus) }
     all
+}
+
+pub fn take_seats(mut all: Vec<Seat>, t: Track, bus: u64) {
+    for x in t.inserts {
+        let hands = [(l.target.param, l.hand) for l in t.autos if l.target.kind == PLUGIN && l.target.slot.to_u64() == x.slot]
+        all.push(Seat { bus, insert: x.clone(), hands })
+    }
 }
 
 // Undo
@@ -91,10 +98,8 @@ priv fn collect_state(mut s: State, bus: u64, ix: u64, change: bool) needs { Aud
 
 /// Notes where a plugin's controls stand, for its lanes that have no points.
 priv fn read_hands(mut s: State, bus: u64, slot: u64) needs { Audio } {
-    if bus >= AUX_BUS { return }
-    for l in mut s.tracks[bus].autos {
-        if l.target.kind == PLUGIN && l.target.slot.to_u64() == slot && l.points.is_empty() { l.hand = Audio.plugin_param_get(bus.to_u32(), l.target.slot, l.target.param) }
-    }
+    let hands = [if l.target.kind == PLUGIN && l.target.slot.to_u64() == slot && l.points.is_empty() { Audio.plugin_param_get(bus.to_u32(), l.target.slot, l.target.param) } else { l.hand } for l in s.strip(bus).autos]
+    change_strip(mut s, bus) { mut t => for i in 0..hands.len() { t.autos[i].hand = hands[i] } }
 }
 
 /// Refreshes the stored state of every running plugin.
@@ -121,6 +126,7 @@ priv fn take_change(mut s: State, bus: u64, ix: u64, now: bool) needs { Audio, s
         return
     }
     commit(mut s)
+    s.history.label = "Plugin Settings"
     collect_state(mut s, bus, ix, true)
     read_hands(mut s, bus, slot)
     commit(mut s)
@@ -134,10 +140,10 @@ pub fn flush_inserts(mut s: State) needs { Audio, std.sys.Stdio } {
     read_plugin_edits(mut s)
 }
 
-/// Gives the strips, just taken from a step, their plugins. `was` is where those were, and `before` the
-/// tracks they were on. One that is in both runs on, moved if need be and with its state put back if that
-/// was another one.
-pub fn reseat(mut s: State, was: Vec<Seat>, before: Vec<Track>) needs { Audio } {
+/// Gives the strips, just taken from a step, their plugins. `was` is where those were. One that is in both
+/// runs on, moved if need be and with its state put back if that was another one. True if any came, went or
+/// moved.
+pub fn reseat(mut s: State, was: Vec<Seat>) -> bool needs { Audio } {
     for bus in s.buses() {
         for ix in 0..s.strip(bus).inserts.len() {
             let (uid, key) = read_mark(s.strip(bus).inserts[ix].state) ?? (0, 0)
@@ -149,6 +155,8 @@ pub fn reseat(mut s: State, was: Vec<Seat>, before: Vec<Track>) needs { Audio } 
     let stays = [seat_of(wanted, w.insert.uid).is_some() for w in was]
     let at = [(w.bus, w.insert.slot) for w in was]
     for i in 0..was.len() { if !stays[i] { Audio.plugin_remove(at[i].0.to_u32(), at[i].1.to_u32()) } }
+    let changed = wanted.len() != was.len()
+    for w in wanted { changed = changed || if seat_of(was, w.insert.uid) is .Some(i) { at[i] != (w.bus, w.insert.slot) } else { true } }
     if !shuffle(mut s, wanted, was, stays, mut at) {
         for i in 0..was.len() {
             if stays[i] { Audio.plugin_remove(at[i].0.to_u32(), at[i].1.to_u32()) }
@@ -171,11 +179,12 @@ pub fn reseat(mut s: State, was: Vec<Seat>, before: Vec<Track>) needs { Audio } 
                 x.calm_ms = s.engine.now_ms + ECHO_MS
             }
             Audio.plugin_set_bypass(w.bus.to_u32(), x.slot.to_u32(), if x.bypass { 1 } else { 0 })
-            if w.bus < AUX_BUS { put_hands(s, w, was[i], before, put_back) }
+            put_hands(s, w, was[i], put_back)
         } else { x.status = start_insert(w.bus, x) }
         let ix = s.strip(w.bus).insert_in(x.slot) ?? 0
         change_strip(mut s, w.bus) { mut t => t.inserts[ix] = x.clone() }
     }
+    changed
 }
 
 priv fn seat_of(seats: Vec<Seat>, uid: u64) -> Option<u64> {
@@ -191,7 +200,7 @@ priv fn shuffle(mut s: State, wanted: Vec<Seat>, was: Vec<Seat>, stays: Vec<bool
         let .Some(i) = seat_of(was, w.insert.uid) else { continue }
         let to = (w.bus, w.insert.slot)
         if at[i] == to { continue }
-        if !hushed { for t in 0..s.tracks.len() { hush_lanes(mut s, t) } }
+        if !hushed { for bus in s.buses() { hush_lanes(mut s, bus) } }
         hushed = true
         if Audio.plugin_move(at[i].0.to_u32(), at[i].1.to_u32(), to.0.to_u32(), to.1.to_u32(), 0) != 0 { return false }
         for j in 0..at.len() { if stays[j] && at[j] == to { at[j] = at[i] } }
@@ -200,24 +209,22 @@ priv fn shuffle(mut s: State, wanted: Vec<Seat>, was: Vec<Seat>, stays: Vec<bool
     true
 }
 
-/// Takes a track's lanes off its plugins until `sync_autos`, so that none drives one that passes by.
-priv fn hush_lanes(mut s: State, track: u64) needs { Audio } {
-    let held = [l.held for l in s.tracks[track].autos]
-    for l in mut s.tracks[track].autos { if l.target.kind == PLUGIN { l.held = true } }
-    sync_autos(s, track)
-    for i in 0..held.len() { s.tracks[track].autos[i].held = held[i] }
+/// Takes a strip's lanes off its plugins until `sync_autos`, so that none drives one that passes by.
+priv fn hush_lanes(mut s: State, bus: u64) needs { Audio } {
+    let held = [l.held for l in s.strip(bus).autos]
+    if held.is_empty() { return }
+    change_strip(mut s, bus) { mut t => for l in mut t.autos { if l.target.kind == PLUGIN { l.held = true } } }
+    sync_autos(s, bus)
+    change_strip(mut s, bus) { mut t => for i in 0..held.len() { t.autos[i].held = held[i] } }
 }
 
 /// Moves a plugin's controls to where its restored lanes have them. After its whole state was `put_back`
 /// that is all of them, as the state may be from before they were last moved.
-priv fn put_hands(s: State, now: Seat, old: Seat, before: Vec<Track>, put_back: bool) needs { Audio } {
-    for l in s.tracks[now.bus].autos {
+priv fn put_hands(s: State, now: Seat, old: Seat, put_back: bool) needs { Audio } {
+    for l in s.strip(now.bus).autos {
         if l.target.kind != PLUGIN || l.target.slot.to_u64() != now.insert.slot { continue }
         let stood = l.hand
-        if old.bus < AUX_BUS {
-            let t = before[old.bus]
-            if t.lane_of(Target { slot: old.insert.slot.to_u32(), ..l.target }) is .Some(ix) { stood = t.autos[ix].hand }
-        }
+        for h in old.hands { if h.0 == l.target.param { stood = h.1 } }
         if stood != l.hand || (put_back && l.points.is_empty()) { Audio.plugin_param_set(now.bus.to_u32(), l.target.slot, l.target.param, l.hand) }
     }
 }
@@ -238,10 +245,9 @@ priv fn drop_insert(mut s: State, bus: u64, slot: u64) {
 
 /// Takes the lanes of the plugin in a slot off its track: they mean nothing to another one.
 priv fn drop_lanes(mut s: State, bus: u64, slot: u64) needs { Audio } {
-    if bus >= AUX_BUS { return }
-    let n = s.tracks[bus].autos.len()
-    s.tracks[bus].autos = [l.clone() for l in s.tracks[bus].autos if l.target.kind != PLUGIN || l.target.slot.to_u64() != slot]
-    if s.tracks[bus].autos.len() == n { return }
+    let n = s.strip(bus).autos.len()
+    change_strip(mut s, bus) { mut t => t.autos = [l.clone() for l in t.autos if l.target.kind != PLUGIN || l.target.slot.to_u64() != slot] }
+    if s.strip(bus).autos.len() == n { return }
     s.point = .None
     s.drag = .Nothing
     sync_autos(s, bus)
@@ -294,7 +300,8 @@ priv fn arrive(mut s: State, bus: u64, move x: Insert, status: i32) needs { Audi
     collect_state(mut s, bus, s.strip(bus).inserts.len() - 1, false)
     if slot == INSTRUMENT_SLOT { let _ = sync_instrument(s.tracks[bus], bus) }
     // A plugin follows only lanes that are set after it.
-    if bus < AUX_BUS { sync_autos(s, bus) }
+    sync_autos(s, bus)
+    s.history.label = "Add Plugin"
     commit(mut s)
     edit_insert(mut s, bus, slot)
 }
@@ -358,7 +365,7 @@ pub fn move_insert(mut s: State, bus: u64, slot: u64, to_bus: u64, to_slot: u64)
     let name = s.strip(bus).inserts[ix].name.clone()
     let shift = s.strip(to_bus).insert_in(to_slot).is_some()
     // No lane may meet the wrong plugin on the way.
-    for b in [bus, to_bus] { if b < AUX_BUS { hush_lanes(mut s, b) } }
+    for b in [bus, to_bus] { hush_lanes(mut s, b) }
     let status = Audio.plugin_move(bus.to_u32(), slot.to_u32(), to_bus.to_u32(), to_slot.to_u32(), if shift { 1 } else { 0 })
     let lost: u64 = 0
     if status != 0 {
@@ -381,27 +388,26 @@ pub fn move_insert(mut s: State, bus: u64, slot: u64, to_bus: u64, to_slot: u64)
         }
         for b in [bus, to_bus] { for k in 0..s.strip(b).inserts.len() { Audio.plugin_retitle(b.to_u32(), s.strip(b).inserts[k].slot.to_u32(), std.bytes.of_str(s.editor_title(b, k))) } }
     }
-    if lost > 0 { s.message = "${s.message}, without $lost automation ${if lost == 1 { "lane" } else { "lanes" }}: ${if to_bus < AUX_BUS { "that track is full" } else { "only tracks have them" }}" }
-    for b in [bus, to_bus] { if b < AUX_BUS { sync_autos(s, b) } }
+    if lost > 0 { s.message = "${s.message}, without $lost automation ${if lost == 1 { "lane" } else { "lanes" }}: that strip is full" }
+    for b in [bus, to_bus] { sync_autos(s, b) }
 }
 
 /// Takes a plugin's lanes along to another strip, and returns how many had no place there.
 priv fn move_lanes(mut s: State, bus: u64, slot: u64, to_bus: u64, to_slot: u64) -> u64 needs { Audio } {
-    if bus >= AUX_BUS { return 0 }
     let lost: u64 = 0
     // Lanes left behind there by a plugin that is gone would meet this one.
     drop_lanes(mut s, to_bus, to_slot)
-    for l in s.tracks[bus].autos.clone() {
+    for l in s.strip(bus).autos.clone() {
         if l.target.kind != PLUGIN || l.target.slot.to_u64() != slot { continue }
-        if to_bus >= AUX_BUS || s.tracks[to_bus].autos.len() >= MAX_AUTO_LANES {
+        if s.strip(to_bus).autos.len() >= MAX_AUTO_LANES {
             lost += 1
             continue
         }
         let own = l.clone()
         own.target.slot = to_slot.to_u32()
-        s.tracks[to_bus].autos.push(own)
+        change_strip(mut s, to_bus) { mut t => t.autos.push(own.clone()) }
     }
-    s.tracks[bus].autos = [l.clone() for l in s.tracks[bus].autos if l.target.kind != PLUGIN || l.target.slot.to_u64() != slot]
+    change_strip(mut s, bus) { mut t => t.autos = [l.clone() for l in t.autos if l.target.kind != PLUGIN || l.target.slot.to_u64() != slot] }
     lost
 }
 
@@ -452,6 +458,6 @@ priv fn finish_start(mut s: State, bus: u64, ix: u64) needs { Audio, std.sys.Std
         return
     }
     // What its lanes drive exists only now.
-    if bus < AUX_BUS { sync_autos(s, bus) }
+    sync_autos(s, bus)
     collect_state(mut s, bus, ix, false)
 }

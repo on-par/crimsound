@@ -1,16 +1,18 @@
-/// What unfolds under a track: its takes, and its automation lanes with their breakpoints.
+/// What unfolds under a track: its takes, and its automation lanes with their breakpoints. Those of the
+/// returns and the master come after the last track.
 namespace daw
 
+pub const BUS_HEAD_H: f32 = 26.0
 priv const CURVE_STEP: f32 = 4.0
 priv const CURVE_TILE: f32 = 480.0
 priv const CHOICES_H: f32 = 380.0
 /// The dialog shows no more at once; searching narrows a plugin's thousands.
 priv const MAX_CHOICES: u64 = 150
 
-priv fn row_head(mut v: ui.View<Msg>, i: u64, h: f32, body: |mut ui.View<Msg>| -> ()) {
+priv fn row_head(mut v: ui.View<Msg>, bus: u64, h: f32, body: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { bg: .Some(rgb(0x15181d)), pad: ui.Insets { left: 14.0, right: 8.0 } })
     v.row("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, align: .Center, style: st }) { mut v =>
-        fill(mut v, 0.0, 0.0, 4.0, h, rgb(track_color(i)).with_alpha(0.6))
+        fill(mut v, 0.0, 0.0, 4.0, h, rgb(bus_color(bus)).with_alpha(0.6))
         fill(mut v, 0.0, h - 1.0, HEAD_W, 1.0, rgb(LINE))
         body(mut v)
     }
@@ -111,22 +113,46 @@ pub fn playhead(s: State, h: f32, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn draw_auto_row(s: State, i: u64, lane: u64, mut v: ui.View<Msg>) {
-    let l = s.tracks[i].autos[lane]
+/// The lanes of a return or the master, below the tracks, under a head of their own.
+pub fn draw_bus_autos(s: State, bus: u64, mut v: ui.View<Msg>) {
+    let t = s.strip(bus)
+    v.col_at("bus", bus, ui.Box {}) { mut v =>
+        v.row("title", ui.Box { h: .Fixed { pt: BUS_HEAD_H } }) { mut v =>
+            row_head(mut v, bus, BUS_HEAD_H) { mut v =>
+                v.text_box("name", t.name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+                mode_chip(mut v, t.auto_mode, bus)
+                small_chip(mut v, "target", "+ Lane", false, LIT, 40.0, 19.0, .PickTarget { track: bus })
+                small_chip(mut v, "close", "x", false, LIT, 18.0, 19.0, .ToggleAuto { track: bus })
+            }
+            v.rect("rest", ui.Box { h: .Fill, style: v.style(filled(0x15181d)) })
+        }
+        for lane in 0..t.autos.len() { draw_auto_row(s, bus, lane, mut v) }
+    }
+}
+
+/// Lit while the bus records what its controls do.
+pub fn mode_chip(mut v: ui.View<Msg>, mode: AutoMode, bus: u64) {
+    small_chip(mut v, "mode", mode_text(mode), mode.records(), if mode == .Write { CRIMSON } else { AMBER }, 40.0, 19.0, .NextAutoMode { track: bus })
+}
+
+pub fn draw_auto_row(s: State, bus: u64, lane: u64, mut v: ui.View<Msg>) {
+    let t = s.strip(bus)
+    let l = t.autos[lane]
     v.row_at("auto", lane, ui.Box { h: .Fixed { pt: AUTO_H } }) { mut v =>
-        row_head(mut v, i, AUTO_H) { mut v =>
-            let height = s.lane_shown(i, lane)
-            let bar = Bar { ratio: height, w: HEAD_W - 48.0, h: 22.0, color: if l.writing { CRIMSON } else { track_color(i) } }
+        row_head(mut v, bus, AUTO_H) { mut v =>
+            let height = s.lane_shown(bus, lane)
+            let bar = Bar { ratio: height, w: HEAD_W - 48.0, h: 22.0, color: if l.writing { CRIMSON } else { bus_color(bus) } }
             let target = l.target
-            value_bar(mut v, "value", l.name, l.name, target_text(target, height), bar) { h => Msg.Set { bus: i, target, height: h } }
-            small_chip(mut v, "remove", "x", false, CRIMSON, 18.0, 18.0, .RemoveLane { track: i, lane })
+            value_bar(mut v, "value", l.name, l.name, target_text(target, height), bar) { h => Msg.Set { bus, target, height: h } }
+            small_chip(mut v, "remove", "x", false, CRIMSON, 18.0, 18.0, .RemoveLane { track: bus, lane })
         }
         let st = v.style(ui.Style { clip_children: true, ..filled(0x121418) })
         v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
             for b in bar_lines(s, 24.0) { fill(mut v, b.x, 0.0, 1.0, AUTO_H, rgb(0x1e2128)) }
             fill(mut v, 0.0, AUTO_H - 1.0, s.lane_w, 1.0, rgb(LINE))
-            let color = rgb(if l.writing { CRIMSON } else { track_color(i) })
-            draw_curve(s, i, lane, color, mut v)
+            // Faint while nothing follows it.
+            let color = rgb(if l.writing { CRIMSON } else { bus_color(bus) }).with_alpha(if t.auto_mode == .Off { 0.4 } else { 1.0 })
+            draw_curve(s, bus, lane, color, mut v)
             // A group of its own, so the dots lie over the line.
             v.stack("points", ui.Box { h: .Fill }) { mut v =>
                 v.decorative()
@@ -134,22 +160,55 @@ pub fn draw_auto_row(s: State, i: u64, lane: u64, mut v: ui.View<Msg>) {
                     let x = s.x_of(s.frames_of(l.points[k].at))
                     if x < -5.0 { continue }
                     if x > s.lane_w + 5.0 { break }
-                    let chosen = s.point == .Some(PointRef { track: i, lane, ix: k })
-                    fill(mut v, x - 4.0, auto_y(l.points[k].value) - 4.0, 8.0, 8.0, rgb(0x0a0b0d), 4.0)
-                    fill(mut v, x - 3.0, auto_y(l.points[k].value) - 3.0, 6.0, 6.0, if chosen { rgb(0xffffff) } else { color }, 3.0)
+                    let y = auto_y(l.points[k].value)
+                    fill(mut v, x - 4.5, y - 4.5, 9.0, 9.0, rgb(0x0a0b0d), 4.5)
+                    fill(mut v, x - 3.5, y - 3.5, 7.0, 7.0, if s.point_chosen(bus, lane, k) { rgb(0xffffff) } else { color }, 3.5)
                 }
+                draw_lasso(s, bus, lane, mut v)
             }
             playhead(s, AUTO_H, mut v)
+            draw_readout(s, bus, lane, mut v)
         }
-        v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.Auto { track: i, lane, p }) } else { wheel_reply(ev, 0.0) } }
+        v.on_input { move ev =>
+            if pointer_of(s, ev) is .Some(p) { return .Send(.Auto { track: bus, lane, p }) }
+            let under: Option<PointRef> = match ev.kind { .Move => s.point_near(bus, lane, ev.x, ev.y), .Leave => .None, _ => return wheel_reply(ev, 0.0) }
+            // Only when it changes, so that moving the mouse alone draws nothing anew.
+            if under == s.hover { .Pass } else { .Send(.HoverPoint { at: under }) }
+        }
+    }
+}
+
+priv fn draw_lasso(s: State, bus: u64, lane: u64, mut v: ui.View<Msg>) {
+    let .Lasso { press, x, y, moved } = s.drag else { return }
+    if !moved || s.point != .Some(PointRef { track: bus, lane, ix: 0 }) { return }
+    let at = ui.Rect.new(std.f32.min(x, press.x), std.f32.min(y, press.y), (x - press.x).abs(), (y - press.y).abs())
+    let _ = v.paint_rect(ui.PaintRect { at, fill: rgb(LIT).with_alpha(0.12), border_w: 1.0, border_color: rgb(LIT).with_alpha(0.6) })
+}
+
+/// What the breakpoint being dragged, or else the one under the pointer, stands at and where.
+priv fn draw_readout(s: State, bus: u64, lane: u64, mut v: ui.View<Msg>) {
+    let .Some(at) = (if s.drag is .MovePoint { .. } { s.point } else { s.hover }) else { return }
+    let l = s.strip(bus).autos[lane]
+    if at.track != bus || at.lane != lane || at.ix >= l.points.len() { return }
+    let p = l.points[at.ix]
+    let frame = s.frames_of(p.at)
+    let text = "${target_text(l.target, p.value)}  at ${s.bar_text(frame)}"
+    let w = text.len().to_f32() * 5.4 + 12.0
+    let x = s.x_of(frame)
+    v.stack("readout", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        let left = if x + 10.0 + w > s.lane_w { x - 10.0 - w } else { x + 10.0 }
+        let top = std.f32.clamp(auto_y(p.value) - 8.0, 2.0, AUTO_H - 19.0)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, top, w, 16.0), fill: rgb(LCD).with_alpha(0.92), radius: 3.0, border_w: 1.0, border_color: rgb(EDGE) })
+        write_at(mut v, text, left + 6.0, top + 0.5, w - 8.0, 9.5, rgb(TEXT))
     }
 }
 
 /// The lane's line, or a faint one where the control stands while the lane has no points. A pass
 /// being recorded is drawn over it.
-priv fn draw_curve(s: State, i: u64, lane: u64, color: ui.Color, mut v: ui.View<Msg>) {
-    let l = s.tracks[i].autos[lane]
-    let still = s.lane_shown(i, lane)
+priv fn draw_curve(s: State, bus: u64, lane: u64, color: ui.Color, mut v: ui.View<Msg>) {
+    let l = s.strip(bus).autos[lane]
+    let still = s.lane_shown(bus, lane)
     v.row("curve", ui.Box { h: .Fill }) { mut v =>
         v.decorative()
         for n in 0..tile_count(s, CURVE_TILE) {
@@ -180,7 +239,7 @@ priv fn curve_height(s: State, l: AutoLane, x: f32, still: f32) -> f32 {
 /// The dialog that adds a lane.
 pub fn draw_targets(s: State, mut v: ui.View<Msg>) {
     let .Some(at) = s.targets else { return }
-    ui.kit.dialog(mut v, "targets", true, "Automate on ${s.tracks[at.track].name}", .Dark, Msg.ClosePicker, |mut v| { draw_choices(at, s.tracks[at.track], mut v) })
+    ui.kit.dialog(mut v, "targets", true, "Automate on ${s.strip(at.track).name}", .Dark, Msg.ClosePicker, |mut v| { draw_choices(at, s.strip(at.track), mut v) })
 }
 
 priv fn draw_choices(at: TargetPicker, t: Track, mut v: ui.View<Msg>) {

@@ -57,7 +57,7 @@ Double-click a track's name to rename it, and drag its header to another place. 
 
 A clip of more than 10 seconds is played from its file, read ahead of the playhead, so its length costs no memory; shorter ones are held in memory. Keep the files where they are while the project is open.
 
-Undo covers clips, notes, the mixer, racks, plugins in their slots and what is set in their windows, tempo and automation, and a whole drag is one step. It does not cover the transport or the loop. It never deletes a WAV file, and loading a project clears it.
+Undo covers clips, notes, the mixer, racks, plugins in their slots and what is set in their windows, tempo and automation, and a whole drag is one step. The undo and redo buttons say what they would do, up to 500 steps back. It does not cover the transport or the loop. It never deletes a WAV file, and loading a project clears it.
 
 ## Recording, meters and the output
 
@@ -71,14 +71,21 @@ Click the CPU reading to open **Diagnostics**: the longest audio callback, overl
 
 ## Automation
 
-**Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. Click in a lane to add a breakpoint, drag it to move it, double-click it to delete it, and drag with Option between two to bend the line. The button beside **Auto** sets what moving a control during playback does:
+**Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 
-- **Read**: nothing is written; the control returns to its lane when let go.
-- **Touch**: writes while the control is held, then returns to the lane over 120 ms.
+- Click in a lane to add a breakpoint, double-click one to delete it. Drag it to move it, on the grid unless Shift is held.
+- Drag over an empty part to select several breakpoints, or Shift-click them, then drag, delete or, with Option, copy them together.
+- Drag a line up or down to bend it, Option-click it to make it straight.
+
+The button beside **Auto** sets what a control does during playback:
+
+- **Read**: follows its lane, and writes nothing.
+- **Touch**: writes while the control is held, then returns to the lane over 200 ms.
 - **Latch**: writes from the first touch until playback stops.
-- **Write**: overwrites every lane of the track while playing.
+- **Write**: overwrites every lane of the strip while playing.
+- **Off**: the lanes are kept but not followed, and the controls are free.
 
-Points are in musical time, so they follow the tempo. Aux returns and the master have no lanes.
+A pass changes only the stretch it recorded. Saving does not end it, undo does, and turns Write into Read. Points are in musical time, so they follow the tempo.
 
 ## Loudness and export
 

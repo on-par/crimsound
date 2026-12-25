@@ -18,21 +18,21 @@ priv fn sync_send(s: State, track: u64, aux: u64) needs { Audio } {
 }
 
 /// Returns the status of giving the bus delay and reverb memory; without it those two stay silent.
-priv fn sync_fx(fx: FxParams, bus: u64) -> i32 needs { Audio } {
+priv fn sync_fx(fx: FxParams, bus: u64, bpm: f32) -> i32 needs { Audio } {
     let status = if fx.delay.on || fx.reverb.on { Audio.prepare_space(bus.to_u32()) } else { 0 }
-    Audio.set_fx(bus.to_u32(), fx)
+    Audio.set_fx(bus.to_u32(), fx.at_tempo(bpm))
     status
 }
 
-priv fn sync_bus(t: Track, bus: u64) needs { Audio, std.sys.Stdio } {
+priv fn sync_bus(t: Track, bus: u64, bpm: f32) needs { Audio, std.sys.Stdio } {
     sync_strip(t, bus)
-    let status = sync_fx(t.fx, bus)
+    let status = sync_fx(t.fx, bus, bpm)
     if status != 0 { log("warn", "fx.sync", "status=$status bus=$bus has no delay or reverb") }
 }
 
 /// Also what a MIDI track sounds with.
-priv fn sync_track(t: Track, track: u64) needs { Audio, std.sys.Stdio } {
-    sync_bus(t, track)
+priv fn sync_track(t: Track, track: u64, bpm: f32) needs { Audio, std.sys.Stdio } {
+    sync_bus(t, track, bpm)
     let status = sync_instrument(t, track)
     if status != 0 { log("warn", "instrument.sync", "status=$status track=$track has no instrument") }
 }
@@ -41,6 +41,8 @@ priv fn sync_loop(s: State) needs { Audio } { Audio.set_loop(flag(s.loop_on), s.
 
 priv fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
     Audio.set_tempo(s.bpm)
+    // Delays that follow it get their new times.
+    for bus in s.buses() { if s.strip(bus).fx.synced() { Audio.set_fx(bus.to_u32(), s.strip(bus).fx.at_tempo(s.bpm)) } }
     sync_loop(s)
     sync_all_notes(s)
     // Clips keep their place in time, automation its place in the music.
@@ -52,7 +54,7 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     let unused = Track { name: "" }
     for i in 0..MAX_TRACKS {
         let used = i < s.tracks.len()
-        sync_track(if used { s.tracks[i] } else { unused }, i)
+        sync_track(if used { s.tracks[i] } else { unused }, i, s.bpm)
         if !used || !s.tracks[i].is_midi() { let _ = Audio.midi_set_notes(i.to_u32(), []) }
         if used { sync_regions(s, i) } else {
             let _ = Audio.set_regions(i.to_u32(), [], [])
@@ -62,8 +64,8 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
             if used && a < s.auxes.len() { sync_send(s, i, a) } else { Audio.set_send(i.to_u32(), a.to_u32(), 0.0, 0) }
         }
     }
-    for a in 0..MAX_AUXES { sync_bus(if a < s.auxes.len() { s.auxes[a] } else { unused }, AUX_BUS + a) }
-    sync_bus(s.master, MASTER_BUS)
+    for a in 0..MAX_AUXES { sync_bus(if a < s.auxes.len() { s.auxes[a] } else { unused }, AUX_BUS + a, s.bpm) }
+    sync_bus(s.master, MASTER_BUS, s.bpm)
     Audio.set_limiter(s.limiter)
     Audio.set_metronome(flag(s.metronome))
     sync_tempo(s)
@@ -99,6 +101,7 @@ priv fn tick(mut s: State) needs { Audio } {
     let e = EngineStatus {}
     Audio.poll(mut e)
     s.engine = e
+    if s.loudness_auto && e.playing != 0 && was.playing == 0 { Audio.reset_loudness() }
     tick_autos(mut s, was)
     read_plugin_edits(mut s)
     settle(mut s)
@@ -301,9 +304,9 @@ priv fn edit_strip(mut s: State, bus: u64, change: (mut Track) -> ()) needs { Au
     sync_strip(s.strip(bus), bus)
 }
 
-priv fn set_fx(mut s: State, bus: u64, fx: FxParams) needs { Audio } {
+pub fn set_fx(mut s: State, bus: u64, fx: FxParams) needs { Audio } {
     change_strip(mut s, bus) { mut t => t.fx = fx }
-    let status = sync_fx(fx, bus)
+    let status = sync_fx(fx, bus, s.bpm)
     if status != 0 { s.message = "No memory for this delay or reverb (status $status)" }
 }
 
@@ -406,13 +409,14 @@ priv fn keep_state(mut s: State, bus: u64, slot: u64) needs { Audio, std.sys.Std
 /// The gesture a message is part of, if it comes in streams.
 priv fn gesture_of(msg: Msg) -> Option<Gesture> {
     match msg {
-        .Set { bus, target, .. } => .Some(.Control { bus, target })
+        .Set { bus, target, .. } | .Turn { bus, target, .. } => .Some(.Control { bus, target })
+        .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => .Some(.Control { bus, target: Target.fx(param) })
         .Bpm { .. } | .DragBpm { .. } => .Some(.Tempo)
         .Limiter { .. } => .Some(.Limiter)
         .ClipGain { .. } => .Some(.ClipGain)
         .ClipFade { out, .. } => .Some(.ClipFade { out })
         .Synth { track, .. } => .Some(.Synth { track })
-        .Lane { p, .. } | .TakeLane { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } => if p.kind == .Up { .None } else { .Some(.Pointer) }
+        .Lane { p, .. } | .TakeLane { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } | .Curve { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
         _ => .None
     }
 }
@@ -421,7 +425,7 @@ priv fn gesture_of(msg: Msg) -> Option<Gesture> {
 priv fn aside(msg: Msg) -> bool {
     match msg {
         .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } => true
-        .ResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } => true
+        .ResetLoudness | .AutoResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } => true
         .OpenExport | .CloseExport | .SetExport { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
         .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
         _ => false
@@ -472,7 +476,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     let recording = s.engine.recording != 0
     let gesture = gesture_of(msg)
     let records = !aside(msg)
-    let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } => gesture.is_none(), _ => false }
+    let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } | .Curve { .. } => gesture.is_none(), _ => false }
     if records && !ends && s.history.open.is_some() && s.history.open != gesture { commit(mut s) }
     match msg {
         .Tick => {}
@@ -508,7 +512,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
                 let track = s.tracks.len()
                 s.tracks.push(new_track(kind, s.next_number(kind), s.auxes.len()))
                 select_track(mut s, track)
-                sync_track(s.tracks[track], track)
+                sync_track(s.tracks[track], track, s.bpm)
                 for a in 0..s.auxes.len() { sync_send(s, track, a) }
                 if kind == .Midi && !recording { arm_track(mut s, track, true) }
             } else { s.message = "$MAX_TRACKS tracks is the limit" }
@@ -582,11 +586,15 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Mute { bus } => edit_strip(mut s, bus) { mut t => t.mute = !t.mute }
         .Solo { bus } => edit_strip(mut s, bus) { mut t => t.solo = !t.solo }
         .Set { bus, target, height } => move_control(mut s, bus, target, height)
+        .Turn { bus, target, begins, by } => turn_control(mut s, bus, target, begins, by)
         .Release => release(mut s)
         .SendPre { track, aux } => { s.tracks[track].sends[aux].pre = !s.tracks[track].sends[aux].pre; sync_send(s, track, aux) }
-        .Fx { bus, fx } => set_fx(mut s, bus, fx)
+        .Fx { bus, fx } | .Rack { bus, fx, .. } => set_fx(mut s, bus, fx)
+        .Curve { bus, p, w, h } => curve_pointer(mut s, bus, p, w, h)
+        .CurveWidth { bus, param, by } => curve_width(mut s, bus, param, by)
         .Limiter { params } => { s.limiter = params; Audio.set_limiter(params) }
         .ResetLoudness => Audio.reset_loudness()
+        .AutoResetLoudness => s.loudness_auto = !s.loudness_auto
         .ToggleInspector => { s.show_inspector = !s.show_inspector; lay_out(mut s) }
         .ToggleRack => { s.show_rack = !s.show_rack; lay_out(mut s) }
         .Inspect { bus } => s.focus = bus

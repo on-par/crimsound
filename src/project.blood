@@ -28,7 +28,10 @@ priv struct AutoFile { kind: u32, slot: u32 = 0, param: u32 = 0, name: str = "",
 /// A track, or an aux return, which has no sends and no automation. `kind` is `audio` or `midi`,
 /// `auto_mode` is `read`, `touch`, `latch` or `write`.
 @derive(std.Json)
-priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false }
+priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, rack: u32 = 0 }
+
+/// The present form of a rack in `TrackFile.rack`. In form 0 the reverb's size was its decay.
+priv const RACK_FORM: u32 = 1
 
 @derive(std.Json)
 priv struct TakeFile { file: str, src: u64 = 0, frames: u64, at: u64 = 0, gain_db: f32 = 0.0 }
@@ -74,6 +77,8 @@ priv struct ProjectFile {
     master_db: f32
     master_fx: FxParams = FxParams {}
     master_inserts: Vec<InsertFile> = []
+    master_rack: u32 = 0
+    loudness_auto: bool = false
     limiter: LimiterParams = LimiterParams {}
     export: ExportSettings = ExportSettings {}
     /// Empty in version 1, which gets the default returns.
@@ -220,7 +225,7 @@ priv fn ClipFile.of(s: State, c: Clip) -> ClipFile {
 priv fn TrackFile.of(t: Track) -> TrackFile {
     let sends: Vec<SendFile> = []
     for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
-    TrackFile { name: t.name.clone(), db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes }
+    TrackFile { name: t.name.clone(), db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM }
 }
 
 /// The strip for a stored one, with exactly `auxes` sends whatever the file held.
@@ -229,7 +234,7 @@ priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
     for a in 0..std.num.min(auxes, t.sends.len()) {
         sends[a] = Send { db: std.f32.clamp(t.sends[a].db, DB_FLOOR, DB_TOP), pre: t.sends[a].pre }
     }
-    Track {
+    let out = Track {
         name: t.name.clone()
         kind: if t.kind == "midi" { TrackKind.Midi } else { TrackKind.Audio }
         synth: t.synth.clamped()
@@ -245,6 +250,8 @@ priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
         show_auto: t.show_auto
         show_takes: t.show_takes
     }
+    if t.rack < RACK_FORM { out.renew_rack() }
+    out
 }
 
 priv fn ProjectFile.of(s: State) -> ProjectFile {
@@ -263,6 +270,8 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         master_db: s.master.db
         master_fx: s.master.fx
         master_inserts: InsertFile.all_of(s.master.inserts)
+        master_rack: RACK_FORM
+        loudness_auto: s.loudness_auto
         limiter: s.limiter
         export: s.export.settings.clone()
         auxes: [TrackFile.of(t) for t in s.auxes]
@@ -280,6 +289,7 @@ pub fn session_text(s: State) -> str {
     p.loop_from = 0
     p.loop_to = 0
     p.export = ExportSettings {}
+    p.loudness_auto = false
     for t in mut p.tracks {
         t.show_auto = false
         t.show_takes = false
@@ -312,6 +322,7 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
     s.focus = 0
     s.first_strip = 0
     s.export.settings = p.export.clamped()
+    s.loudness_auto = p.loudness_auto
     for bus in s.buses() {
         for ix in 0..s.strip(bus).inserts.len() {
             let status = start_insert(bus, s.strip(bus).inserts[ix])
@@ -365,9 +376,12 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.drag = .Nothing
     s.base = .None
     s.touch = .None
+    s.touch2 = .None
+    s.curve = .None
     s.point = .None
     s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
     s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), fx: p.master_fx.clamped(), inserts: InsertFile.inserts(p.master_inserts) }
+    if p.master_rack < RACK_FORM { s.master.renew_rack() }
     s.limiter = p.limiter.clamped()
     s.auxes = if p.auxes.is_empty() { default_auxes() } else { [t.strip(0) for t in p.auxes] }
     s.tracks = [t.strip(s.auxes.len()) for t in p.tracks]

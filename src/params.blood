@@ -38,7 +38,20 @@ pub const DETUNE_IX: u32 = 2
 pub const CUTOFF_IX: u32 = 6
 pub const AMP_IX: u32 = 9
 pub const FILTER_ENV_IX: u32 = 13
-priv const SYNTH_WORDS: u32 = 17
+/// What was added since: the second oscillator, noise, the filter's tracking and the LFO.
+pub const SEMITONES_IX: u32 = 18
+pub const FINE_IX: u32 = 19
+pub const MIX_IX: u32 = 20
+pub const WIDTH_IX: u32 = 21
+pub const WIDTH2_IX: u32 = 22
+pub const NOISE_IX: u32 = 23
+pub const KEY_TRACK_IX: u32 = 26
+pub const LFO_HZ_IX: u32 = 29
+pub const LFO_PITCH_IX: u32 = 30
+pub const LFO_OCTAVES_IX: u32 = 31
+pub const LFO_AMP_IX: u32 = 32
+pub const LFO_WHEEL_IX: u32 = 33
+priv const SYNTH_WORDS: u32 = 34
 
 /// Not for words of a switch or a whole number. Real-time safe.
 pub fn fx_range(param: u32) -> Range {
@@ -57,6 +70,8 @@ pub fn synth_range(param: u32) -> Range {
         2 => DETUNE, 5 => LEVEL_DB, 6 => CUTOFF_HZ, 8 => ENV_OCTAVES
         9 | 13 => ENV_ATTACK
         10 | 12 | 14 | 16 => ENV_FALL
+        18 => SEMITONES, 19 => FINE, 21 | 22 => PULSE
+        29 => LFO_HZ, 30 => LFO_PITCH, 31 => LFO_OCTAVES
         _ => UNIT
     }
 }
@@ -101,6 +116,8 @@ pub fn SynthParams.get(p: SynthParams, param: u32) -> f32 {
         2 => p.detune, 3 => p.spread, 4 => p.sub, 5 => p.level_db, 6 => p.cutoff_hz, 7 => p.resonance, 8 => p.filter_octaves
         9 => p.amp.attack_ms, 10 => p.amp.decay_ms, 11 => p.amp.sustain, 12 => p.amp.release_ms
         13 => p.filter.attack_ms, 14 => p.filter.decay_ms, 15 => p.filter.sustain, 16 => p.filter.release_ms
+        18 => p.semitones, 19 => p.fine, 20 => p.mix, 21 => p.width, 22 => p.width2, 23 => p.noise, 26 => p.key_track
+        29 => p.lfo_hz, 30 => p.lfo_pitch, 31 => p.lfo_octaves, 32 => p.lfo_amp, 33 => p.lfo_wheel
         _ => 0.0
     }
 }
@@ -110,6 +127,8 @@ pub fn SynthParams.set(mut p: SynthParams, param: u32, x: f32) {
         2 => p.detune = x, 3 => p.spread = x, 4 => p.sub = x, 5 => p.level_db = x, 6 => p.cutoff_hz = x, 7 => p.resonance = x, 8 => p.filter_octaves = x
         9 => p.amp.attack_ms = x, 10 => p.amp.decay_ms = x, 11 => p.amp.sustain = x, 12 => p.amp.release_ms = x
         13 => p.filter.attack_ms = x, 14 => p.filter.decay_ms = x, 15 => p.filter.sustain = x, 16 => p.filter.release_ms = x
+        18 => p.semitones = std.f32.round(x), 19 => p.fine = x, 20 => p.mix = x, 21 => p.width = x, 22 => p.width2 = x, 23 => p.noise = x, 26 => p.key_track = x
+        29 => p.lfo_hz = x, 30 => p.lfo_pitch = x, 31 => p.lfo_octaves = x, 32 => p.lfo_amp = x, 33 => p.lfo_wheel = x
         _ => {}
     }
 }
@@ -136,11 +155,22 @@ pub fn fx_short(param: u32) -> str {
     }
 }
 
+/// Empty for the switches and whole numbers, which cannot be automated.
 pub fn synth_name(param: u32) -> str {
     match param {
         2 => "Detune", 3 => "Spread", 4 => "Sub", 5 => "Level", 6 => "Cutoff", 7 => "Resonance", 8 => "Envelope"
         9 | 13 => "Attack", 10 | 14 => "Decay", 11 | 15 => "Sustain", 12 | 16 => "Release"
+        18 => "Semitones", 19 => "Fine", 20 => "Mix", 21 => "Width", 22 => "Width 2", 23 => "Noise", 26 => "Key track"
+        29 => "Rate", 30 => "Pitch", 31 => "Cutoff", 32 => "Level", 33 => "By wheel"
         _ => ""
+    }
+}
+
+/// The name on the bar itself.
+pub fn synth_short(param: u32) -> str {
+    match param {
+        7 => "Reso", 8 => "Env", 18 => "Semi", 22 => "Width", 26 => "Keys", 33 => "Wheel"
+        _ => synth_name(param)
     }
 }
 
@@ -148,7 +178,7 @@ pub fn synth_name(param: u32) -> str {
 pub fn Track.targets(t: Track) -> Vec<Target> {
     let all = [Target { kind: VOLUME }, Target { kind: PAN }]
     for a in 0..t.sends.len() { all.push(Target { kind: SEND, param: a.to_u32() }) }
-    if t.is_midi() { for i in DETUNE_IX..SYNTH_WORDS { all.push(Target.synth(i)) } }
+    if t.is_midi() { for i in DETUNE_IX..SYNTH_WORDS { if synth_name(i) != "" { all.push(Target.synth(i)) } } }
     for i in 0..FX_WORDS { if fx_name(i) != "" { all.push(Target.fx(i)) } }
     all
 }
@@ -162,7 +192,7 @@ pub fn target_name(s: State, t: Target) -> str {
         let unit = if t.param < 10 { "EQ" } else if t.param < 16 { "Comp" } else if t.param < 21 { "Delay" } else { "Reverb" }
         return "$unit ${fx_name(t.param)}"
     }
-    if t.kind == SYNTH { return "Synth ${if t.param >= FILTER_ENV_IX { "Filter " } else if t.param >= AMP_IX { "Amp " } else { "" }}${synth_name(t.param)}" }
+    if t.kind == SYNTH { return "Synth ${if t.param >= LFO_HZ_IX { "LFO " } else if t.param == SEMITONES_IX || t.param == FINE_IX { "Osc 2 " } else if t.param >= SEMITONES_IX { "" } else if t.param >= FILTER_ENV_IX { "Filter " } else if t.param >= AMP_IX { "Amp " } else { "" }}${synth_name(t.param)}" }
     "Parameter ${t.param}"
 }
 
@@ -193,9 +223,16 @@ pub fn synth_text(param: u32, x: f32) -> str {
         6 => hz_text(x)
         8 => "${std.text.fmt_f32_fixed(x, 1)} oct"
         9 | 10 | 12 | 13 | 14 | 16 => ms_text(x)
+        18 => signed_text(x, "st"), 19 => signed_text(x, "ct")
+        29 => "${std.text.fmt_f32_fixed(x, if x < 10.0 { 2 } else { 1 })} Hz"
+        30 => "${std.text.fmt_f32_fixed(x, 2)} st"
+        31 => "${std.text.fmt_f32_fixed(x, 1)} oct"
         _ => percent_text(x)
     }
 }
+
+/// A whole number that may lie on either side of none.
+priv fn signed_text(x: f32, unit: str) -> str { "${if x >= 0.5 { "+" } else if x <= -0.5 { "-" } else { "" }}${std.text.fmt_f32_fixed(x.abs(), 0)} $unit" }
 
 pub fn pan_text(pan: f32) -> str {
     let n = std.f32.round(pan.abs() * 100.0).to_u64()

@@ -204,6 +204,9 @@ void daw_app_set_frame(const DawFrame *f) {
     }
 }
 
+uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind); // of the UI package
+void daw_app_cursor(uint64_t window, uint32_t kind) { blood_ui_set_cursor(window, kind); }
+
 // Frames
 
 @interface FrameTicker : NSObject

@@ -274,6 +274,8 @@ typedef struct {
 void daw_app_mark(uint32_t edited);
 uint32_t daw_app_frame(DawFrame *out);
 void daw_app_set_frame(const DawFrame *frame);
+// The pointer's shape, in the UI package's numbers: 0 the arrow, 3 and 4 the ones for sizing.
+void daw_app_cursor(uint64_t window, uint32_t kind);
 // Wakes the UI for every frame of the display until it is switched off. 0 if this macOS cannot.
 uint32_t daw_app_animate(uint32_t on);
 

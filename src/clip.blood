@@ -179,7 +179,7 @@ pub fn Clip.absorb(mut c: Clip, o: Clip) -> bool {
 }
 
 /// Moves a silent clip's silence into its takes, so that a take added to it can be heard.
-priv fn Clip.unmute(mut c: Clip) {
+pub fn Clip.unmute(mut c: Clip) {
     if c.gain_db > CLIP_DB_MIN { return }
     c.gain_db = 0.0
     for t in mut c.takes { t.gain_db = TAKE_DB_MIN }
@@ -263,6 +263,44 @@ pub fn State.fresh_link(s: State) -> u64 {
     let link: u64 = 0
     for c in s.clips { link = std.num.max(link, c.link) }
     link + 1
+}
+
+/// Takes all takes of another clip into this one's, as far as they reach, and plays what that one
+/// does where that one is. Its fades are lost, its gain is not.
+pub fn Clip.adopt(mut c: Clip, o: Clip) -> bool {
+    c.widen(o.start, o.end())
+    // Both contents begin at the same frame then.
+    let mine = c.start.to_i64() - c.offset.to_i64()
+    let first = o.start.to_i64() - o.offset.to_i64()
+    if first < mine {
+        let by = (mine - first).to_u64()
+        for t in mut c.takes { t.at += by }
+        for g in mut c.comp { g.from += by }
+        c.paint(0, by, SILENCE)
+        if c.comp[0].from > 0 {
+            let segs: Vec<Seg> = [Seg { from: 0, take: SILENCE }]
+            for g in c.comp { segs.push(g) }
+            c.comp = segs
+        }
+        c.offset += by
+        mine = first
+    }
+    let shift = (first - mine).to_u64()
+    let places: Vec<u64> = []
+    for t in o.takes {
+        let gain = if o.gain_db <= CLIP_DB_MIN { TAKE_DB_MIN } else { std.f32.max(t.gain_db + o.gain_db - c.gain_db, TAKE_DB_MIN) }
+        let take = Take { at: t.at + shift, gain_db: gain, ..t }
+        let place = c.takes.len()
+        // What was cut from one clip has the same takes.
+        for i in 0..c.takes.len() { if c.takes[i].source == take.source && c.takes[i].src == take.src && c.takes[i].at == take.at && c.takes[i].frames == take.frames && c.takes[i].gain_db == gain { place = i } }
+        if place == c.takes.len() {
+            if place >= MAX_TAKES { return false }
+            c.takes.push(take)
+        }
+        places.push(place)
+    }
+    for r in o.runs() { c.paint(r.from + shift, r.to + shift, places[r.take]) }
+    true
 }
 
 /// A run of one source on the timeline, before it goes to the engine.
@@ -636,17 +674,6 @@ priv fn same_pieces(a: Vec<Piece>, b: Vec<Piece>) -> bool {
         for k in 0..x.ramps.len() { if x.ramps[k].from != y.ramps[k].from || x.ramps[k].to != y.ramps[k].to || x.ramps[k].up != y.ramps[k].up { return false } }
     }
     true
-}
-
-/// The overlap of a clip with the next one that starts inside it, if it ends in that one.
-pub fn State.crossfade_after(s: State, ix: u64) -> Option<(u64, u64)> {
-    let c = s.clips[ix]
-    let found: Option<(u64, u64)> = .None
-    for i in 0..s.clips.len() {
-        let o = s.clips[i]
-        if i != ix && o.track == c.track && o.start >= c.start && o.start < c.end() && o.end() > c.end() { found = .Some((o.start, c.end())) }
-    }
-    found
 }
 
 /// Passes what a track plays on to the engine.

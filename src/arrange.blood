@@ -1,0 +1,129 @@
+/// The arrange view as a window onto the timeline: its scale, its scroll position and its grid.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum ArrangeTool { Pointer, Scissors, Fade, Pencil }
+
+/// What clips and cuts keep to. `Adaptive` follows the zoom.
+@derive(Copy, Eq)
+pub enum Snap { Adaptive, Bar, Beat, Eighth, Sixteenth, Off }
+
+pub const SNAPS: [Snap; 6] = [.Adaptive, .Bar, .Beat, .Eighth, .Sixteenth, .Off]
+
+/// The zoom's bounds in points per second.
+pub const PPS_MIN: f32 = 0.5
+pub const PPS_MAX: f32 = 1600.0
+
+pub fn snap_text(snap: Snap) -> str {
+    match snap { .Adaptive => "Adaptive", .Bar => "Bar", .Beat => "Beat", .Eighth => "1/8", .Sixteenth => "1/16", .Off => "Off" }
+}
+
+/// A snap by the name projects keep it under, which is its label.
+pub fn snap_named(name: str) -> Snap {
+    for x in SNAPS { if snap_text(x) == name { return x } }
+    .Adaptive
+}
+
+/// The next snap in the bar's cycle.
+pub fn next_snap(snap: Snap) -> Snap {
+    for i in 0..SNAPS.len() { if SNAPS[i] == snap { return SNAPS[(i + 1) % SNAPS.len()] } }
+    .Adaptive
+}
+
+/// The grid that dragging on the timeline keeps to. By itself it is the finest of sixteenths, beats
+/// and bars that is wide enough to aim at.
+pub fn State.grid_ticks(s: State) -> u64 {
+    match s.snap {
+        .Bar => BAR_TICKS
+        .Beat => PPQ
+        .Eighth => PPQ / 2
+        .Sixteenth => PPQ / 4
+        .Off => 1
+        .Adaptive => {
+            let beat = s.pps.to_f64() * s.beat_frames() / SAMPLE_RATE
+            if beat >= 48.0 { PPQ / 4 } else if beat >= 8.0 { PPQ } else { BAR_TICKS }
+        }
+    }
+}
+
+/// The frame of the grid line nearest to `frame`, or `frame` itself without a grid.
+pub fn State.snapped(s: State, frame: u64, free: bool) -> u64 {
+    if free || s.snap == .Off { return frame }
+    let grid = s.grid_ticks()
+    s.frames_of(nearest(frame.to_f64() / s.beat_frames() * PPQ.to_f64(), grid))
+}
+
+/// Where a track begins below the top of the first, and all of them end.
+pub fn State.track_top(s: State, i: u64) -> f32 {
+    let y: f32 = 0.0
+    for t in 0..i { y += s.track_h(t) }
+    y
+}
+
+/// The height the tracks have on screen.
+pub fn State.lanes_h(s: State) -> f32 { std.f32.max(s.room() - RULER_H - if s.roll.open || s.show_mixer { s.dock_height() } else { 0.0 }, 0.0) }
+
+pub fn clamp_lanes(mut s: State) {
+    s.lanes_top = std.f32.clamp(s.lanes_top, 0.0, std.f32.max(s.track_top(s.tracks.len()) - s.lanes_h(), 0.0))
+}
+
+/// Scrolls until a track is in view, all of it if it fits. Never under a drag, which would lose its hold.
+pub fn reveal_track(mut s: State, track: u64) {
+    if !(s.drag is .Nothing) { return }
+    let top = s.track_top(track)
+    let h = std.f32.min(s.track_h(track), s.lanes_h())
+    if top < s.lanes_top { s.lanes_top = top } else if top + h > s.lanes_top + s.lanes_h() { s.lanes_top = top + h - s.lanes_h() }
+    clamp_lanes(mut s)
+}
+
+/// Scales the timeline by `factor` and keeps what is at `x` in place.
+pub fn zoom_at(mut s: State, factor: f32, x: f32) {
+    let at = s.view_start.to_f64() + x.to_f64() / s.pps.to_f64() * SAMPLE_RATE
+    s.pps = std.f32.clamp(s.pps * factor, PPS_MIN, PPS_MAX)
+    s.view_start = std.f64.max(0.0, at - x.to_f64() / s.pps.to_f64() * SAMPLE_RATE).to_u64()
+    s.follows = false
+}
+
+/// The buttons zoom around the playhead while it is in view.
+pub fn zoom_by(mut s: State, factor: f32) {
+    let x = s.x_of(s.engine.position)
+    zoom_at(mut s, factor, if x >= 0.0 && x <= s.lane_w { x } else { 0.0 })
+}
+
+pub fn scroll_by(mut s: State, points: f32) {
+    s.view_start = std.f64.clamp(s.view_start.to_f64() + (points / s.pps).to_f64() * SAMPLE_RATE, 0.0, s.frames_of(MAX_BARS * BAR_TICKS).to_f64()).to_u64()
+    s.follows = false
+}
+
+/// Shows everything from the first bar to the end of the last clip.
+pub fn zoom_fit(mut s: State) {
+    let end: u64 = 0
+    for c in s.clips { end = std.num.max(end, c.end()) }
+    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
+    if end == 0 { end = s.bar_start(8) }
+    s.view_start = 0
+    s.pps = std.f32.clamp((s.lane_w.to_f64() * 0.97 / (end.to_f64() / SAMPLE_RATE)).to_f32(), PPS_MIN, PPS_MAX)
+    s.lanes_top = 0.0
+    s.follows = false
+}
+
+/// A wheel or trackpad turned at `x` in the lanes. Command zooms, Shift turns a wheel sideways.
+pub fn wheel(mut s: State, x: f32, dx: f32, dy: f32, zoom: bool) {
+    if zoom {
+        zoom_at(mut s, std.f32.exp(std.f32.clamp(-dy * 0.01, -1.0, 1.0)), std.f32.clamp(x, 0.0, s.lane_w))
+        return
+    }
+    if dx != 0.0 { scroll_by(mut s, dx) }
+    s.lanes_top += dy
+    clamp_lanes(mut s)
+}
+
+/// The reply to input on a lane that is no pointer event for it: `left` is where the timeline
+/// begins in what was hit.
+pub fn wheel_reply(ev: ui.InputEvent, left: f32) -> ui.Reply<Msg> {
+    if ev.kind is .Wheel { dx, dy, .. } {
+        let turned = ev.mods.shift && dx == 0.0
+        return .Send(.Wheel { x: ev.x - left, dx: if turned { dy } else { dx }, dy: if turned { 0.0 } else { dy }, zoom: ev.mods.cmd })
+    }
+    .Pass
+}

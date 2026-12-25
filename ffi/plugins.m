@@ -339,6 +339,49 @@ void daw_plugin_remove(uint32_t bus, uint32_t slot) {
     plan_update();
 }
 
+void daw_plugin_move(const uint32_t *from, size_t count) {
+    @autoreleasepool {
+        static Slot was[DAW_MAX_TRACKS][SLOTS]; // main thread only
+        uint32_t to[DAW_MAX_TRACKS];
+        memset(to, 0xff, sizeof to);
+        for (uint32_t t = 0; t < count && t < DAW_MAX_TRACKS; t++)
+            if (from[t] < DAW_MAX_TRACKS && to[from[t]] == UINT32_MAX) to[from[t]] = t;
+        for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++)
+            for (uint32_t s = 0; s < SLOTS; s++) {
+                Slot *at = &slots[t][s];
+                atomic_store(&was[t][s].bypass, atomic_load(&at->bypass));
+                was[t][s].status = at->status == DAW_PLUGIN_LOADING ? 0 : at->status;
+                atomic_store(&was[t][s].live, atomic_exchange(&at->live, NULL));
+                atomic_store(&at->bypass, false);
+                at->status = 0;
+                at->ticket++;
+            }
+        // No block may play a plugin in its old place and in its new one.
+        engine_wait_quiescent();
+        for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++)
+            for (uint32_t s = 0; s < SLOTS; s++) {
+                Plugin *p = atomic_load(&was[t][s].live);
+                if (to[t] == UINT32_MAX) {
+                    if (p) retire(p);
+                    continue;
+                }
+                Slot *at = &slots[to[t]][s];
+                at->status = was[t][s].status;
+                atomic_store(&at->bypass, atomic_load(&was[t][s].bypass));
+                atomic_store_explicit(&at->live, p, memory_order_release);
+            }
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < edited_count; i++) {
+            DawPluginEdit e = edited[i];
+            if (e.bus < DAW_MAX_TRACKS) e.bus = to[e.bus];
+            if (e.bus != UINT32_MAX) edited[kept++] = e;
+        }
+        edited_count = kept;
+        plan_update();
+        daw_log("info", "plugin.move", 0, "tracks were put in a new order");
+    }
+}
+
 static NSDictionary *decode_state(const uint8_t *text, size_t len) {
     NSData *plist = [[NSData alloc] initWithBase64EncodedData:[NSData dataWithBytes:text length:len] options:0];
     id state = plist ? [NSPropertyListSerialization propertyListWithData:plist options:0 format:NULL error:NULL] : nil;

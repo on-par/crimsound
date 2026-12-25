@@ -1,4 +1,4 @@
-/// Editing on the timeline: what pointer events and commands do to clips, takes and crossfades.
+/// Editing on the timeline: what pointer events and commands do to clips and crossfades.
 namespace daw
 
 @derive(Copy, Eq)
@@ -12,8 +12,16 @@ pub enum Grip { Body, Left, Right, FadeIn, FadeOut }
 @derive(Copy, Eq)
 pub enum Edge { In, Out, Cross }
 
-/// Selects a clip and, for a MIDI clip, brings its first notes into the piano roll's view.
+/// A clip being dragged as it stood at first; `start` is in frames, or in ticks for a MIDI clip.
+@derive(Copy)
+pub struct Held { clip: ClipRef, start: u64, track: u64 }
+
+/// Copied clips.
+pub struct Board { audio: Vec<Clip> = [], midi: Vec<MidiClip> = [] }
+
+/// Selects one clip or none and, for a MIDI clip, brings its first notes into the piano roll's view.
 pub fn select_clip(mut s: State, clip: Option<ClipRef>) {
+    s.also.clear()
     if s.selected == clip { return }
     s.selected = clip
     let .Some(ix) = s.roll_clip() else { return }
@@ -30,6 +38,38 @@ pub fn select_clip(mut s: State, clip: Option<ClipRef>) {
     clamp_roll(mut s)
 }
 
+/// Selects several clips, of which the first is the one the bars and the piano roll show.
+pub fn select_clips(mut s: State, clips: Vec<ClipRef>) {
+    select_clip(mut s, if clips.is_empty() { .None } else { .Some(clips[0]) })
+    for i in 1..clips.len() { s.also.push(clips[i]) }
+}
+
+priv fn State.has_clip(s: State, clip: ClipRef) -> bool {
+    match clip { .Audio { ix } => ix < s.clips.len(), .Midi { ix } => ix < s.midi_clips.len() }
+}
+
+/// Every selected clip, the one the bars show first.
+pub fn State.picked(s: State) -> Vec<ClipRef> {
+    let all: Vec<ClipRef> = []
+    if s.selected is .Some(c) && s.has_clip(c) { all.push(c) }
+    for c in s.also { if s.has_clip(c) && !all.contains(c) { all.push(c) } }
+    all
+}
+
+priv fn State.track_of(s: State, clip: ClipRef) -> u64 {
+    match clip { .Audio { ix } => s.clips[ix].track, .Midi { ix } => s.midi_clips[ix].track }
+}
+
+/// Passes on what the tracks of these play.
+priv fn sync_tracks(s: State, tracks: Vec<u64>) needs { Audio, std.sys.Stdio } {
+    let done: Vec<u64> = []
+    for t in tracks {
+        if done.contains(t) { continue }
+        done.push(t)
+        if s.tracks[t].is_midi() { sync_notes(s, t) } else { sync_regions(s, t) }
+    }
+}
+
 /// Adds an empty two-bar clip at the bar `frame` is in, and opens it.
 pub fn new_clip(mut s: State, track: u64, frame: u64) {
     let start = s.ticks_at(frame) / BAR_TICKS * BAR_TICKS
@@ -42,39 +82,41 @@ pub fn new_clip(mut s: State, track: u64, frame: u64) {
 /// The selected audio clip.
 pub fn State.audio_clip(s: State) -> Option<u64> { if s.selected is .Some(.Audio { ix }) { .Some(ix) } else { .None } }
 
-/// Cuts the selected clip at the playhead, or if none is, the one under it on the selected track.
-pub fn split_clip(mut s: State) needs { Audio, std.sys.Stdio } {
-    let clip = if s.selected.is_some() { s.selected } else { clip_at(s, s.selected_track, s.engine.position) }
-    if clip is .Some(.Audio { ix }) {
-        split_audio(mut s, ix)
-        return
-    }
-    let .Some(.Midi { ix }) = clip else {
+/// Cuts every selected clip under the playhead, or if none is selected, the one on the selected track.
+pub fn split_clips(mut s: State) needs { Audio, std.sys.Stdio } {
+    let at = s.engine.position
+    let clips = s.picked()
+    if clips.is_empty() { if clip_at(s, s.selected_track, at) is .Some(c) { clips.push(c) } }
+    let rights: Vec<ClipRef> = []
+    for c in clips { if split_at(mut s, c, at) is .Some(right) { rights.push(right) } }
+    if rights.is_empty() {
         s.message = "Put the playhead inside a clip to split it"
         return
     }
-    let at = s.ticks_at(s.engine.position)
-    let c = s.midi_clips[ix]
-    if at < c.start + MIN_TICKS || at + MIN_TICKS > c.end() {
-        s.message = "Put the playhead inside the clip to split it"
-        return
-    }
-    let right = s.midi_clips[ix].split(at)
-    s.midi_clips.push(right)
-    sync_clip(s, ix)
-    s.message = "Clip split"
+    if rights.len() > 1 || rights[0] is .Audio { .. } { select_clips(mut s, rights) }
 }
 
-priv fn split_audio(mut s: State, ix: u64) needs { Audio } {
-    let at = s.engine.position
-    if at < s.clips[ix].start + MIN_FRAMES || at + MIN_FRAMES > s.clips[ix].end() {
-        s.message = "Put the playhead inside the clip to split it"
-        return
+/// Cuts a clip at a frame and returns its right half, or nothing if there is no room for a cut.
+pub fn split_at(mut s: State, clip: ClipRef, at: u64) -> Option<ClipRef> needs { Audio, std.sys.Stdio } {
+    match clip {
+        .Audio { ix } => {
+            if at < s.clips[ix].start + MIN_FRAMES || at + MIN_FRAMES > s.clips[ix].end() { return .None }
+            let right = s.cut_clip(ix, at)
+            sync_regions(s, s.clips[right].track)
+            s.message = "Clip split"
+            .Some(.Audio { ix: right })
+        }
+        .Midi { ix } => {
+            let tick = s.ticks_at(at)
+            if tick < s.midi_clips[ix].start + MIN_TICKS || tick + MIN_TICKS > s.midi_clips[ix].end() { return .None }
+            let loops = s.midi_clips[ix].loop_len > 0
+            let right = s.midi_clips[ix].split(tick)
+            s.message = if loops && right.loop_len == 0 { "Clip split: a note was cut, so the right half no longer loops" } else { "Clip split" }
+            s.midi_clips.push(right)
+            sync_clip(s, ix)
+            .Some(.Midi { ix: s.midi_clips.len() - 1 })
+        }
     }
-    let right = s.cut_clip(ix, at)
-    s.selected = .Some(.Audio { ix: right })
-    sync_regions(s, s.clips[right].track)
-    s.message = "Clip split"
 }
 
 pub fn loop_clip(mut s: State) needs { Audio, std.sys.Stdio } {
@@ -92,7 +134,7 @@ pub fn loop_clip(mut s: State) needs { Audio, std.sys.Stdio } {
 }
 
 /// The first place at or after `start` on a track of audio where `frames` fit.
-priv fn audio_space(s: State, track: u64, start: u64, frames: u64) -> u64 {
+pub fn audio_space(s: State, track: u64, start: u64, frames: u64) -> u64 {
     let at = start
     let free = false
     while !free {
@@ -107,21 +149,35 @@ priv fn audio_space(s: State, track: u64, start: u64, frames: u64) -> u64 {
     at
 }
 
-/// Puts a copy of the selected clip in the first space after it that is long enough.
-pub fn duplicate_clip(mut s: State) needs { Audio, std.sys.Stdio } {
+/// Puts a copy of the selected clip in the first space after it that is long enough, or of several
+/// clips right behind the last of them.
+pub fn duplicate_clips(mut s: State) needs { Audio, std.sys.Stdio } {
+    let clips = s.picked()
+    if clips.is_empty() {
+        s.message = "Select a clip to duplicate it"
+        return
+    }
+    if clips.len() > 1 {
+        let from = std.u64.MAX
+        let to: u64 = 0
+        for c in clips {
+            let (a, b) = s.span(c)
+            from = std.num.min(from, a)
+            to = std.num.max(to, b)
+        }
+        copy_clips(mut s, clips, to - from)
+        return
+    }
     if s.audio_clip() is .Some(ix) {
         let copy = s.clips[ix].clone()
         copy.start = audio_space(s, copy.track, copy.end(), copy.frames)
         let track = copy.track
         s.clips.push(copy)
-        s.selected = .Some(.Audio { ix: s.clips.len() - 1 })
+        select_clip(mut s, .Some(.Audio { ix: s.clips.len() - 1 }))
         sync_regions(s, track)
         return
     }
-    let .Some(ix) = s.roll_clip() else {
-        s.message = "Select a clip to duplicate it"
-        return
-    }
+    let .Some(ix) = s.roll_clip() else { return }
     let c = s.midi_clips[ix]
     let start = c.end()
     let free = false
@@ -134,11 +190,100 @@ pub fn duplicate_clip(mut s: State) needs { Audio, std.sys.Stdio } {
             }
         }
     }
-    let copy = MidiClip { track: c.track, start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: c.notes.clone() }
+    let copy = c.clone()
+    copy.start = start
     s.midi_clips.push(copy)
     let last = s.midi_clips.len() - 1
     select_clip(mut s, .Some(.Midi { ix: last }))
     sync_clip(s, last)
+}
+
+/// Copies clips `by` frames later and selects the copies.
+priv fn copy_clips(mut s: State, clips: Vec<ClipRef>, by: u64) needs { Audio, std.sys.Stdio } {
+    let copies: Vec<ClipRef> = []
+    for c in clips {
+        match c {
+            .Audio { ix } => {
+                let copy = s.clips[ix].clone()
+                copy.start += by
+                s.clips.push(copy)
+                copies.push(.Audio { ix: s.clips.len() - 1 })
+            }
+            .Midi { ix } => {
+                let copy = s.midi_clips[ix].clone()
+                copy.start = s.ticks_at(s.frames_of(copy.start) + by)
+                s.midi_clips.push(copy)
+                copies.push(.Midi { ix: s.midi_clips.len() - 1 })
+            }
+        }
+    }
+    let tracks = [s.track_of(c) for c in copies]
+    select_clips(mut s, copies)
+    sync_tracks(s, tracks)
+}
+
+/// Remembers the selected clips for `paste_clips`.
+pub fn copy_selection(mut s: State) {
+    let clips = s.picked()
+    if clips.is_empty() { return }
+    s.board = Board {}
+    for c in clips { match c { .Audio { ix } => s.board.audio.push(s.clips[ix].clone()), .Midi { ix } => s.board.midi.push(s.midi_clips[ix].clone()) } }
+    s.message = if clips.len() == 1 { "Clip copied" } else { "${clips.len()} clips copied" }
+}
+
+/// Puts the copied clips on their tracks again, the first of them at the playhead.
+pub fn paste_clips(mut s: State) needs { Audio, std.sys.Stdio } {
+    let first = std.u64.MAX
+    for c in s.board.audio { first = std.num.min(first, c.start) }
+    for c in s.board.midi { first = std.num.min(first, s.frames_of(c.start)) }
+    let new: Vec<ClipRef> = []
+    let at = s.engine.position
+    for i in 0..s.board.audio.len() {
+        let c = s.board.audio[i].clone()
+        if c.track >= s.tracks.len() || s.tracks[c.track].is_midi() { continue }
+        c.start = at + c.start - first
+        s.clips.push(c)
+        new.push(.Audio { ix: s.clips.len() - 1 })
+    }
+    for i in 0..s.board.midi.len() {
+        let c = s.board.midi[i].clone()
+        if c.track >= s.tracks.len() || !s.tracks[c.track].is_midi() { continue }
+        c.start = s.ticks_at(at + s.frames_of(c.start) - first)
+        s.midi_clips.push(c)
+        new.push(.Midi { ix: s.midi_clips.len() - 1 })
+    }
+    if new.is_empty() {
+        s.message = "Copy clips first to paste them"
+        return
+    }
+    let tracks = [s.track_of(c) for c in new]
+    select_clips(mut s, new)
+    sync_tracks(s, tracks)
+}
+
+/// Removes every selected clip.
+pub fn delete_clips(mut s: State) needs { Audio, std.sys.Stdio } {
+    let clips = s.picked()
+    s.selected = .None
+    s.also.clear()
+    if clips.is_empty() { return }
+    s.drag = .Nothing
+    s.message = match clips[0] {
+        _ if clips.len() > 1 => "Removed ${clips.len()} clips"
+        .Audio { ix } => "Removed ${s.sources[s.clips[ix].takes[0].source].file} from the timeline (its WAV stays on disk)"
+        .Midi { ix } => "Removed a clip from ${s.tracks[s.midi_clips[ix].track].name}"
+    }
+    let tracks = [s.track_of(c) for c in clips]
+    s.clips = [s.clips[i].clone() for i in 0..s.clips.len() if !clips.contains(.Audio { ix: i })]
+    s.midi_clips = [s.midi_clips[i].clone() for i in 0..s.midi_clips.len() if !clips.contains(.Midi { ix: i })]
+    sync_tracks(s, tracks)
+}
+
+pub fn select_all_clips(mut s: State) {
+    let all: Vec<ClipRef> = []
+    for i in 0..s.clips.len() { all.push(.Audio { ix: i }) }
+    for i in 0..s.midi_clips.len() { all.push(.Midi { ix: i }) }
+    select_clips(mut s, all)
 }
 
 /// The clip at a frame of a track; of several the one on top, which starts last.
@@ -167,24 +312,21 @@ priv fn State.span(s: State, clip: ClipRef) -> (u64, u64) {
     }
 }
 
-/// The grid that dragging on the timeline keeps to: sixteenths once they are wide enough to aim at,
-/// whole beats before.
-pub fn State.grid_ticks(s: State) -> u64 { if s.pps.to_f64() * s.beat_frames() / SAMPLE_RATE >= 48.0 { PPQ / 4 } else { PPQ } }
-
 /// How tall a track is with its unfolded lanes.
 pub fn State.track_h(s: State, i: u64) -> f32 { LANE_H + s.take_rows(i).to_f32() * TAKE_H + s.auto_rows(i).to_f32() * AUTO_H }
 
+/// The comp's row and one for every take, or none while they are folded.
 pub fn State.take_rows(s: State, i: u64) -> u64 {
     if !s.tracks[i].show_takes || s.tracks[i].is_midi() { return 0 }
     let n: u64 = 1
     for c in s.clips { if c.track == i { n = std.num.max(n, c.takes.len()) } }
-    n
+    n + 1
 }
 
 pub fn State.auto_rows(s: State, i: u64) -> u64 { if s.tracks[i].show_auto { s.tracks[i].autos.len() } else { 0 } }
 
 /// The track `y` points below the top of track `from`, or a number outside the list.
-priv fn State.track_at(s: State, from: u64, y: f32) -> i64 {
+pub fn State.track_at(s: State, from: u64, y: f32) -> i64 {
     let i = from.to_i64()
     let top: f32 = 0.0
     while y < top {
@@ -207,95 +349,213 @@ priv fn grip_at(s: State, clip: ClipRef, p: Pointer) -> Grip {
     if clip is .Audio { ix } {
         let c = s.clips[ix]
         if p.y < 3.0 + FADE_GRIP {
-            if (s.x_of(from + c.fade_in) - p.x).abs() < CLIP_EDGE { return .FadeIn }
-            if (s.x_of(to - c.fade_out) - p.x).abs() < CLIP_EDGE { return .FadeOut }
+            if (s.x_of(from + c.fade_shown(false)) - p.x).abs() < CLIP_EDGE { return .FadeIn }
+            if (s.x_of(to - c.fade_shown(true)) - p.x).abs() < CLIP_EDGE { return .FadeOut }
         }
     }
     if p.x - x0 < CLIP_EDGE { .Left } else if x1 - p.x < CLIP_EDGE { .Right } else { .Body }
 }
 
-/// Selecting, moving, trimming and fading clips; a click beside them moves the playhead, and a
-/// double click makes a MIDI clip or opens one.
+/// What the tool in hand does to clips. Beside them the pointer moves the playhead or swipes over
+/// clips to select them, and a double click makes a MIDI clip or opens one.
 pub fn lane_pointer(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys.Stdio } {
     match p.kind {
         .Down => lane_down(mut s, track, p)
-        .Move => {
-            let .Clip { clip, grip, from, from_x, moved } = s.drag else { return }
-            let to = s.track_at(track, p.y)
-            if !moved && (p.x - from_x).abs() <= DRAG_START && (grip != .Body || to == track.to_i64()) { return }
-            s.drag = .Clip { clip, grip, from, from_x, moved: true }
-            let ticks = (p.x - from_x).to_f64() / s.pps.to_f64() * SAMPLE_RATE / s.beat_frames() * PPQ.to_f64()
-            // Shift lets go of the grid, and a fade never keeps to it.
-            let free = p.shift || grip == .FadeIn || grip == .FadeOut
-            let grid = s.grid_ticks().to_f64()
-            let by = if free { ticks } else { std.f64.round(ticks / grid) * grid }
-            let at = std.f64.round(std.f64.max(0.0, from.to_f64() + by * s.beat_frames() / PPQ.to_f64())).to_u64()
-            if grip == .Body { move_clip(mut s, clip, at, to) } else { shape_clip(mut s, clip, grip, at) }
+        .Move => match s.drag {
+            .Clip { clip, grip, from, from_x, moved, copy } => drag_clip(mut s, track, p, .Clip { clip, grip, from, from_x, moved, copy })
+            .Swipe { from, from_y, .. } => {
+                let y = s.track_top(track) + p.y
+                s.drag = .Swipe { from, from_y, to: s.frame_at(p.x), to_y: y }
+                swipe(mut s, from, from_y, s.frame_at(p.x), y)
+            }
+            .Clear { from, from_x, from_y } => if (p.x - from_x).abs() > DRAG_START || (s.track_top(track) + p.y - from_y).abs() > DRAG_START {
+                s.drag = .Swipe { from, from_y, to: s.frame_at(p.x), to_y: from_y }
+            }
+            _ => {}
         }
         .Up => {
-            s.drag = .Nothing
+            match std.mem.replace(mut s.drag, .Nothing) {
+                .Clip { clip, moved, .. } => if !moved { select_clip(mut s, .Some(clip)) }
+                .Clear { from, .. } => seek(mut s, from)
+                _ => {}
+            }
             s.base = .None
+            s.held.clear()
+            s.kept.clear()
         }
     }
 }
 
 priv fn lane_down(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys.Stdio } {
+    s.drag = .Nothing
     select_track(mut s, track)
     let frame = s.frame_at(p.x)
     let hit = clip_at(s, track, frame)
     let double = p.clicks == 2
-    s.drag = .Nothing
     s.point = .None
     let .Some(clip) = hit else {
+        if s.tool == .Pencil {
+            pencil(mut s, track, frame, p)
+            return
+        }
         if double && s.tracks[track].is_midi() {
             new_clip(mut s, track, frame)
             return
         }
-        select_clip(mut s, .None)
-        seek(mut s, frame)
+        s.kept = if p.shift { s.picked() } else { [] }
+        if !p.shift { select_clip(mut s, .None) }
+        s.drag = .Clear { from: frame, from_x: p.x, from_y: s.track_top(track) + p.y }
         return
     }
-    select_clip(mut s, hit)
+    if s.tool == .Scissors {
+        let at = s.snapped(frame, p.shift)
+        let (from, to) = s.span(clip)
+        select_clip(mut s, hit)
+        if split_at(mut s, clip, if at > from && at < to { at } else { frame }).is_none() { s.message = "There is no room for a cut so near the clip's edge" }
+        return
+    }
+    let grip = if s.tool == .Fade { nearest_fade(s, clip, frame) } else { grip_at(s, clip, p) }
+    let chosen = s.picked()
+    if p.shift && grip == .Body {
+        // Shift adds a clip to the selection or takes it out.
+        let others = [c for c in chosen if c != clip]
+        if others.len() == chosen.len() { others.push(clip) }
+        select_clips(mut s, others)
+        return
+    }
+    if chosen.len() > 1 && chosen.contains(clip) {
+        let all: Vec<ClipRef> = [clip]
+        for c in chosen { if c != clip { all.push(c) } }
+        select_clips(mut s, all)
+    } else { select_clip(mut s, hit) }
     if double && clip is .Midi { .. } {
         s.roll.open = true
         return
     }
+    if s.tool == .Fade && clip is .Midi { .. } {
+        s.message = "Fades are for audio clips"
+        return
+    }
     let (start, end) = s.span(clip)
-    let grip = grip_at(s, clip, p)
     s.base = if clip is .Audio { ix } { .Some(s.clips[ix].clone()) } else { .None }
     let from = match grip {
         .Body | .Left => start
         .Right => end
-        .FadeIn => if clip is .Audio { ix } { start + s.clips[ix].fade_in } else { start }
-        .FadeOut => if clip is .Audio { ix } { end - s.clips[ix].fade_out } else { end }
+        // The tool's fade ends under the pointer.
+        .FadeIn | .FadeOut if s.tool == .Fade => frame
+        .FadeIn => if clip is .Audio { ix } { start + s.clips[ix].fade_shown(false) } else { start }
+        .FadeOut => if clip is .Audio { ix } { end - s.clips[ix].fade_shown(true) } else { end }
     }
-    s.drag = .Clip { clip, grip, from, from_x: p.x, moved: false }
+    hold_clips(mut s)
+    s.drag = .Clip { clip, grip, from, from_x: p.x, moved: false, copy: p.opt && grip == .Body }
 }
 
-/// Puts a clip at `at` on `track`, or leaves it on its own track if the other is of another kind.
-priv fn move_clip(mut s: State, clip: ClipRef, at: u64, track: i64) needs { Audio, std.sys.Stdio } {
-    let midi = clip is .Midi { .. }
-    let fits = track >= 0 && track < s.tracks.len().to_i64() && s.tracks[track.to_u64()].is_midi() == midi
-    match clip {
-        .Audio { ix } => {
-            let old = s.clips[ix].track
-            if fits { s.clips[ix].track = track.to_u64() }
-            s.clips[ix].start = at
-            let now = s.clips[ix].track
-            if now != old { sync_regions(s, old) }
-            sync_regions(s, now)
-            select_track(mut s, now)
+/// The fade of the clip's edge that is nearer.
+priv fn nearest_fade(s: State, clip: ClipRef, frame: u64) -> Grip {
+    let (from, to) = s.span(clip)
+    if frame - from < to - frame { .FadeIn } else { .FadeOut }
+}
+
+/// Starts a MIDI clip that grows with the drag.
+priv fn pencil(mut s: State, track: u64, frame: u64, p: Pointer) {
+    if !s.tracks[track].is_midi() {
+        s.message = "The pencil draws clips on MIDI tracks"
+        return
+    }
+    let grid = if p.shift { PPQ / 4 } else { std.num.max(s.grid_ticks(), PPQ / 4) }
+    let start = s.ticks_at(frame) / grid * grid
+    s.midi_clips.push(MidiClip { track, start, len: std.num.max(grid, PPQ) })
+    let clip: ClipRef = .Midi { ix: s.midi_clips.len() - 1 }
+    select_clip(mut s, .Some(clip))
+    let (_, end) = s.span(clip)
+    s.drag = .Clip { clip, grip: .Right, from: end, from_x: p.x, moved: false, copy: false }
+    s.message = "New clip on ${s.tracks[track].name}: drag to set its length"
+}
+
+/// Selects every clip that a frame drawn between two corners touches; heights are from the top of
+/// the first track.
+priv fn swipe(mut s: State, a: u64, y_a: f32, b: u64, y_b: f32) {
+    let (from, to) = (std.num.min(a, b), std.num.max(a, b))
+    let (top, low) = (std.f32.min(y_a, y_b), std.f32.max(y_a, y_b))
+    let hit = s.kept.clone()
+    let y: f32 = 0.0
+    for t in 0..s.tracks.len() {
+        if y < low && y + LANE_H > top {
+            for i in 0..s.clips.len() { if s.clips[i].track == t && s.clips[i].start < to && s.clips[i].end() > from && !hit.contains(.Audio { ix: i }) { hit.push(.Audio { ix: i }) } }
+            for i in 0..s.midi_clips.len() {
+                let (start, end) = s.span(.Midi { ix: i })
+                if s.midi_clips[i].track == t && start < to && end > from && !hit.contains(.Midi { ix: i }) { hit.push(.Midi { ix: i }) }
+            }
         }
-        .Midi { ix } => {
-            let old = s.midi_clips[ix].track
-            if fits { s.midi_clips[ix].track = track.to_u64() }
-            s.midi_clips[ix].start = s.ticks_at(at)
-            let now = s.midi_clips[ix].track
-            if now != old { sync_notes(s, old) }
-            sync_notes(s, now)
-            select_track(mut s, now)
+        y += s.track_h(t)
+    }
+    select_clips(mut s, hit)
+}
+
+/// Notes where the selected clips are, for a drag to move them from there.
+priv fn hold_clips(mut s: State) {
+    s.held.clear()
+    for clip in s.picked() {
+        let start = match clip { .Audio { ix } => s.clips[ix].start, .Midi { ix } => s.midi_clips[ix].start }
+        s.held.push(Held { clip, start, track: s.track_of(clip) })
+    }
+}
+
+priv fn drag_clip(mut s: State, track: u64, p: Pointer, d: Drag) needs { Audio, std.sys.Stdio } {
+    let .Clip { clip, grip, from, from_x, moved, copy } = d else { return }
+    let to = s.track_at(track, p.y)
+    let sideways = (p.x - from_x).abs() > DRAG_START
+    if !moved && !sideways && (grip != .Body || to == track.to_i64()) { return }
+    if !moved && copy {
+        // The clips stay, and copies of them go with the pointer.
+        copy_clips(mut s, s.picked(), 0)
+        hold_clips(mut s)
+        clip = s.selected ?? clip
+    }
+    s.drag = .Clip { clip, grip, from, from_x, moved: true, copy }
+    let raw = std.f64.round(std.f64.max(0.0, from.to_f64() + (p.x - from_x).to_f64() / s.pps.to_f64() * SAMPLE_RATE)).to_u64()
+    if grip == .Body {
+        // Shift lets go of the grid, and a drag straight up or down keeps the clip's place in time.
+        move_clips(mut s, clip, from, if sideways { s.snapped(raw, p.shift) } else { from }, to)
+    } else { shape_clip(mut s, clip, grip, s.snapped(raw, p.shift || grip == .FadeIn || grip == .FadeOut)) }
+}
+
+/// Moves all held clips as far as `lead` goes from `from` to `at`, and by as many tracks if every one
+/// finds a track of its own kind there. Otherwise they keep the tracks they have.
+priv fn move_clips(mut s: State, lead: ClipRef, from: u64, at: u64, to: i64) needs { Audio, std.sys.Stdio } {
+    let by = at.to_i64() - from.to_i64()
+    let down: i64 = 0
+    let ticks: i64 = 0
+    for h in s.held {
+        by = std.num.max(by, -(if h.clip is .Audio { .. } { h.start } else { s.frames_of(h.start) }).to_i64())
+        if h.clip != lead { continue }
+        down = to - h.track.to_i64()
+        if h.clip is .Midi { .. } { ticks = s.ticks_at(at).to_i64() - h.start.to_i64() }
+    }
+    let fits = true
+    for h in s.held {
+        let t = h.track.to_i64() + down
+        fits = fits && t >= 0 && t < s.tracks.len().to_i64() && s.tracks[t.to_u64()].is_midi() == s.tracks[h.track].is_midi()
+    }
+    let touched: Vec<u64> = []
+    for i in 0..s.held.len() {
+        let h = s.held[i]
+        touched.push(s.track_of(h.clip))
+        let track = if fits { (h.track.to_i64() + down).to_u64() } else { s.track_of(h.clip) }
+        touched.push(track)
+        match h.clip {
+            .Audio { ix } => {
+                s.clips[ix].track = track
+                s.clips[ix].start = (h.start.to_i64() + by).to_u64()
+            }
+            .Midi { ix } => {
+                s.midi_clips[ix].track = track
+                s.midi_clips[ix].start = if lead is .Midi { .. } { std.num.max(h.start.to_i64() + ticks, 0).to_u64() } else { s.ticks_at((s.frames_of(h.start).to_i64() + by).to_u64()) }
+            }
         }
     }
+    sync_tracks(s, touched)
+    select_track(mut s, s.track_of(lead))
 }
 
 /// Moves one edge of a clip, or the end of a fade, to `at`.
@@ -323,49 +583,6 @@ priv fn shape_clip(mut s: State, clip: ClipRef, grip: Grip, at: u64) needs { Aud
             sync_clip(s, ix)
         }
     }
-}
-
-/// Swiping over a take makes it the one that is heard there; a double click takes all of it.
-pub fn take_pointer(mut s: State, track: u64, row: u64, p: Pointer) needs { Audio } {
-    match p.kind {
-        .Down => {
-            select_track(mut s, track)
-            s.drag = .Nothing
-            s.point = .None
-            let hit = clip_at(s, track, s.frame_at(p.x))
-            let .Some(.Audio { ix }) = hit else { return }
-            select_clip(mut s, hit)
-            if row >= s.clips[ix].takes.len() { return }
-            if p.clicks == 2 {
-                s.clips[ix].choose(0, std.u64.MAX, row)
-                sync_regions(s, track)
-                return
-            }
-            s.base = .Some(s.clips[ix].clone())
-            s.drag = .Comp { clip: ix, take: row, from: content_at(s, ix, p.x), from_x: p.x, moved: false }
-        }
-        .Move => {
-            let .Comp { clip, take, from, from_x, moved } = s.drag else { return }
-            if !moved && (p.x - from_x).abs() <= DRAG_START { return }
-            s.drag = .Comp { clip, take, from, from_x, moved: true }
-            let .Some(base) = s.base else { return }
-            let c = base.clone()
-            let to = content_at(s, clip, p.x)
-            c.choose(std.num.min(from, to), std.num.max(from, to), take)
-            s.clips[clip] = c
-            sync_regions(s, track)
-        }
-        .Up => {
-            s.drag = .Nothing
-            s.base = .None
-        }
-    }
-}
-
-/// The content frame of a clip at a point of the timeline, kept inside its window.
-priv fn content_at(s: State, ix: u64, x: f32) -> u64 {
-    let c = s.clips[ix]
-    c.offset + std.num.clamp(s.frame_at(x), c.start, c.end()) - c.start
 }
 
 /// The clip that begins where another ends, or inside it.

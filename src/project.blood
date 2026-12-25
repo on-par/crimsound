@@ -28,7 +28,7 @@ priv struct AutoFile { kind: u32, slot: u32 = 0, param: u32 = 0, name: str = "",
 /// A track, or an aux return, which has no sends and no automation. `kind` is `audio` or `midi`,
 /// `auto_mode` is `read`, `touch`, `latch` or `write`.
 @derive(std.Json)
-priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false }
+priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, uid: u64 = 0 }
 
 @derive(std.Json)
 priv struct TakeFile { file: str, src: u64 = 0, frames: u64, at: u64 = 0, gain_db: f32 = 0.0 }
@@ -79,6 +79,7 @@ priv struct ProjectFile {
     master_inserts: Vec<InsertFile> = []
     limiter: LimiterParams = LimiterParams {}
     export: ExportSettings = ExportSettings {}
+    snap: str = ""
     /// Empty in version 1, which gets the default returns.
     auxes: Vec<TrackFile> = []
     tracks: Vec<TrackFile>
@@ -97,7 +98,7 @@ priv fn ProjectFile.valid(p: ProjectFile) -> bool {
     }
     for c in p.midi_clips { if c.track >= p.tracks.len() || p.tracks[c.track].kind != "midi" || !c.valid() { return false } }
     for t in p.tracks {
-        if t.kind != "audio" && t.kind != "midi" { return false }
+        if (t.kind != "audio" && t.kind != "midi") || t.uid > MAX_FRAMES { return false }
         if !autos_valid(t.autos) || mode_named(t.auto_mode) is .None { return false }
         if !slots_valid(t.inserts, if t.kind == "midi" { INSTRUMENT_SLOT + 1 } else { INSERTS }) { return false }
     }
@@ -224,7 +225,7 @@ priv fn ClipFile.of(s: State, c: Clip) -> ClipFile {
 priv fn TrackFile.of(t: Track) -> TrackFile {
     let sends: Vec<SendFile> = []
     for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
-    TrackFile { name: t.name.clone(), db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes }
+    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes }
 }
 
 /// The strip for a stored one, with exactly `auxes` sends whatever the file held.
@@ -235,6 +236,7 @@ priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
     }
     Track {
         name: t.name.clone()
+        uid: t.uid
         kind: if t.kind == "midi" { TrackKind.Midi } else { TrackKind.Audio }
         synth: t.synth.clamped()
         db: std.f32.clamp(t.db, DB_FLOOR, DB_TOP)
@@ -269,6 +271,7 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         master_inserts: InsertFile.all_of(s.master.inserts)
         limiter: s.limiter
         export: s.export.settings.clone()
+        snap: snap_text(s.snap)
         auxes: [TrackFile.of(t) for t in s.auxes]
         tracks: [TrackFile.of(t) for t in s.tracks]
         clips: [ClipFile.of(s, c) for c in s.clips]
@@ -284,6 +287,7 @@ pub fn session_text(s: State) -> str {
     p.loop_from = 0
     p.loop_to = 0
     p.export = ExportSettings {}
+    p.snap = ""
     for t in mut p.tracks {
         t.show_auto = false
         t.show_takes = false
@@ -307,7 +311,8 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
     Audio.sources_clear()
     s.sources.clear()
     s.selected_track = 0
-    s.selected = .None
+    select_clip(mut s, .None)
+    s.board = Board {}
     s.metronome = p.metronome
     s.loop_on = p.loop_on
     s.loop_from = p.loop_from
@@ -316,6 +321,7 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
     s.focus = 0
     s.first_strip = 0
     s.export.settings = p.export.clamped()
+    s.snap = snap_named(p.snap)
     for bus in s.buses() {
         for ix in 0..s.strip(bus).inserts.len() {
             let status = start_insert(bus, s.strip(bus).inserts[ix])
@@ -329,20 +335,25 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
 /// and nothing that text leaves out changes.
 pub fn restore(mut s: State, text: str) needs { Audio } fails { std.json.Bad } {
     let p = std.json.decode<ProjectFile>(text)?
-    let before = std.mem.take(mut s.tracks)
+    let old = std.mem.take(mut s.tracks)
+    let picked_uid = old[s.selected_track].uid
+    let focus_uid = if s.focus < AUX_BUS { old[s.focus].uid } else { 0 }
     let returns = std.mem.take(mut s.auxes)
     let master = std.mem.replace(mut s.master, Track { name: "Master" })
     take_strips(mut s, p)
-    for i in 0..std.num.min(before.len(), s.tracks.len()) {
+    let before = align(mut old, s.tracks)
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].uid == picked_uid { s.selected_track = i }
+        if s.tracks[i].uid == focus_uid { s.focus = i }
+    }
+    for i in 0..s.tracks.len() {
         s.tracks[i].arm = before[i].arm
         s.tracks[i].meter = before[i].meter
         s.tracks[i].show_auto = before[i].show_auto
         s.tracks[i].show_takes = before[i].show_takes
         keep_hands(before[i], s.tracks[i], i)
     }
-    for i in 0..before.len() {
-        if i < s.tracks.len() { swap_inserts(before[i], mut s.tracks[i], i) } else { swap_inserts(before[i], mut Track { name: "" }, i) }
-    }
+    for i in 0..s.tracks.len() { swap_inserts(before[i], mut s.tracks[i], i) }
     for i in 0..s.auxes.len() {
         s.auxes[i].meter = returns[i].meter
         swap_inserts(returns[i], mut s.auxes[i], AUX_BUS + i)
@@ -360,6 +371,33 @@ pub fn restore(mut s: State, text: str) needs { Audio } fails { std.json.Bad } {
         .None => true
     }
     if !kept { s.selected = .None }
+    s.also = [c for c in s.picked() if s.selected != .Some(c)]
+    clamp_lanes(mut s)
+}
+
+/// The tracks of `old` in the places that those of `now` with the same number have, with nothing where
+/// there is none. If any has moved or gone, running plugins are handed over.
+priv fn align(mut old: Vec<Track>, now: Vec<Track>) -> Vec<Track> needs { Audio } {
+    let from = Vec.filled<u64>(now.len(), std.u64.MAX)
+    let moves = now.len() < old.len()
+    for i in 0..now.len() {
+        for k in 0..old.len() { if old[k].uid == now[i].uid { from[i] = k } }
+        if from[i] != i && (from[i] != std.u64.MAX || i < old.len()) { moves = true }
+    }
+    if !moves {
+        while old.len() < now.len() { old.push(Track { name: "" }) }
+        return std.mem.take(mut old)
+    }
+    hand_plugins(from)
+    let out: Vec<Track> = []
+    for i in 0..now.len() {
+        let t = Track { name: "" }
+        if from[i] != std.u64.MAX { t = std.mem.replace(mut old[from[i]], Track { name: "" }) }
+        // Those still starting were given up and start anew.
+        t.inserts = [x.clone() for x in t.inserts if x.status != PLUGIN_LOADING]
+        out.push(t)
+    }
+    out
 }
 
 /// The strips of a project, whose plugins are not running yet, and its tempo.
@@ -368,6 +406,8 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.targets = .None
     s.drag = .Nothing
     s.base = .None
+    s.held.clear()
+    s.rename = .None
     s.touch = .None
     s.point = .None
     s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
@@ -375,6 +415,7 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.limiter = p.limiter.clamped()
     s.auxes = if p.auxes.is_empty() { default_auxes() } else { [t.strip(0) for t in p.auxes] }
     s.tracks = [t.strip(s.auxes.len()) for t in p.tracks]
+    number_tracks(mut s)
 }
 
 /// The clips of a project, for whose audio a source is loaded unless there is one. Returns how many

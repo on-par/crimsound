@@ -192,6 +192,14 @@ float clips_abs_peak(const float *samples, uint64_t count) {
     return peak;
 }
 
+int32_t daw_audio_source_save(int32_t id, const uint8_t *path, size_t path_len) {
+    if (id < 0 || id >= MAX_SOURCES || !sources[id].samples) {
+        daw_log("warn", "source.save", DAW_ERR_LIMIT, "no such source");
+        return DAW_ERR_LIMIT;
+    }
+    return wav_write(path, path_len, sources[id].samples, sources[id].frames, sources[id].channels);
+}
+
 uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap) {
     if (id < 0 || id >= MAX_SOURCES || !sources[id].samples) {
         daw_log("warn", "source.peaks", DAW_ERR_LIMIT, "no such source");

@@ -26,6 +26,11 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
 /// Off while a dialog is open, where letters are for its text field. Musical typing takes over
 /// the letters it plays.
 priv fn shortcuts(s: State, mut v: ui.View<Msg>) {
+    if s.rename.is_some() {
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .EndRename { keep: true })
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .EndRename { keep: false })
+        return
+    }
     v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePlay)
     v.key(ui.KeyIn.Enter, ui.Mods {}, .Rewind)
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .Record)
@@ -39,6 +44,7 @@ priv fn shortcuts(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods {}, .ToggleLoop)
         v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .ToggleMetronome)
         v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleRack)
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .ZoomFit)
     }
     v.key(ui.KeyIn.Char { ch: 'i' }, ui.Mods {}, .ToggleInspector)
     v.key(ui.KeyIn.Char { ch: 'm' }, ui.Mods {}, .ToggleMixer)
@@ -48,6 +54,12 @@ priv fn shortcuts(s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true }, .SplitClip)
     v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true }, .LoopClip)
     v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, .DuplicateClip)
+    v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyClips)
+    v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods { cmd: true }, .PasteClips)
+    v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods {}, .PickTool { tool: .Pointer })
+    v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods {}, .PickTool { tool: .Scissors })
+    v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods {}, .PickTool { tool: .Fade })
+    v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods {}, .PickTool { tool: .Pencil })
     v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true }, .SelectAllNotes)
     v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
     v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Load)
@@ -79,6 +91,7 @@ pub fn main() -> u8 {
         s.plugins = scan_plugins()
         sync_engine(s)
         forget_history(mut s)
+        let wake = Audio.app_wake_fd()
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         let opened = false
@@ -87,11 +100,16 @@ pub fn main() -> u8 {
             { s, mut sh =>
                 sh.window_with(ui.app.MAIN, "CrimSound", window())
                 sh.on_change { info => Msg.Resized { width: info.w, height: info.h } }
+                if wake >= 0 { sh.fd(wake, .Tick) }
                 // Fast while anything moves, otherwise just often enough to notice a lost device.
                 if s.animates() { sh.every("frame", std.time.millis(33), .Tick) } else { sh.every("idle", std.time.millis(500), .Tick) }
             },
             { _, s, mut v => draw(s, mut v) },
-            { mut s, move msg, mut _cmds => update(mut s, move msg) },
+            { mut s, move msg, mut cmds =>
+                let named = s.rename.is_some()
+                update(mut s, move msg)
+                if !named && s.rename is .Some(r) { cmds.focus(rename_id(r.track)) }
+            },
         ) {
             if !opened && r.is_open(ui.app.MAIN) {
                 opened = true

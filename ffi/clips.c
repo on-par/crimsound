@@ -1,4 +1,4 @@
-// Audio sources, the regions of them each track plays, waveform peaks, and WAV files through
+// Audio sources, the regions of them each track plays, waveform peaks, and reading files through
 // ExtAudioFile.
 //
 // A source never changes once added. A short one is in memory whole; a long one is read from disk while
@@ -7,9 +7,11 @@
 // new one fades in, so an edit made during playback does not click.
 #include "internal.h"
 #include <CoreAudio/HostTime.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MAX_SOURCES 4096
 #define SPLICE 256 // frames over which one state of a track gives way to the next
@@ -303,14 +305,6 @@ float clips_abs_peak(const float *samples, uint64_t count) {
     return peak;
 }
 
-int32_t daw_audio_source_save(int32_t id, const uint8_t *path, size_t path_len) {
-    if (id < 0 || id >= MAX_SOURCES || !sources[id].samples) {
-        daw_log("warn", "source.save", DAW_ERR_LIMIT, "no such source");
-        return DAW_ERR_LIMIT;
-    }
-    return wav_write(path, path_len, sources[id].samples, sources[id].frames, sources[id].channels);
-}
-
 uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap) {
     if (id < 0 || id >= MAX_SOURCES || !sources[id].frames) {
         daw_log("warn", "source.peaks", DAW_ERR_LIMIT, "no such source");
@@ -339,27 +333,44 @@ static AudioStreamBasicDescription float_format(uint32_t channels) {
     };
 }
 
-int32_t wav_write(const uint8_t *path, size_t path_len, const float *samples, uint64_t frames, uint32_t channels) {
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)path_len, false);
-    if (!url) {
-        daw_log("error", "wav.write.url", kAudio_ParamError, "path is not usable");
-        return kAudio_ParamError;
-    }
+static bool remove_file(CFURLRef url) {
+    char path[PATH_MAX];
+    return CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof path) && unlink(path) == 0;
+}
+
+// In pieces, so its length does not matter. What was written of a file that failed is removed again.
+int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
+    CFURLRef source = CFURLCreateFromFileSystemRepresentation(NULL, from, (CFIndex)from_len, false);
+    CFURLRef target = CFURLCreateFromFileSystemRepresentation(NULL, to, (CFIndex)to_len, false);
+    ExtAudioFileRef in = NULL, out = NULL;
+    AudioStreamBasicDescription src = {0};
+    UInt32 size = sizeof src;
+    OSStatus st = source && target ? ExtAudioFileOpenURL(source, &in) : kAudio_ParamError;
+    if (st == noErr) st = ExtAudioFileGetProperty(in, kExtAudioFileProperty_FileDataFormat, &size, &src);
+    uint32_t channels = src.mChannelsPerFrame > 1 ? 2 : 1;
     AudioStreamBasicDescription fmt = float_format(channels);
-    ExtAudioFileRef file = NULL;
-    OSStatus st = ExtAudioFileCreateWithURL(url, kAudioFileWAVEType, &fmt, NULL, kAudioFileFlags_EraseFile, &file);
-    CFRelease(url);
-    for (uint64_t done = 0; st == noErr && done < frames;) {
-        UInt32 n = frames - done < 65536 ? (UInt32)(frames - done) : 65536;
-        AudioBufferList list = {1, {{channels, n * 4 * channels, (void *)(samples + done * channels)}}};
-        st = ExtAudioFileWrite(file, n, &list);
-        done += n;
+    if (st == noErr) st = ExtAudioFileSetProperty(in, kExtAudioFileProperty_ClientDataFormat, sizeof fmt, &fmt);
+    if (st == noErr) st = ExtAudioFileCreateWithURL(target, kAudioFileWAVEType, &fmt, NULL, kAudioFileFlags_EraseFile, &out);
+    enum { PIECE = 65536 };
+    float *piece = malloc(PIECE * 4 * (size_t)channels);
+    if (st == noErr && !piece) st = DAW_ERR_NO_MEMORY;
+    while (st == noErr) {
+        UInt32 n = PIECE;
+        AudioBufferList list = {1, {{channels, n * 4 * channels, piece}}};
+        st = ExtAudioFileRead(in, &n, &list);
+        if (st != noErr || n == 0) break;
+        st = ExtAudioFileWrite(out, n, &list);
     }
-    if (file) {
-        OSStatus closed = ExtAudioFileDispose(file);
+    free(piece);
+    if (in) ExtAudioFileDispose(in);
+    if (out) {
+        OSStatus closed = ExtAudioFileDispose(out);
         if (st == noErr) st = closed;
+        if (st != noErr && !remove_file(target)) daw_log("warn", "file.copy.remove", 0, "a part of it stays");
     }
-    if (st != noErr) daw_log("error", "wav.write", st, "take was not written completely");
+    if (source) CFRelease(source);
+    if (target) CFRelease(target);
+    if (st != noErr) daw_log("error", "file.copy", st, "the file was not copied into the project");
     return st;
 }
 
@@ -423,5 +434,28 @@ int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out
     Source source = {samples, stream, total, channels};
     if (st == noErr) st = add(source, 0, out);
     if (st != noErr) free_source(&source);
+    return st;
+}
+
+int32_t clips_adopt(const char *path, uint64_t start, uint64_t frames, uint32_t channels, Stream *made, DawClip *out) {
+    int32_t st;
+    if (frames <= MOST_IN_MEMORY) {
+        stream_free(made);
+        st = daw_audio_source_load((const uint8_t *)path, strlen(path), out);
+        out->start = start;
+        return st;
+    }
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const uint8_t *)path, (CFIndex)strlen(path), false);
+    ExtAudioFileRef file = NULL;
+    AudioStreamBasicDescription fmt = float_format(channels);
+    st = url ? ExtAudioFileOpenURL(url, &file) : kAudio_ParamError;
+    if (url) CFRelease(url);
+    if (st == noErr) st = ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof fmt, &fmt);
+    if (st == noErr) st = stream_end(made, file);
+    if (st == noErr) st = add((Source){NULL, made, frames, channels}, start, out);
+    else if (file) ExtAudioFileDispose(file);
+    if (st == noErr) return 0;
+    daw_log("error", "take.open", st, path);
+    stream_free(made);
     return st;
 }

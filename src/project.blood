@@ -27,7 +27,7 @@ priv struct AutoFile { kind: u32, slot: u32 = 0, param: u32 = 0, name: str = "",
 
 /// A track, or an aux return, which has no sends. `kind` is `audio` or `midi`, `auto_mode` is `off`, `read`, `touch`, `latch` or `write`.
 @derive(std.Json)
-priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, uid: u64 = 0, rack: u32 = 0, midi_from: str = "", midi_channel: u32 = 0 }
+priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, uid: u64 = 0, rack: u32 = 0, midi_from: str = "", midi_channel: u32 = 0, input: u32 = 0, stereo: bool = false, monitor: str = "off" }
 
 /// The present form of a rack in `TrackFile.rack`. In form 0 the reverb's size was its decay.
 priv const RACK_FORM: u32 = 1
@@ -112,6 +112,7 @@ priv struct ProjectFile {
     clips: Vec<ClipFile>
     midi_clips: Vec<MidiClipFile> = []
     record_offset_ms: f32 = 0.0
+    input_device: str = ""
     loop_merge: bool = false
     roll: RollFile = RollFile {}
 }
@@ -128,6 +129,7 @@ priv fn ProjectFile.valid(p: ProjectFile) -> bool {
     for c in p.midi_clips { if c.track >= p.tracks.len() || p.tracks[c.track].kind != "midi" || !c.valid() { return false } }
     for t in p.tracks {
         if (t.kind != "audio" && t.kind != "midi") || t.midi_channel > 16 || t.uid > MAX_FRAMES { return false }
+        if t.input >= INPUT_CHANNELS || (t.stereo && t.input + 1 >= INPUT_CHANNELS) || monitor_named(t.monitor) is .None { return false }
         if !autos_valid(t.autos, 0) || mode_named(t.auto_mode) is .None { return false }
         if !slots_valid(t.inserts, if t.kind == "midi" { INSTRUMENT_SLOT + 1 } else { INSERTS }) { return false }
     }
@@ -283,7 +285,7 @@ priv fn ClipFile.of(s: State, c: Clip) -> ClipFile {
 priv fn TrackFile.of(t: Track) -> TrackFile {
     let sends: Vec<SendFile> = []
     for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
-    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel }
+    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor) }
 }
 
 /// The strip for a stored one, with exactly `auxes` sends whatever the file held.
@@ -310,6 +312,9 @@ priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
         show_takes: t.show_takes
         midi_from: t.midi_from.clone()
         midi_channel: t.midi_channel
+        input: t.input
+        stereo: t.stereo
+        monitor: monitor_named(t.monitor) ?? .Off
     }
     if t.rack < RACK_FORM { out.renew_rack() }
     out
@@ -346,6 +351,7 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         clips: [ClipFile.of(s, c) for c in s.clips]
         midi_clips
         record_offset_ms: s.record_offset_ms
+        input_device: s.input_device.clone()
         loop_merge: s.loop_merge
         roll: RollFile { grid: s.roll.snap, strength: s.roll.strength, swing: s.roll.swing, root: s.roll.root, scale: s.roll.scale }
     }
@@ -378,7 +384,10 @@ pub fn session_text(s: State) -> str {
 /// Puts marks in the place of plugins' states.
 priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in 0..files.len() { files[i].state = inserts[i].mark() } }
 
-pub fn save(s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn save(s: State) needs { std.sys.Fs } fails { std.sys.IoError } { save_as(s, "project.json")? }
+
+/// Saves under another name in the project's folder.
+pub fn save_as(s: State, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let p = ProjectFile.of(s)
     // A pass that is still being recorded is saved as far as it has come, and goes on.
     for i in 0..s.tracks.len() { save_passes(mut p.tracks[i].autos, s.tracks[i].autos) }
@@ -386,7 +395,7 @@ pub fn save(s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     save_passes(mut p.master_autos, s.master.autos)
     let text = std.json.encode(p)
     std.sys.Fs.make_dir_all("$PROJECT_DIR/audio")?
-    std.sys.Fs.write_atomic(project_path(), std.bytes.of_str(text))?
+    std.sys.Fs.write_atomic("$PROJECT_DIR/$name", std.bytes.of_str(text))?
 }
 
 priv fn save_passes(mut files: Vec<AutoFile>, autos: Vec<AutoLane>) {
@@ -556,6 +565,7 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.limiter = p.limiter.clamped()
     s.record_offset_ms = std.f32.clamp(p.record_offset_ms, -OFFSET_MOST, OFFSET_MOST)
     s.loop_merge = p.loop_merge
+    s.input_device = p.input_device.clone()
     s.auxes = if p.auxes.is_empty() { default_auxes() } else { [t.strip(0) for t in p.auxes] }
     s.tracks = [t.strip(s.auxes.len()) for t in p.tracks]
     number_tracks(mut s)

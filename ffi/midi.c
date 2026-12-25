@@ -119,6 +119,15 @@ static Notes *retired;
 // The take: events the audio thread stamped, for the UI thread to collect.
 static _Atomic uint32_t take_head, take_tail;
 static DawTakeEvent take_events[TAKE_RING];
+static _Atomic bool take_on;
+
+// Audio thread only: what was played while a take is counted in. Who comes in a little before the beat
+// means the beat, so of a note that began within EARLY_MS of the take's start the take keeps it all, as
+// if it had begun there.
+#define EARLY_MS 100
+#define EARLY 256u // a power of two
+static LiveEvent early[EARLY];
+static uint32_t early_count;
 
 // Audio thread only. The clock counts every frame rendered, rolling or not. Live events wait in the
 // order they are due.
@@ -221,6 +230,7 @@ static void add_to_take(const LiveEvent *e, uint64_t pos, uint64_t output_time) 
     if (e->status != SOURCE_GONE && kind != 0x80 && kind != 0x90 && kind != 0xd0 && kind != 0xe0 && (kind != 0xb0 || e->a >= CC_MODES)) return;
     int64_t frame = (int64_t)pos + frames_in(ns_between(output_time, e->host_time)) - (int64_t)plan_now()->total;
     int64_t first = (int64_t)engine_roll_frame();
+    if (kind == 0x90 && frame < first - EARLY_MS * (DAW_SAMPLE_RATE / 1000)) return;
     take_push((uint64_t)(frame < first ? first : frame), e->status, e->a, e->b, e->source);
 }
 
@@ -252,7 +262,17 @@ static void wait_for(const LiveEvent *e, uint64_t reference, uint32_t frames) {
     waiting[i].b = e->b;
 }
 
-static void drain(Ring *ring, uint64_t pos, uint32_t frames, uint64_t output_time, uint64_t reference, bool taking) {
+// What came in while the take was counted in, now that it is known when it began. Ends of notes that are
+// not in it do no harm.
+static void take_early(void) {
+    uint64_t begun = engine_roll_host_time() - AudioConvertNanosToHostTime(EARLY_MS * 1000000ull);
+    for (uint32_t i = early_count > EARLY ? early_count - EARLY : 0; i < early_count; i++) {
+        LiveEvent e = early[i % EARLY];
+        if (e.host_time >= begun) add_to_take(&e, engine_roll_frame() + plan_now()->total, e.host_time);
+    }
+}
+
+static void drain(Ring *ring, uint64_t pos, uint32_t frames, uint64_t output_time, uint64_t reference, bool taking, bool counting) {
     uint32_t tail = GET(ring->tail), head = atomic_load_explicit(&ring->head, memory_order_acquire);
     for (; tail != head && waiting_count < RING; tail++) {
         LiveEvent e = ring->items[tail % RING];
@@ -260,6 +280,7 @@ static void drain(Ring *ring, uint64_t pos, uint32_t frames, uint64_t output_tim
         if (live) e.track = seen_live;
         if (e.track >= DAW_MAX_TRACKS || (live && !accepts(&tracks[e.track], &e))) continue;
         if (live && taking) add_to_take(&e, pos, output_time);
+        if (live && counting) early[early_count++ % EARLY] = e;
         wait_for(&e, reference, frames);
     }
     atomic_store_explicit(&ring->tail, tail, memory_order_release);
@@ -328,18 +349,21 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time) {
         }
     }
     if (frames == 0) return;
-    bool taking = engine_recording() && engine_roll_host_time() != 0 && !input_take_open();
-    if (taking && !was_taking) // with what is already held, such as the pedal
+    bool taking = engine_recording() && atomic_load(&take_on), counting = !taking && engine_take_open() && atomic_load(&take_on);
+    if (taking && !was_taking) { // with what is already held, such as the pedal
         for (uint32_t i = 0; i < held_count; i++) {
             if (!held[i].control || held[i].track != seen_live || held[i].source == FROM_UI) continue;
             uint8_t k = held[i].key, kind = k == BEND ? 0xe0 : k == PRESSURE ? 0xd0 : 0xb0;
             uint8_t a = kind == 0xb0 ? k : held[i].value & 127, b = kind == 0xb0 ? held[i].value & 127 : held[i].value >> 7;
             take_push(engine_roll_frame(), kind | held[i].channel, a, b, held[i].source);
         }
+        take_early();
+    }
+    if (!counting) early_count = 0;
     was_taking = taking;
     uint64_t reference = block_time(output_time, frames);
-    drain(&from_ui, pos, frames, output_time, reference, taking);
-    drain(&from_devices, pos, frames, output_time, reference, taking);
+    drain(&from_ui, pos, frames, output_time, reference, taking, counting);
+    drain(&from_devices, pos, frames, output_time, reference, taking, counting);
 }
 
 void midi_begin_chunk(uint32_t from) { chunk_clock = block_clock + from; }
@@ -1032,24 +1056,13 @@ int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count, c
 
 void daw_midi_set_live(uint32_t track) { atomic_store(&live_track, track); }
 
-int32_t daw_midi_record_start(void) {
-    if (engine_recording()) {
-        daw_log("warn", "midi.record", DAW_ERR_BUSY, "already recording");
-        return DAW_ERR_BUSY;
-    }
+void midi_begin_take(void) {
     atomic_store(&take_tail, atomic_load(&take_head));
-    engine_begin_take(true);
-    daw_log("info", "midi.record", 0, "rolling");
-    return 0;
+    atomic_store(&take_on, true);
 }
 
-void daw_midi_record_stop(DawClip *out) {
-    engine_wait_quiescent(); // the last keys pressed may still be on their way to the audio thread
-    *out = (DawClip){.start = engine_roll_frame(), .frames = engine_take_length(), .id = -1};
-    engine_end_take();
-    engine_wait_quiescent();
-    daw_log("info", "midi.record", 0, "take ended");
-}
+void midi_end_take(void) { atomic_store(&take_on, false); }
+bool midi_take_open(void) { return atomic_load(&take_on); }
 
 uint64_t daw_midi_take_events(DawTakeEvent *out, size_t cap) {
     uint32_t tail = GET(take_tail), head = atomic_load_explicit(&take_head, memory_order_acquire);

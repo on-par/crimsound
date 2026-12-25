@@ -1,7 +1,7 @@
 // The mixer. Every track, aux return and the master is one Bus: rack (in Blood), plugin
 // inserts, sends, fader, meter.
 //
-//   clips, instrument -> rack -> inserts -> wait -> gate -+-> pre-fader sends
+//   clips, input, instrument -> rack -> inserts -> wait -> gate -+-> pre-fader sends
 //                                                         +-> fader, pan -+-> post-fader sends
 //                                                                         +-> wait -> master
 //   sends -> rack -> inserts -> fader, pan -> wait -> master
@@ -36,7 +36,7 @@ typedef struct {
 } Meter;
 
 static Bus buses[DAW_BUSES];
-static Meter meters[DAW_BUSES + 1];
+static Meter meters[DAW_BUSES];
 static uint32_t param_words;
 static uint64_t space_len, strip_bytes;
 static void *nobodys; // rack state for `buses_greet`
@@ -199,6 +199,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     // takes their direct sound away.
     bool track_solo = any_solo(0, DAW_MAX_TRACKS), aux_solo = any_solo(DAW_BUS_AUX, DAW_MAX_AUX);
 
+    if (!c->offline) monitor_begin(c, n);
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
         Bus *b = &buses[t];
         memset(l, 0, n * sizeof *l);
@@ -206,6 +207,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
         const Autos *autos = autos_of(t);
         PluginTime now = time_behind(c, 0, tempo, autos);
         clips_mix(t, c->pos, c->rolling, c->offline, l, r, n);
+        if (!c->offline) monitor_mix(t, c, l, r, n);
         midi_render(t, &now, GET(b->mute), l, r, n);
         run_rack(t, c, plan->slots[t][DAW_INSTRUMENT_SLOT], tempo, autos, l, r, n);
         line_run(&pad_lines[t], plan->pads[t], l, r, n);
@@ -344,7 +346,7 @@ int32_t daw_audio_prepare_space(uint32_t bus) {
 
 void daw_audio_take_levels(uint32_t meter, DawLevels *out) {
     *out = (DawLevels){0};
-    if (!valid("levels.take", meter, DAW_BUSES + 1)) return;
+    if (!valid("levels.take", meter, DAW_BUSES)) return;
     Meter *m = &meters[meter];
     out->peak_l = atomic_exchange(&m->peak[0], 0.0f);
     out->peak_r = atomic_exchange(&m->peak[1], 0.0f);

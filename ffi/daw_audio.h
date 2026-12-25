@@ -7,11 +7,10 @@
 #define DAW_SAMPLE_RATE 48000
 #define DAW_MAX_TRACKS 64
 #define DAW_MAX_AUX 4
-// A bus is a track, an aux return or the master. Meters use the same numbers, plus one for the input.
+// A bus is a track, an aux return or the master. Meters use the same numbers.
 #define DAW_BUS_AUX DAW_MAX_TRACKS
 #define DAW_BUS_MASTER (DAW_BUS_AUX + DAW_MAX_AUX)
 #define DAW_BUSES (DAW_BUS_MASTER + 1)
-#define DAW_METER_INPUT DAW_BUSES
 #define DAW_INSERTS 4 // effect plugin slots per bus
 #define DAW_INSTRUMENT_SLOT DAW_INSERTS // one more slot, for the plugin instrument of a MIDI track
 #define DAW_LIVE UINT32_MAX // as a track number: the one live input goes to, or none
@@ -32,6 +31,9 @@ enum {
     DAW_ERR_CANCELLED = -20012,
     DAW_ERR_NO_ENCODER = -20013, // libmp3lame is not installed
     DAW_ERR_TOO_LONG = -20014,   // more than a WAV file can hold
+    DAW_ERR_NO_INPUT = -20030,   // the chosen input device is not connected, or there is none
+    DAW_ERR_NO_CHANNEL = -20031, // a track listens to a channel that the device does not have
+    DAW_ERR_INPUT_LOST = -20032, // the device went away or fell silent
 
     DAW_PLUGIN_LOADING = 1,
 };
@@ -39,7 +41,7 @@ enum {
 typedef struct {
     uint64_t position;   // what is being heard: the playhead less the engine's own delay, in frames
     uint64_t rec_start;  // timeline frame where the current take began
-    uint64_t rec_frames; // frames captured so far
+    uint64_t rec_frames; // how much of it has been played, every pass counted
     int32_t output_status; // 0 while a device is playing, otherwise the software transport runs
     uint32_t playing;
     uint32_t recording;
@@ -53,6 +55,8 @@ typedef struct {
     float load;            // share of its time the renderer has needed lately
     uint32_t count_in;     // beats left until the take that `recording` announces begins, or 0
     uint32_t interrupted;  // since the previous call the computer went to sleep, which stops the transport
+    int32_t input_status;  // why the input that was asked for is not open, or 0
+    int32_t take_status;   // why the current take cannot go on, or 0
 } DawStatus;
 
 // Since the last reset.
@@ -66,6 +70,7 @@ typedef struct {
     uint32_t lost_notes, lost_midi, lost_loudness; // log lines, MIDI events and 100 ms blocks that found their ring full
     uint32_t restarts;     // how often the output was opened again
     float streamed_mb;     // memory that long files take up now
+    uint32_t lost_input;   // blocks from the input device that never got into its ring
 } DawDiag;
 
 // Loudness of the master in LUFS, its highest true peak in dBTP and sample peak in dBFS since the
@@ -296,14 +301,37 @@ uint64_t daw_plugin_take_edits(DawPluginEdit *out, size_t cap);
 // Replaces a bus's automation. Each lane's points must be sorted.
 int32_t daw_audio_set_autos(uint32_t bus, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count);
 
+// The input devices, by index, and a number that changes whenever one comes or goes. Names are given as
+// daw_plugin_text gives texts, or -1. DAW_LIVE asks for the channels of the one that is chosen, 0 if it
+// is not connected.
+uint32_t daw_audio_input_setup(void);
+int64_t daw_audio_input_name(uint32_t ix, uint8_t *out, size_t cap);
+uint32_t daw_audio_input_channels(uint32_t ix);
+// Chooses one by name, or with an empty name the system's default. An open input is opened anew.
+int32_t daw_audio_input_choose(const uint8_t *name, size_t len);
+// Until it is closed, daw_audio_poll opens the input again whenever it was lost, or could not be opened.
 int32_t daw_audio_input_open(void);
 void daw_audio_input_close(void);
-// Follows the loop, if that is on: one long take, whose first pass ends at the loop's end.
-int32_t daw_audio_record_start(void);
-// Ends the take, writes it to `path` and keeps it as a source.
-int32_t daw_audio_record_stop(const uint8_t *path, size_t path_len, DawClip *out);
+// What a track listens to: a channel from 0, or that and the next, and whether it lets them be heard:
+// never, while it is armed and nothing is played back, or always.
+enum { DAW_MONITOR_OFF, DAW_MONITOR_AUTO, DAW_MONITOR_ON };
+void daw_audio_set_track_input(uint32_t track, uint32_t channel, uint32_t stereo, uint32_t armed, uint32_t monitor);
+// Peaks are the highest between the last two calls of daw_audio_poll.
+void daw_audio_input_levels(uint32_t channel, uint32_t stereo, DawLevels *out);
 
-// Ends an audio or MIDI take and forgets it.
+// A take: add an audio file for every track that records the input, then start, with `midi` if notes are
+// recorded as well. It follows the loop, if that is on: one long take, whose first pass ends at the
+// loop's end. If it does not start, its files are gone again.
+int32_t daw_audio_record_add(uint32_t channel, uint32_t stereo, const uint8_t *path, size_t path_len);
+int32_t daw_audio_record_start(uint32_t midi);
+// Stops the transport and waits for the sound of the last frame. `out` gets the take's span; its events
+// and files are still to be collected, and then it is to be cleared.
+void daw_audio_record_stop(DawClip *out);
+// Keeps the file added as number `ix` as a source. `id` is negative if there is nothing in it. The
+// result says what went wrong with it, which may be only its end.
+int32_t daw_audio_record_take(uint32_t ix, DawClip *out);
+void daw_audio_record_clear(void);
+// Ends a take and forgets it.
 void daw_audio_record_cancel(void);
 
 int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out);
@@ -313,9 +341,9 @@ void daw_audio_sources_clear(void);
 int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count);
 // Both write one absolute peak per DAW_PEAK_FRAMES frames and return how many were written.
 uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap);
-uint64_t daw_audio_take_peaks(uint64_t first_bin, float *out, size_t cap);
-// Writes a whole source as a 48 kHz float WAV.
-int32_t daw_audio_source_save(int32_t id, const uint8_t *path, size_t path_len);
+uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_t cap); // of a file of the take
+// Copies any audio file that the system can read into a 48 kHz float WAV.
+int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
 
 int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);
 void daw_midi_set_synth(uint32_t track, const void *params);
@@ -336,8 +364,5 @@ void daw_midi_send(uint32_t track, uint32_t status, uint32_t a, uint32_t b);
 // Plays a key of the computer keyboard until it is let go.
 void daw_midi_type(uint32_t ch, uint32_t pitch, uint32_t velocity);
 void daw_midi_type_stop(void);
-int32_t daw_midi_record_start(void);
-// Stops the transport. `out` gets the take's span; its events are still to be collected.
-void daw_midi_record_stop(DawClip *out);
 // Hands over the events played since the previous call and returns how many there are.
 uint64_t daw_midi_take_events(DawTakeEvent *out, size_t cap);

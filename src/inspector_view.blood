@@ -33,7 +33,7 @@ pub fn draw_inspector(s: State, mut v: ui.View<Msg>) {
         draw_pan(s, bus, INNER, mut v)
         if bus != MASTER_BUS { v.row("buttons", ui.Box { h: .Fixed { pt: 18.0 }, gap: 2.0 }) { mut v => strip_buttons(t, bus, INNER, mut v) } }
         // Whatever height is left, up to a fader's most useful length.
-        let above = 26.0 + ROUTING_H + if bus < AUX_BUS { 20.0 } else { 0.0 } + slots_height(SLOT_TALL) + 26.0 + PAN_H + if bus == MASTER_BUS { MASTERING_H } else { t.sends.len().to_f32() * (SEND_TALL + 4.0) + 14.0 + 18.0 }
+        let above = 26.0 + ROUTING_H + if bus < AUX_BUS { 20.0 } else { 0.0 } + if bus < AUX_BUS && !t.is_midi() { 20.0 } else { 0.0 } + slots_height(SLOT_TALL) + 26.0 + PAN_H + if bus == MASTER_BUS { MASTERING_H } else { t.sends.len().to_f32() * (SEND_TALL + 4.0) + 14.0 + 18.0 }
         let h = std.f32.clamp(s.window_h - TOP_H - STATUS_H - 2.0 - 20.0 - 13.0 - above - 66.0, 60.0, 260.0)
         v.row("strip", ui.Box { h: .Fixed { pt: h } }) { mut v =>
             v.space()
@@ -49,12 +49,12 @@ priv const ROUTING_H: f32 = 3.0 * 18.0 + 4.0
 /// Where the strip's sound comes from and goes.
 priv fn draw_routing(s: State, t: Track, bus: u64, mut v: ui.View<Msg>) {
     v.col("routing", ui.Box { gap: 2.0 }) { mut v =>
-        let input = if bus == MASTER_BUS { "Tracks and returns" } else if bus >= AUX_BUS { "Sends" } else { "Default input" }
-        if t.is_midi() { draw_midi_input(s, t, bus, mut v) } else { route(mut v, "input", "Input", input) }
+        let input = if bus == MASTER_BUS { "Tracks and returns" } else if bus >= AUX_BUS { "Sends" } else { "" }
+        if t.is_midi() { draw_midi_input(s, t, bus, mut v) } else if bus < AUX_BUS { draw_audio_input(s, t, bus, mut v) } else { route(mut v, "input", "Input", input) }
         if t.is_midi() {
             let name = if t.insert_in(INSTRUMENT_SLOT) is .Some(ix) { t.inserts[ix].name.clone() } else { "CrimSound Poly16" }
             route(mut v, "instrument", "Instrument", name)
-        } else {
+        } else if bus >= AUX_BUS {
             route(mut v, "format", "Format", "Stereo, 32-bit float")
         }
         route(mut v, "output", "Output", if bus == MASTER_BUS { "Default device" } else { "Master" })
@@ -63,6 +63,41 @@ priv fn draw_routing(s: State, t: Track, bus: u64, mut v: ui.View<Msg>) {
             let text = if ms == 0.0 { "0 ms" } else { "${std.text.fmt_f32_fixed(ms.abs(), 0)} ms ${if ms > 0.0 { "earlier" } else { "later" }}" }
             value_bar(mut v, "offset", "Record offset", "Record offset", text, Bar { ratio: (ms / OFFSET_MOST + 1.0) * 0.5, home: 0.5, from: 0.5, w: INNER }) { r => Msg.RecordOffset { ms: std.f32.round((r * 2.0 - 1.0) * OFFSET_MOST) } }
         }
+    }
+}
+
+/// The project's input device, which channels of it an audio track records, and whether they are heard.
+/// A click on the device takes the next one.
+priv fn draw_audio_input(s: State, t: Track, track: u64, mut v: ui.View<Msg>) {
+    let ix: Option<u64> = .None
+    for i in 0..s.inputs.len() { if s.inputs[i].name == s.input_device { ix = .Some(i) } }
+    let after = if ix is .Some(i) { i + 1 } else { 0 }
+    let next = if after < s.inputs.len() && (s.input_device == "" || ix.is_some()) { s.inputs[after].name.clone() } else { "" }
+    let missing = !s.input_there()
+    let name = if s.input_device == "" { "System default" } else { s.input_device }
+    let from = "$name${if missing { " (off)" } else if s.input_channels > 0 { ", ${s.input_channels} ch" } else { "" }}"
+    let label = v.style(ink(10.5, ui.FACE_MEDIUM, MUTED, .Left))
+    v.row("input", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
+        v.text_box("label", "Input", .Fixed { pt: 48.0 }, .Fixed { pt: 14.0 }, label)
+        small_chip(mut v, "device", from, missing || s.engine.input_status != 0, AMBER, INNER - 51.0, 16.0, .ChooseInput { name: next })
+    }
+    v.row("channel", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
+        let by: u32 = if t.stereo { 2 } else { 1 }
+        let there = if s.input_channels == 0 { INPUT_CHANNELS } else { s.input_channels }
+        let last = (std.num.max(there, by) - by) / by * by
+        let at = t.input / by * by
+        v.text_box("label", "Channel", .Fixed { pt: 48.0 }, .Fixed { pt: 14.0 }, label)
+        small_chip(mut v, "less", "-", false, LIT, 20.0, 16.0, .TrackInput { track, channel: if at == 0 || at > last { last } else { at - by }, stereo: t.stereo })
+        small_chip(mut v, "which", input_text(t), s.lacks_channel(track), AMBER, 48.0, 16.0, .TrackInput { track, channel: 0, stereo: t.stereo })
+        small_chip(mut v, "more", "+", false, LIT, 20.0, 16.0, .TrackInput { track, channel: if at >= last { 0 } else { at + by }, stereo: t.stereo })
+        small_chip(mut v, "width", if t.stereo { "Stereo" } else { "Mono" }, t.stereo, GREEN, INNER - 48.0 - 88.0 - 12.0, 16.0, .TrackInput { track, channel: if t.stereo { t.input } else { t.input / 2 * 2 }, stereo: !t.stereo })
+    }
+    v.row("monitor", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
+        v.text_box("label", "Monitor", .Fixed { pt: 48.0 }, .Fixed { pt: 14.0 }, label)
+        let w = (INNER - 48.0 - 9.0) / 3.0
+        small_chip(mut v, "off", "Off", t.monitor == .Off, LIT, w, 16.0, .Monitoring { track, monitor: .Off })
+        small_chip(mut v, "auto", "Auto", t.monitor == .Auto, GREEN, w, 16.0, .Monitoring { track, monitor: .Auto })
+        small_chip(mut v, "on", "On", t.monitor == .On, GREEN, w, 16.0, .Monitoring { track, monitor: .On })
     }
 }
 

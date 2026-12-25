@@ -32,6 +32,8 @@ static OSStatus status;
 static pthread_t timer;
 static _Atomic bool timer_on, timer_renders, device_here; // only one of the two may render
 static _Atomic uint64_t device_calls;
+static _Atomic uint64_t delay; // host ticks from the time stamps to the sound: they leave out what the converter and the stream take
+static _Atomic AudioDeviceID clock_of; // the device whose clock renders, or kAudioObjectUnknown for the timer
 static _Atomic uint32_t noted;
 static _Atomic uint64_t noted_ms;
 static bool started, asleep;
@@ -42,7 +44,7 @@ static uint64_t now_ms(void) { return AudioConvertHostTimeToNanos(AudioGetCurren
 static OSStatus on_render(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus,
                           UInt32 frames, AudioBufferList *io) {
     (void)ctx, (void)flags, (void)bus;
-    uint64_t host = ts->mFlags & kAudioTimeStampHostTimeValid ? ts->mHostTime : AudioGetCurrentHostTime();
+    uint64_t host = (ts->mFlags & kAudioTimeStampHostTimeValid ? ts->mHostTime : AudioGetCurrentHostTime()) + atomic_load_explicit(&delay, memory_order_relaxed);
     atomic_fetch_add_explicit(&device_calls, 1, memory_order_relaxed);
     if (atomic_load(&timer_renders)) { // until it has seen this, some milliseconds from now
         if (!atomic_exchange(&device_here, true)) buses_greet();
@@ -138,6 +140,28 @@ static OSStatus read_property(AudioObjectID object, AudioObjectPropertySelector 
     return AudioObjectGetPropertyData(object, &at, 0, NULL, &size, out);
 }
 
+// Frames of the device's own rate between a time stamp and the sound.
+static uint32_t latency_of(AudioDeviceID of) {
+    AudioObjectPropertyAddress at = {kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+    AudioStreamID streams[16];
+    UInt32 own = 0, more = 0, size = sizeof own;
+    if (AudioObjectGetPropertyData(of, &at, 0, NULL, &size, &own) != noErr) own = 0;
+    at.mSelector = kAudioDevicePropertyStreams;
+    size = sizeof streams;
+    if (AudioObjectGetPropertyData(of, &at, 0, NULL, &size, streams) != noErr || size < sizeof *streams) return own;
+    return read_property(streams[0], kAudioStreamPropertyLatency, &more, sizeof more) == noErr ? own + more : own;
+}
+
+AudioDeviceID output_device(void) { return device; }
+
+bool output_shares_clock(AudioDeviceID other) {
+    AudioDeviceID mine = atomic_load(&clock_of);
+    if (mine == kAudioObjectUnknown || atomic_load(&timer_renders)) return false;
+    if (mine == other) return true;
+    UInt32 a = 0, b = 0; // devices of one domain are locked to each other; 0 says nothing
+    return read_property(mine, kAudioDevicePropertyClockDomain, &a, sizeof a) == noErr && read_property(other, kAudioDevicePropertyClockDomain, &b, sizeof b) == noErr && a != 0 && a == b;
+}
+
 static OSStatus default_device(AudioDeviceID *out) {
     *out = kAudioObjectUnknown;
     OSStatus st = read_property(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, out, sizeof *out);
@@ -153,6 +177,7 @@ static void close_device(void) {
     if (st != noErr) daw_log("warn", "output.dispose", st, "");
     unit = NULL;
     device = kAudioObjectUnknown;
+    atomic_store(&clock_of, kAudioObjectUnknown);
 }
 
 // Everything but starting it.
@@ -169,6 +194,8 @@ static OSStatus set_up(AudioDeviceID chosen) {
     listen(device, of_device, true);
     if ((st = read_property(device, kAudioDevicePropertyNominalSampleRate, &rate, sizeof rate)) != noErr) return st;
     if ((st = read_property(device, kAudioDevicePropertyBufferFrameSize, &buffer, sizeof buffer)) != noErr) return st;
+    atomic_store(&delay, rate > 0 ? AudioConvertNanosToHostTime((uint64_t)(latency_of(device) * 1e9 / rate)) : 0);
+    atomic_store(&clock_of, device);
     AudioStreamBasicDescription fmt = {DAW_SAMPLE_RATE, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked,
                                        8, 1, 8, 2, 32, 0};
     AURenderCallbackStruct cb = {on_render, NULL};

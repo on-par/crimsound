@@ -4,8 +4,6 @@ namespace daw
 pub const BPM_MIN: f32 = 40.0
 pub const BPM_MAX: f32 = 240.0
 
-priv const LIVE_BINS: u64 = 256
-
 priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
 
 priv fn sync_strip(t: Track, bus: u64) needs { Audio } {
@@ -83,6 +81,8 @@ pub fn sync_changes(s: State, was: Parts) needs { Audio, std.sys.Stdio } {
     if s.limiter != was.limiter { Audio.set_limiter(s.limiter) }
     if s.bpm != was.bpm { sync_tempo(s) }
     sync_live(s)
+    // Its result is shown by `read_inputs`, if the input is needed.
+    let _ = sync_inputs(s)
 }
 
 pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
@@ -99,6 +99,8 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     Audio.set_count_in(flag(s.count_in))
     sync_tempo(s)
     sync_live(s)
+    // Its status shows up in the next tick.
+    let _ = sync_inputs(s)
 }
 
 /// What is left after `ms` of something that keeps `share` of itself for every 33 ms, the time between
@@ -160,10 +162,12 @@ priv fn tick(mut s: State) needs { Audio } {
     read_plugin_edits(mut s)
     settle(mut s)
     read_midi_inputs(mut s)
-    let input = if e.input_open != 0 { levels_of(METER_INPUT) } else { Levels {} }
+    read_inputs(mut s, was)
     for i in 0..s.tracks.len() {
         let now = levels_of(i)
-        if s.tracks[i].arm && !s.tracks[i].is_midi() {
+        if e.input_open != 0 && s.tracks[i].arm && !s.tracks[i].is_midi() {
+            let input = Levels {}
+            Audio.input_levels(s.tracks[i].input, flag(s.tracks[i].stereo), mut input)
             now = Levels {
                 peak_l: std.f32.max(now.peak_l, input.peak_l), peak_r: std.f32.max(now.peak_r, input.peak_r)
                 rms_l: std.f32.max(now.rms_l, input.rms_l), rms_r: std.f32.max(now.rms_r, input.rms_r)
@@ -180,7 +184,10 @@ priv fn tick(mut s: State) needs { Audio } {
     s.readout = readout
     s.load = std.f32.max(e.load, s.load * fading(0.95, ms))
     if s.show_hud { read_diag(mut s) }
-    if e.recording != 0 { if s.takes_notes() { read_midi_take(mut s) } else { read_take(mut s) } }
+    if e.recording != 0 {
+        read_take(mut s)
+        if s.armed_midi().is_some() { read_midi_take(mut s) }
+    }
 }
 
 priv fn read_diag(mut s: State) needs { Audio } {
@@ -197,111 +204,6 @@ priv fn State.keep_pace(mut s: State, ticked: bool) {
         s.pace.last_ms = now
     }
     s.pace.steady = s.animates() && (ticked || s.pace.steady)
-}
-
-/// True while a take, if there is one, goes to a MIDI track.
-pub fn State.takes_notes(s: State) -> bool { if s.armed() is .Some(i) { s.tracks[i].is_midi() } else { false } }
-
-priv fn read_take(mut s: State) needs { Audio } {
-    let bins = Vec.filled<f32>(LIVE_BINS, 0.0)
-    let n = LIVE_BINS
-    while n == LIVE_BINS {
-        n = Audio.take_peaks(s.take_peaks.len(), mut bins.items.slice_mut(0, LIVE_BINS))
-        for i in 0..n { s.take_peaks.push(bins[i]) }
-    }
-}
-
-priv fn input_problem(status: i32) -> str {
-    if status == ERR_MIC_PENDING { return "Allow microphone access, then record again" }
-    if status == ERR_MIC_DENIED { return "Microphone access is off in System Settings" }
-    "No usable audio input (status $status)"
-}
-
-/// One track at a time records, whether that is the input or notes.
-priv fn arm_only(mut s: State, track: u64, on: bool) needs { Audio } {
-    for t in mut s.tracks { t.arm = false }
-    s.tracks[track].arm = on
-    select_track(mut s, track)
-    sync_live(s)
-}
-
-pub fn arm_track(mut s: State, track: u64, on: bool) needs { Audio } {
-    arm_only(mut s, track, on)
-    if !on {
-        Audio.input_close()
-        s.message = "${s.tracks[track].name} disarmed"
-        return
-    }
-    if s.tracks[track].is_midi() {
-        Audio.input_close()
-        s.message = "${s.tracks[track].name} armed: play a MIDI keyboard${if s.typing { ", or A to '" } else { ", or turn on Keys" }}"
-        return
-    }
-    let status = Audio.input_open()
-    s.message = if status == 0 { "${s.tracks[track].name} armed" } else { input_problem(status) }
-}
-
-priv fn start_take(mut s: State) needs { Audio } {
-    if s.armed() is .None {
-        let track = s.selected_track
-        arm_only(mut s, track, true)
-    }
-    s.take_peaks.clear()
-    s.take_notes.clear()
-    s.take_controls.clear()
-    let status = if s.takes_notes() { Audio.midi_record_start() } else { Audio.record_start() }
-    s.message = if status == 0 { "Recording" } else { input_problem(status) }
-}
-
-/// Stops the transport, writes the take and puts it on the armed track. What a loop recorded becomes
-/// a take per pass, the last one heard.
-pub fn finish_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    if s.engine.count_in != 0 {
-        Audio.record_cancel()
-        s.take_peaks.clear()
-        s.take_notes.clear()
-        s.message = "Count-in cancelled, nothing was recorded"
-        return
-    }
-    let track = s.armed() ?? s.selected_track
-    if s.tracks[track].is_midi() {
-        finish_midi_take(mut s, track)
-        return
-    }
-    let file = try { next_take(s)? } catch {
-        std.sys.IoError { .. } => {
-            log("error", "take.name", "status=io cannot create $PROJECT_DIR/audio")
-            "take-unsaved-${s.sources.len()}.wav"
-        }
-    }
-    let (from, to) = (s.engine.cycle_from, s.engine.cycle_to)
-    let got = EngineClip {}
-    let path = audio_path(file)
-    let status = Audio.record_stop(std.bytes.of_str(path), mut got)
-    s.take_peaks.clear()
-    if got.id < 0 {
-        s.message = "Nothing was recorded (status $status)"
-        return
-    }
-    let name = file.clone()
-    let source = add_source(mut s, file, got)
-    let (place, skip) = s.placed(got.start, from, to)
-    let looped = to > from && place < to && got.frames > skip + to - place
-    let done = if looped { skip + to - place } else { got.frames }
-    let ix = record_pass(mut s, track, source, skip, place, done - std.num.min(skip, done))
-    let passes: u64 = 1
-    while done < got.frames {
-        let n = std.num.min(to - from, got.frames - done)
-        // Stopping just after the loop's end is no take.
-        if n < SAMPLE_RATE.to_u64() / 10 { break }
-        ix = record_pass(mut s, track, source, done, from, n)
-        done += n
-        passes += 1
-    }
-    select_clip(mut s, .Some(.Audio { ix }))
-    if s.clips[ix].takes.len() > 1 { s.tracks[track].show_takes = true }
-    sync_regions(s, track)
-    s.message = if status != 0 { "Take kept in memory, but $name was not written (status $status)" } else if passes > 1 { "Recorded $passes takes in $name" } else { "Recorded $name" }
 }
 
 pub fn seek(mut s: State, frame: u64) needs { Audio } {
@@ -321,6 +223,7 @@ priv fn save_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     try {
         save(s)?
         mark_saved(mut s)
+        s.on_disk = true
         s.message = "Saved $PROJECT_DIR"
         log("info", "project.save", "status=0 tracks=${s.tracks.len()} clips=${s.clips.len()} midi_clips=${s.midi_clips.len()}")
     } catch {
@@ -340,7 +243,7 @@ priv fn silent_inserts(s: State) -> u64 {
 priv fn load_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let problem = try {
         let missing = load(mut s)?
-        Audio.input_close()
+        s.on_disk = true
         Audio.seek(0)
         Audio.reset_loudness()
         s.view_start = 0
@@ -433,7 +336,7 @@ priv fn step_name(s: State, msg: Msg) -> Option<str> {
         .ClipGain { .. } => "Clip Gain", .ClipFade { .. } => "Clip Fade", .ClipCurve { .. } => "Fade Curve", .Crossfade => "Crossfade"
         .TogglePlay | .Stop | .Record => if s.engine.recording != 0 { "Record" } else { return .None }
         .TakeLane { .. } | .UseTake { .. } => "Comp Takes", .Flatten => "Flatten Takes", .Pack => "Pack Takes", .PasteClips => "Paste Clips"
-        .MidiTake { .. } => "Choose Take", .MidiFrom { .. } | .MidiChannel { .. } => "MIDI Input", .RecordOffset { .. } => "Record Offset", .ToggleLoopMerge => "Loop Recording"
+        .MidiTake { .. } => "Choose Take", .MidiFrom { .. } | .MidiChannel { .. } => "MIDI Input", .ChooseInput { .. } | .TrackInput { .. } => "Audio Input", .Monitoring { .. } => "Monitoring", .RecordOffset { .. } => "Record Offset", .ToggleLoopMerge => "Loop Recording"
         .Head { .. } | .MoveTrack { .. } => "Move Track", .DeleteTrack => "Delete Track", .DuplicateTrack => "Duplicate Track", .EndRename { .. } => "Rename Track"
         .Turn { bus, target, .. } => s.control_name(bus, target)
         .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => s.control_name(bus, Target.fx(param))
@@ -644,6 +547,9 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         }
         .MidiFrom { track, from } => { s.tracks[track].midi_from = from; sync_filter(s.tracks[track], track) }
         .MidiChannel { track, channel } => { s.tracks[track].midi_channel = channel; sync_filter(s.tracks[track], track) }
+        .ChooseInput { name } => choose_input(mut s, name)
+        .TrackInput { track, channel, stereo } => set_track_input(mut s, track, channel, stereo)
+        .Monitoring { track, monitor } => set_monitor(mut s, track, monitor)
         .RecordOffset { ms } => s.record_offset_ms = std.f32.clamp(ms, -OFFSET_MOST, OFFSET_MOST)
         .Panic => panic(mut s)
         .TypeKey { ix } => type_key(mut s, ix)
@@ -665,7 +571,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             s.message = if status == 0 { "${s.tracks[track].name} plays CrimSound Poly16" } else { "No memory for a synth (status $status)" }
         }
         .ShowFx { on } => s.show_fx = on
-        .Arm { track } => if recording { s.message = "Stop recording before changing the armed track" } else { arm_track(mut s, track, !s.tracks[track].arm) }
+        .Arm { track } => if recording { s.message = "Stop recording before arming or disarming tracks" } else { arm_track(mut s, track, !s.tracks[track].arm) }
         .Mute { bus } => edit_strip(mut s, bus) { mut t => t.mute = !t.mute }
         .Solo { bus } => edit_strip(mut s, bus) { mut t => t.solo = !t.solo }
         .Set { bus, target, height } => move_control(mut s, bus, target, height)
@@ -720,8 +626,8 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     }
     tick(mut s)
     s.keep_pace(ticked)
-    // Nothing more comes in while the computer sleeps.
-    if s.engine.interrupted != 0 && s.engine.recording != 0 {
+    // Nothing more comes in while the computer sleeps, or once the input or the disk has given up.
+    if s.engine.recording != 0 && (s.engine.interrupted != 0 || s.engine.take_status != 0) {
         finish_take(mut s)
         commit(mut s)
         tick(mut s)

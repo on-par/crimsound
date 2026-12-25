@@ -256,6 +256,8 @@ int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);
 // the command line names. They return the path's length, 0 if there is none.
 enum { DAW_PLACE_SUPPORT, DAW_PLACE_MUSIC, DAW_PLACE_BUNDLE, DAW_PLACE_ARGUMENT };
 int64_t daw_app_place(uint32_t which, uint8_t *out, size_t cap);
+// Whether a path is a folder, 1, or lies in it, 2, whatever way it is written. It need not exist.
+uint32_t daw_app_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len);
 int32_t daw_app_trash(const uint8_t *path, size_t path_len);
 int32_t daw_app_lock(const uint8_t *path, size_t path_len); // -1 if another process has it
 void daw_app_unlock(int32_t lock);

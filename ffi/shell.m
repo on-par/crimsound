@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <string.h>
 
@@ -54,6 +55,19 @@ int64_t daw_app_place(uint32_t which, uint8_t *out, size_t cap) {
         }
         default: return 0;
         }
+    }
+}
+
+uint32_t daw_app_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len) {
+    @autoreleasepool {
+        struct stat it, at;
+        if (stat(text_of(folder, folder_len).fileSystemRepresentation, &it) != 0) return 0;
+        NSString *p = text_of(path, path_len);
+        for (uint32_t depth = 0; p.length > 0; depth++, p = p.stringByDeletingLastPathComponent) {
+            if (stat(p.fileSystemRepresentation, &at) == 0 && at.st_dev == it.st_dev && at.st_ino == it.st_ino) return depth == 0 ? 1 : 2;
+            if ([p isEqualToString:@"/"]) break;
+        }
+        return 0;
     }
 }
 
@@ -337,6 +351,24 @@ static void give_key(NSMenuItem *item, NSString *key) {
 @end
 
 static MenuPicker *picker;
+static NSMutableArray<NSMenuItem *> *ours; // one for every line that is an item, or nothing yet
+static NSMutableArray<NSString *> *our_keys;
+
+// The menu bar gets every key before a plugin's window or a panel does, and what it takes is lost to
+// them. So while one of those is in front, only keys with Command or Control are ours.
+static bool elsewhere(void) { return NSApp.keyWindow && !app_view(NSApp.keyWindow); }
+static NSString *key_now(NSString *key) { return elsewhere() && ![key containsString:@"cmd+"] && ![key containsString:@"ctrl+"] ? @"" : key; }
+
+static void follow_key_window(void) {
+    static bool known;
+    if (known) return;
+    known = true;
+    for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            (void)note;
+            for (NSUInteger i = 0; i < ours.count && i < our_keys.count; i++) give_key(ours[i], key_now(our_keys[i]));
+        }];
+}
 
 // `line` is: number, title, key, flags (1 enabled, 2 ticked, 4 for a text field), and the place in the
 // Edit menu that a text field knows, from 1.
@@ -345,7 +377,7 @@ static void fill_item(NSMenuItem *item, NSArray<NSString *> *line) {
     bool on = flags & 1;
     if (![item.title isEqualToString:line[2]]) item.title = line[2];
     // One that is off would still swallow its key.
-    give_key(item, on ? line[3] : @"");
+    give_key(item, key_now(on ? line[3] : @""));
     item.tag = on ? line[1].integerValue : -1;
     item.state = flags & 2 ? NSControlStateValueOn : NSControlStateValueOff;
     item.representedObject = @(line[5].integerValue);
@@ -375,9 +407,9 @@ static NSMenu *menu_named(NSString *title) {
 }
 
 int32_t daw_app_set_menus(const uint8_t *spec, size_t spec_len) {
-    static NSMutableArray<NSMenuItem *> *ours; // one for every line that is an item, or nothing yet
     static NSString *shape;
     @autoreleasepool {
+        follow_key_window();
         if (!NSApp.mainMenu || !app_window()) return DAW_ERR_LIMIT; // too early
         if (!picker) picker = [MenuPicker new];
         NSMutableArray<NSArray<NSString *> *> *lines = [NSMutableArray array];
@@ -388,6 +420,8 @@ int32_t daw_app_set_menus(const uint8_t *spec, size_t spec_len) {
             [lines addObject:line];
             [form appendString:[line[0] isEqualToString:@"I"] ? @"I" : text];
         }
+        our_keys = [NSMutableArray array];
+        for (NSArray<NSString *> *line in lines) if ([line[0] isEqualToString:@"I"]) [our_keys addObject:line[4].intValue & 1 ? line[3] : @""];
         if ([form isEqualToString:shape]) {
             NSUInteger n = 0;
             for (NSArray<NSString *> *line in lines) if ([line[0] isEqualToString:@"I"]) fill_item(ours[n++], line);

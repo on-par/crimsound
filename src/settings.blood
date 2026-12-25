@@ -57,15 +57,18 @@ pub fn read_settings(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
     let path = settings_path(s)
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => {
-            if kind != .NotFound { log("warn", "settings.read", "status=io $kind the defaults apply") }
+            if kind != .NotFound {
+                log("warn", "settings.read", "status=io $kind the defaults apply")
+                put_aside(mut s, path)
+            }
             return
         }
         std.Malformed { .. } => ""
     }
     try { s.settings = std.json.decode<Settings>(text)? } catch {
         std.json.Bad { .. } => {
-            log("warn", "settings.read", "status=json the defaults apply, and the file is kept as settings.json.bad")
-            try { std.sys.Fs.rename(path, "$path.bad")? } catch { e => log("warn", "settings.keep", "status=io $e") }
+            log("warn", "settings.read", "status=json the defaults apply")
+            put_aside(mut s, path)
             return
         }
     }
@@ -76,9 +79,23 @@ pub fn read_settings(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
     s.settings_text = std.json.encode(s.settings)
 }
 
+/// Keeps settings that cannot be read under another name. If that fails, they must not be written over.
+priv fn put_aside(mut s: State, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let name = unused_path("$path.bad")?
+        std.sys.Fs.rename(path, name)?
+        log("info", "settings.keep", "status=0 they are kept as $name")
+    } catch {
+        e => {
+            s.settings_stay = true
+            log("warn", "settings.keep", "status=io $e settings are not written in this session")
+        }
+    }
+}
+
 /// Writes the settings if they differ from what is on disk; `now` without waiting for the next look.
 pub fn keep_settings(mut s: State, now: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    if s.support == "" || (!now && s.engine.now_ms < s.settings_ms + LOOK_MS) { return }
+    if s.support == "" || s.settings_stay || (!now && s.engine.now_ms < s.settings_ms + LOOK_MS) { return }
     s.settings_ms = s.engine.now_ms
     let frame = Frame {}
     if s.placed_window && Audio.app_frame(mut frame) != 0 { s.settings.frame = frame }

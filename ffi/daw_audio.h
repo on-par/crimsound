@@ -6,8 +6,12 @@
 
 #define DAW_SAMPLE_RATE 48000
 #define DAW_MAX_TRACKS 32
-#define DAW_METER_MASTER 32
-#define DAW_METER_INPUT 33
+#define DAW_MAX_AUX 4
+// A bus is a track, an aux return or the master. Meters use the same numbers, plus one for the input.
+#define DAW_BUS_AUX DAW_MAX_TRACKS
+#define DAW_BUS_MASTER (DAW_BUS_AUX + DAW_MAX_AUX)
+#define DAW_BUSES (DAW_BUS_MASTER + 1)
+#define DAW_METER_INPUT DAW_BUSES
 #define DAW_PEAK_FRAMES 512 // frames summarised by one waveform bin
 
 enum {
@@ -31,6 +35,7 @@ typedef struct {
 
 typedef struct {
     float peak_l, peak_r, rms_l, rms_r;
+    float reduction_db; // most compressor gain reduction since the previous call
 } DawLevels;
 
 typedef struct {
@@ -39,7 +44,9 @@ typedef struct {
     int32_t id;
 } DawClip;
 
-int32_t daw_audio_init(void);
+// The sizes come from src/dsp.blood, which alone knows what is in a strip's state, settings and
+// `space` (delay and reverb lines, in floats).
+int32_t daw_audio_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
 void daw_audio_shutdown(void);
 void daw_audio_poll(DawStatus *out);
 
@@ -49,10 +56,13 @@ void daw_audio_seek(uint64_t frame);
 void daw_audio_set_tempo(float bpm);
 void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
-void daw_audio_set_track(uint32_t track, float gain, float pan, uint32_t mute, uint32_t solo);
-void daw_audio_set_master(float gain);
-// Peaks are the maximum since the previous call for the same channel.
-void daw_audio_take_levels(uint32_t channel, DawLevels *out);
+void daw_audio_set_bus(uint32_t bus, float gain, float pan, uint32_t mute, uint32_t solo);
+void daw_audio_set_send(uint32_t track, uint32_t aux, float gain, uint32_t pre);
+void daw_audio_set_fx(uint32_t bus, const void *params);
+// Gives a bus the memory its delay and reverb need. Call it before switching either on.
+int32_t daw_audio_prepare_space(uint32_t bus);
+// Peaks are the maximum since the previous call for the same meter.
+void daw_audio_take_levels(uint32_t meter, DawLevels *out);
 
 int32_t daw_audio_input_open(void);
 void daw_audio_input_close(void);

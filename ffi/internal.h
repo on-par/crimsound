@@ -8,7 +8,21 @@
 // One stderr line per event: operation, then the status as a number and, if printable, a FourCC.
 void daw_log(const char *level, const char *op, int32_t status, const char *detail);
 
+// src/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
+float daw_dsp_strip(void *state, const void *params, float *space, size_t space_len,
+                    float *l, size_t l_len, float *r, size_t r_len);
+
+// buses.c: strips, sends and meters
+int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
+void buses_free(void);           // once nothing renders any more
+void buses_report_faults(void);
+// Mixes `n` <= CHUNK frames of every track, return and the master into `l` and `r`. Real-time safe.
+void buses_render(uint64_t pos, bool rolling, bool click, float *l, float *r, uint32_t n);
+void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames);
+
 // engine.c
+#define CHUNK 512
+void engine_add_click(uint64_t pos, float *l, float *r, uint32_t frames);
 void engine_render(float *stereo, uint32_t frames, uint64_t host_time);
 uint64_t engine_epoch(void);
 void engine_wait_quiescent(void); // returns once no render can still see state unpublished before the call
@@ -17,7 +31,6 @@ uint64_t engine_roll_host_time(void); // host time at which the take's first fra
 uint64_t engine_roll_frame(void);
 void engine_begin_take(void);
 void engine_end_take(void);
-void engine_add_levels(uint32_t channel, const float *l, const float *r, uint32_t frames);
 
 // clips.c
 void clips_mix(uint32_t track, uint64_t pos, float *l, float *r, uint32_t frames); // real-time safe

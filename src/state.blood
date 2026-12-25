@@ -1,4 +1,4 @@
-/// The session: tracks, clips, transport settings and what the engine last reported.
+/// The session: tracks, returns, clips, transport settings and what the engine last reported.
 namespace daw
 
 pub const MAX_TRACKS: u64 = 16
@@ -6,6 +6,11 @@ pub const BEATS_PER_BAR: u64 = 4
 pub const DB_FLOOR: f32 = -60.0
 pub const DB_TOP: f32 = 6.0
 
+/// How much of a track feeds one aux return, tapped before or after the track's fader.
+@derive(Copy)
+pub struct Send { db: f32 = DB_FLOOR, pre: bool = false }
+
+/// A mixer strip. The aux returns and the master are strips too: they never arm and have no sends.
 pub struct Track {
     name: str
     db: f32 = 0.0
@@ -13,6 +18,9 @@ pub struct Track {
     mute: bool = false
     solo: bool = false
     arm: bool = false
+    fx: FxParams = FxParams {}
+    /// One per aux return, in the same order.
+    sends: Vec<Send> = []
     meter: Levels = Levels {}
 }
 
@@ -29,11 +37,13 @@ pub struct Clip {
 
 pub struct State {
     tracks: Vec<Track>
+    auxes: Vec<Track>
+    master: Track
     clips: Vec<Clip> = []
+    /// The bus whose rack is open.
+    rack: Option<u64> = .Some(0)
     selected_track: u64 = 0
     selected_clip: Option<u64> = .None
-    master_db: f32 = 0.0
-    master: Levels = Levels {}
     bpm: f32 = 120.0
     metronome: bool = false
     loop_on: bool = false
@@ -70,19 +80,47 @@ pub enum Msg {
     SelectTrack { track: u64 }
     DeleteClip
     Arm { track: u64 }
-    Mute { track: u64 }
-    Solo { track: u64 }
-    Fader { track: u64, db: f32 }
-    Pan { track: u64, value: f32 }
-    MasterFader { db: f32 }
+    Mute { bus: u64 }
+    Solo { bus: u64 }
+    Fader { bus: u64, db: f32 }
+    Pan { bus: u64, value: f32 }
+    SendLevel { track: u64, aux: u64, db: f32 }
+    SendPre { track: u64, aux: u64 }
+    Fx { bus: u64, fx: FxParams }
+    /// Opens a bus's rack, or closes it if it is the one showing.
+    ToggleRack { bus: u64 }
+    /// Points an open rack at another bus.
+    Inspect { bus: u64 }
     Zoom { factor: f32 }
     Scroll { seconds: f64 }
 }
 
 pub fn State.new() -> State {
     let tracks: Vec<Track> = []
-    for i in 1..=4u64 { tracks.push(Track { name: "Audio $i" }) }
-    State { tracks, message: "Ready" }
+    let auxes = default_auxes()
+    for i in 1..=4u64 { tracks.push(new_track("Audio $i", auxes.len())) }
+    State { tracks, auxes, master: Track { name: "Master" }, message: "Ready" }
+}
+
+/// Adding a return here, up to `MAX_AUXES`, gives it a strip and every track a send to it.
+pub fn default_auxes() -> Vec<Track> {
+    let delay = DelayParams { on: true, mix: 1.0, ..DelayParams {} }
+    let reverb = ReverbParams { on: true, mix: 1.0, ..ReverbParams {} }
+    [
+        Track { name: "Aux 1 Delay", fx: FxParams { delay, ..FxParams {} } },
+        Track { name: "Aux 2 Reverb", fx: FxParams { reverb, ..FxParams {} } },
+    ]
+}
+
+pub fn new_track(name: str, auxes: u64) -> Track { Track { name: name.clone(), sends: Vec.filled<Send>(auxes, Send {}) } }
+
+pub fn State.strip(s: State, bus: u64) -> view Track from { s } {
+    if bus == MASTER_BUS { s.master } else if bus >= AUX_BUS { s.auxes[bus - AUX_BUS] } else { s.tracks[bus] }
+}
+
+/// A bus's place in the colour cycle, apart from the master.
+pub fn bus_color(bus: u64) -> u32 {
+    if bus == MASTER_BUS { TEXT } else if bus >= AUX_BUS { aux_color(bus - AUX_BUS) } else { track_color(bus) }
 }
 
 pub fn State.armed(s: State) -> Option<u64> {
@@ -113,11 +151,13 @@ pub fn State.frame_at(s: State, x: f32) -> u64 {
 
 /// True while something on screen moves between user actions.
 pub fn State.animates(s: State) -> bool {
-    let quiet: f32 = 0.0005
-    if s.engine.playing != 0 || s.engine.input_open != 0 || s.master.peak_l > quiet || s.master.peak_r > quiet { return true }
-    for t in s.tracks { if t.meter.peak_l > quiet || t.meter.peak_r > quiet { return true } }
+    if s.engine.playing != 0 || s.engine.input_open != 0 || s.master.meter.moves() { return true }
+    for t in s.tracks { if t.meter.moves() { return true } }
+    for t in s.auxes { if t.meter.moves() { return true } }
     false
 }
+
+priv fn Levels.moves(l: Levels) -> bool { l.peak_l > 0.0005 || l.peak_r > 0.0005 || l.reduction_db > 0.05 }
 
 /// Fader and meter law: the bottom of the scale is silence, not -60 dB.
 pub fn gain_of(db: f32) -> f32 { if db <= DB_FLOOR { 0.0 } else { std.f32.pow(10.0, db / 20.0) } }

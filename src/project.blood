@@ -3,13 +3,18 @@ namespace daw
 
 pub const PROJECT_DIR: str = "projects/default"
 
-priv const PROJECT_VERSION: u64 = 1
+/// Version 2 added sends, returns and racks. Every field it added has a default, so version 1 still loads.
+priv const PROJECT_VERSION: u64 = 2
 priv const MAX_BARS: u64 = 100_000
 /// A day at 48 kHz.
 priv const MAX_FRAMES: u64 = 4_147_200_000
 
+@derive(Copy, std.Json)
+priv struct SendFile { db: f32, pre: bool = false }
+
+/// A track, or an aux return, which has no sends.
 @derive(std.Json)
-priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool }
+priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {} }
 
 @derive(std.Json)
 priv struct ClipFile { track: u64, file: str, start: u64, frames: u64 }
@@ -23,6 +28,9 @@ priv struct ProjectFile {
     loop_from: u64
     loop_to: u64
     master_db: f32
+    master_fx: FxParams = FxParams {}
+    /// Empty in version 1, which gets the default returns.
+    auxes: Vec<TrackFile> = []
     tracks: Vec<TrackFile>
     clips: Vec<ClipFile>
 }
@@ -30,7 +38,8 @@ priv struct ProjectFile {
 /// The file may have been edited by hand, so everything later used as an index, a file name or
 /// in frame arithmetic is checked before the current session is replaced.
 priv fn ProjectFile.valid(p: ProjectFile) -> bool {
-    if p.version != PROJECT_VERSION || p.tracks.is_empty() || p.tracks.len() > MAX_TRACKS { return false }
+    if p.version == 0 || p.version > PROJECT_VERSION || p.auxes.len() > MAX_AUXES { return false }
+    if p.tracks.is_empty() || p.tracks.len() > MAX_TRACKS { return false }
     if p.loop_from > MAX_BARS || p.loop_to > MAX_BARS { return false }
     for c in p.clips {
         if c.track >= p.tracks.len() || c.file.contains("/") || c.start > MAX_FRAMES || c.frames > MAX_FRAMES { return false }
@@ -50,11 +59,34 @@ pub fn next_take() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     "take-$n.wav"
 }
 
+priv fn TrackFile.of(t: Track) -> TrackFile {
+    let sends: Vec<SendFile> = []
+    for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
+    TrackFile { name: t.name.clone(), db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx }
+}
+
+/// The strip for a stored one, with exactly `auxes` sends whatever the file held.
+priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
+    let sends = Vec.filled<Send>(auxes, Send {})
+    for a in 0..std.num.min(auxes, t.sends.len()) {
+        sends[a] = Send { db: std.f32.clamp(t.sends[a].db, DB_FLOOR, DB_TOP), pre: t.sends[a].pre }
+    }
+    Track {
+        name: t.name.clone()
+        db: std.f32.clamp(t.db, DB_FLOOR, DB_TOP)
+        pan: std.f32.clamp(t.pan, -1.0, 1.0)
+        mute: t.mute
+        solo: t.solo
+        fx: t.fx.clamped()
+        sends
+    }
+}
+
 pub fn save(s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
     let tracks: Vec<TrackFile> = []
-    for t in s.tracks {
-        tracks.push(TrackFile { name: t.name.clone(), db: t.db, pan: t.pan, mute: t.mute, solo: t.solo })
-    }
+    for t in s.tracks { tracks.push(TrackFile.of(t)) }
+    let auxes: Vec<TrackFile> = []
+    for t in s.auxes { auxes.push(TrackFile.of(t)) }
     let clips: Vec<ClipFile> = []
     for c in s.clips {
         clips.push(ClipFile { track: c.track, file: c.file.clone(), start: c.start, frames: c.frames })
@@ -66,7 +98,9 @@ pub fn save(s: State) needs { std.sys.Fs } fails { std.sys.IoError } {
         loop_on: s.loop_on
         loop_from: s.loop_from
         loop_to: s.loop_to
-        master_db: s.master_db
+        master_db: s.master.db
+        master_fx: s.master.fx
+        auxes
         tracks
         clips
     })
@@ -90,16 +124,14 @@ pub fn load(mut s: State) -> u64 needs { std.sys.Fs, Audio } fails { std.sys.IoE
     s.loop_on = p.loop_on
     s.loop_from = p.loop_from
     s.loop_to = std.num.max(p.loop_to, p.loop_from + 1)
-    s.master_db = std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP)
-    for t in p.tracks {
-        s.tracks.push(Track {
-            name: t.name.clone()
-            db: std.f32.clamp(t.db, DB_FLOOR, DB_TOP)
-            pan: std.f32.clamp(t.pan, -1.0, 1.0)
-            mute: t.mute
-            solo: t.solo
-        })
+    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), fx: p.master_fx.clamped() }
+    s.auxes = default_auxes()
+    if !p.auxes.is_empty() {
+        s.auxes.clear()
+        for t in p.auxes { s.auxes.push(t.strip(0)) }
     }
+    for t in p.tracks { s.tracks.push(t.strip(s.auxes.len())) }
+    if s.rack.is_some() { s.rack = .Some(0) }
     let missing: u64 = 0
     for c in p.clips {
         let got = EngineClip { start: c.start, frames: c.frames }

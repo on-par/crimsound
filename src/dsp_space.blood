@@ -1,0 +1,135 @@
+/// The stereo delay and the reverb. Both keep their audio in the strip's `space`, whose first
+/// `DELAY_LEN` frames (interleaved) are the delay line and the rest the reverb's lines.
+///
+/// `filled` counts the frames written since the effect last started. Reading further back than
+/// that gives silence, so starting afresh never has to clear a megabyte on the audio thread.
+namespace daw
+
+/// Powers of two, so positions wrap with a mask. The delay holds 2.7 seconds.
+priv const DELAY_LEN: u64 = 131072
+priv const LINE_LEN: u64 = 2048
+priv const LINES_PER_SIDE: u64 = 12
+/// Floats of `space` a strip needs.
+pub const SPACE_LEN: u64 = DELAY_LEN * 2 + LINE_LEN * LINES_PER_SIDE * 2
+
+/// Per-sample glide for mix, feedback and size: about 10 ms.
+priv const EASE: f32 = 0.002
+
+/// `time` is in frames, and 0 before first use.
+@repr(C) @derive(Copy)
+pub struct DelayState {
+    time: f64 = 0.0
+    at: u64 = 0
+    filled: u64 = 0
+    mix: f32 = 0.0
+    feedback: f32 = 0.0
+    low_l: f32 = 0.0
+    low_r: f32 = 0.0
+}
+
+/// The frame written `back` frames ago on one side.
+@inline
+priv fn echo(s: DelayState, space: [f32], back: u64, side: u64) -> f32 {
+    if back > s.filled { 0.0 } else { space[((s.at + DELAY_LEN - back) & (DELAY_LEN - 1)) * 2 + side] }
+}
+
+/// Changing the time glides the read position, which bends the pitch like a tape echo.
+priv fn run_delay(mut s: DelayState, p: DelayParams, mut space: [f32], mut l: [f32], mut r: [f32]) {
+    if !p.on && s.mix < 0.0001 {
+        s = DelayState {}
+        return
+    }
+    let time = std.f64.clamp(p.time_ms.to_f64() * SAMPLE_RATE / 1000.0, 1.0, (DELAY_LEN - 2).to_f64())
+    if s.time == 0.0 {
+        s.time = time
+        s.feedback = p.feedback
+    }
+    let mix = if p.on { p.mix } else { 0.0 }
+    let tone = 1.0 - std.f32.exp(-std.f32.TAU * p.filter_hz / SAMPLE_RATE.to_f32())
+    for i in 0..l.len() {
+        s.time += (time - s.time) * 0.0002
+        s.mix += (mix - s.mix) * EASE
+        s.feedback += (p.feedback - s.feedback) * EASE
+        let back = s.time.to_u64()
+        let part = (s.time - back.to_f64()).to_f32()
+        s.low_l += (std.f32.lerp(echo(s, space, back, 0), echo(s, space, back + 1, 0), part) - s.low_l) * tone
+        s.low_r += (std.f32.lerp(echo(s, space, back, 1), echo(s, space, back + 1, 1), part) - s.low_r) * tone
+        space[s.at * 2] = l[i] + s.low_l * s.feedback
+        space[s.at * 2 + 1] = r[i] + s.low_r * s.feedback
+        s.at = (s.at + 1) & (DELAY_LEN - 1)
+        s.filled = std.num.min(s.filled + 1, DELAY_LEN - 1)
+        l[i] = std.f32.lerp(l[i], s.low_l, s.mix)
+        r[i] = std.f32.lerp(r[i], s.low_r, s.mix)
+    }
+}
+
+/// Freeverb's line lengths, scaled from 44.1 to 48 kHz. The right side's are `SPREAD` longer.
+priv const COMBS: [u64; 8] = [1215, 1293, 1390, 1476, 1548, 1623, 1695, 1760]
+priv const ALLPASSES: [u64; 4] = [605, 480, 371, 245]
+priv const SPREAD: u64 = 25
+/// Brings a fully wet return to roughly the level of what was sent.
+priv const WET_GAIN: f32 = 0.07
+
+@repr(C) @derive(Copy)
+pub struct ReverbState {
+    at: u64 = 0
+    filled: u64 = 0
+    mix: f32 = 0.0
+    size: f32 = 0.0
+    damping: f32 = 0.0
+    low_l: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    low_r: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// Freeverb's layout: eight damped combs in parallel, then four allpasses in series, per side. The
+/// allpasses are true ones; Freeverb's own add about 9 dB.
+priv fn run_reverb(mut s: ReverbState, p: ReverbParams, mut space: [f32], mut l: [f32], mut r: [f32]) {
+    if !p.on && s.mix < 0.0001 {
+        s = ReverbState {}
+        return
+    }
+    if s.filled == 0 {
+        s.size = p.size
+        s.damping = p.damping
+    }
+    let mix = if p.on { p.mix } else { 0.0 }
+    for i in 0..l.len() {
+        s.mix += (mix - s.mix) * EASE
+        s.size += (p.size - s.size) * EASE
+        s.damping += (p.damping - s.damping) * EASE
+        let t = Tank { at: s.at, filled: s.filled, feedback: 0.7 + 0.28 * s.size, damp: 0.6 * s.damping }
+        let x = (l[i] + r[i]) * WET_GAIN
+        l[i] = std.f32.lerp(l[i], t.side(mut s.low_l, mut space, DELAY_LEN * 2, 0, x), s.mix)
+        r[i] = std.f32.lerp(r[i], t.side(mut s.low_r, mut space, DELAY_LEN * 2 + LINE_LEN * LINES_PER_SIDE, SPREAD, x), s.mix)
+        s.at = (s.at + 1) & (LINE_LEN - 1)
+        s.filled = std.num.min(s.filled + 1, LINE_LEN - 1)
+    }
+}
+
+@derive(Copy)
+priv struct Tank { at: u64, filled: u64, feedback: f32, damp: f32 }
+
+@inline
+priv fn Tank.read(t: Tank, space: [f32], line: u64, back: u64) -> f32 {
+    if back > t.filled { 0.0 } else { space[line + ((t.at + LINE_LEN - back) & (LINE_LEN - 1))] }
+}
+
+/// One output frame for the side whose lines start at `base`.
+priv fn Tank.side(t: Tank, mut low: [f32; 8], mut space: [f32], base: u64, spread: u64, x: f32) -> f32 {
+    let out: f32 = 0.0
+    for c in 0..8u64 {
+        let line = base + c * LINE_LEN
+        let y = t.read(space, line, COMBS[c] + spread)
+        low[c] = y + (low[c] - y) * t.damp
+        space[line + t.at] = x + low[c] * t.feedback
+        out += y
+    }
+    for a in 0..4u64 {
+        let line = base + (8 + a) * LINE_LEN
+        let y = t.read(space, line, ALLPASSES[a] + spread)
+        let stored = out + y * 0.5
+        space[line + t.at] = stored
+        out = y - stored * 0.5
+    }
+    out
+}

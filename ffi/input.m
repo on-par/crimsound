@@ -66,7 +66,7 @@ static void on_input(void *ctx, AudioQueueRef q, AudioQueueBufferRef buf, const 
     (void)ctx, (void)packets, (void)desc;
     uint32_t frames = buf->mAudioDataByteSize / sizeof(float);
     if (frames) {
-        engine_add_levels(DAW_METER_INPUT, buf->mAudioData, buf->mAudioData, frames);
+        buses_add_levels(DAW_METER_INPUT, buf->mAudioData, buf->mAudioData, frames);
         capture(buf->mAudioData, frames, ts);
     }
     OSStatus st = AudioQueueEnqueueBuffer(q, buf, 0, NULL);

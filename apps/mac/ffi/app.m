@@ -1,6 +1,7 @@
 // What the UI needs of macOS besides its window: name, icon, folder chooser, Finder, and staying awake.
 #include "mac.h"
 #import <Cocoa/Cocoa.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <string.h>
 
 static NSString *chosen; // not collected yet
@@ -88,6 +89,8 @@ void app_keep_awake(Awake why, bool on) {
         if (before) [NSProcessInfo.processInfo endActivity:before];
     }
 }
+
+bool app_mouse_down(void) { return CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft); }
 
 void app_watch_power(void) {
     static bool watching;

@@ -1,4 +1,5 @@
-// Public C ABI of the CoreAudio shim, mirrored by `extern service daw.Audio` in src/engine/audio.blood.
+// Public C ABI of the engine: its types are mirrored in ../engine.blood, its functions by a service of each program,
+// such as `daw.Audio` in apps/mac/src/engine/audio.blood.
 // Every call is made from the UI thread. A non-zero int32_t result is an OSStatus or a DAW_ERR_*.
 #pragma once
 #include <stddef.h>
@@ -124,13 +125,6 @@ typedef struct {
     float value, curve;
 } DawPoint;
 
-// A parameter moved in a plugin's own editor.
-enum { DAW_EDIT_BEGIN, DAW_EDIT_CHANGE, DAW_EDIT_END };
-typedef struct {
-    uint32_t bus, slot, param, phase;
-    float value;
-} DawPluginEdit;
-
 // What sounds on a track besides its audio clips.
 enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT };
 
@@ -230,193 +224,17 @@ void daw_bounce_cancel(void);
 void daw_bounce_status(DawBounce *out);
 uint32_t daw_bounce_has_mp3(void);
 
-// Names the app and gives it its icon, looked for in ./assets and beside the program.
-void daw_app_setup(void);
-// Shows the system's folder chooser. daw_app_chosen_folder hands the choice over once there is one.
-void daw_app_choose_folder(void);
-int64_t daw_app_chosen_folder(uint8_t *out, size_t cap);
-void daw_app_reveal(const uint8_t *path, size_t path_len);
-
-// In points from the top left of the window; `dropped` is 0 for a file from the chooser.
-typedef struct {
-    float x, y;
-    uint32_t dropped;
-} DawPlace;
-typedef struct {
-    float x, y, scale;
-} DawPinch;
-// Readable when the two functions below have something new, or -1.
-int32_t daw_app_wake_fd(void);
-// How far fingers were spread since the last call, and where. False if they were not.
-uint32_t daw_app_take_pinch(DawPinch *out);
-void daw_app_choose_audio(void);
-// The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
-int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);
-
-// Folders: CrimSound's own in Application Support and in Music, the app bundle if there is one, and what
-// the command line names. They return the path's length, 0 if there is none.
-enum { DAW_PLACE_SUPPORT, DAW_PLACE_MUSIC, DAW_PLACE_BUNDLE, DAW_PLACE_ARGUMENT };
-int64_t daw_app_place(uint32_t which, uint8_t *out, size_t cap);
-// Whether a path is a folder, 1, or lies in it, 2, whatever way it is written. It need not exist.
-uint32_t daw_app_within(const uint8_t *path, size_t path_len, const uint8_t *folder, size_t folder_len);
-int32_t daw_app_trash(const uint8_t *path, size_t path_len);
-int32_t daw_app_lock(const uint8_t *path, size_t path_len); // -1 if another process has it
-void daw_app_unlock(int32_t lock);
-
-// Panels for a project to open or a place to save one at. daw_app_next_answer hands over what was chosen,
-// or that nothing was, and projects opened from the Finder. For an existing item the save panel has asked.
-enum { DAW_ANSWER_NONE, DAW_ANSWER_CANCEL, DAW_ANSWER_OPEN, DAW_ANSWER_SAVE, DAW_ANSWER_FINDER };
-void daw_app_ask_open(const uint8_t *dir, size_t dir_len);
-void daw_app_ask_save(const uint8_t *dir, size_t dir_len, const uint8_t *name, size_t name_len);
-int64_t daw_app_next_answer(uint32_t *kind, uint8_t *out, size_t cap);
-
-// The window's mark for unsaved changes, and its place on the screen, which only this side understands.
-typedef struct {
-    float x, y, w, h;
-} DawFrame;
-void daw_app_mark(uint32_t edited);
-uint32_t daw_app_frame(DawFrame *out);
-void daw_app_set_frame(const DawFrame *frame);
-// The pointer's shape, in the UI package's numbers: 0 the arrow, 3 and 4 the ones for sizing.
-void daw_app_cursor(uint64_t window, uint32_t kind);
-// The empty title bar was pressed: moves the window with the pointer or, the second time, does what
-// the Mac's settings say of a double click there.
-void daw_app_title_bar(uint32_t twice);
-// Wakes the UI for every frame of the display until it is switched off. 0 if this macOS cannot.
-uint32_t daw_app_animate(uint32_t on);
-
-// The menu bar as lines of fields between tabs: M title begins a menu, S title a submenu, E ends it, - is
-// a separator, and I number title key flags edit an item (see shell.m). Call it again when any changed.
-int32_t daw_app_set_menus(const uint8_t *spec, size_t spec_len);
-int32_t daw_app_next_command(void); // the number of an item that was chosen, or -1
-void daw_app_about(void);
-
-// Remote control over the local network (remote.m), off until daw_remote_start. Its connections and the keychain have
-// queues of their own; these calls only hand over and never wait for either. What arrives wakes the UI and waits for
-// daw_remote_next.
-#define DAW_REMOTE_ALL 0 // as a connection: every device that is connected
-enum { DAW_REMOTE_OFF, DAW_REMOTE_STARTING, DAW_REMOTE_UNPAIRED, DAW_REMOTE_READY, DAW_REMOTE_FAILED };
-// What a message is. An answer waits its turn; a newer state or newer meters take the place of what was not sent yet.
-enum { DAW_REMOTE_ANSWER, DAW_REMOTE_STATE, DAW_REMOTE_METERS };
-typedef struct {
-    uint32_t state;
-    int32_t status;   // why it failed, or why a device's key could not be kept
-    uint32_t clients; // devices connected
-    uint32_t joined;  // counts those that ever were
-    uint32_t devices; // devices paired
-    uint32_t changes; // counts how often that list changed
-    uint32_t pairing; // a code is valid
-    uint32_t tries;   // connections it still allows
-    uint32_t left_ms; // how long it still does
-} DawRemoteStatus;
-// Loads the keys and lets paired devices connect. Messages from them are at most `most` bytes long.
-void daw_remote_start(uint32_t most);
-void daw_remote_stop(void);
-void daw_remote_status(DawRemoteStatus *out);
-// Makes a pairing code of `letters`, 32 of them, fills `out` with it and accepts a device that knows it, for a while.
-int32_t daw_remote_pair(const uint8_t *letters, size_t letters_len, uint8_t *out, size_t cap);
-void daw_remote_pair_cancel(void);
-// Keeps a key for the device that asked to be paired and then sends it `reply`, or hangs up.
-void daw_remote_admit(uint32_t link, const uint8_t *name, size_t name_len, const uint8_t *reply, size_t reply_len);
-// The id, or with `field` 1 the name, of a paired device. 0 if there is none.
-int64_t daw_remote_device(uint32_t ix, uint32_t field, uint8_t *out, size_t cap);
-// Deletes a device's key. Every connection is closed, as it is not known whose is whose; the other devices may come back.
-void daw_remote_forget(const uint8_t *id, size_t id_len);
-// The next message, from connection `link`, or 0. `pairing` tells that it came from a device that is not paired yet.
-int64_t daw_remote_next(uint32_t *link, uint32_t *pairing, uint8_t *out, size_t cap);
-void daw_remote_send(uint32_t link, uint32_t kind, const uint8_t *text, size_t text_len);
-
-// Text fields of a catalog entry.
-// DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".
-enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND, DAW_PLUGIN_ROLE };
-
-// Finds the installed Audio Unit and VST3 effects and instruments, and returns how many there are. Call it once.
-uint32_t daw_plugin_scan(void);
-// Returns the text's length, having written it only if it fits in `cap`.
-int64_t daw_plugin_text(uint32_t ix, uint32_t field, uint8_t *out, size_t cap);
-// Puts a plugin into the slot. What is there runs on until the new one is ready, and stays if that
-// fails. Returns 0, an error, or DAW_PLUGIN_LOADING until daw_plugin_status says otherwise. `state` is
-// what daw_plugin_state gave, or empty. A new plugin follows only automation that is set after it.
-int32_t daw_plugin_insert(uint32_t bus, uint32_t slot, const uint8_t *id, size_t id_len, const uint8_t *state, size_t state_len);
-int32_t daw_plugin_status(uint32_t bus, uint32_t slot);
-void daw_plugin_remove(uint32_t bus, uint32_t slot);
-// Forgets a plugin that is still loading. What it was to replace stays.
-void daw_plugin_cancel(uint32_t bus, uint32_t slot);
-// Moves a running plugin, editor and all, to another slot of its kind, whose plugin takes its place. With
-// `shift`, on one bus, the plugins between move up instead. It fades out and in again over a chunk.
-int32_t daw_plugin_move(uint32_t bus, uint32_t slot, uint32_t to_bus, uint32_t to_slot, uint32_t shift);
-// Puts the plugins of all tracks in a new order: track `i` gets those of track `from[i]`, or none if
-// that is UINT32_MAX. Plugins of tracks that are not in `from` are removed. One that was still loading
-// is given up and has to be inserted again.
-void daw_plugin_order(const uint32_t *from, size_t count);
-void daw_plugin_set_bypass(uint32_t bus, uint32_t slot, uint32_t on);
-// The state as text. Returns its length, having written it only if it fits in `cap`, or an error.
-int64_t daw_plugin_state(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap);
-// Gives a running plugin a state that daw_plugin_state returned earlier.
-int32_t daw_plugin_restore(uint32_t bus, uint32_t slot, const uint8_t *state, size_t state_len);
-// Not 0 once after something may have changed the plugin's state and is over: 1 if only the plugin says
-// so, 2 if the user did something in its editor. With `now`, without waiting for the end.
-uint32_t daw_plugin_settled(uint32_t bus, uint32_t slot, uint32_t now);
-// Whether its state is another one than daw_plugin_state returned last.
-uint32_t daw_plugin_changed(uint32_t bus, uint32_t slot);
-// Opens the plugin's own editor in a floating window, or brings it to the front.
-int32_t daw_plugin_edit(uint32_t bus, uint32_t slot, const uint8_t *title, size_t title_len);
-uint32_t daw_plugin_editing(uint32_t bus, uint32_t slot); // whether that window is open
-void daw_plugin_retitle(uint32_t bus, uint32_t slot, const uint8_t *title, size_t title_len);
-
-// The parameters automation can drive, by index, and their values from 0 to 1 by id.
-uint32_t daw_plugin_param_count(uint32_t bus, uint32_t slot);
-int64_t daw_plugin_param_text(uint32_t bus, uint32_t slot, uint32_t ix, uint32_t *id, uint8_t *out, size_t cap);
-float daw_plugin_param_get(uint32_t bus, uint32_t slot, uint32_t id);
-void daw_plugin_param_set(uint32_t bus, uint32_t slot, uint32_t id, float value);
-// Hands over what was moved in plugin editors since the previous call.
-uint64_t daw_plugin_take_edits(DawPluginEdit *out, size_t cap);
-
 // Replaces a bus's automation. Each lane's points must be sorted.
 int32_t daw_audio_set_autos(uint32_t bus, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count);
-
-// The input devices, by index, and a number that changes whenever one comes or goes. Names are given as
-// daw_plugin_text gives texts, or -1. DAW_LIVE asks for the name and the channels of the one that is
-// chosen, -1 and 0 if it is not connected.
-uint32_t daw_audio_input_setup(void);
-int64_t daw_audio_input_name(uint32_t ix, uint8_t *out, size_t cap);
-uint32_t daw_audio_input_channels(uint32_t ix);
-// Chooses one by name, or with an empty name the system's default. An open input is opened anew.
-int32_t daw_audio_input_choose(const uint8_t *name, size_t len);
-// Until it is closed, daw_audio_poll opens the input again whenever it was lost, or could not be opened.
-int32_t daw_audio_input_open(void);
-void daw_audio_input_close(void);
-// What a track listens to: a channel from 0, or that and the next, and whether it lets them be heard:
-// never, while it is armed and nothing is played back, or always.
-enum { DAW_MONITOR_OFF, DAW_MONITOR_AUTO, DAW_MONITOR_ON };
-void daw_audio_set_track_input(uint32_t track, uint32_t channel, uint32_t stereo, uint32_t armed, uint32_t monitor);
-// Peaks are the highest between the last two calls of daw_audio_poll.
-void daw_audio_input_levels(uint32_t channel, uint32_t stereo, DawLevels *out);
-
-// A take: add an audio file for every track that records the input, then start, with `midi` if notes are
-// recorded as well. It follows the loop, if that is on: one long take, whose first pass ends at the
-// loop's end. If it does not start, its files are gone again.
-int32_t daw_audio_record_add(uint32_t channel, uint32_t stereo, const uint8_t *path, size_t path_len);
-int32_t daw_audio_record_start(uint32_t midi);
-// Stops the transport and waits for the sound of the last frame. `out` gets the take's span; its events
-// and files are still to be collected, and then it is to be cleared.
-void daw_audio_record_stop(DawClip *out);
-// Keeps the file added as number `ix` as a source. `id` is negative if there is nothing in it. The
-// result says what went wrong with it, which may be only its end.
-int32_t daw_audio_record_take(uint32_t ix, DawClip *out);
-void daw_audio_record_clear(void);
-// Ends a take and forgets it.
-void daw_audio_record_cancel(void);
 
 int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out);
 // Forgets every source, and with them every track's regions.
 void daw_audio_sources_clear(void);
 // Replaces what a track plays.
 int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count);
-// Both write a bin per DAW_PEAK_FRAMES frames, which is an absolute peak for each channel in turn, and
-// return how many bins were written. `cap` counts the floats.
+// Writes a bin per DAW_PEAK_FRAMES frames, which is an absolute peak for each channel in turn, and
+// returns how many bins were written. `cap` counts the floats.
 uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap);
-uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_t cap); // of a file of the take
 // Copies any audio file that the system can read into a 48 kHz float WAV.
 int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
 
@@ -426,18 +244,9 @@ void daw_midi_set_synth(uint32_t track, const void *params);
 int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count, const DawControl *controls, size_t control_count);
 // Chooses the track that hears CoreMIDI and musical typing.
 void daw_midi_set_live(uint32_t track);
-// What of CoreMIDI a track listens to: sources with this name, or all if it is empty, and a channel from
-// 1, or all if that is 0. Musical typing always gets through.
-void daw_midi_set_filter(uint32_t track, const uint8_t *source, size_t source_len, uint32_t channel);
-// The name of a connected source, by its place among them, as daw_plugin_text gives texts, or -1.
-int64_t daw_midi_source_name(uint32_t ix, uint8_t *out, size_t cap);
-uint32_t daw_midi_setup(void); // changes whenever a source comes or goes
 // Ends every note, puts controllers to rest and stops what rings in the racks.
 void daw_midi_panic(void);
 // Sends one event to a track, or with DAW_LIVE as if it came from a keyboard.
 void daw_midi_send(uint32_t track, uint32_t status, uint32_t a, uint32_t b);
-// Plays a key of the computer keyboard until it is let go.
-void daw_midi_type(uint32_t ch, uint32_t pitch, uint32_t velocity);
-void daw_midi_type_stop(void);
 // Hands over the events played since the previous call and returns how many there are.
 uint64_t daw_midi_take_events(DawTakeEvent *out, size_t cap);

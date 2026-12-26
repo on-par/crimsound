@@ -1,7 +1,7 @@
 // What the diagnostics panel shows: counters any thread may raise, how long callbacks take, and a
 // tripwire for allocations on the audio thread.
 #include "internal.h"
-#include <CoreAudio/HostTime.h>
+#include "host_time.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>

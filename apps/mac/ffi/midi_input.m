@@ -122,6 +122,7 @@ void midi_input_start(void) {
 }
 
 void midi_input_stop(void) {
+    daw_midi_type_stop();
     // Takes its port and connections along.
     OSStatus st = client ? MIDIClientDispose(client) : noErr;
     if (st != noErr) daw_log("warn", "midi.stop", st, "");

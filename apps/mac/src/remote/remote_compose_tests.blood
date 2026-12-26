@@ -1,0 +1,192 @@
+namespace daw
+
+/// Everything on that a device needs to compose.
+priv fn may_compose() -> State {
+    let s = State.new()
+    s.settings.compose_on = true
+    s.settings.remote_on = true
+    s.settings.remote_compose = true
+    s
+}
+
+priv fn device_asks(req: str) -> RemoteWords { .Compose { req: req.clone(), text: "chords" } }
+
+/// An exchange from start to end, as a device's request goes.
+priv fn exchanged(mut s: State, req: str, said: str, stage: Stage, reply: str, changed: str) {
+    open_exchange(mut s, .Device, req, said)
+    s.compose.reply = reply.clone()
+    end_exchange(mut s, stage, s.history.now_id, "")
+    s.compose.log[s.compose.log.len() - 1].changed = changed.clone()
+}
+
+priv fn repeated(one: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(one) }
+    out
+}
+
+test "a device sees the last exchanges, cut and cleaned" {
+    let s = may_compose()
+    for i in 0..MAX_REMOTE_LOG + 3 { exchanged(mut s, "phone-000$i", "$i\n${repeated("ü", 400)}", .Done, "\u{202e}${repeated("b", 400)}", repeated("c", 400)) }
+    let c = remote_compose_state(s)
+    assert c.on && c.allowed && c.ready && c.who == "Claude Code" && c.busy == ""
+    assert c.log.len() == MAX_REMOTE_LOG && c.log[0].req == "phone-0003" && c.log[MAX_REMOTE_LOG - 1].req == "phone-00014"
+    let e = c.log[0].clone()
+    assert e.said == "3${repeated("ü", MAX_REMOTE_SAID - 1)}" && e.reply == repeated("b", MAX_REMOTE_SAID) && e.changed == repeated("c", MAX_REMOTE_CHANGED)
+    assert remote_state(s).compose == c
+}
+
+test "a device sees how far its request is, and what came of it" {
+    let s = may_compose()
+    open_exchange(mut s, .Device, "phone-0001", "chords")
+    s.compose.asked = "chords"
+    let c = remote_compose_state(s)
+    assert c.busy == "phone-0001" && c.log[0].stage == "asking" && c.log[0].reply == ""
+    set_stage(mut s, .Again)
+    assert remote_compose_state(s).log[0].stage == "again"
+    s.compose.asked = ""
+    let all: Vec<(Stage, str)> = [(.Done, "done"), (.Question, "question"), (.Failed, "failed"), (.Cancelled, "cancelled")]
+    for (stage, word) in all {
+        s.compose.log[0].stage = stage
+        assert remote_compose_state(s).log[0].stage == word && remote_compose_state(s).busy == ""
+    }
+    s.compose.log[0].versions = 3
+    s.compose.log[0].picked = 2
+    s.compose.log[0].fresh = true
+    let e = remote_compose_state(s).log[0].clone()
+    assert e.versions == 3 && e.picked == 2 && e.fresh
+}
+
+test "a device is told when there is no model" {
+    let s = may_compose()
+    let all: Vec<(SignIn, bool)> = [(.Unknown, true), (.Checking, true), (.Yes, true), (.Missing, false), (.No, false)]
+    for (sign_in, ready) in all { s.compose.accounts.sign_in = sign_in; assert remote_compose_state(s).ready == ready }
+}
+
+test "without the permission a device learns that and nothing more" {
+    let s = may_compose()
+    exchanged(mut s, "phone-0001", "chords", .Done, "Done.", "Keys bars 1-4")
+    s.settings.remote_compose = false
+    assert remote_compose_state(s) == RemoteComposeState { on: true, ..RemoteComposeState {} }
+    s.settings.remote_compose = true
+    s.settings.compose_on = false
+    assert remote_compose_state(s) == RemoteComposeState {}
+}
+
+test "no key, account, model, path, note or plan reaches a device" {
+    let s = may_compose()
+    let secret = "MARKER"
+    let failures = [
+        "OpenAI key: Incorrect API key provided: sk-MARKER", "Codex: MARKER@example.com has reached the limit", "Claude Code: There is no model MARKER"
+        "OpenCode: /Users/MARKER/.config could not be read", "Other is not installed: there is no program \"/opt/MARKER\"."
+        "Claude Code answered, but not with music I can read. Keys: \"MARKER 0 1\" is not a note. Write pitch, beat, length and velocity.", "MARKER took too long and was stopped."
+        "Name a model for MARKER in the settings first."
+    ]
+    for i in 0..failures.len() { exchanged(mut s, "phone-000$i", "chords", .Failed, failures[i], "") }
+    let astray = ["I am MARKER-9.", "See https://MARKER.example/v1.", "{\"parts\":[{\"notes\":\"MARKER\"}]}", "It is in /Users/MARKER/Music."]
+    for i in 0..astray.len() { exchanged(mut s, "phone-001$i", "chords", .Done, astray[i], "") }
+    assert s.compose.log.len() == MAX_REMOTE_LOG
+    s.settings.compose_model = "MARKER-9"
+    s.settings.compose_url = "https://MARKER.example/v1"
+    s.settings.compose_agreed = ["{\"program\":\"MARKER\"}"]
+    s.compose.accounts.key = secret.clone()
+    s.compose.turns = [Turn { said: secret.clone(), plan: "{\"parts\":[{\"notes\":\"MARKER\"}]}" }]
+    s.compose.request = secret.clone()
+    s.compose.chords = secret.clone()
+    s.compose.text = secret.clone()
+    s.project.untitled = false
+    s.project.dir = "/Volumes/MARKER/Song"
+    s.support = "/Volumes/MARKER/Support"
+    s.music = "/Volumes/MARKER/Music"
+    s.home = "/Volumes/MARKER"
+    let text = std.json.encode(remote_state(s))
+    assert text.contains("\"project\":\"Song\"") && text.contains("phone-0010") && text.contains("phone-0000")
+    assert !text.contains(secret)
+}
+
+test "a failure is told in the app's own words, or in general ones" {
+    for own in ["Stop recording first.", "There is no track called \"Tuba\"."] { assert told_failure(own) == own }
+    assert told_failure("Codex took too long and was stopped.") == "It took too long and was stopped."
+    assert told_failure("Codex: anything") == told_failure("anything else")
+    assert told_failure("Codex: Stop recording first.") != "Codex: Stop recording first."
+}
+
+test "a request in words is refused with the reason, and nothing is written down" {
+    let s = may_compose()
+    let words = device_asks("phone-0001")
+    assert s.refuses_words(words) == .None
+    s.settings.remote_compose = false
+    assert s.refuses_words(words) == .Some(.NotPermitted) && s.takes_request(.Device) == .Some(.NotPermitted)
+    s.settings.remote_compose = true
+    s.settings.compose_on = false
+    assert s.refuses_words(words) == .Some(.ComposeOff) && s.takes_request(.Device) == .Some(.ComposeOff)
+    s.settings.compose_on = true
+    s.engine.recording = 1
+    assert s.refuses_words(words) == .Some(.Recording) && s.takes_request(.Device) == .Some(.Recording)
+    s.engine.recording = 0
+    s.export.status.state = BOUNCE_RUNNING
+    assert s.refuses_words(words) == .Some(.Busy) && s.takes_request(.Device) == .Some(.Busy)
+    s.export.status.state = 0
+    s.ask = .Some(.Notice { title: "", text: "" })
+    assert s.refuses_words(words) == .Some(.Busy) && s.takes_request(.Device) == .Some(.Busy)
+    s.ask = .None
+    s.drag = .Seam { clip: 0, ix: 0 }
+    assert s.refuses_words(words) == .Some(.Busy)
+    s.drag = .Nothing
+    assert s.refuses_words(words) == .None
+    assert s.compose.log.is_empty() && s.remote.asked.is_empty()
+}
+
+test "whoever may not ask may not cancel, start afresh or choose a version" {
+    let s = may_compose()
+    exchanged(mut s, "phone-0001", "chords", .Done, "Done.", "")
+    let all: Vec<RemoteWords> = [.Cancel { req: "phone-0001" }, .Fresh, .Pick { req: "phone-0001", version: 1 }]
+    for w in all {
+        s.settings.remote_compose = true
+        assert s.refuses_words(w) == .None
+        s.settings.remote_compose = false
+        assert s.refuses_words(w) == .Some(.NotPermitted)
+    }
+    s.settings.remote_compose = true
+    s.engine.recording = 1
+    assert s.refuses_words(all[0]) == .None && s.refuses_words(all[2]) == .Some(.Recording)
+    assert s.refuses_words(.Cancel { req: "phone-0002" }) == .Some(.Failed)
+}
+
+test "a request that was taken is known for good, even when it could not be made now" {
+    let s = may_compose()
+    let words = device_asks("phone-0001")
+    open_exchange(mut s, .Device, "phone-0001", "chords")
+    note_asked(mut s, "phone-0001")
+    note_asked(mut s, "phone-0001")
+    assert s.remote.asked.len() == 1
+    // The log has forgotten it, and the service was off and on.
+    for i in 0..MAX_LOG { open_exchange(mut s, .Bar, "", "$i") }
+    s.remote = s.remote.again(false).again(true)
+    assert s.remote.on && !s.knows_request("phone-0001") && s.asked_before("phone-0001")
+    // The device missed the answer, whatever is so by now.
+    s.settings.remote_compose = false
+    s.engine.recording = 1
+    assert s.refuses_words(words) == .None
+    assert s.refuses_words(device_asks("phone-0002")) == .Some(.NotPermitted)
+    for i in 0..MOST_ASKED { note_asked(mut s, "filler-$i") }
+    assert s.remote.asked.len() == MOST_ASKED
+}
+
+test "the devices' page is drawn, whether they may compose or not" {
+    let nodes = [for_page(s) for s in [State.new(), may_compose()]]
+    let s = may_compose()
+    s.settings.remote_compose = false
+    assert nodes[0] > 5 && for_page(s) == nodes[1]
+    s.settings.compose_on = false
+    assert for_page(s) < nodes[1]
+}
+
+priv fn draw_only_page(s: State, mut v: ui.View<Msg>) { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_remote_page(s, mut v) } }
+
+priv fn for_page(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(4096, 900.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_only_page)
+    w.node_count()
+}

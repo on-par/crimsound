@@ -10,6 +10,10 @@ priv const HELP: str = r#"remote-client: a remote control for tests. See docs/re
                         play  stop  record  undo  release  locate SECONDS  loop on|off  loop on|off FROM TO  tempo BPM
                         arm|mute|solo TRACK on|off   fader TRACK DB   pan TRACK -1..1
                         slide TRACK FROM TO SECONDS  moves a fader, as a finger does
+                        compose WORDS  asks the Mac's Compose, without a ; in the words
+                        compose-again  sends that request once more under the same name, which must not run it twice
+                        compose-cancel   compose-new   pick VERSION
+                        reconnect      hangs up and connects again
                         wait SECONDS   raw TEXT  sends any text   claim BYTES  announces a message of that length
                       TRACK is a track's place, from 1, or master
   watch [SECONDS]     only listens
@@ -55,7 +59,9 @@ priv fn next(ms: u64, mut out: [u8]) -> i64 needs { daw.RemoteWire } {
     }
 }
 
-priv struct Link { next_id: u64 = 1, began: u64 = 0, state: daw.RemoteState = daw.RemoteState {}, known: bool = false, meters: u64 = 0, loudest: f32 = 0.0, position: u64 = 0, closed: bool = false }
+priv struct Link { next_id: u64 = 1, began: u64 = 0, state: daw.RemoteState = daw.RemoteState {}, known: bool = false, meters: u64 = 0, loudest: f32 = 0.0, position: u64 = 0, closed: bool = false
+    /// The last request in words, and the message of the last words that were sent.
+    asked: str = "", req: str = "", words_id: u64 = 0 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => () } }
 
@@ -81,6 +87,21 @@ priv fn show_state(mut l: Link, now: daw.RemoteState) needs { daw.RemoteWire, st
     }
 }
 
+/// Says what is different in Compose: whether it can be used, and how far each request is.
+priv fn show_compose(l: Link, now: daw.RemoteComposeState) needs { daw.RemoteWire, std.sys.Stdio } {
+    let was = l.state.compose
+    let at = stamp(l)
+    if !l.known || now.on != was.on || now.allowed != was.allowed || now.ready != was.ready || now.who != was.who {
+        say("$at  Compose: ${if !now.on { "off" } else if !now.allowed { "on, but not for devices" } else { "${now.who}${if now.ready { "" } else { ", not ready" }}" }}")
+    }
+    for e in now.log {
+        let same = false
+        for o in was.log { if o == e { same = true } }
+        if l.known && same { continue }
+        say("$at  Compose: ${e.req} ${e.stage}: \"${e.said}\"${if e.reply == "" { "" } else { " -> ${e.reply}" }}${if e.changed == "" { "" } else { " (${e.changed})" }}${if e.versions == 0 { "" } else { ", version ${e.picked} of ${e.versions}" }}${if e.fresh { ", a new conversation" } else { "" }}")
+    }
+}
+
 /// Reads what comes until `ms` have passed.
 priv fn listen(mut l: Link, ms: u64) needs { daw.RemoteWire, std.sys.Stdio } {
     let until = daw.RemoteWire.now_ms() + ms
@@ -96,13 +117,13 @@ priv fn listen(mut l: Link, ms: u64) needs { daw.RemoteWire, std.sys.Stdio } {
         }
         try {
             match daw.read_remote_news(room.view_of()[0..n.to_u64()])? {
-                .State(s) => { show_state(mut l, s); l.state = s.clone(); l.known = true }
+                .State(s) => { show_state(mut l, s); show_compose(l, s.compose); l.state = s.clone(); l.known = true }
                 .Meters(m) => {
                     l.meters += 1
                     l.position = m.position
                     for x in m.meters { l.loudest = std.f32.max(l.loudest, std.f32.max(x.l, x.r)) }
                 }
-                .Answer(a) => if a.why != "" { say("${stamp(l)}  refused #${a.id}: ${a.why}") }
+                .Answer(a) => if a.why != "" { say("${stamp(l)}  refused #${a.id}: ${a.why}") } else if a.id == l.words_id { say("${stamp(l)}  taken #${a.id}") }
                 .Paired { .. } => say("${stamp(l)}  paired")
             }
         } catch { why => say("${stamp(l)}  news that cannot be read: ${why.format()}") }
@@ -112,6 +133,19 @@ priv fn listen(mut l: Link, ms: u64) needs { daw.RemoteWire, std.sys.Stdio } {
 priv fn send(mut l: Link, command: daw.RemoteCommand) needs { daw.RemoteWire } {
     if daw.RemoteWire.send(std.bytes.of_str(daw.write_remote_command(l.next_id, command)), 0) != 0 { l.closed = true }
     l.next_id += 1
+}
+
+priv fn send_words(mut l: Link, words: daw.RemoteWords) needs { daw.RemoteWire } {
+    l.words_id = l.next_id
+    if daw.RemoteWire.send(std.bytes.of_str(daw.write_remote_words(l.next_id, words)), 0) != 0 { l.closed = true }
+    l.next_id += 1
+}
+
+/// Asks for `text`, by a name that this client has not used before.
+priv fn compose(mut l: Link, text: str) needs { daw.RemoteWire } {
+    l.asked = text.clone()
+    l.req = "client-${daw.RemoteWire.now_ms()}-${l.next_id}"
+    send_words(mut l, .Compose { req: l.req.clone(), text: text.clone() })
 }
 
 priv fn forget_all() -> i32 needs { daw.RemoteWire } {
@@ -137,6 +171,9 @@ priv fn track(l: Link, words: Vec<str>) -> u64 fails { Unclear } {
 priv fn switched(words: Vec<str>, ix: u64) -> bool fails { Unclear } {
     if ix < words.len() && words[ix] == "on" { true } else if ix < words.len() && words[ix] == "off" { false } else { fail Unclear {} }
 }
+
+/// There has to be a request before one can go back to it.
+priv fn asked(l: Link) fails { Unclear } { if l.req == "" { fail Unclear {} } }
 
 /// Does one step, and says which.
 priv fn do_step(mut l: Link, step: str) needs { daw.RemoteWire, std.sys.Stdio } fails { Unclear } {
@@ -169,6 +206,18 @@ priv fn do_step(mut l: Link, step: str) needs { daw.RemoteWire, std.sys.Stdio } 
                 listen(mut l, 33)
             }
             send(mut l, .Release)
+        }
+        "compose" => compose(mut l, std.text.trim(step[7..step.len()]))
+        "compose-again" => { asked(l)?; send_words(mut l, .Compose { req: l.req.clone(), text: l.asked.clone() }) }
+        "compose-cancel" => { asked(l)?; send_words(mut l, .Cancel { req: l.req.clone() }) }
+        "compose-new" => send_words(mut l, .Fresh)
+        "pick" => { asked(l)?; send_words(mut l, .Pick { req: l.req.clone(), version: number(words, 1)?.to_u64() }) }
+        "reconnect" => {
+            daw.RemoteWire.close()
+            let status = open(false, daw.WIRE_USE_KEY, "")
+            // The new connection is told everything again.
+            l.known = false
+            if status != 0 { say("not connected: ${why_not(status)}"); l.closed = true } else { say("${stamp(l)}  connected again") }
         }
         "wait" => listen(mut l, (number(words, 1)? * 1000.0).to_u64())
         "raw" => if daw.RemoteWire.send(std.bytes.of_str(step[4..step.len()].clone()), 0) != 0 { l.closed = true }

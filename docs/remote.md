@@ -27,7 +27,7 @@ What this does not cover: the identity is a random number, but it is sent in the
 
 ## Messages
 
-Each is its length in four bytes, the highest first, and then one JSON object in UTF-8. At most 1024 bytes go to the Mac and 65536 to the device; whoever announces more is disconnected. `v` is the version, 1. Fields that are not known are ignored. A higher version is refused, whatever else is in the message.
+Each is its length in four bytes, the highest first, and then one JSON object in UTF-8. At most 16384 bytes go to the Mac and 65536 to the device; whoever announces more is disconnected. `v` is the version, 1. Fields that are not known are ignored. A higher version is refused, whatever else is in the message.
 
 **To the Mac.** `id` is the sender's number for it, and comes back with the answer. Tracks go by the `id` in the state.
 
@@ -44,13 +44,24 @@ Each is its length in four bytes, the highest first, and then one JSON object in
 | `release` | | The fader or pan was let go |
 | `ping` | | Does nothing, and is answered even while the Mac is busy: whoever hears nothing can ask whether the Mac is still there |
 
+Requests in words are for Compose, and only `packages/remote/words.blood` reads them. The Mac refuses them until **Compose**, **Compose from paired devices** and the remote control are all on. This version of the app does not answer them yet: they are `unknown command`.
+
+| `cmd` | Fields | |
+|---|---|---|
+| `compose` | `req`, `text` | `text` is at most 4000 bytes, and loses its control characters |
+| `compose_cancel` | `req` | |
+| `compose_new` | | A new conversation |
+| `compose_pick` | `req`, `version` | One of the versions a request offered, from 1 to 3 |
+
+`req` is the device's own name for a request: 8 to 32 of `a-z`, `0-9` and `-`, never used twice. The device may send a `compose` again with the same `req` until it has an answer or sees the `req` in the state's log: the Mac does not run it twice.
+
 There is nothing else: no files, no projects, no plugins. The Mac's own rules hold, as if someone had clicked there.
 
 **From the Mac**, told apart by `news`:
 
-- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`.
+- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`. Also `compose`: `on`, `allowed` (devices may use it), `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200. The Mac does not fill it in yet.
 - `meters`: `position`, and `meters` with `id` (0 for the master), `l` and `r`, about 15 times a second while they move. A device that is slow gets fewer, never old ones.
-- `answer`: `id`, and `why`, which is empty if the command was carried out, or `malformed`, `too long`, `version`, `unknown command`, `value`, `track`, `recording` (not during one), `busy` (the Mac asks something, or exports) or `failed`.
+- `answer`: `id`, and `why`, which is empty if the command was carried out, or `malformed`, `too long`, `version`, `unknown command`, `value`, `track`, `recording` (not during one), `busy` (the Mac asks something, or exports) or `failed`. For requests in words also `compose off`, `not permitted` (devices may not), `no model` (its program is missing, or nobody is signed in) or `working` (on the last one). There an empty `why` means taken, not done: what comes of it is in the state.
 
 ## The iPhone's side
 

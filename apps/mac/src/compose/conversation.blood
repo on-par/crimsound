@@ -1,0 +1,82 @@
+/// The conversation: what was asked for, from where, and what came of it. In memory only. The model remembers its turns
+/// (`Compose.turns`); this is what people and devices see, and how a request is known that was sent twice.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum Stage { Asking, Again, Done, Question, Failed, Cancelled }
+
+pub struct Exchange {
+    /// The device's own id for a request from a device, else "mac-<n>".
+    req: str
+    from: From
+    said: str
+    stage: Stage = .Asking
+    /// The plan's sentence, the model's question, or why it failed.
+    reply: str = ""
+    /// Which tracks and bars it changed, in words: "Keys bars 1-4, Drums bars 1-4, tempo 84". Never notes.
+    changed: str = ""
+    /// `History.now_id` after the step it made, or 0.
+    step: u64 = 0
+    /// How many versions it offered, and which is on the timeline, from 1. 0 for none.
+    versions: u64 = 0
+    picked: u64 = 0
+    /// A new conversation begins here.
+    fresh: bool = false
+}
+pub const MAX_LOG: u64 = 24
+
+/// Begins an exchange, which is then the one in flight. With an empty `req` it gets one of this Mac's own.
+pub fn open_exchange(mut s: State, from: From, req: str, said: str) {
+    let id = req.clone()
+    while id == "" || (req == "" && s.knows_request(id)) {
+        s.compose.last_req += 1
+        id = "mac-${s.compose.last_req}"
+    }
+    s.compose.log.push(Exchange { req: id.clone(), from, said: said.clone(), fresh: s.compose.fresh })
+    while s.compose.log.len() > MAX_LOG { s.compose.log.drop_front(1) }
+    s.compose.fresh = false
+    s.compose.req = id
+}
+
+/// Where the exchange in flight is in the log.
+pub fn State.exchange_now(s: State) -> Option<u64> {
+    if s.compose.req == "" { return .None }
+    for i in 0..s.compose.log.len() { if s.compose.log[i].req == s.compose.req { return .Some(i) } }
+    .None
+}
+
+/// Whether the request in flight was made at the bar. Only then do its words go back there.
+pub fn State.asked_here(s: State) -> bool { if s.exchange_now() is .Some(i) { s.compose.log[i].from == .Bar } else { true } }
+
+pub fn set_stage(mut s: State, stage: Stage) { if s.exchange_now() is .Some(i) { s.compose.log[i].stage = stage } }
+
+/// Ends the exchange in flight with what the bar says of it, `Compose.reply`. `before` is `History.now_id` from before
+/// whatever it did.
+pub fn end_exchange(mut s: State, stage: Stage, before: u64, changed: str) {
+    if s.exchange_now() is .Some(i) {
+        s.compose.log[i].stage = stage
+        s.compose.log[i].reply = s.compose.reply.clone()
+        // A lower number is an undo.
+        if s.history.now_id > before {
+            s.compose.log[i].step = s.history.now_id
+            s.compose.log[i].changed = changed.clone()
+        }
+    }
+    s.compose.req = ""
+}
+
+/// What a plan changes, in words. Parts that name no place begin at `bar`, from 0.
+pub fn plan_changes(plan: Plan, bar: u64) -> str {
+    let out: Vec<str> = []
+    for p in plan.parts {
+        let name = p.track.trim()
+        if p.mode == "keep" { out.push("$name sound"); continue }
+        let r = try { p.render()? } catch { _ => continue }
+        let from = (r.start ?? bar * BAR_TICKS) / BAR_TICKS
+        out.push("$name bars ${from + 1}-${from + r.len / BAR_TICKS}")
+    }
+    if plan.tempo is .Some(bpm) { out.push("tempo ${std.text.fmt_f64_fixed(bpm, 0)}") }
+    for t in plan.tempos { out.push("tempo ${std.text.fmt_f64_fixed(t.bpm, 0)} from bar ${std.text.fmt_f64_fixed(std.f64.floor(t.bar), 0)}") }
+    for name in plan.remove { out.push("${name.trim()} removed") }
+    std.text.join(out, ", ")
+}

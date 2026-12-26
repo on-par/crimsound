@@ -1,0 +1,99 @@
+/// Asking a provider: starting its program or calling its service, and whether it can be asked at all.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum SignIn { Unknown, Checking, Missing, No, Yes }
+
+/// The provider in use: whether its program is signed in, or its service has a key.
+pub struct Accounts {
+    sign_in: SignIn = .Unknown
+    has_key: bool = false
+    /// A key that is being typed. It is in no file, and gone once the keychain has it.
+    key: str = ""
+}
+
+priv const ASK_SLOT: u32 = 0
+priv const CHECK_SLOT: u32 = 1
+priv const ASK_SECONDS: f64 = 240.0
+priv const CHECK_SECONDS: f64 = 15.0
+/// The most of an answer that is read.
+priv const MOST_ANSWER: u64 = 4_194_304
+
+pub fn State.composer(s: State) -> Provider { provider_named(s.settings.compose_provider) }
+
+/// Texts as the shim takes a list of them.
+priv fn listed(all: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for t in all {
+        for i in 0..t.len() { if t.byte(i) != 0 { out.push(t.byte(i)) } }
+        out.push(0)
+    }
+    out
+}
+
+/// False if it could not even be asked. Then the words stay in the field.
+pub fn start_ask(mut s: State, p: Provider, rules: str, request: str) -> bool needs { Audio } {
+    let model = s.settings.compose_model.clone()
+    if p.is_service() && p.model == "" && model.trim() == "" { s.compose.asked = ""; say_trouble(mut s, "Name a model for ${p.name} in the settings first."); return false }
+    let status = match ask_of(p, model, s.settings.compose_url, rules, request) {
+        .Run { program, args, env, unset, input } => Audio.ask_run(ASK_SLOT, std.bytes.of_str(program), listed(args), listed(env), listed(unset), std.bytes.of_str(input), ASK_SECONDS)
+        .Post { url, headers, input } => Audio.ask_post(ASK_SLOT, std.bytes.of_str(url), listed(headers), std.bytes.of_str(p.id), std.bytes.of_str(input), ASK_SECONDS)
+        .Nothing => ERR_ASK_START
+    }
+    s.compose.since_ms = s.engine.now_ms
+    if status == 0 { return true }
+    s.compose.asked = ""
+    say_trouble(mut s, ask_trouble(p, status))
+    false
+}
+
+priv fn ask_trouble(p: Provider, status: i32) -> str {
+    match status {
+        ERR_ASK_MISSING => "${p.name} is not installed: there is no program \"${p.program}\"."
+        ERR_ASK_TIME => "${p.name} took too long and was stopped."
+        ERR_ASK_URL => "The address has to begin with https://, or with http://localhost."
+        ERR_ASK_START => "${p.name} could not be reached."
+        _ => "${p.name} could not be asked (status $status)."
+    }
+}
+
+priv fn read_slot(slot: u32, which: u32) -> str needs { Audio } {
+    let none: [u8; 1] = [0]
+    let n = Audio.ask_read(slot, which, mut none[0..0])
+    if n <= 0 || n.to_u64() > MOST_ANSWER { return "" }
+    let len = n.to_u64()
+    let room = Vec.filled<u8>(len, 0)
+    if Audio.ask_read(slot, which, mut room.items.slice_mut(0, len)) != n { return "" }
+    std.text.from_utf8_lossy(room.view_of())
+}
+
+/// Finds out whether the provider can be asked. A program is asked itself, which costs nothing.
+pub fn check_sign_in(mut s: State) needs { Audio } {
+    let p = s.composer()
+    Audio.ask_cancel(CHECK_SLOT)
+    s.compose.accounts.sign_in = .Unknown
+    s.compose.accounts.has_key = p.is_service() && Audio.ask_key_has(std.bytes.of_str(p.id)) != 0
+    if !p.is_program() { return }
+    if Audio.ask_find(std.bytes.of_str(p.program)) == 0 { s.compose.accounts.sign_in = .Missing; return }
+    let args = sign_in_check(p)
+    if args.is_empty() { return }
+    let unset = match ask_of(p, "", "", "", "") { .Run { unset, .. } => listed(unset), _ => listed([]) }
+    if Audio.ask_run(CHECK_SLOT, std.bytes.of_str(p.program), listed(args), listed([]), unset, [], CHECK_SECONDS) == 0 { s.compose.accounts.sign_in = .Checking }
+}
+
+priv fn read_sign_in(mut s: State) needs { Audio } {
+    let status: i32 = 0
+    if Audio.ask_state(CHECK_SLOT, mut status) != ASK_DONE { return }
+    let out = read_slot(CHECK_SLOT, 0)
+    Audio.ask_cancel(CHECK_SLOT)
+    s.compose.accounts.sign_in = if signed_in(s.composer(), status == 0, out) { .Yes } else { .No }
+}
+
+/// Keeps a key in the keychain, or with none deletes the one there is.
+priv fn keep_key(mut s: State, key: str) needs { Audio } {
+    let p = s.composer()
+    s.compose.accounts.key = ""
+    let status = Audio.ask_key_set(std.bytes.of_str(p.id), std.bytes.of_str(key))
+    if status != 0 { s.message = "The keychain did not take that (status $status)" }
+    s.compose.accounts.has_key = Audio.ask_key_has(std.bytes.of_str(p.id)) != 0
+}

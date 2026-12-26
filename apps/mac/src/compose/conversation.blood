@@ -1,5 +1,6 @@
 /// The conversation: what was asked for, from where, and what came of it. In memory only. The model remembers its turns
-/// (`Compose.turns`); this is what people and devices see, and how a request is known that was sent twice.
+/// (`Compose.turns`); this is what people and devices see, and how a request is known that was sent twice. It also keeps
+/// the versions a request offered, and says when one may still take another's place.
 namespace daw
 
 @derive(Copy, Eq)
@@ -22,6 +23,12 @@ pub struct Exchange {
     picked: u64 = 0
     /// A new conversation begins here.
     fresh: bool = false
+    /// The versions themselves, the bar for parts that name none, and the tracks to mute or solo with each of them.
+    options: Vec<Plan> = []
+    bar: u64 = 0
+    mutes: Vec<PhraseAct> = []
+    /// `History.now_id` before that step. Without a step it is the state the exchange ended in.
+    base: u64 = 0
 }
 pub const MAX_LOG: u64 = 24
 
@@ -56,13 +63,114 @@ pub fn end_exchange(mut s: State, stage: Stage, before: u64, changed: str) {
     if s.exchange_now() is .Some(i) {
         s.compose.log[i].stage = stage
         s.compose.log[i].reply = s.compose.reply.clone()
-        // A lower number is an undo.
-        if s.history.now_id > before {
-            s.compose.log[i].step = s.history.now_id
-            s.compose.log[i].changed = changed.clone()
-        }
+        mark_step(mut s, i, before, changed)
     }
     s.compose.req = ""
+}
+
+priv fn mark_step(mut s: State, i: u64, before: u64, changed: str) {
+    // A lower number is an undo.
+    let made = s.history.now_id > before && !s.history.undo_ids.is_empty()
+    s.compose.log[i].step = if made { s.history.now_id } else { 0 }
+    // Not `before`: something of the person's may have become a step first.
+    s.compose.log[i].base = if made { s.history.undo_ids[s.history.undo_ids.len() - 1] } else { s.history.now_id }
+    s.compose.log[i].changed = if made { changed.clone() } else { "" }
+}
+
+pub fn State.exchange_of(s: State, req: str) -> Option<u64> {
+    if req == "" { return .None }
+    for i in 0..s.compose.log.len() { if s.compose.log[i].req == req { return .Some(i) } }
+    .None
+}
+
+/// The question that waits for an answer: only what was asked last, and not after a new conversation has begun.
+pub fn State.question(s: State) -> Option<u64> {
+    let n = s.compose.log.len()
+    if n == 0 || s.compose.fresh || s.compose.log[n - 1].stage != .Question { .None } else { .Some(n - 1) }
+}
+
+// Versions
+
+pub const SONG_CHANGED: str = "The song has changed since those versions. Undo that first, or ask for them again."
+
+/// What choosing a version comes to.
+@derive(Copy, Eq)
+pub enum PickWay {
+    /// The version on the timeline is the last step: it is taken back, and the other put in its place.
+    Replace
+    /// None of them is there, and the song is as it was before them.
+    Afresh
+    /// It is the one that is there.
+    Stays
+    /// `.Failed` if the song has changed since.
+    Refused { why: RemoteRefusal }
+}
+
+/// Keeps what a plan offers with the exchange in flight. Its first version is the one that was written.
+priv fn offer_versions(mut s: State, plan: Plan, acts: Vec<PhraseAct>) {
+    if plan.versions.len() < 2 { return }
+    let .Some(i) = s.exchange_now() else { return }
+    s.compose.log[i].versions = plan.versions.len()
+    s.compose.log[i].picked = 1
+    s.compose.log[i].options = plan.versions.clone()
+    s.compose.log[i].bar = s.compose.bar
+    s.compose.log[i].mutes = [a.clone() for a in acts if a is .Mute { .. } || a is .Solo { .. }]
+}
+
+/// Whether the song is as this exchange left it, or as it was before, by the numbers of the steps.
+priv fn State.left_by(s: State, e: Exchange) -> Option<PickWay> {
+    let h = s.history
+    let n = h.undo_ids.len()
+    if e.step != 0 && h.now_id == e.step && n > 0 && h.undo_ids[n - 1] == e.base { return .Some(.Replace) }
+    if h.now_id == e.base { return .Some(.Afresh) }
+    .None
+}
+
+/// Whether the version that was chosen is still what the song ends with.
+pub fn State.has_version(s: State, e: Exchange) -> bool { let way = s.left_by(e); way == .Some(.Replace) || (way == .Some(.Afresh) && e.step == 0) }
+
+pub fn State.pick_way(s: State, req: str, version: u64) -> PickWay {
+    if !s.lab(.Compose) { return .Refused { why: .ComposeOff } }
+    if s.shut() is .Some(why) { return .Refused { why } }
+    if s.asks() { return .Refused { why: .Working } }
+    let .Some(i) = s.exchange_of(req) else { return .Refused { why: .Value } }
+    let e = s.compose.log[i]
+    if version == 0 || version > e.options.len() { return .Refused { why: .Value } }
+    // The person has hold of something.
+    if !(s.drag is .Nothing) || s.touch.is_some() || s.writes_autos() { return .Refused { why: .Busy } }
+    if s.history.open.is_some() { return .Refused { why: .Failed } }
+    let .Some(way) = s.left_by(e) else { return .Refused { why: .Failed } }
+    if version == e.picked && (way == .Replace || e.step == 0) { .Stays } else { way }
+}
+
+/// Another version is there now. The model is told, or it would go on from the first.
+priv fn note_version(mut s: State, i: u64, version: u64, changed: str) {
+    let before = s.compose.log[i].base
+    mark_step(mut s, i, before, changed)
+    s.compose.log[i].picked = version
+    s.compose.log[i].reply = s.compose.reply.clone()
+    let req = s.compose.log[i].req.clone()
+    for t in mut s.compose.turns { if t.id == req { t.note = "The person chose version $version." } }
+}
+
+/// The numbers of the steps begin anew with every song, so versions made for another one may not be chosen here.
+pub fn drop_old_versions(mut s: State) {
+    let last = s.history.last_id
+    if last < s.compose.seen_id { for e in mut s.compose.log { e.options.clear(); e.versions = 0; e.picked = 0; e.step = 0 } }
+    s.compose.seen_id = last
+}
+
+// What changed
+
+priv fn both(a: str, b: str) -> str { if a == "" { b.clone() } else if b == "" { a.clone() } else { "$a, $b" } }
+
+/// What an act changes in the song. Playing, looping and the metronome are none of that.
+priv fn act_changes(act: PhraseAct) -> str {
+    match act {
+        .Mute { track, on } => "${track.trim()} ${if on { "muted" } else { "unmuted" }}"
+        .Solo { track, on } => "${track.trim()} ${if on { "solo" } else { "no longer solo" }}"
+        _ => ""
+    }
 }
 
 /// What a plan changes, in words. Parts that name no place begin at `bar`, from 0.

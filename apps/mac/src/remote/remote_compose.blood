@@ -1,0 +1,97 @@
+/// Composing from a paired device: what its requests in words may do, and what it is told of them. A device hears the
+/// words of a conversation and what became of them, never how: no plan, no notes, no model, no account, no path.
+namespace daw
+
+/// How many requests of devices are remembered after the log has forgotten them.
+pub const MOST_ASKED: u64 = 4096
+
+/// Whether a device has asked for this before. The log alone forgets after `MAX_LOG`, and a device that was away for
+/// long may send its last request once more.
+pub fn State.asked_before(s: State, req: str) -> bool { s.remote.asked.contains(req) || s.knows_request(req) }
+
+pub fn note_asked(mut s: State, req: str) {
+    if s.remote.asked.contains(req) { return }
+    s.remote.asked.push(req.clone())
+    while s.remote.asked.len() > MOST_ASKED { s.remote.asked.drop_front(1) }
+}
+
+/// Why a device's words are refused now, or nothing. A request that was taken before is not refused: the device only
+/// missed the answer.
+pub fn State.refuses_words(s: State, words: RemoteWords) -> Option<RemoteRefusal> {
+    if words is .Compose { req, .. } && s.asked_before(req) { return .None }
+    // Whoever may not ask may not cancel, forget or choose either.
+    if !s.lab(.Compose) { return .Some(.ComposeOff) }
+    if !s.lab(.RemoteCompose) { return .Some(.NotPermitted) }
+    let why: Option<RemoteRefusal> = match words {
+        .Compose { .. } => s.takes_request(.Device)
+        .Pick { .. } => s.shut()
+        .Cancel { req } => return if s.asked_before(req) { .None } else { .Some(.Failed) }
+        .Fresh => return .None
+    }
+    if why.is_some() { return why }
+    // A drag at the Mac knows its clip or note by a place that a plan would change.
+    if s.drag is .Nothing { .None } else { .Some(.Busy) }
+}
+
+/// Does what a device asked for in words, or says why not. Nothing means taken: what comes of it is in the state.
+pub fn obey_words(mut s: State, words: RemoteWords) -> Option<RemoteRefusal> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.refuses_words(words) is .Some(why) { return .Some(why) }
+    match words {
+        .Compose { req, text } => {
+            if s.asked_before(req) { return .None }
+            if request_compose(mut s, .Device, req, text) is .Some(why) { return .Some(why) }
+            note_asked(mut s, req)
+        }
+        // One that is over already is as the device wants it.
+        .Cancel { req } => { let _ = cancel_request(mut s, req) }
+        .Fresh => forget_conversation(mut s)
+        .Pick { req, version } => return pick_version(mut s, req, version)
+    }
+    .None
+}
+
+/// Compose as devices see it. Without the permission they learn that they have none, and nothing of what was said.
+pub fn remote_compose_state(s: State) -> RemoteComposeState {
+    let on = s.lab(.Compose)
+    if !s.lab(.RemoteCompose) { return RemoteComposeState { on, ..RemoteComposeState {} } }
+    let sign_in = s.compose.accounts.sign_in
+    let log: Vec<RemoteExchange> = []
+    for i in s.compose.log.len().saturating_sub(MAX_REMOTE_LOG)..s.compose.log.len() { log.push(s.told_exchange(s.compose.log[i])) }
+    RemoteComposeState {
+        on, allowed: true, ready: sign_in != .Missing && sign_in != .No, who: clean_line(s.composer().name, MAX_REMOTE_NAME)
+        busy: if s.asks() { s.compose.req.clone() } else { "" }, log
+    }
+}
+
+priv fn State.told_exchange(s: State, e: Exchange) -> RemoteExchange {
+    let reply = if e.stage == .Failed { told_failure(e.reply) } else if s.tells_too_much(e.reply) { "Done." } else { e.reply.clone() }
+    RemoteExchange {
+        req: e.req.clone(), said: clean_line(e.said, MAX_REMOTE_SAID), stage: stage_word(e.stage), reply: clean_line(reply, MAX_REMOTE_SAID)
+        changed: clean_line(e.changed, MAX_REMOTE_CHANGED), versions: e.versions, picked: e.picked, fresh: e.fresh
+    }
+}
+
+priv fn stage_word(stage: Stage) -> str {
+    match stage { .Asking => "asking", .Again => "again", .Done => "done", .Question => "question", .Failed => "failed", .Cancelled => "cancelled" }
+}
+
+/// Why a request failed, for a device. What a program or a service says of its trouble may name the account, a key, the
+/// model or a folder, and what is wrong with a plan quotes its notes. So only sentences known to be the app's own go
+/// out as they are, and a new one goes out as the last of these until it is listed.
+pub fn told_failure(why: str) -> str {
+    for own in ["Stop recording first.", "Nothing can be written while ", "There is no track called ", "I know simple phrases only"] { if why.starts_with(own) { return why.clone() } }
+    if why.starts_with("Name a model for ") { return "A model has to be named first, in Compose's settings on the Mac." }
+    if why.contains(" is not installed: ") { return "The program that composes is not installed on the Mac." }
+    if why.ends_with(" took too long and was stopped.") { return "It took too long and was stopped." }
+    if why.contains(" answered, but not with music I can read.") { return "It answered, but not with music that can be read." }
+    "It gave no answer that could be used. Compose on the Mac says why."
+}
+
+/// Whether a model's sentence holds what is no device's business. It is asked for one sentence on the music, so this is
+/// for one that goes astray.
+priv fn State.tells_too_much(s: State, text: str) -> bool {
+    for part in ["{", "}", "/Users/", "~/", "file:", s.settings.compose_model.trim(), s.settings.compose_url.trim(), s.composer().model, s.project.dir.clone(), s.support.clone()] {
+        if part != "" && text.contains(part) { return true }
+    }
+    false
+}

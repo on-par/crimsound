@@ -23,7 +23,12 @@ pub struct Remote {
     meters_text: str = ""
     state_ms: u64 = 0
     meters_ms: u64 = 0
+    /// The requests in words that devices have made. See `State.asked_before`.
+    asked: Vec<str> = []
 }
+
+/// As it is when the service starts or stops: what devices have asked for is still not to be done twice.
+pub fn Remote.again(r: Remote, on: bool) -> Remote { Remote { on, page: r.page, asked: r.asked.clone(), ..Remote {} } }
 
 /// While something moves the state goes out at most this often, and the meters.
 priv const STATE_MS: u64 = 40
@@ -34,7 +39,7 @@ priv const MOST_COMMANDS: u64 = 128
 /// Runs after every message. Commands are only taken with a tick, so that none is carried out within another.
 pub fn serve_remote(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if s.settings.remote_on != s.remote.on {
-        s.remote = Remote { on: s.settings.remote_on, page: s.remote.page }
+        s.remote = s.remote.again(s.settings.remote_on)
         if s.remote.on { Audio.remote_start(MAX_REMOTE_COMMAND.to_u32()) } else { Audio.remote_stop() }
     }
     if !s.remote.on { return }
@@ -111,6 +116,11 @@ priv fn reply_to(link: u32, a: RemoteAnswer) needs { Audio } { Audio.remote_send
 priv fn obey(mut s: State, text: Vec<u8>) -> RemoteAnswer needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let id: u64 = 0
     try {
+        if read_remote_words(text.view_of())? is .Some(asked) {
+            id = asked.id
+            if obey_words(mut s, asked.words) is .Some(why) { fail why }
+            return RemoteAnswer { id, ..RemoteAnswer {} }
+        }
         let r = read_remote_command(text.view_of())?
         id = r.id
         let was = s.engine.recording != 0

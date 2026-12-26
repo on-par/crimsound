@@ -1,17 +1,19 @@
 # Composing by words
 
-Words become a plan, and a plan becomes notes. A model never touches the session: it answers with a small JSON object, which is checked, and only then applied, as one step of undo. It is off until the user turns it on under **Settings > Labs**. The parts:
+Words become a plan, and a plan becomes notes. The model answers with a small JSON object, which is checked, and only then applied, as one step of undo. A program that can be held to CrimSound's own tools may work [step by step](#step-by-step) instead. Either way a model never touches the session itself: all it wants goes through `carry_out`, and so through the messages a click would send. It is off until the user turns it on under **Settings > Labs**. The parts:
 
 | Where | What |
 |---|---|
 | `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`), phrases that need no model (`phrase`), and a plan into a `Session` (`perform`) |
 | `apps/mac/ffi/ask.m` | Starts a program or posts to a service, with a time limit. The keys, in the keychain |
 | `apps/mac/ffi/speech.m` | Speech to text, on this Mac only, and answers read out |
-| `apps/mac/src/compose` | The bar, the page in the settings, and waiting for all of these |
+| `apps/mac/src/compose` | The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step |
+| `packages/mcp`, `apps/mcp`, `apps/mac/src/mcp` | The tools for that, which other AI programs can use too: see [mcp.md](mcp.md) |
+| `apps/ios/src/compose` | The iPhone's page, which sends requests to the Mac: see [remote.md](remote.md) |
 
 ## The way of a request
 
-1. Speech or typing gives text.
+1. Speech or typing at the Mac, or a paired device, gives text. `request_compose` in `door.blood` takes it or says why not. One request is in flight at a time.
 2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". With **No model**, `read_phrase` takes the rest.
 3. Anything else goes to the provider: `compose_rules`, and `compose_request` with the tracks, tempo and notes there are and the last turns.
 4. `read_plan` reads the answer. If it is no plan, the reason is sent back once.
@@ -22,6 +24,27 @@ What was asked, what came of it and what it changed is in `Compose.log`, the las
 ## A question back
 
 An answer with `ask` changes nothing. The exchange becomes `Stage.Question`, the question stands over the bar, and the next request is the answer, because the model gets the last turns with every request. The bar takes the keyboard if the request was typed. If it was said, it does not, so that V stays the key to talk with.
+
+## Step by step
+
+With **Let it work step by step** on Compose's page, a program is started with CrimSound's tools and does the work itself: `get_project` and `get_notes` to look, `write_music` and the others to change. This needs the **MCP server** lab, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
+
+- It is told `compose_tool_rules`, and a request without the notes, which it can look up.
+- It gets a token for this request alone, which ties its connection to it: see [mcp.md](mcp.md#programs-that-compose-starts). It has 8 minutes.
+- All it changes is one step of undo, however many tools it calls, unless you change something in between. The log keeps which tracks and bars that was.
+- It ends with one sentence, which is the reply. If it fails or is cancelled half way, what it had written stays, the reply says so, and one undo takes it back.
+- It asks back as with a plan: `{"ask": "..."}` in place of the sentence, before it has changed anything. `write_music` takes no `ask`. Versions work the same way, `{"versions": [...]}`. A plan in place of the sentence is applied if nothing was written with tools, and else only its `say` counts.
+
+**Only a program that can be shown to have CrimSound's tools and no others gets `tool_args`.** A track's name can talk a model into things, so it must not have a shell, files or the web. What was found, with the versions of December 2026:
+
+| Program | |
+|---|---|
+| Claude Code 2.1.355 | Can. `--tools ""` leaves none of its own tools, `--strict-mcp-config` no other server, and `--restricted` with an empty `--setting-sources` none of the person's hooks, plugins or instructions. A stand-in for its model that called Bash, Read, Write, WebFetch, Task and another server's tool was refused each |
+| Codex 0.179.0 | Cannot. It has only switches that turn single features off. With all of them off it still offers `apply_patch`, which edits files |
+| OpenCode 2.2.5 | Cannot. It reaches MCP tools only through its `execute`, which also has `fetch` |
+| Copilot 1.0.18 | Not shown. `--available-tools` seems to do it, but the account's policy refuses every request |
+
+To look again, start the program against a server of your own in place of its model, and read the list of tools it sends.
 
 ## Versions
 
@@ -35,7 +58,7 @@ A `mute` or `solo` in `do` belongs to the step and comes with every version. `pl
 
 ## Answers read out
 
-With `Settings.compose_speak` the app reads its answers out, if they were asked for at the Mac. `State.may_speak` says when: never during a recording, while an input is open (an armed audio track opens one), or while Compose listens. `speech.m` checks the same every 5 ms on a queue of its own and stops, so it also falls silent when the main thread is busy opening an input.
+With `Settings.compose_speak` the app reads its answers out, if they were asked for at the Mac. `State.may_speak` says when: never during a recording, while an input is open (an armed audio track opens one), or while Compose listens. The page says so in few words. `speech.m` checks the same every 5 ms on a queue of its own and stops, so it also falls silent when the main thread is busy opening an input.
 
 ## A plan
 
@@ -74,7 +97,7 @@ With `Settings.compose_speak` the app reads its answers out, if they were asked 
 | `answer` | `text`: all it writes, if it ends well. `json`: one object. `lines`: objects, one a line |
 | `text_at`, `where`, `error_at`, `joins` | The field with the text, such as `item.text`. What an object must have, `field=value`, or not have, `field!=value`. The field that says what went wrong: if it is `text_at` too, it does so in the objects that `where` leaves out. The last text counts, or with `joins` all of them together |
 | `check`, `check_json_true`, `check_lacks` | Arguments to find out whether it is signed in. It must end well and not write `check_lacks`; with `check_json_true` only that field must be true. Without `check` it cannot say |
-| `tool_args`, `tool_env` | Instead of `args`, and besides `env`, when it works through the MCP server. `{mcp_config}`, `{helper}` and `{token}` are replaced too. Without them it writes plans only |
+| `tool_args`, `tool_env` | Instead of `args`, and besides `env`, when it works through the MCP server. `{mcp_config}`, `{helper}` and `{token}` are replaced too. Without them it writes plans only. `{mcp_config}` is `{"mcpServers":{"crimsound":{...}}}`, and the token has to reach the helper as `CRIMSOUND_MCP_WORK`: `"tool_env": ["CRIMSOUND_MCP_WORK={token}"]`, if the program passes its environment on |
 | `sign_in`, `account` | Shown, never run |
 | `tried` | Whether it has answered somebody. If not, the page says "Untried" |
 
@@ -88,11 +111,12 @@ Until the user chooses one, or one has been sent a request, the first in the lis
 
 **Try** on the page sends a provider "Answer with the word ok." and nothing of the project. Copilot and the services are marked as untried: nobody has had an answer from them yet.
 
-A built-in program is given its text and nothing else: no tools, an empty folder to run in, no shell between. A model that can be talked into something by a track's name can then still only write a plan.
+A built-in program that writes a plan is given its text and nothing else: as few tools as its flags allow, an empty folder to run in, no shell between.
 
 ## What is sent, and what is kept
 
 - The provider gets the words, the last six requests with their plans, and the names, tempo and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
+- Step by step it is sent the words, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. Never audio or a path.
 - Programs run as the user and use their own sign-in. The app starts them and does not read their credentials, and of what a sign-in check writes it keeps only whether somebody is signed in. The descriptions of Claude Code and Codex take `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` out of their environment, so that they use the plan and not a key.
 - A user's own program gets the same text as the others. What it does with it, only its maker knows.
 - Keys are in the login keychain. Blood code never gets one back: it writes `{key}` in a header, and `ask.m` puts it in. Services need HTTPS, except on this Mac, and redirects are not followed.
@@ -101,5 +125,5 @@ A built-in program is given its text and nothing else: no tools, an empty folder
 ## Limits
 
 - 4/4 only, as the rest of the app. Tempo changes jump.
-- 32 parts a plan, 512 bars a part, 4 minutes for an answer.
+- 32 parts a plan, 512 bars a part, 4 minutes for an answer, 8 step by step.
 - It is one of the labs: `State.lab` says whether it is there, and is the one place for it, if that should ever depend on more than a setting.

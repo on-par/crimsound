@@ -22,7 +22,7 @@ What is drawn or heard has no tests: say so in the pull request, and say what yo
 
 ## Modules
 
-`apps/` holds the programs, each a Blood package: the Mac app in `apps/mac`, the iPhone app in `apps/ios`, and a test client for the Mac's remote control in `apps/remote-client`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
+`apps/` holds the programs, each a Blood package: the Mac app in `apps/mac`, the iPhone app in `apps/ios`, the helper through which AI programs reach the Mac app in `apps/mcp`, and a test client for the Mac's remote control in `apps/remote-client`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
 
 A module is a folder. One stream of work should stay inside one or two of them.
 
@@ -34,6 +34,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
 | `packages/remote-link` | The connection of a remote control, for the iPhone app and the test client: finding Macs, the keys, the encrypted link. It knows nothing of what the messages say | its own: `ffi/link.m` |
 | `packages/compose` | From words to music: what a model is told, how each provider is asked and answers, the plan that comes back, and putting it into a `Session`. No service, no keys, no C, no UI | |
+| `packages/mcp` | What an AI program and the Mac app say to each other over the Model Context Protocol: the messages, the list of tools, and what a call asks for. Text in, values out. No service, no C, no UI | |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_mac.h`, `mac.h`, `output.c`, `resample.c` |
 | `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
@@ -50,15 +51,18 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/export` | Export and its presets | |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project, and the labs: features behind a switch | |
-| `apps/mac/src/compose` | Compose by words: its bar and page in the settings, asking, speech, applying a plan | `ask.m`, `speech.m` |
+| `apps/mac/src/compose` | Compose by words: its bar and page in the settings, the conversation, asking, working with tools (`tools`), speech, applying a plan. `door` is the one way into a session for all that is not the person's own hand | `ask.m`, `speech.m` |
+| `apps/mac/src/mcp` | The MCP server: its page in the settings, its connections, and what each tool does. Only `mcp_session` knows the session | `gate.m` |
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
 | `apps/ios/src/app` | The iPhone app's state, the bar with its pages, and the functions UIKit calls | in `apps/ios/host`: `main.m`, `metal.m` |
 | `apps/ios/src/files` | Its project folder: opening, saving, what to ask first, and which audio is there. It decides, and the C code beside it picks, reads and writes. `make test-ios-files` cuts saving off at every step | in `apps/ios/host`: `files.m`, `project_folder.m` |
 | `apps/ios/src/timeline` | Its timeline: tracks, clips, notes, scrolling and zoom | |
 | `apps/ios/src/remote` | Its remote control: Macs and pairing, the transport and the mixer. `remote` has the state and no connection, `remote_wire` ties it to `packages/remote-link` | in `apps/ios/host`: `remote.m` |
+| `apps/ios/src/compose` | Its page for composing on the Mac by talking or typing: what is missing, the request on its way, and the conversation as the Mac tells it. `compose` has the state and no service, `compose_wire` the speech | in `apps/ios/host`: `speech.m` |
 | `apps/ios/src/player` | Playing the project without a Mac: loading its audio, telling the engine what it is, the transport bar, the playhead, and which plugins are missed. `App.show` gives it the project that was opened, and `Player.hear` its audio, file by file as it arrives. Its tests render from the real engine, through `no_host.c` | in `apps/ios/host`: `player.m`, the output on `AVAudioSession` and RemoteIO, and `absent.c`, what the engine asks for and an iPhone lacks. Xcode compiles these and `packages/engine/ffi` |
+| `apps/mcp` | The helper that an AI program starts: MCP on its input and output, and the Mac app's socket behind it. It answers by itself what needs no project | its own: `ffi/pipe.c` |
 
-`*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp`, `packages/engine` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out, and [docs/compose.md](docs/compose.md) what composing by words sends, and how to add a provider.
+`*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp`, `packages/engine` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out, [docs/compose.md](docs/compose.md) what composing by words sends, and how to add a provider, and [docs/mcp.md](docs/mcp.md) the tools for AI programs and who gets in.
 
 ## Adding to a feature
 

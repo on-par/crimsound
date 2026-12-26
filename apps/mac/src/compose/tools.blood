@@ -1,0 +1,113 @@
+/// Composing step by step: the program that is asked gets CrimSound's own tools, through the MCP server, and looks and
+/// writes with them until it is done. What it says at the end is only a sentence. Here is when that is so, how such a
+/// program is started, which connection is its own, and what is kept of what it did.
+///
+/// A token ties the connection to the request. It is made anew each time a program is started, reaches the helper in the
+/// program's environment, and is worth nothing once the request is over. It is never logged.
+namespace daw
+
+/// A request that is answered with tools. Without a `token` there is none.
+pub struct ToolRun {
+    token: str = ""
+    /// `History.now_id` after the last step it made and the state before that, or 0, and what it changed, in words.
+    step: u64 = 0
+    base: u64 = 0
+    changed: str = ""
+}
+
+/// Working with tools takes many short answers in place of one.
+priv const TOOLS_SECONDS: f64 = 480.0
+/// The longest sentence that is kept of an answer, in bytes.
+priv const MOST_SAID: u64 = 500
+priv const PART_STAYS: str = "What it had written stays: Undo takes it back."
+
+/// Whether its description says how to give it CrimSound's tools and no others.
+pub fn takes_tools(p: Provider) -> bool { if p.about is .Some(f) { !f.tool_args.is_empty() } else { false } }
+
+/// Whether this provider would work with tools now: the person wants it, it can, and the server is there for it.
+pub fn State.uses_tools(s: State, p: Provider) -> bool {
+    s.settings.compose_tools && s.lab(.Mcp) && s.mcp.on && s.mcp.status == 0 && s.mcp.helper_there && takes_tools(p)
+}
+
+/// What the page says below the switch.
+pub fn State.tools_words(s: State, p: Provider) -> str {
+    if !takes_tools(p) {
+        if p.own { return "Its description has no \"tool_args\", so it writes a whole plan." }
+        return if p.is_program() { "It cannot be held to CrimSound's tools, so it writes a whole plan." } else { "It writes a whole plan at once, with or without this." }
+    }
+    if !s.settings.compose_tools { return "" }
+    if s.mcp.status != 0 { return "The MCP server cannot listen, so it writes a whole plan." }
+    if s.mcp.helper != "" && !s.mcp.helper_there { return "The server's helper is missing, so it writes a whole plan." }
+    if p.own { "It gets CrimSound's tools, and whatever else its description says." } else { "It gets CrimSound's tools and no others: no files, web or commands." }
+}
+
+/// How to ask. With a token the program works with tools, without one it writes a plan.
+pub fn State.ask_call(s: State, p: Provider, request: str, token: str) -> AskCall {
+    if token == "" { return ask_of(p, s.settings.compose_model, s.settings.compose_url, compose_rules(), request) }
+    let config = "{\"mcpServers\":{\"crimsound\":{\"type\":\"stdio\",\"command\":${std.json.encode(s.mcp.helper.clone())},\"args\":[]}}}"
+    tool_call(p, s.settings.compose_model, compose_tool_rules(), request, ToolSeat { mcp_config: config, helper: s.mcp.helper.clone(), token: token.clone() })
+}
+
+/// 32 random letters, or "" if there are none to be had.
+priv fn new_token() -> str needs { Audio } {
+    let room = Vec.filled<u8>(32, 0)
+    if Audio.ask_token(mut room.items.slice_mut(0, 32)) != 0 { return "" }
+    std.text.from_utf8_slice(room.view_of()) ?? ""
+}
+
+// The connection
+
+/// The work of the request in flight, for a helper that has its token.
+pub fn State.work_of_token(s: State, token: str) -> Option<u64> {
+    if token == "" || !s.asks() || token != s.compose.tools.token { .None } else { .Some(s.compose.work) }
+}
+
+/// Whether a connection may go on. One that belongs to a request ends with it, even if its program lives on.
+pub fn State.link_lives(s: State, l: McpLink) -> bool { !l.fixed || (s.asks() && s.compose.tools.token != "" && l.work == s.compose.work) }
+
+/// Whether the last step is this work's. Only that may be taken back by a program that Compose has started.
+pub fn State.made_last(s: State, work: u64) -> bool { work != 0 && s.history.work == work && s.history.work_id == s.history.now_id && !s.history.undo_ids.is_empty() }
+
+/// Keeps what a tool did for the request in flight. Call after a change; `undone` if it was its own step taken back.
+pub fn note_tool(mut s: State, what: str, undone: bool) {
+    if undone { s.compose.tools.step = 0; s.compose.tools.base = 0; s.compose.tools.changed = ""; return }
+    let n = s.history.undo_ids.len()
+    if n == 0 { return }
+    s.compose.tools.step = s.history.now_id
+    s.compose.tools.base = s.history.undo_ids[n - 1]
+    if !s.compose.tools.changed.contains(what) { s.compose.tools.changed = both(s.compose.tools.changed, what) }
+}
+
+// The end
+
+/// Whether an answer is to be read as a plan after all: it looks like one, and nothing has been written with the tools.
+pub fn State.plan_after_all(s: State, answer: str) -> bool { s.compose.tools.token == "" || (s.compose.tools.step == 0 && answer.contains("{")) }
+
+/// What a program that worked with tools says at the end: whether it is a question, and the text.
+pub fn tools_said(answer: str) -> (bool, str) {
+    let text = answer.trim()
+    // The music is there, so of a plan only its words count.
+    if text.contains("{") {
+        let plan = try { read_plan(text)? } catch { BadPlan { .. } => return (false, "Done.") }
+        if plan.is_question() { return (true, plan.ask.trim()) }
+        text = plan.say.trim()
+    }
+    let flat = std.text.join([w.clone() for w in text.replace("\n", " ").split(" ") if w != ""], " ")
+    (false, if flat == "" { "Done." } else { flat[0..flat.floor_char_boundary(MOST_SAID)].clone() })
+}
+
+priv fn finish_tools(mut s: State, said: str, answer: str) needs { Audio } {
+    let here = s.asked_here()
+    let (question, text) = tools_said(answer)
+    let changed = s.compose.tools.changed.clone()
+    s.compose.asked = ""
+    s.compose.request = ""
+    s.compose.reply = text.clone()
+    s.compose.trouble = false
+    keep_turn(mut s, said, text)
+    let n = s.compose.turns.len()
+    if changed != "" && n > 0 && s.compose.turns[n - 1].id == s.compose.req { s.compose.turns[n - 1].note = "You changed: $changed." }
+    end_exchange(mut s, if question { .Question } else { .Done }, s.history.now_id, "")
+    if question && s.takes_answer(here) { s.compose.typing = true }
+    speak(mut s, here)
+}

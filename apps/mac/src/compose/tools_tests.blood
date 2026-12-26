@@ -1,0 +1,191 @@
+namespace daw
+
+/// Everything on that working with tools needs, and Claude Code in use.
+priv fn tooling() -> State {
+    let s = State.new()
+    s.settings.compose_on = true
+    s.settings.compose_tools = true
+    s.settings.mcp_on = true
+    s.mcp.on = true
+    s.mcp.helper = "/My Apps/\"CrimSound\".app/crimsound-mcp"
+    s.mcp.helper_there = true
+    forget_history(mut s)
+    s
+}
+
+/// A request in flight whose program has been given a token.
+priv fn tooling_asked() -> State {
+    let s = tooling()
+    open_exchange(mut s, .Bar, "", "a bass")
+    s.compose.work = s.new_work()
+    s.compose.asked = "a bass"
+    s.compose.tools.token = "abcd"
+    s
+}
+
+/// A change by a tool, as `carry_out` and `call_tool` make it, without the engine.
+priv fn tool_step(mut s: State, work: u64, bpm: f32, what: str) {
+    let before = s.history.now_id
+    s.session.bpm = bpm
+    commit(mut s)
+    fold_step(mut s, work, before, "Compose")
+    note_tool(mut s, what, false)
+}
+
+/// A call as text, to compare it whole.
+priv fn call_text(c: AskCall) -> str {
+    match c {
+        .Run { program, args, env, unset, input } => "$program\n${std.text.join(args, "\n")}\n--\n${std.text.join(env, "\n")}\n--\n${std.text.join(unset, "\n")}\n--\n$input"
+        .Post { url, headers, input } => "$url\n${std.text.join(headers, "\n")}\n$input"
+        .Nothing => "nothing"
+    }
+}
+
+/// As `start_ask` asks, with "abcd" for the token.
+priv fn tooling_call(s: State, p: Provider) -> str { call_text(s.ask_call(p, "REQUEST", if s.uses_tools(p) { "abcd" } else { "" })) }
+
+test "without the switch, the server, its helper or tool_args the call is the one for a plan, byte for byte" {
+    let s = tooling()
+    let claude = provider_named("claude-code")
+    let plain = call_text(ask_of(claude, "", "", compose_rules(), "REQUEST"))
+    assert tooling_call(s, claude) != plain
+    s.settings.compose_tools = false
+    assert tooling_call(s, claude) == plain
+    s.settings.compose_tools = true
+    s.settings.mcp_on = false
+    assert tooling_call(s, claude) == plain
+    s.settings.mcp_on = true
+    s.mcp.status = ERR_GATE_TAKEN
+    assert tooling_call(s, claude) == plain
+    s.mcp.status = 0
+    s.mcp.helper_there = false
+    assert tooling_call(s, claude) == plain
+    s.mcp.helper_there = true
+    for p in providers() { if p.id != "claude-code" { assert !s.uses_tools(p) && tooling_call(s, p) == call_text(ask_of(p, "", "", compose_rules(), "REQUEST")) } }
+}
+
+test "with tools the program gets the helper, its rules and the token, which is no argument" {
+    let s = tooling()
+    let .Run { args, env, input, .. } = s.ask_call(provider_named("claude-code"), "REQUEST", "abcd") else { assert false; return }
+    let at = args.len()
+    for i in 0..args.len() { if args[i] == "--mcp-config" { at = i } }
+    assert at < args.len() && args[at + 1] == r#"{"mcpServers":{"crimsound":{"type":"stdio","command":"/My Apps/\"CrimSound\".app/crimsound-mcp","args":[]}}}"#
+    assert args.contains(compose_tool_rules()) && input == "REQUEST" && env == ["CRIMSOUND_MCP_WORK=abcd"]
+    for a in args { assert !a.contains("abcd") }
+}
+
+test "a token gets its request's work while that is in flight, and nothing before or after" {
+    let s = tooling_asked()
+    let .Some(l) = mcp_admit(mut s, 7, "abcd") else { assert false; return }
+    assert l.fixed && l.work == s.compose.work && s.link_lives(l)
+    for wrong in ["abce", "abc", "abcde", "ABCD", " "] { assert mcp_admit(mut s, 8, wrong).is_none() }
+    // A person's own program has nothing to do with it.
+    let .Some(own) = mcp_admit(mut s, 9, "") else { assert false; return }
+    assert !own.fixed && own.work != l.work
+    s.compose.asked = ""
+    end_exchange(mut s, .Done, s.history.now_id, "")
+    assert mcp_admit(mut s, 7, "abcd").is_none() && !s.link_lives(l) && s.link_lives(own)
+    // Nor does the next request take over what is left of the last one.
+    open_exchange(mut s, .Bar, "", "drums")
+    s.compose.work = s.new_work()
+    s.compose.asked = "drums"
+    s.compose.tools.token = "efgh"
+    assert !s.link_lives(l) && mcp_admit(mut s, 7, "abcd").is_none() && mcp_admit(mut s, 7, "efgh").is_some()
+}
+
+test "a request that asks for a plan admits nobody with a token" {
+    let s = tooling_asked()
+    s.compose.tools.token = ""
+    assert mcp_admit(mut s, 1, "").is_some() && mcp_admit(mut s, 1, "abcd").is_none()
+}
+
+test "the request in flight does not stand in its own program's way" {
+    let s = tooling_asked()
+    assert s.takes_request(.Tool) == .Some(.Working) && s.shut().is_none()
+    let write = read_mcp_tool("write_music", r#"{"tempo":90}"#)?
+    assert s.mcp_refuses(write).is_none()
+    s.engine.recording = 1
+    assert s.mcp_refuses(write).is_some()
+}
+
+test "all the tools of one request are one step, and the log says which and what it changed" {
+    let s = tooling_asked()
+    let steps = s.history.undo.len()
+    tool_step(mut s, s.compose.work, 90.0, "Bass bars 1-4")
+    tool_step(mut s, s.compose.work, 91.0, "Bass level")
+    tool_step(mut s, s.compose.work, 92.0, "Bass level")
+    assert s.history.undo.len() == steps + 1 && s.history.undo_names[steps] == "Compose" && s.made_last(s.compose.work)
+    s.compose.asked = ""
+    s.compose.reply = "A bass, softly."
+    end_exchange(mut s, .Done, s.history.now_id, "")
+    let e = s.compose.log[0].clone()
+    assert e.stage == .Done && e.reply == "A bass, softly." && e.changed == "Bass bars 1-4, Bass level" && e.step == s.history.now_id && e.base == s.history.undo_ids[steps]
+    assert s.compose.tools.token == "" && s.compose.tools.step == 0
+}
+
+test "what the person changes in between is not the request's to take back" {
+    let s = tooling_asked()
+    assert !s.made_last(s.compose.work) && !s.made_last(0)
+    tool_step(mut s, s.compose.work, 90.0, "tempo 90")
+    let made = s.history.now_id
+    s.session.metronome = true
+    s.session.bpm = 120.0
+    commit(mut s)
+    assert !s.made_last(s.compose.work)
+    end_exchange(mut s, .Done, s.history.now_id, "")
+    assert s.compose.log[0].step == made && s.compose.log[0].changed == "tempo 90"
+}
+
+test "a request that took its own changes back has changed nothing" {
+    let s = tooling_asked()
+    tool_step(mut s, s.compose.work, 90.0, "tempo 90")
+    note_tool(mut s, "", true)
+    end_exchange(mut s, .Done, s.history.now_id, "")
+    assert s.compose.log[0].step == 0 && s.compose.log[0].changed == ""
+}
+
+test "a plan is only taken from a program with tools if it has written nothing with them" {
+    let s = tooling_asked()
+    let plan = r#"{"say":"Here.","tempo":90}"#
+    assert s.plan_after_all(plan) && !s.plan_after_all("I made a bass.")
+    tool_step(mut s, s.compose.work, 90.0, "tempo 90")
+    assert !s.plan_after_all(plan)
+    s.compose.tools.token = ""
+    assert s.plan_after_all("I made a bass.")
+}
+
+test "the last words are a sentence or a question" {
+    assert tools_said("  A bass\nunder the  keys. ") == (false, "A bass under the keys.") && tools_said(" \n") == (false, "Done.")
+    assert tools_said("```json\n{\"ask\": \"Verse or chorus?\"}\n```") == (true, "Verse or chorus?")
+    assert tools_said(r#"{"say":"A bass.","tempo":90}"#) == (false, "A bass.") && tools_said("{nonsense}") == (false, "Done.")
+    assert tools_said("é".repeat(400)).1.len() == 500
+}
+
+test "opening another song forgets what the tools changed in the last" {
+    let s = tooling_asked()
+    tool_step(mut s, s.compose.work, 90.0, "tempo 90")
+    assert !drop_old_versions(mut s)
+    forget_history(mut s)
+    assert drop_old_versions(mut s) && s.compose.tools.step == 0 && !drop_old_versions(mut s)
+}
+
+test "the page says who can work step by step, and why not" {
+    let s = tooling()
+    assert s.tools_words(provider_named("claude-code")).contains("no others")
+    for id in ["codex", "opencode", "copilot"] { assert s.tools_words(provider_named(id)).contains("cannot be held to CrimSound's tools, so") }
+    assert s.tools_words(provider_named("openai")).contains("whole plan") && s.tools_words(provider_named("offline")).contains("whole plan")
+    s.mcp.status = ERR_GATE_TAKEN
+    assert s.tools_words(provider_named("claude-code")).contains("cannot listen")
+    s.settings.compose_tools = false
+    assert s.tools_words(provider_named("claude-code")) == ""
+}
+
+test "what a tool changed is told by tracks, not by notes" {
+    let s = tooling()
+    s.session.tracks[0].name = "Keys"
+    let told: Vec<(str, str, str)> = [
+        ("write_music", r#"{"parts":[{"track":"Keys","bar":1,"bars":4,"notes":"C4 0 1"}]}"#, "Keys bars 1-4"), ("set_mixer", r##"{"track":"#1","volume":-6,"mute":true}"##, "Keys level and muted")
+        ("set_setting", r#"{"track":"keys","setting":"Reverb","value":true}"#, "Keys Reverb"), ("write_automation", r#"{"track":"Keys","setting":"pan","points":[{"bar":1,"value":0}]}"#, "Keys pan automation"), ("play", "{}", "")
+    ]
+    for (name, args, what) in told { assert s.tool_changes(read_mcp_tool(name, args)?, 0) == what }
+}

@@ -44,6 +44,7 @@ pub fn serve_mcp(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.
     let clients: u32 = 0
     if Audio.gate_state(mut clients) != GATE_ON { s.mcp.status = ERR_GATE_FOLDER }
     s.mcp.clients = clients
+    for l in s.mcp.links.clone() { if !s.link_lives(l) { Audio.gate_close(l.link); s.mcp.drop_link(l.link) } }
     if !ticked { return }
     let room: Vec<u8> = []
     for _ in 0..MOST_CALLS {
@@ -77,12 +78,10 @@ pub fn State.holds_something(s: State) -> bool { s.engine.mouse_down != 0 || s.t
 pub fn Mcp.drop_link(mut m: Mcp, link: u32) { m.links = [l for l in m.links if l.link != link] }
 
 /// Which work the changes of a helper with this token are, or nothing if the token is not known here. A helper that a
-/// person's own AI program started has none, and gets a work of its own.
-///
-/// Compose does not start programs with tools yet, so no token is known. Once it does, it gives one with every request,
-/// and what belongs here is the work of the request in flight, with `fixed` true.
+/// person's own AI program started has none, and gets a work of its own. One that Compose started has the token of its
+/// request, and changes things for that request alone, while it is in flight.
 pub fn mcp_admit(mut s: State, link: u32, token: str) -> Option<McpLink> {
-    if token != "" { return .None }
+    if token != "" { return if s.work_of_token(token) is .Some(work) { .Some(McpLink { link, work, fixed: true }) } else { .None } }
     .Some(McpLink { link, work: s.new_work() })
 }
 
@@ -130,12 +129,24 @@ priv fn call_tool(mut s: State, at: u64, tool: McpTool) -> str needs { Audio, st
     if tool is .BeginStep {
         if !l.fixed { l.work = s.new_work(); l.last_ms = 0 }
         s.mcp.links[at] = l
-        return "What you change from here on is a new step of undo."
+        return if l.fixed { "All you change for this request is one step of undo already." } else { "What you change from here on is a new step of undo." }
     }
     l.keep_work(mut s)
-    let before = s.history.now_id
-    let text = run_mcp_tool(mut s, l.work, tool)?
-    if s.history.now_id != before { l.last_ms = std.num.max(s.engine.now_ms, 1) }
+    let undoes = tool is .Undo
+    if l.fixed && undoes && !s.made_last(l.work) { fail BadCall { why: "The last step is not yours. For this request you can only take back what you changed for it: the person has Undo for the rest." } }
+    let (before, bar) = (s.history.now_id, s.bar_here())
+    // What failed half way has changed something too.
+    let text = try { run_mcp_tool(mut s, l.work, if l.fixed { "Compose" } else { "AI Edit" }, tool)? } catch { BadCall { why } => {
+        if l.fixed && s.history.now_id != before { note_tool(mut s, s.tool_changes(tool, bar), undoes) }
+        fail BadCall { why }
+    } }
+    if s.history.now_id != before {
+        l.last_ms = std.num.max(s.engine.now_ms, 1)
+        if l.fixed {
+            note_tool(mut s, s.tool_changes(tool, bar), undoes)
+            if tool is .WriteMusic { plan } { keep_chords(mut s, plan) }
+        }
+    }
     if at < s.mcp.links.len() { s.mcp.links[at] = l }
     text
 }

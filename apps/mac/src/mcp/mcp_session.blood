@@ -289,16 +289,37 @@ pub fn State.mcp_look(s: State, tool: McpTool) -> Option<str> fails { BadCall } 
     }
 }
 
-/// Uses a tool, and says what came of it.
-pub fn run_mcp_tool(mut s: State, work: u64, tool: McpTool) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } fails { BadCall } {
+/// Uses a tool, and says what came of it. `name` is what undo calls its step.
+pub fn run_mcp_tool(mut s: State, work: u64, name: str, tool: McpTool) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } fails { BadCall } {
     if s.mcp_refuses(tool) is .Some(why) { fail BadCall { why } }
     if s.mcp_look(tool)? is .Some(text) { return text }
     let bar = s.bar_here()
     let before = s.history.now_id
     // An undo is no change of the program's own, and the transport is not undone.
     let whose = if tool is .Undo { 0 } else { work }
-    for w in s.mcp_wishes(tool)? { if carry_out(mut s, whose, "AI Edit", w) is .Some(why) { fail BadCall { why: refusal_said(why) } } }
+    for w in s.mcp_wishes(tool)? { if carry_out(mut s, whose, name, w) is .Some(why) { fail BadCall { why: refusal_said(why) } } }
     s.mcp_done(tool, bar, s.history.now_id != before)
+}
+
+/// The name of the strip that a tool named, also if it did so by its place.
+priv fn State.track_called(s: State, track: str) -> str { try { s.strip(s.bus_named(track)?).name.clone() } catch { BadCall { .. } => track.trim() } }
+
+/// What a tool changed in the song, for the log: tracks and bars, not notes. `bar` is where parts without a place went.
+pub fn State.tool_changes(s: State, tool: McpTool, bar: u64) -> str {
+    match tool {
+        .WriteMusic { plan } => plan_changes(plan, bar)
+        .SetMixer { track, volume, pan, mute, solo } => {
+            let words: Vec<str> = []
+            if volume.is_some() { words.push("level") }
+            if pan.is_some() { words.push("pan") }
+            if mute is .Some(on) { words.push(if on { "muted" } else { "unmuted" }) }
+            if solo is .Some(on) { words.push(if on { "solo" } else { "no longer solo" }) }
+            "${s.track_called(track)} ${std.text.join(words, " and ")}"
+        }
+        .SetSetting { track, setting, .. } => "${s.track_called(track)} ${setting.trim()}"
+        .WriteAutomation { track, pan, .. } => "${s.track_called(track)} ${if pan { "pan" } else { "level" }} automation"
+        _ => ""
+    }
 }
 
 priv fn State.mcp_done(s: State, tool: McpTool, bar: u64, changed: bool) -> str {

@@ -147,6 +147,7 @@ int32_t daw_ask_state(uint32_t slot, int32_t *status);
 // The answer, or with `which` 1 what went wrong. Its length, even if that is more than `cap`; then `out` stays as it was.
 int64_t daw_ask_read(uint32_t slot, uint32_t which, uint8_t *out, size_t cap);
 void daw_ask_cancel(uint32_t slot);
+int32_t daw_ask_token(uint8_t *out, size_t cap); // fills it with random letters and digits: 0, or why it could not
 int32_t daw_ask_key_set(const uint8_t *name, size_t name_len, const uint8_t *key, size_t key_len); // an empty key deletes it
 int32_t daw_ask_key_has(const uint8_t *name, size_t name_len);
 

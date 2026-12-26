@@ -163,7 +163,7 @@ pub fn session_text(s: State) -> str {
 }
 
 /// Puts marks in the place of plugins' states.
-priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in 0..files.len() { files[i].state = inserts[i].mark() } }
+priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in 0..files.len() { files[i].state = insert_mark(inserts[i]) } }
 
 /// Whether the session could be opened again. Nothing is known to lead beyond the limits, but a file that
 /// cannot be read must never take the place of one that can.
@@ -223,6 +223,8 @@ priv fn take_project(mut s: State, p: ProjectFile, move place: Project) -> u64 n
     s.carry = .None
     Audio.sources_clear()
     s.sources.clear()
+    s.loaded.clear()
+    s.meters = new_meters()
     s.selected_track = 0
     select_clip(mut s, .None)
     s.board = Board {}
@@ -268,18 +270,15 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } f
     }
     for i in 0..s.tracks.len() {
         s.tracks[i].arm = before[i].arm
-        s.tracks[i].keep_levels(before[i])
         s.tracks[i].show_auto = before[i].show_auto
         s.tracks[i].show_takes = before[i].show_takes
     }
     // Where the plugins are by now, which `align` may have moved.
     for i in 0..before.len() { take_seats(mut seats, before[i], i) }
     for i in 0..s.auxes.len() {
-        s.auxes[i].keep_levels(returns[i])
         s.auxes[i].show_auto = returns[i].show_auto
         take_seats(mut seats, returns[i], AUX_BUS + i)
     }
-    s.master.keep_levels(master)
     s.master.show_auto = master.show_auto
     take_seats(mut seats, master, MASTER_BUS)
     let _ = take_clips(mut s, p)
@@ -302,7 +301,7 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } f
 }
 
 /// The tracks of `old` in the places that the session's with the same number have, with nothing where
-/// there is none. If any has moved or gone, running plugins are handed over.
+/// there is none. Their meters go along. If any has moved or gone, running plugins are handed over.
 priv fn align(mut s: State, mut old: Vec<Track>) -> Vec<Track> needs { Audio } {
     let now = [t.uid for t in s.tracks]
     let from = Vec.filled<u64>(now.len(), std.u64.MAX)
@@ -311,6 +310,7 @@ priv fn align(mut s: State, mut old: Vec<Track>) -> Vec<Track> needs { Audio } {
         for k in 0..old.len() { if old[k].uid == now[i] { from[i] = k } }
         if from[i] != i && (from[i] != std.u64.MAX || i < old.len()) { moves = true }
     }
+    move_meters(mut s, from)
     if !moves {
         while old.len() < now.len() { old.push(Track { name: "" }) }
         return std.mem.take(mut old)
@@ -325,15 +325,6 @@ priv fn align(mut s: State, mut old: Vec<Track>) -> Vec<Track> needs { Audio } {
         out.push(t)
     }
     out
-}
-
-priv fn Track.keep_levels(mut t: Track, was: Track) {
-    t.meter = was.meter
-    t.hold_l = was.hold_l
-    t.hold_r = was.hold_r
-    t.held_l = was.held_l
-    t.held_r = was.held_r
-    t.clipped = was.clipped
 }
 
 /// The strips of a project, whose plugins are not running yet, and its tempo.
@@ -378,7 +369,7 @@ priv fn take_clips(mut s: State, p: ProjectFile) -> u64 needs { Audio } {
         let takes: Vec<Take> = []
         for t in c.takes {
             let source = source_of(mut s, t.file, t.src + t.frames)
-            heard = heard && s.sources[source].id >= 0
+            heard = heard && s.loaded[source].id >= 0
             let most = s.sources[source].frames
             let src = std.num.min(t.src, most)
             takes.push(Take { source, src, frames: std.num.min(t.frames, most - src), at: t.at, gain_db: std.f32.clamp(t.gain_db, -120.0, 120.0) })
@@ -387,7 +378,7 @@ priv fn take_clips(mut s: State, p: ProjectFile) -> u64 needs { Audio } {
         let frames = c.frames
         if takes.is_empty() {
             let source = source_of(mut s, c.file, c.frames)
-            heard = s.sources[source].id >= 0
+            heard = s.loaded[source].id >= 0
             let most = s.sources[source].frames
             // Before version 4 a clip was always as long as its file.
             frames = if p.version >= 4 { std.num.min(c.frames, most) } else { most }
@@ -415,7 +406,7 @@ priv fn take_clips(mut s: State, p: ProjectFile) -> u64 needs { Audio } {
 /// its clips keep their place and saving again never drops them.
 priv fn source_of(mut s: State, file: str, frames: u64) -> u64 needs { Audio } {
     if s.source_named(file) is .Some(ix) {
-        if s.sources[ix].id < 0 { s.sources[ix].frames = std.num.max(s.sources[ix].frames, frames) }
+        if s.loaded[ix].id < 0 { s.sources[ix].frames = std.num.max(s.sources[ix].frames, frames) }
         return ix
     }
     let got = EngineClip { frames }
@@ -432,6 +423,7 @@ pub fn add_source(mut s: State, move file: str, got: EngineClip) -> u64 needs { 
         wave.all = Vec.filled<f32>(n * wave.channels, 0.0)
         let _ = Audio.source_peaks(got.id, mut wave.all.items.slice_mut(0, n * wave.channels))
     }
-    s.sources.push(Source { file, frames: got.frames, id: got.id, wave })
+    s.sources.push(Source { file, frames: got.frames })
+    s.loaded.push(Loaded { id: got.id, wave })
     s.sources.len() - 1
 }

@@ -28,19 +28,41 @@ priv fn hold_peak(mut hold: f32, mut held: u64, peak: f32, ms: u64) {
     } else if held > HOLD_MS { hold = std.f32.max(peak, hold * fading(0.92, std.num.min(ms, held - HOLD_MS))) }
 }
 
-pub fn Track.show_levels(mut t: Track, now: Levels, ms: u64) {
-    if std.f32.max(now.peak_l, now.peak_r) > 1.0 { t.clipped = true }
-    t.meter = falling(t.meter, now, ms)
-    // `meter` falls slowly itself, so what is held is what came in.
-    hold_peak(mut t.hold_l, mut t.held_l, now.peak_l, ms)
-    hold_peak(mut t.hold_r, mut t.held_r, now.peak_r, ms)
+/// What a strip's meter shows. `State.meters` has one for every bus, in use or not.
+@derive(Copy)
+pub struct StripMeter {
+    levels: Levels = Levels {}
+    /// The peaks, held for a while, and how long ago they were reached, in ms.
+    hold_l: f32 = 0.0
+    hold_r: f32 = 0.0
+    held_l: u64 = 0
+    held_r: u64 = 0
+    /// The strip has gone over 0 dBFS since the light was last put out.
+    clipped: bool = false
 }
 
-priv fn put_out_clips(mut s: State) {
-    for t in mut s.tracks { t.clipped = false }
-    for t in mut s.auxes { t.clipped = false }
-    s.master.clipped = false
+/// The meters of a session that has not been heard yet.
+pub fn new_meters() -> Vec<StripMeter> { Vec.filled<StripMeter>(MASTER_BUS + 1, StripMeter {}) }
+
+/// Lets the meters follow the tracks to their new places: `from[i]` is where track `i` was. The meter of
+/// one that was nowhere starts at rest.
+pub fn move_meters(mut s: State, from: Vec<u64>) {
+    let old = s.meters.clone()
+    for i in 0..MAX_TRACKS { s.meters[i] = if i < from.len() && from[i] < MAX_TRACKS { old[from[i]] } else { StripMeter {} } }
 }
+
+/// True while the meter is above the bottom of its scales.
+pub fn StripMeter.moves(m: StripMeter) -> bool { m.hold_l > 0.003 || m.hold_r > 0.003 || m.levels.reduction_db > 0.05 }
+
+priv fn StripMeter.show(mut m: StripMeter, now: Levels, ms: u64) {
+    if std.f32.max(now.peak_l, now.peak_r) > 1.0 { m.clipped = true }
+    m.levels = falling(m.levels, now, ms)
+    // `levels` falls slowly itself, so what is held is what came in.
+    hold_peak(mut m.hold_l, mut m.held_l, now.peak_l, ms)
+    hold_peak(mut m.hold_r, mut m.held_r, now.peak_r, ms)
+}
+
+priv fn put_out_clips(mut s: State) { for m in mut s.meters { m.clipped = false } }
 
 priv fn levels_of(meter: u64) -> Levels needs { Audio } {
     let l = Levels {}
@@ -73,10 +95,10 @@ pub fn tick(mut s: State) needs { Audio } {
                 reduction_db: now.reduction_db
             }
         }
-        s.tracks[i].show_levels(now, ms)
+        s.meters[i].show(now, ms)
     }
-    for a in 0..s.auxes.len() { s.auxes[a].show_levels(levels_of(AUX_BUS + a), ms) }
-    s.master.show_levels(levels_of(MASTER_BUS), ms)
+    for a in 0..s.auxes.len() { s.meters[AUX_BUS + a].show(levels_of(AUX_BUS + a), ms) }
+    s.meters[MASTER_BUS].show(levels_of(MASTER_BUS), ms)
     let readout = MasterReadout {}
     Audio.take_master(mut readout)
     readout.limiter_db = std.f32.max(readout.limiter_db, s.readout.limiter_db * fading(0.86, ms))

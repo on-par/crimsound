@@ -1,59 +1,15 @@
 /// The session: tracks, returns, clips, transport settings and what the engine last reported.
 namespace daw
 
-/// How much of a track feeds one aux return, tapped before or after the track's fader.
-@derive(Copy)
-pub struct Send { db: f32 = DB_FLOOR, pre: bool = false }
-
-/// What a track holds: takes, or notes for its instrument.
-@derive(Copy, Eq)
-pub enum TrackKind { Audio, Midi }
-
-/// A mixer strip. The aux returns and the master are strips too: they never arm and have no sends.
-pub struct Track {
-    name: str
-    /// Tells tracks apart whatever their order.
-    uid: u64 = 0
-    kind: TrackKind = .Audio
-    db: f32 = 0.0
-    pan: f32 = 0.0
-    mute: bool = false
-    solo: bool = false
-    arm: bool = false
-    /// What an audio track records: this channel of the input, from 0, or it and the next.
-    input: u32 = 0
-    stereo: bool = false
-    monitor: Monitor = .Off
-    fx: FxParams = FxParams {}
-    /// One per aux return, in the same order.
-    sends: Vec<Send> = []
-    /// The built-in instrument of a MIDI track, silent while a plugin is in `INSTRUMENT_SLOT`.
-    synth: SynthParams = SynthParams {}
-    /// What a MIDI track listens to: the CoreMIDI source of this name, or all, and a channel from 1, or all.
-    midi_from: str = ""
-    midi_channel: u32 = 0
-    /// Plugins that follow the rack, and a MIDI track's plugin instrument.
-    inserts: Vec<Insert> = []
-    autos: Vec<AutoLane> = []
-    auto_mode: AutoMode = .Read
-    /// Whether the track's automation and take lanes are unfolded.
-    show_auto: bool = false
-    show_takes: bool = false
-    meter: Levels = Levels {}
-    /// The meter's peaks, held for a while, and how long ago they were reached, in ms.
-    hold_l: f32 = 0.0
-    hold_r: f32 = 0.0
-    held_l: u64 = 0
-    held_r: u64 = 0
-    /// It has gone over 0 dBFS since the light was last put out.
-    clipped: bool = false
-}
-
 pub struct State {
     tracks: Vec<Track>
     auxes: Vec<Track>
     master: Track
     sources: Vec<Source> = []
+    /// What the engine has of each of the sources, in the same order.
+    loaded: Vec<Loaded> = []
+    /// By bus number.
+    meters: Vec<StripMeter> = new_meters()
     clips: Vec<Clip> = []
     midi_clips: Vec<MidiClip> = []
     limiter: LimiterParams = LimiterParams {}
@@ -223,20 +179,6 @@ pub fn State.new() -> State {
     s
 }
 
-/// Adding a return here, up to `MAX_AUXES`, gives it a strip and every track a send to it.
-pub fn default_auxes() -> Vec<Track> {
-    let delay = DelayParams { on: true, mix: 1.0, ..DelayParams {} }
-    let reverb = ReverbParams { on: true, mix: 1.0, ..ReverbParams {} }
-    [
-        Track { name: "Aux 1 Delay", fx: FxParams { delay, ..FxParams {} } },
-        Track { name: "Aux 2 Reverb", fx: FxParams { reverb, ..FxParams {} } },
-    ]
-}
-
-pub fn new_track(kind: TrackKind, number: u64, auxes: u64) -> Track {
-    Track { name: "${if kind == .Midi { "MIDI" } else { "Audio" }} $number", kind, sends: Vec.filled<Send>(auxes, Send {}) }
-}
-
 /// The number for the next new track of a kind.
 pub fn State.next_number(s: State, kind: TrackKind) -> u64 {
     let n: u64 = 1
@@ -284,9 +226,8 @@ pub fn State.frame_at(s: State, x: f32) -> u64 {
 
 /// True while something on screen moves between user actions.
 pub fn State.animates(s: State) -> bool {
-    if s.engine.playing != 0 || s.engine.recording != 0 || s.engine.input_open != 0 || s.export.running() || s.export.waits_ms > 0 || s.readout.limiter_db > 0.05 || s.touch.is_some() || s.history.open.is_some() || s.master.moves() { return true }
-    for t in s.tracks { if t.moves() { return true } }
-    for t in s.auxes { if t.moves() { return true } }
+    if s.engine.playing != 0 || s.engine.recording != 0 || s.engine.input_open != 0 || s.export.running() || s.export.waits_ms > 0 || s.readout.limiter_db > 0.05 || s.touch.is_some() || s.history.open.is_some() { return true }
+    for m in s.meters { if m.moves() { return true } }
     false
 }
 
@@ -299,9 +240,6 @@ pub fn State.buses(s: State) -> Vec<u64> {
     all
 }
 
-/// True while the strip's meters are above the bottom of their scales.
-priv fn Track.moves(t: Track) -> bool { t.hold_l > 0.003 || t.hold_r > 0.003 || t.meter.reduction_db > 0.05 }
-
 /// Meters run from -48 to 0 dB.
 pub fn meter_ratio(db: f32) -> f32 { std.f32.clamp((db + 48.0) / 48.0, 0.0, 1.0) }
 
@@ -310,8 +248,6 @@ pub fn scale_of(gain: f32) -> f32 {
     if gain <= 0.001 { return 0.0 }
     meter_ratio(20.0 * std.f32.log10(gain))
 }
-
-pub fn db_ratio(db: f32) -> f32 { std.f32.clamp((db - DB_FLOOR) / (DB_TOP - DB_FLOOR), 0.0, 1.0) }
 
 pub fn db_text(db: f32) -> str { if db <= DB_FLOOR { "-inf" } else { std.text.fmt_f32_fixed(db, 1) } }
 

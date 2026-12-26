@@ -60,7 +60,7 @@ Words become a plan, and a plan becomes notes. A model never touches the session
 
 A file with a field that means nothing, or a letter that cannot be seen, is refused, and the page says why.
 
-**Nothing of a user's own program is started, not even to check its sign-in, before they have agreed.** The page shows its whole path, every argument, what is set and unset, and what goes to its input. What they agree to is the text of the file (`Settings.compose_agreed`), so any change to it asks again. The file is read again before each start, `State.may_run` compares, and `run_provider` in `asking.blood` is the only place that starts a program.
+**Nothing of a user's own program is started, not even to check its sign-in, before they have agreed.** The page shows its whole path, every argument, what is set and unset, and what goes to its input. What they agree to is the text of the file (`Settings.compose_agreed`), so any change to it asks again. The file is read again before every look and every request, `State.may_run` compares, and `run_provider` in `asking.blood` is the only place that starts a program.
 
 ## Which provider is used
 

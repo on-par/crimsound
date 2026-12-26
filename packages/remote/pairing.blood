@@ -1,0 +1,75 @@
+/// Pairing: the code the Mac shows, as someone types it, and the one message sent under it.
+///
+/// The code is the secret of an encrypted connection and never part of a message. Neither is the key that both ends
+/// keep afterwards: they work it out from that connection, each by itself.
+namespace daw
+
+/// 80 random bits, so that nobody who listens in can find the code by trying them all.
+pub const PAIRING_CODE_LEN: u64 = 16
+/// No I, L, O or U, which are easily misread. Each letter stands for five bits.
+pub const PAIRING_LETTERS: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+/// The longest name of a device, in characters.
+pub const MAX_DEVICE_NAME: u64 = 40
+
+/// The code without spaces and dashes and in capitals, or nothing if it cannot be one. O counts as 0, I and L as 1.
+pub fn pairing_code(typed: str) -> Option<str> {
+    let code = ""
+    for c in typed.chars() {
+        if c == ' ' || c == '-' { continue }
+        let up: u32 = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+        let letter: u32 = if up == 'O' { '0' } else if up == 'I' || up == 'L' { '1' } else { up }
+        if letter > 127 || code.len() == PAIRING_CODE_LEN { return .None }
+        let one = std.text.from_scalar(letter)
+        if !PAIRING_LETTERS.contains(one) { return .None }
+        code.push(one)
+    }
+    if code.len() == PAIRING_CODE_LEN { .Some(code) } else { .None }
+}
+
+/// The code in groups of four, as it is shown.
+pub fn code_groups(code: str) -> str {
+    let out = ""
+    for i in 0..code.len() {
+        if i > 0 && i % 4 == 0 { out.push(" ") }
+        out.push(std.text.from_scalar(code.byte(i).to_u32()))
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct PairLine { v: u64, id: u64 = 0, cmd: str, name: str }
+
+/// A device's name, fit to be shown.
+@derive(Eq)
+pub struct PairRequest { id: u64, name: str }
+
+/// Reads the only message there is before a device is paired.
+pub fn read_pair_request(bytes: [u8]) -> PairRequest fails { RemoteRefused } {
+    if bytes.len() > MAX_REMOTE_COMMAND { fail RemoteRefused { id: 0, why: .TooLong } }
+    let id = remote_version(bytes)?
+    let line = try { std.json.decode_bytes<PairLine>(bytes)? } catch { std.json.Bad { .. } => fail RemoteRefused { id, why: .Malformed } }
+    if line.cmd != "pair" { fail RemoteRefused { id, why: .Unknown } }
+    PairRequest { id, name: device_name(line.name) }
+}
+
+pub fn write_pair_request(id: u64, name: str) -> str { "{\"v\":$REMOTE_VERSION,\"id\":$id,\"cmd\":\"pair\",\"name\":${std.json.encode(name.clone())}}" }
+
+/// One line of printable characters, none of which can turn the text around them, and not too many. Never empty.
+pub fn device_name(name: str) -> str {
+    let out = clean_line(name, MAX_DEVICE_NAME)
+    if out == "" { "Unnamed device" } else { out }
+}
+
+/// At most so many characters of a text, without those that would break the line or hide what it says.
+pub fn clean_line(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        let hidden = c < 32 || (c >= 127 && c < 160) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+        if hidden { continue }
+        if n == most { break }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    std.text.trim(out)
+}

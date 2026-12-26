@@ -1,0 +1,75 @@
+namespace daw
+
+/// Why the session refuses a command, or nothing if it does not.
+priv fn session_refuses(s: State, command: RemoteCommand) -> Option<RemoteRefusal> {
+    try { let _ = s.messages_for(command)?; .None } catch { why => .Some(why) }
+}
+
+test "remote control is off until someone turns it on" {
+    let s = State.new()
+    assert !s.settings.remote_on && !s.remote.on
+    assert std.json.decode<Settings>("{}")?.remote_on == false
+}
+
+test "a command goes to the track with its id, wherever it is" {
+    let s = State.new()
+    let id = s.tracks[2].uid
+    s.tracks.swap(0, 2)
+    let got = s.messages_for(.Fader { track: id, db: -60.0 })?
+    assert got.len() == 1 && got[0] is .Mixer(.Set { bus: 0, .. })
+    let master = s.messages_for(.Fader { track: REMOTE_MASTER, db: 0.0 })?
+    assert master[0] is .Mixer(.Set { bus, .. }) && bus == MASTER_BUS
+}
+
+test "tracks that are not there are refused, and the master has only a fader" {
+    let s = State.new()
+    for id in [REMOTE_MASTER, 999, std.u64.MAX] {
+        for c in [RemoteCommand.Arm { track: id, on: true }, .Mute { track: id, on: true }, .Solo { track: id, on: true }, .Pan { track: id, pan: 0.0 }] { assert session_refuses(s, c) == .Some(.Track) }
+    }
+    assert session_refuses(s, .Fader { track: 999, db: 0.0 }) == .Some(.Track)
+}
+
+test "what is so already needs no message" {
+    let s = State.new()
+    let id = s.tracks[0].uid
+    for c in [RemoteCommand.Stop, .Loop { on: false }, .Mute { track: id, on: false }, .Solo { track: id, on: false }, .Arm { track: id, on: false }] { assert s.messages_for(c)?.is_empty() }
+    s.engine.playing = 1
+    assert s.messages_for(.Play)?.is_empty()
+    assert s.messages_for(.Stop)?.len() == 1
+}
+
+test "a recording refuses what it refuses here, and Play does not end it" {
+    let s = State.new()
+    let id = s.tracks[0].uid
+    s.engine.recording = 1
+    s.engine.playing = 1
+    for c in [RemoteCommand.Locate { frame: 0 }, .Loop { on: true }, .LoopBars { on: true, from: 0, to: 1 }, .Tempo { bpm: 100.0 }, .Arm { track: id, on: true }, .Undo] { assert session_refuses(s, c) == .Some(.Recording) }
+    assert s.messages_for(.Play)?.is_empty()
+    assert s.messages_for(.Record)?.len() == 1
+    assert s.messages_for(.Fader { track: id, db: 0.0 })?.len() == 1
+}
+
+test "an open question and an export refuse everything" {
+    let s = State.new()
+    s.ask = .Some(.Notice { title: "", text: "" })
+    for c in [RemoteCommand.Play, .Record, .Undo, .Release, .Fader { track: 0, db: 0.0 }] { assert session_refuses(s, c) == .Some(.Busy) }
+}
+
+test "a tempo outside of the app's own range is refused, and an undo without a step" {
+    let s = State.new()
+    assert session_refuses(s, .Tempo { bpm: BPM_MAX + 1.0 }) == .Some(.Value)
+    assert session_refuses(s, .Tempo { bpm: BPM_MIN - 1.0 }) == .Some(.Value)
+    assert session_refuses(s, .Undo) == .Some(.Failed)
+}
+
+test "devices see the session as it is" {
+    let s = State.new()
+    s.tracks[1].db = -12.0
+    s.tracks[1].mute = true
+    s.tracks[1].name = "Bass\n"
+    let r = remote_state(s)
+    assert r.tracks.len() == s.tracks.len()
+    assert r.tracks[1].name == "Bass" && r.tracks[1].db == -12.0 && r.tracks[1].mute && r.tracks[1].id == s.tracks[1].uid
+    assert r.tracks[0].pan == 0.0 && r.master_db == 0.0 && r.undo == ""
+    assert remote_meters(s).meters.len() == s.tracks.len() + 1
+}

@@ -291,6 +291,41 @@ int32_t daw_app_set_menus(const uint8_t *spec, size_t spec_len);
 int32_t daw_app_next_command(void); // the number of an item that was chosen, or -1
 void daw_app_about(void);
 
+// Remote control over the local network (remote.m), off until daw_remote_start. Its connections and the keychain have
+// queues of their own; these calls only hand over and never wait for either. What arrives wakes the UI and waits for
+// daw_remote_next.
+#define DAW_REMOTE_ALL 0 // as a connection: every device that is connected
+enum { DAW_REMOTE_OFF, DAW_REMOTE_STARTING, DAW_REMOTE_UNPAIRED, DAW_REMOTE_READY, DAW_REMOTE_FAILED };
+// What a message is. An answer waits its turn; a newer state or newer meters take the place of what was not sent yet.
+enum { DAW_REMOTE_ANSWER, DAW_REMOTE_STATE, DAW_REMOTE_METERS };
+typedef struct {
+    uint32_t state;
+    int32_t status;   // why it failed, or why a device's key could not be kept
+    uint32_t clients; // devices connected
+    uint32_t joined;  // counts those that ever were
+    uint32_t devices; // devices paired
+    uint32_t changes; // counts how often that list changed
+    uint32_t pairing; // a code is valid
+    uint32_t tries;   // connections it still allows
+    uint32_t left_ms; // how long it still does
+} DawRemoteStatus;
+// Loads the keys and lets paired devices connect. Messages from them are at most `most` bytes long.
+void daw_remote_start(uint32_t most);
+void daw_remote_stop(void);
+void daw_remote_status(DawRemoteStatus *out);
+// Makes a pairing code of `letters`, 32 of them, fills `out` with it and accepts a device that knows it, for a while.
+int32_t daw_remote_pair(const uint8_t *letters, size_t letters_len, uint8_t *out, size_t cap);
+void daw_remote_pair_cancel(void);
+// Keeps a key for the device that asked to be paired and then sends it `reply`, or hangs up.
+void daw_remote_admit(uint32_t link, const uint8_t *name, size_t name_len, const uint8_t *reply, size_t reply_len);
+// The id, or with `field` 1 the name, of a paired device. 0 if there is none.
+int64_t daw_remote_device(uint32_t ix, uint32_t field, uint8_t *out, size_t cap);
+// Deletes a device's key. Every connection is closed, as it is not known whose is whose; the other devices may come back.
+void daw_remote_forget(const uint8_t *id, size_t id_len);
+// The next message, from connection `link`, or 0. `pairing` tells that it came from a device that is not paired yet.
+int64_t daw_remote_next(uint32_t *link, uint32_t *pairing, uint8_t *out, size_t cap);
+void daw_remote_send(uint32_t link, uint32_t kind, const uint8_t *text, size_t text_len);
+
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".
 enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND, DAW_PLUGIN_ROLE };

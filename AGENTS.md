@@ -20,7 +20,7 @@ What is drawn or heard has no tests: say so in the pull request, and say what yo
 
 ## Modules
 
-`apps/` holds the programs, each a Blood package: so far only the Mac app, in `apps/mac`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
+`apps/` holds the programs, each a Blood package: the Mac app, in `apps/mac`, and a test client for its remote control, in `apps/remote-client`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
 
 A module is a folder. One stream of work should stay inside one or two of them.
 
@@ -28,6 +28,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 |---|---|---|
 | `packages/dsp` | Effects, synth, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
 | `packages/session` | A project without an app: reading, checking and writing `project.json`, its limits, and the settings it stores by name or number. No service, no C, no UI | |
+| `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `output.c`, `delays.c`, `master.c`, `resample.c` |
 | `apps/mac/src/app` | `state` (the session), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
@@ -44,8 +45,9 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/export` | Export and its presets | `bounce.m`, `sink.c` |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project | |
+| `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
 
-`*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp` or `apps/mac/ffi/`.
+`*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out.
 
 ## Adding to a feature
 

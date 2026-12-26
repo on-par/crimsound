@@ -187,6 +187,14 @@ CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators 
 
 Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
 
+## Remote control
+
+**Settings > Let paired devices control CrimSound** is off until you turn it on. Then **Devices... > Pair a Device** shows a code for two minutes, which you type on the device. From then on that device can play, stop, record, move the playhead, set the loop and the tempo, arm, mute and solo tracks, move faders and pans, and undo, and it sees the tracks and their meters. It cannot open, save or read files. The connection is encrypted, and a device that is not paired gets nothing. **Forget** ends a device's access at once.
+
+The keys of paired devices are in your login keychain. After you replace CrimSound with another build, macOS may ask whether it may use them.
+
+There is no phone app yet. `make remote-client` builds a client for the terminal: see [docs/remote.md](docs/remote.md).
+
 ## The code
 
 [AGENTS.md](AGENTS.md) says what is where, how to add to it, and how several people or agents can work on it at once. [docs/realtime.md](docs/realtime.md) has the rules for code on the audio thread.

@@ -1,0 +1,81 @@
+/// The one place where remote control meets the session: what a command means as ordinary messages, and the session as
+/// devices see it. Undo, and what may not happen during a recording, are the messages' own business; here it is only
+/// refused, so that a device learns of it.
+namespace daw
+
+/// The messages that carry out a command, none if things are as it wants them.
+pub fn State.messages_for(s: State, command: RemoteCommand) -> Vec<Msg> fails { RemoteRefusal } {
+    if s.ask.is_some() || s.export.running() { fail .Busy }
+    let (playing, recording) = (s.engine.playing != 0, s.engine.recording != 0)
+    let out: Vec<Msg> = []
+    match command {
+        .Play => if !playing && !recording { out.push(.Transport(.TogglePlay)) }
+        // A second Stop would go back to the start.
+        .Stop => if playing || recording { out.push(.Transport(.Stop)) }
+        .Record => out.push(.Transport(.Record))
+        .Locate { frame } => { at_rest(recording)?; out.push(.Transport(.Seek { frame })) }
+        .Loop { on } => { at_rest(recording)?; if on != s.loop_on { out.push(.Transport(.ToggleLoop)) } }
+        .LoopBars { on, from, to } => {
+            at_rest(recording)?
+            // Setting it turns it on.
+            out.push(.Transport(.LoopBars { from, to }))
+            if !on { out.push(.Transport(.ToggleLoop)) }
+        }
+        .Tempo { bpm } => {
+            at_rest(recording)?
+            if bpm < BPM_MIN || bpm > BPM_MAX { fail .Value }
+            out.push(.Transport(.Bpm { value: bpm }))
+        }
+        .Arm { track, on } => {
+            at_rest(recording)?
+            let ix = s.track_with(track)?
+            if s.tracks[ix].arm != on { out.push(.Record(.Arm { track: ix })) }
+        }
+        .Mute { track, on } => { let bus = s.track_with(track)?; if s.tracks[bus].mute != on { out.push(.Mixer(.Mute { bus })) } }
+        .Solo { track, on } => { let bus = s.track_with(track)?; if s.tracks[bus].solo != on { out.push(.Mixer(.Solo { bus })) } }
+        .Fader { track, db } => {
+            let bus = if track == REMOTE_MASTER { MASTER_BUS } else { s.track_with(track)? }
+            out.push(.Mixer(.Set { bus, target: Target { kind: VOLUME }, height: db_ratio(db) }))
+        }
+        .Pan { track, pan } => out.push(.Mixer(.Set { bus: s.track_with(track)?, target: Target { kind: PAN }, height: (pan + 1.0) * 0.5 }))
+        .Release => if s.engine.mouse_down == 0 { out.push(.Mixer(.Release)) }
+        .Undo => {
+            at_rest(recording)?
+            if s.history.undo.is_empty() && s.history.open.is_none() { fail .Failed }
+            out.push(.Undo)
+        }
+    }
+    out
+}
+
+priv fn at_rest(recording: bool) fails { RemoteRefusal } { if recording { fail .Recording } }
+
+/// Where the track with this `uid` is now.
+priv fn State.track_with(s: State, uid: u64) -> u64 fails { RemoteRefusal } {
+    for i in 0..s.tracks.len() { if s.tracks[i].uid == uid && uid != 0 { return i } }
+    fail .Track
+}
+
+/// Faders and pans stand where they are heard, wherever automation has taken them.
+pub fn remote_state(s: State) -> RemoteState {
+    let tracks: Vec<RemoteTrack> = []
+    for i in 0..s.tracks.len() {
+        let t = s.tracks[i]
+        tracks.push(RemoteTrack {
+            id: t.uid, name: clean_line(t.name, MAX_REMOTE_NAME), kind: if t.is_midi() { "midi" } else { "audio" }
+            db: remote_rounded(volume_db(s, i)), pan: remote_rounded(s.shown(i, Target { kind: PAN }) * 2.0 - 1.0), mute: t.mute, solo: t.solo, arm: t.arm
+        })
+    }
+    RemoteState {
+        project: clean_line(s.project_name(), MAX_REMOTE_NAME), playing: s.engine.playing != 0, recording: s.engine.recording != 0, bpm: remote_rounded(s.bpm)
+        loop_on: s.loop_on, loop_from: s.loop_from, loop_to: s.loop_to, undo: if s.history.undo.is_empty() { "" } else { clean_line(s.undo_label(), MAX_REMOTE_NAME) }
+        master_db: remote_rounded(volume_db(s, MASTER_BUS)), tracks, ..RemoteState {}
+    }
+}
+
+pub fn remote_meters(s: State) -> RemoteMeters {
+    let meters: Vec<RemoteMeter> = []
+    for t in s.tracks { meters.push(RemoteMeter { id: t.uid, l: remote_rounded(t.meter.peak_l), r: remote_rounded(t.meter.peak_r) }) }
+    meters.push(RemoteMeter { id: REMOTE_MASTER, l: remote_rounded(s.master.meter.peak_l), r: remote_rounded(s.master.meter.peak_r) })
+    RemoteMeters { position: s.playhead, meters, ..RemoteMeters {} }
+}

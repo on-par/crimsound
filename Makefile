@@ -4,7 +4,10 @@ export PATH
 # Joined to its command with &&: macOS's make 3.81 runs simple commands itself, without the PATH above.
 need_blood = command -v blood >/dev/null || { echo "Blood not found: run make setup, which installs it in ~/.blood/bin" >&2; exit 1; }
 
-.PHONY: setup check test modules verify build run bundle app clean
+# What `make compare` compares with.
+BASE ?= origin/main
+
+.PHONY: setup check test modules verify compare build run bundle app clean
 
 setup:
 	./scripts/setup.sh
@@ -20,16 +23,20 @@ modules:
 
 # What must pass before a change is done. One after another: they share the store in .blood.
 verify:
-	@$(need_blood) && blood check && blood test && ./scripts/check-modules.sh && blood build -o build/crimsound
+	@$(need_blood) && blood check && blood test && ./scripts/check-modules.sh && blood build daw.main -o build/crimsound
+
+# For a change that should change nothing, such as moving files: builds and starts BASE and HEAD, and compares.
+compare:
+	@$(need_blood) && ./scripts/compare.sh $(BASE)
 
 build:
-	@$(need_blood) && blood build -o build/crimsound
+	@$(need_blood) && blood build daw.main -o build/crimsound
 
 run: build
 	./build/crimsound $(if $(PROJECT),"$(PROJECT)")
 
 bundle:
-	@$(need_blood) && ./scripts/bundle.sh
+	@$(need_blood) && ./apps/mac/scripts/bundle.sh
 
 app: bundle
 	open build/CrimSound.app

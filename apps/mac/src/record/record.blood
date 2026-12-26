@@ -10,6 +10,24 @@ pub struct InputDevice { name: str, channels: u32 }
 /// An audio track in the take being recorded: its file, and the waveform so far.
 pub struct LiveTake { track: u64, file: str, wave: Peaks }
 
+/// What recording keeps in the session, apart from what each track has of its own.
+pub struct Record {
+    /// The take being recorded: its audio tracks, and its notes.
+    live: Vec<LiveTake> = []
+    take_notes: Vec<TakeNote> = []
+    take_controls: Vec<TakeControl> = []
+    /// How much earlier than they arrived recordings are put on the timeline, notes and audio alike.
+    offset_ms: f32 = 0.0
+    /// Recording notes over a loop adds every pass to the clip, instead of making each a take.
+    loop_merge: bool = false
+    /// The connected input devices, the shim's count of changes they belong to, and the name and the
+    /// channels of the one in use, "" and 0 if it is missing.
+    inputs: Vec<InputDevice> = []
+    input_setup: u32 = 0
+    input_used: str = ""
+    input_channels: u32 = 0
+}
+
 /// The one track that live MIDI goes to.
 pub fn State.armed_midi(s: State) -> Option<u64> {
     for i in 0..s.tracks.len() { if s.tracks[i].arm && s.tracks[i].is_midi() { return .Some(i) } }
@@ -20,7 +38,7 @@ pub fn State.armed_audio(s: State) -> Vec<u64> { [i for i in 0..s.tracks.len() i
 
 /// A track's place in the take being recorded.
 pub fn State.live_take(s: State, track: u64) -> Option<u64> {
-    for i in 0..s.live.len() { if s.live[i].track == track { return .Some(i) } }
+    for i in 0..s.record.live.len() { if s.record.live[i].track == track { return .Some(i) } }
     .None
 }
 
@@ -29,7 +47,7 @@ pub fn State.input_name(s: State) -> str { if s.settings.input_device == "" { "T
 
 pub fn State.input_there(s: State) -> bool {
     if s.settings.input_device == "" { return true }
-    for d in s.inputs { if d.name == s.settings.input_device { return true } }
+    for d in s.record.inputs { if d.name == s.settings.input_device { return true } }
     false
 }
 
@@ -69,21 +87,21 @@ priv fn device_name(ix: u32, mut room: Vec<u8>) -> Option<str> needs { Audio } {
 /// Learns which device is in use, and how many channels it has.
 priv fn read_used(mut s: State) needs { Audio } {
     let room = Vec.filled<u8>(256, 0)
-    s.input_used = device_name(LIVE_TRACK, mut room) ?? ""
-    s.input_channels = Audio.input_channels(LIVE_TRACK)
+    s.record.input_used = device_name(LIVE_TRACK, mut room) ?? ""
+    s.record.input_channels = Audio.input_channels(LIVE_TRACK)
 }
 
 /// Learns which devices there are after one has come or gone, and tells how the input fares.
 pub fn read_inputs(mut s: State, was: EngineStatus) needs { Audio } {
     let setup = Audio.input_setup()
-    if setup != s.input_setup {
-        s.input_setup = setup
-        s.inputs.clear()
+    if setup != s.record.input_setup {
+        s.record.input_setup = setup
+        s.record.inputs.clear()
         let room = Vec.filled<u8>(256, 0)
         let ix: u32 = 0
         loop {
             let .Some(name) = device_name(ix, mut room) else { break }
-            if name != "" { s.inputs.push(InputDevice { name, channels: Audio.input_channels(ix) }) }
+            if name != "" { s.record.inputs.push(InputDevice { name, channels: Audio.input_channels(ix) }) }
             ix += 1
         }
         read_used(mut s)
@@ -111,7 +129,7 @@ pub fn sync_inputs(s: State) -> i32 needs { Audio } {
 }
 
 /// The device whose channels are named: the chosen one, or what the system's default is now.
-priv fn State.named_device(s: State) -> str { if s.settings.input_device == "" { s.input_used.clone() } else { s.settings.input_device.clone() } }
+priv fn State.named_device(s: State) -> str { if s.settings.input_device == "" { s.record.input_used.clone() } else { s.settings.input_device.clone() } }
 
 /// What the user has set for an input or, with `stereo`, for the pair that begins there.
 pub fn State.input_choice(s: State, channel: u32, stereo: bool) -> InputChoice {
@@ -161,13 +179,13 @@ pub fn show_input(mut s: State, channel: u32, stereo: bool, on: bool) { change_i
 /// Whether the tracks' lists show any single input, or any pair.
 pub fn State.shows_inputs(s: State, stereo: bool) -> bool {
     let by: u32 = if stereo { 2 } else { 1 }
-    for i in 0..s.input_channels / by { if !s.input_choice(i * by, stereo).hidden { return true } }
+    for i in 0..s.record.input_channels / by { if !s.input_choice(i * by, stereo).hidden { return true } }
     false
 }
 
 pub fn show_inputs(mut s: State, stereo: bool, on: bool) {
     let by: u32 = if stereo { 2 } else { 1 }
-    for i in 0..s.input_channels / by { show_input(mut s, i * by, stereo, on) }
+    for i in 0..s.record.input_channels / by { show_input(mut s, i * by, stereo, on) }
 }
 
 /// What the inspector says about a track's input while a take is on.
@@ -182,7 +200,7 @@ pub fn choose_input(mut s: State, name: str) needs { Audio } {
     s.settings.input_set = true
     let status = sync_inputs(s)
     read_used(mut s)
-    s.message = if status != 0 { s.input_problem(status) } else if s.input_channels == 0 { s.input_problem(ERR_NO_INPUT) } else { "Recording from ${if name == "" { "the system's default input" } else { name }}, ${s.input_channels} channel(s)" }
+    s.message = if status != 0 { s.input_problem(status) } else if s.record.input_channels == 0 { s.input_problem(ERR_NO_INPUT) } else { "Recording from ${if name == "" { "the system's default input" } else { name }}, ${s.record.input_channels} channel(s)" }
 }
 
 pub fn set_track_input(mut s: State, track: u64, channel: u32, stereo: bool) needs { Audio } {
@@ -195,7 +213,7 @@ pub fn set_track_input(mut s: State, track: u64, channel: u32, stereo: bool) nee
 
 pub fn State.lacks_channel(s: State, track: u64) -> bool {
     let t = s.tracks[track]
-    s.input_channels > 0 && t.input + (if t.stereo { 2 } else { 1 }) > s.input_channels
+    s.record.input_channels > 0 && t.input + (if t.stereo { 2 } else { 1 }) > s.record.input_channels
 }
 
 pub fn set_monitor(mut s: State, track: u64, monitor: Monitor) needs { Audio } {
@@ -243,22 +261,22 @@ pub fn start_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         arm_track(mut s, track, true)
         if s.tracks[track].is_midi() { midi = .Some(track) } else { audio.push(track) }
     }
-    s.live.clear()
-    s.take_notes.clear()
-    s.take_controls.clear()
+    s.record.live.clear()
+    s.record.take_notes.clear()
+    s.record.take_controls.clear()
     Audio.record_clear()
     for track in audio {
         if s.lacks_channel(track) {
             Audio.record_clear()
-            s.live.clear()
-            s.message = "${s.tracks[track].name} records input ${input_text(s.tracks[track])}, but ${s.input_name()} has ${s.input_channels}"
+            s.record.live.clear()
+            s.message = "${s.tracks[track].name} records input ${input_text(s.tracks[track])}, but ${s.input_name()} has ${s.record.input_channels}"
             return
         }
         let file = try { next_take(s)? } catch {
             std.sys.IoError { .. } => {
                 log("error", "take.name", "status=io cannot create ${s.project.dir}/audio")
                 Audio.record_clear()
-                s.live.clear()
+                s.record.live.clear()
                 s.message = "The project's audio folder cannot be written to"
                 return
             }
@@ -268,15 +286,15 @@ pub fn start_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         let status = Audio.record_add(t.input, if t.stereo { 1 } else { 0 }, std.bytes.of_str(path))
         if status != 0 {
             Audio.record_clear()
-            s.live.clear()
+            s.record.live.clear()
             s.message = "No file could be made for the take (${s.take_problem(status)})"
             return
         }
-        s.live.push(LiveTake { track, file, wave: Peaks { channels: if t.stereo { 2 } else { 1 } } })
+        s.record.live.push(LiveTake { track, file, wave: Peaks { channels: if t.stereo { 2 } else { 1 } } })
     }
     let status = Audio.record_start(if midi.is_some() { 1 } else { 0 })
     if status != 0 {
-        s.live.clear()
+        s.record.live.clear()
         s.message = s.input_problem(status)
         return
     }
@@ -286,11 +304,11 @@ pub fn start_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 /// Collects the waveforms of the take since the last look.
 pub fn read_take(mut s: State) needs { Audio } {
     let bins = Vec.filled<f32>(LIVE_BINS, 0.0)
-    for ix in 0..s.live.len() {
+    for ix in 0..s.record.live.len() {
         let n = LIVE_BINS
         while n == LIVE_BINS {
-            n = Audio.take_peaks(ix.to_u32(), s.live[ix].wave.bins(), mut bins.items.slice_mut(0, LIVE_BINS)) * s.live[ix].wave.channels
-            for i in 0..n { s.live[ix].wave.all.push(bins[i]) }
+            n = Audio.take_peaks(ix.to_u32(), s.record.live[ix].wave.bins(), mut bins.items.slice_mut(0, LIVE_BINS)) * s.record.live[ix].wave.channels
+            for i in 0..n { s.record.live[ix].wave.all.push(bins[i]) }
         }
     }
 }
@@ -303,11 +321,11 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Stdio } {
     s.base = .None
     s.held.clear()
     let why = s.engine.take_status
-    let live = std.mem.take(mut s.live)
+    let live = std.mem.take(mut s.record.live)
     if s.engine.count_in != 0 {
         Audio.record_cancel()
-        s.take_notes.clear()
-        s.take_controls.clear()
+        s.record.take_notes.clear()
+        s.record.take_controls.clear()
         s.message = if why != 0 { "${s.take_problem(why)}, nothing was recorded" } else { "Count-in cancelled, nothing was recorded" }
         return
     }

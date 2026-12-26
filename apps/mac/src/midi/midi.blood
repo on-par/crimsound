@@ -21,10 +21,10 @@ pub fn State.frames_of(s: State, ticks: u64) -> u64 { s.session.frames_of(ticks)
 
 pub fn State.ticks_at(s: State, frame: u64) -> u64 { s.session.ticks_at(frame) }
 
-/// Passes everything a track plays on to the engine.
-pub fn sync_notes(s: State, track: u64) needs { Audio, std.sys.Stdio } {
+/// The notes of all of a track's clips that sound, in order, and whether there were more than the engine takes.
+pub fn engine_notes(s: Session, track: u64) -> (Vec<EngineNote>, bool) {
     let notes: Vec<EngineNote> = []
-    for c in s.session.midi_clips {
+    for c in s.midi_clips {
         if c.track != track { continue }
         for n in c.sounds() {
             if n.mute { continue }
@@ -33,20 +33,27 @@ pub fn sync_notes(s: State, track: u64) needs { Audio, std.sys.Stdio } {
         }
     }
     notes.sort_by { a, b => a.start.cmp(b.start) }
-    if notes.len() > MAX_SOUNDS {
-        log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS notes")
-        while notes.len() > MAX_SOUNDS { let _ = notes.pop() ?? EngineNote {} }
-    }
-    let controls = track_controls(s, track)
+    let more = notes.len() > MAX_SOUNDS
+    while notes.len() > MAX_SOUNDS { let _ = notes.pop() ?? EngineNote {} }
+    (notes, more)
+}
+
+/// Passes everything a track plays on to the engine.
+pub fn sync_notes(s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    let (notes, more_notes) = engine_notes(s.session, track)
+    if more_notes { log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS notes") }
+    let (controls, more_controls) = engine_controls(s.session, track)
+    if more_controls { log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS controller events") }
     // The shim logs a failure, and the track then keeps what it had.
     let _ = Audio.midi_set_notes(track.to_u32(), notes.view_of(), controls.view_of())
 }
 
 /// The controllers of all of a track's clips, in order. Where one clip takes over from another, as after
-/// a split, what the first leaves behind and the second finds set stays as it is.
-priv fn track_controls(s: State, track: u64) -> Vec<EngineControl> needs { std.sys.Stdio } {
+/// a split, what the first leaves behind and the second finds set stays as it is. Also whether there were more
+/// than the engine takes.
+pub fn engine_controls(s: Session, track: u64) -> (Vec<EngineControl>, bool) {
     let all: Vec<Change> = []
-    for c in s.session.midi_clips { if c.track == track { for e in c.changes() { all.push(e) } } }
+    for c in s.midi_clips { if c.track == track { for e in c.changes() { all.push(e) } } }
     let order: Vec<(u64, u64, u64)> = []
     for i in 0..all.len() { order.push((all[i].c.at, if all[i].leave { 0 } else if all[i].entry { 1 } else { 2 }, i)) }
     order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
@@ -61,13 +68,10 @@ priv fn track_controls(s: State, track: u64) -> Vec<EngineControl> needs { std.s
             k += 1
         }
         if taken { continue }
-        if out.len() >= MAX_SOUNDS {
-            log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS controller events")
-            break
-        }
+        if out.len() >= MAX_SOUNDS { return (out, true) }
         out.push(EngineControl { frame: s.frames_of(e.c.at), status: (e.c.status | e.c.channel).to_u8(), a: e.c.a.to_u8(), b: e.c.b.to_u8() })
     }
-    out
+    (out, false)
 }
 
 pub fn sync_all_notes(s: State) needs { Audio, std.sys.Stdio } {
@@ -75,11 +79,13 @@ pub fn sync_all_notes(s: State) needs { Audio, std.sys.Stdio } {
 }
 
 /// The track plays its plugin instrument if it has one, else the built-in synth.
+pub fn instrument_of(t: Track) -> u32 { if !t.is_midi() { NO_INSTRUMENT } else if t.insert_in(INSTRUMENT_SLOT).is_some() { PLUGIN_INSTRUMENT } else { SYNTH_INSTRUMENT } }
+
+/// Gives the engine the track's instrument, and what that listens to.
 pub fn sync_instrument(t: Track, track: u64) -> i32 needs { Audio } {
     Audio.midi_set_synth(track.to_u32(), t.synth)
     sync_filter(t, track)
-    let plays = if !t.is_midi() { NO_INSTRUMENT } else if t.insert_in(INSTRUMENT_SLOT).is_some() { PLUGIN_INSTRUMENT } else { SYNTH_INSTRUMENT }
-    Audio.midi_set_instrument(track.to_u32(), plays)
+    Audio.midi_set_instrument(track.to_u32(), instrument_of(t))
 }
 
 /// What of the connected keyboards the track listens to.

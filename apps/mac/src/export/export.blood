@@ -43,12 +43,12 @@ pub fn file_name(name: str, otherwise: str) -> str {
 }
 
 /// Where the last clip ends or the last breakpoint lies, whichever is later. 0 without clips.
-priv fn State.last_frame(s: State) -> u64 {
-    if s.session.clips.is_empty() && s.session.midi_clips.is_empty() { return 0 }
+pub fn last_frame(s: Session) -> u64 {
+    if s.clips.is_empty() && s.midi_clips.is_empty() { return 0 }
     let end: u64 = 0
     for bus in s.buses() { for l in s.strip(bus).autos { if !l.points.is_empty() { end = std.num.max(end, s.frames_of(l.points[l.points.len() - 1].at)) } } }
-    for c in s.session.clips { end = std.num.max(end, c.end()) }
-    for c in s.session.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
+    for c in s.clips { end = std.num.max(end, c.end()) }
+    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
     end
 }
 
@@ -81,12 +81,12 @@ priv fn longest(set: f32, param: u32, lanes: Vec<AutoLane>) -> f32 {
 
 /// The longest silence that may still be followed by an echo: a track's echo can go on through a
 /// return's delay, and that through the master's.
-priv fn State.echo_gap(s: State) -> f32 {
+pub fn echo_gap(s: Session) -> f32 {
     let track: f32 = 0.0
-    for t in s.session.tracks { track = std.f32.max(track, rack_gap(t.fx, s.session.bpm, t.autos)) }
+    for t in s.tracks { track = std.f32.max(track, rack_gap(t.fx, s.bpm, t.autos)) }
     let aux: f32 = 0.0
-    for a in s.session.auxes { aux = std.f32.max(aux, rack_gap(a.fx, s.session.bpm, a.autos)) }
-    track + aux + rack_gap(s.session.master.fx, s.session.bpm, s.session.master.autos)
+    for a in s.auxes { aux = std.f32.max(aux, rack_gap(a.fx, s.bpm, a.autos)) }
+    track + aux + rack_gap(s.master.fx, s.bpm, s.master.autos)
 }
 
 /// The buses worth a file of their own: tracks with clips, and the returns they feed, as far as mute
@@ -155,7 +155,7 @@ pub fn open_export(mut s: State) needs { Audio } {
 priv fn State.export_problem(s: State, to: u64) -> str {
     if s.engine.recording != 0 { return "Stop recording first" }
     if !s.export.settings.mix && !s.export.settings.stems { return "Choose the full mix, stems or both" }
-    if s.last_frame() == 0 { return "There are no clips to export yet" }
+    if last_frame(s.session) == 0 { return "There are no clips to export yet" }
     if s.export.settings.stems && !s.export.settings.mix && s.stem_buses().is_empty() { return "No track with clips can be heard" }
     if to == 0 { return "The loop is empty" }
     ""
@@ -181,7 +181,7 @@ priv fn await_plugins(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 
 pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let p = s.export.settings.clamped()
-    let (from, to) = if p.loop_only { (s.bar_start(s.session.loop_from), s.bar_start(s.session.loop_to)) } else { (0u64, s.last_frame()) }
+    let (from, to) = if p.loop_only { (s.bar_start(s.session.loop_from), s.bar_start(s.session.loop_to)) } else { (0u64, last_frame(s.session)) }
     s.export.note = s.export_problem(to)
     if s.export.note != "" {
         log("warn", "export.start", "status=2 ${s.export.note}")
@@ -219,7 +219,7 @@ pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if files.len() > 0 { s.export.file = files[0].1.clone() }
     let _ = Audio.bounce_start(BounceSpec {
         from, to, format: p.format, bits: p.bits, kbps: p.kbps, dither: if p.dither && p.bits == 16 { 1 } else { 0 }
-        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db, gap_seconds: s.echo_gap(), live_plugins: if p.offline_plugins { 0 } else { 1 }
+        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db, gap_seconds: echo_gap(s.session), live_plugins: if p.offline_plugins { 0 } else { 1 }
     })
     log("info", "export.start", "files=${files.len()} from=$from to=$to ${s.export.file}")
     s.export.status = BounceStatus { state: BOUNCE_RUNNING }

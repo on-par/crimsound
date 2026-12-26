@@ -221,7 +221,11 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
 }
 
 - (void)accept {
-    if (!_candidate) return;
+    if (!_candidate) {
+        // The same folder, read again after it was changed elsewhere. Blood drops news of its audio until it is told the path.
+        if (_place) [self tellFolder];
+        return;
+    }
     // The engine has let go of the old folder: Blood saw to that in the event that wished for this.
     [_before removeAllObjects];
     _place = _candidate;

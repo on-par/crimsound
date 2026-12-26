@@ -1,6 +1,6 @@
 # Composing by words
 
-Words become a plan, and a plan becomes notes. A model never touches the session: it answers with a small JSON object, which is checked, and only then applied, as one step of undo. It is off until the user turns it on. The parts:
+Words become a plan, and a plan becomes notes. A model never touches the session: it answers with a small JSON object, which is checked, and only then applied, as one step of undo. It is off until the user turns it on under **Settings > Labs**. The parts:
 
 | Where | What |
 |---|---|
@@ -46,4 +46,4 @@ A program is given its text and nothing else: no tools, an empty folder to run i
 
 - 4/4 only, as the rest of the app. Tempo changes jump.
 - 32 parts a plan, 512 bars a part, 4 minutes for an answer.
-- `State.composes` is the one place that says whether the feature is there, if it should ever depend on more than a setting.
+- It is one of the labs: `State.lab` says whether it is there, and is the one place for it, if that should ever depend on more than a setting.

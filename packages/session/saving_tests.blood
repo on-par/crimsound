@@ -1,0 +1,59 @@
+namespace daw
+
+test "only what was read or written last is replaced without asking" {
+    let old = std.bytes.of_str(saved())
+    let seen = mark_of(old.view_of())
+    assert may_replace(.Some(old.clone()), seen)
+    assert may_replace(.None, seen) && may_replace(.None, 0)
+    assert !may_replace(.Some(std.bytes.of_str(saved().replace("Vocal", "Choir"))), seen)
+    assert !may_replace(.Some(old), 0)
+    // Cut off, as by a copy that is still going on, and empty.
+    assert !may_replace(.Some(std.bytes.of_str(saved()[0..400].clone())), seen)
+    assert !may_replace(.Some([]), seen)
+}
+
+test "muting a track changes one word of a project, and muting it back none" {
+    let text = saved()
+    for track in 0..3 {
+        let was = read_project(text)?.tracks[track].mute
+        let now = with_mute(text, track, !was)?
+        assert read_project(now)?.tracks[track].mute == !was
+        // The same up to that word, and after it.
+        let same = std.bytes.common_prefix_len(std.bytes.of_str(text).view_of(), std.bytes.of_str(now).view_of())
+        assert now[0..same].ends_with("\"mute\":")
+        assert now[same + (if was { 5 } else { 4 })..now.len()] == text[same + (if was { 4 } else { 5 })..text.len()]
+        assert with_mute(now, track, was)? == text
+    }
+}
+
+test "muting keeps what is not in a session, and what this code does not know" {
+    // Laid out by hand, with fields of others, numbers in other forms, letters beyond ASCII, and an older version.
+    let more = "\"clips\" : [ ],\n \"record_offset_ms\":3.50, \"loop_merge\":true,\"snap\":\"1/16\", \"roll\":{\"grid\":480,\"new\":[1,{\"mute\":false}]},\"export\":{\"bits\":16},\n\"from_later\":{\"tracks\":[{\"mute\":false}]},\"note\":\"R\\u00fcckkopplung – ü \\\"mute\\\":false\""
+    for version in 1..8 {
+        let text = small(version, more)
+        let now = with_mute(text, 1, true)?
+        let p = read_project(now)?
+        assert !p.tracks[0].mute && p.tracks[1].mute && p.version == version
+        assert p.record_offset_ms == 3.5 && p.loop_merge && p.snap == "1/16" && p.roll.grid == 480 && p.export.bits == 16
+        assert now.contains(more)
+        assert now.len() == text.len() - 1
+        assert with_mute(now, 1, false)? == text
+    }
+}
+
+test "a file that names a track's mute twice is not changed on a guess" {
+    let text = small(7, "\"clips\":[]").replace("\"mute\":false", "\"mute\":false,\"mute\":false")
+    let done = try { read_project(with_mute(text, 0, true)?)?.tracks[0].mute } catch { _ => true }
+    assert done
+}
+
+test "the audio that is needed is what is heard, and a copy needs all of it" {
+    let p = read_project(saved())?
+    assert p.heard_files() == ["take-1.wav", "take-2.wav"]
+    p.clips[0].comp.retain { g => g.take != 1 }
+    assert p.heard_files() == ["take-1.wav"]
+    assert p.all_files() == ["take-1.wav", "take-2.wav"]
+    // Before version 5 a clip had no takes. Two clips of one file need it once.
+    let old = read_project(small(1, r#""clips":[{"track":0,"file":"a.wav","start":0,"frames":1},{"track":0,"file":"a.wav","start":9,"frames":1}]"#))?
+    assert old.heard_files() == ["a.wav"] && old.all_files() == ["a.wav"]
+}

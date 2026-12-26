@@ -1,0 +1,186 @@
+/// Where opening projects and playing them meet. The engine is the real one, which renders from files that are made here
+/// and hold one level all through, so that how loud it is tells which of them are heard.
+namespace companion
+
+priv extern service Ear {
+    fn started() -> u32 = "crimsound_test_started"
+    fn render(blocks: u32) -> f32 = "crimsound_test_render"
+    fn tone(path: [u8], level: f32, frames: u32) -> i32 = "crimsound_test_tone"
+}
+
+priv const LOW: f32 = 0.1
+priv const MID: f32 = 0.2
+
+/// Track 0 plays low.wav and track 1 mid.wav, both for ten seconds.
+priv fn duet(first: str) -> str {
+    let clip = "\"start\":0,\"frames\":480000}"
+    let strip = "\"kind\":\"audio\",\"db\":0,\"pan\":0,\"mute\":false,\"solo\":false}"
+    "{\"version\":7,\"bpm\":120,\"metronome\":false,\"loop_on\":false,\"loop_from\":0,\"loop_to\":4,\"master_db\":0,\"tracks\":[{\"name\":\"$first\",$strip,{\"name\":\"Two\",$strip],\"clips\":[{\"track\":0,\"file\":\"low.wav\",$clip,{\"track\":1,\"file\":\"mid.wav\",$clip]}"
+}
+
+/// What the app does after every event, `frame` with each of the display.
+priv fn run(mut a: App, frame: bool = true) needs { Engine } { run_player(mut a.player, frame) }
+
+/// Opens a project as the host does once the user has chosen its folder, and tells of its audio.
+priv fn open_there(mut a: App, name: str, folder: str, text: str, here: bool = true) needs { Engine } {
+    hear(mut a, OPENED, 0, "$name\0$text")
+    run(mut a, false)
+    hear(mut a, FOLDER, 0, folder)
+    if here { for file in ["low.wav", "mid.wav"] { hear(mut a, AUDIO, 0, "$folder\0$file") } }
+    for _ in 0..4 { run(mut a) }
+}
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.003 }
+
+/// How loud it is after a tenth of a second more.
+priv fn loud(mut a: App) -> f32 needs { Engine, Ear } {
+    let peak = Ear.render(10)
+    run(mut a)
+    peak
+}
+
+priv fn listener() -> App needs { Ear } {
+    let a = open_project(text_of("Example"))
+    hear(mut a, STARTED, 0)
+    a.player.started = Ear.started() != 0
+    a
+}
+
+test "an opened project is heard from its own folder, through late files, mutes, other projects and refusals" {
+    provide { std.sys.Host, Engine, Ear } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (song, other) = ("${dir.path()}/Song", "${dir.path()}/Other")
+        for folder in [song.clone(), other.clone()] {
+            std.sys.Fs.create_dir(folder)?
+            std.sys.Fs.create_dir("$folder/audio")?
+        }
+        let half = 0.5f32
+        assert Ear.tone(std.bytes.of_str("$song/audio/low.wav"), LOW, 480000) == 0
+        assert Ear.tone(std.bytes.of_str("$other/audio/low.wav"), LOW * half, 480000) == 0
+        assert Ear.tone(std.bytes.of_str("$other/audio/mid.wav"), MID * half, 480000) == 0
+        let a = listener()
+
+        // It can be played while its audio is on the way. What is not here is silent, and nothing waits for it.
+        open_there(mut a, "Song", song, duet("One"), false)
+        assert a.player.phase == .Ready && a.player.trouble == "" && !a.player.moves()
+        update_player(mut a.player, .PlayOrStop)
+        run(mut a)
+        assert loud(mut a) == 0.0 && a.player.playing()
+        // Each file joins in where the playhead is.
+        hear(mut a, AUDIO, 0, "$song\0low.wav")
+        assert a.player.moves()
+        run(mut a)
+        let low = loud(mut a)
+        assert low > 0.05
+        hear(mut a, AUDIO, 1, "$song\0mid.wav")
+        assert near(loud(mut a), low) && a.files.lacks("mid.wav") && a.files.status() == "1 of 2 audio files missing"
+        assert Ear.tone(std.bytes.of_str("$song/audio/mid.wav"), MID, 480000) == 0
+        hear(mut a, AUDIO, 0, "$song\0mid.wav")
+        run(mut a)
+        let both = loud(mut a)
+        assert near(both, low * 3.0) && !a.files.lacks("mid.wav") && a.player.playing()
+
+        // A mute is heard at once, and the playhead goes on as if nothing had been.
+        let at = a.player.status.position
+        update_files(mut a, .Mute { track: 1 })
+        run(mut a, false)
+        assert near(loud(mut a), low) && a.player.playing()
+        update_files(mut a, .Mute { track: 1 })
+        run(mut a, false)
+        assert near(loud(mut a), both)
+        assert a.player.status.position == at + 2 * 10 * 512
+        assert !a.files.edited && a.files.text == duet("One")
+
+        // A refused project changes nothing of what is heard.
+        hear(mut a, OPENED, 0, "Bad\0{")
+        hear(mut a, NOT_OPENED, 0, "Gone\0It is not there.")
+        assert near(loud(mut a), both) && a.player.playing()
+
+        // Another one stops it in the same event, before the old folder is given back, and brings its own files.
+        hear(mut a, OPENED, 0, "Other\0${duet("Other")}")
+        run(mut a, false)
+        assert Ear.render(10) == 0.0
+        // Two that were still on their way. One of them comes before the new folder is known.
+        hear(mut a, AUDIO, 0, "$song\0low.wav")
+        hear(mut a, FOLDER, 0, other)
+        hear(mut a, AUDIO, 0, "$song\0mid.wav")
+        assert a.player.count(.Here) == 0
+        for file in ["low.wav", "mid.wav"] { hear(mut a, AUDIO, 0, "$other\0$file") }
+        for _ in 0..4 { run(mut a) }
+        assert !a.player.playing() && a.player.status.position == 0
+        update_player(mut a.player, .PlayOrStop)
+        run(mut a)
+        assert near(loud(mut a), both * half)
+
+        // Changed elsewhere: it stops, and what is loaded is the new one, with the playhead where it was.
+        let place = a.player.status.position
+        hear(mut a, RETURNED)
+        hear(mut a, THERE, 1, duet("Mac").replace("\"mute\":false,\"solo\":false},", "\"mute\":true,\"solo\":false},"))
+        run(mut a, false)
+        assert Ear.render(10) == 0.0
+        hear(mut a, FOLDER, 0, other)
+        for file in ["low.wav", "mid.wav"] { hear(mut a, AUDIO, 0, "$other\0$file") }
+        for _ in 0..4 { run(mut a) }
+        assert a.player.status.position == place && a.player.session.tracks[0].name == "Mac"
+        update_player(mut a.player, .PlayOrStop)
+        run(mut a)
+        assert near(loud(mut a), low * 2.0 * half)
+        update_player(mut a.player, .PlayOrStop)
+        run(mut a)
+    }
+}
+
+test "keeping both plays on until the copy is there, and then the copy with its own audio" {
+    let a = saving()
+    a.player.phase = .Ready
+    hear(mut a, THERE, 1, text_of("Mac"))
+    hear(mut a, ANSWERED, 0)
+    hear(mut a, COPIED)
+    assert a.player.phase == .Ready
+    let mine = a.files.text.clone()
+    hear(mut a, OPENED, 0, "Song iPhone\0$mine")
+    hear(mut a, FOLDER, 0, "/songs/Song iPhone")
+    hear(mut a, AUDIO, 0, "/songs/Song iPhone\0a.wav")
+    assert a.player.phase == .Loading && !a.player.cleared && a.player.folder == "/songs/Song iPhone"
+    assert a.player.session.tracks[0].mute && a.player.count(.Here) == 1 && a.player.count(.Awaited) == 1
+}
+
+test "audio is asked for again after the folder was moved, and what cannot be read is tried again" {
+    let a = opened_song()
+    let _ = asked(mut a)
+    hear(mut a, FOLDER, 0, "/elsewhere/Song")
+    assert asked(mut a) == [GET_AUDIO]
+    hear(mut a, AUDIO, 0, "/songs/Song\0a.wav")
+    assert a.player.count(.Here) == 0
+    hear(mut a, AUDIO, 0, "/elsewhere/Song\0a.wav")
+    a.player.reading[0] = .Unreadable
+    hear(mut a, RETURNED)
+    assert a.player.reading[0] == .Here
+    // One the engine has is not read twice.
+    a.player.reading[0] = .Read
+    hear(mut a, AUDIO, 0, "/elsewhere/Song\0a.wav")
+    assert a.player.reading[0] == .Read
+}
+
+test "playing puts nothing into the project file, and muting nothing but the mute" {
+    let a = opened_song()
+    a.player.phase = .Ready
+    update_player(mut a.player, .Loop)
+    update_player(mut a.player, .Locate { at: 1.0 })
+    assert !a.files.edited && a.files.text == text_of("Voice")
+    update_files(mut a, .Mute { track: 0 })
+    assert a.files.text == text_of("Voice").replace("\"mute\":false,\"solo\"", "\"mute\":true,\"solo\"")
+    assert a.player.session.tracks[0].mute && a.player.muted == [0] && a.player.session.master.inserts[0].state == "AAEC"
+}
+
+test "the example is loaded only if no other project is about to open" {
+    let a = open_project(text_of("Example"))
+    assert !a.example_stays()
+    hear(mut a, STARTED, 1)
+    assert !a.example_stays()
+    hear(mut a, NOT_OPENED, 0, "Song\0Gone.")
+    assert a.example_stays()
+    a.play_from("/example")
+    assert !a.example_stays() && a.player.count(.Here) == 2
+}

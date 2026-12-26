@@ -1,0 +1,479 @@
+/// The project folder the app works on, somewhere in iCloud Drive, another provider or on the iPhone: opening it,
+/// saving it, and what to ask before anything would be lost. Which files may be replaced is a rule of
+/// `packages/session`. This decides, and `host/files.m` picks, reads and writes: it is asked with a `Wish` and
+/// answers with news.
+///
+/// The text of `project.json` stays as it was read. An edit changes its own place in it and nothing else.
+namespace companion
+
+/// The host's kind of event for news. `mods` is one of the numbers below, `a` and the text go with it.
+pub const EV_FILES: u32 = 1280
+
+// News from the host. As in host/files.m.
+/// The app has started. `a` is 1 if there is a folder from the last time. The text is the draft, or empty.
+pub const STARTED: u32 = 1
+/// A folder's name, a zero byte, and its `project.json`.
+pub const OPENED: u32 = 2
+/// A folder's name, a zero byte, and why it was not opened.
+pub const NOT_OPENED: u32 = 3
+/// What is in the place of `project.json` now. `a` is 0 if nothing is, though its folder is there.
+pub const THERE: u32 = 4
+/// The folder is not there any more.
+pub const GONE: u32 = 5
+pub const WRITTEN: u32 = 6
+/// Not written, as the file was no longer the one `THERE` had told of.
+pub const CHANGED: u32 = 7
+/// Why reading, writing or copying failed. What was there is still there.
+pub const FAILED: u32 = 8
+/// `a` is the place of the answer among those of the question.
+pub const ANSWERED: u32 = 9
+/// `a` is a `Sound`, the text the path of its project's folder, a zero byte, and the name of the file.
+pub const AUDIO: u32 = 10
+pub const COPIED: u32 = 11
+/// The user closed the picker without choosing.
+pub const CANCELLED: u32 = 12
+/// The app is in front again.
+pub const RETURNED: u32 = 13
+/// iCloud holds another version of the opened project, from two devices that saved while offline: who saved
+/// it and when, a zero byte, and its text.
+pub const VERSION: u32 = 14
+/// The path of the folder to work on now, or its new one after it was moved.
+pub const FOLDER: u32 = 15
+
+/// What the host is asked for: `what` is one of these. As in host/files.m.
+pub struct Wish { what: u32, a: str = "", b: str = "" }
+
+/// Let the user choose a folder. `OPENED` or `NOT_OPENED` follows, or `CANCELLED`.
+pub const PICK: u32 = 1
+/// Open the folder of the last time.
+pub const LAST: u32 = 2
+/// Open the copy that was made last.
+pub const OPEN_COPY: u32 = 3
+/// The folder that was opened last is the one to work on and to remember.
+pub const ACCEPT: u32 = 4
+/// See what is in the place of `project.json`: `THERE`, `GONE` or `FAILED`.
+pub const LOOK: u32 = 5
+/// Keep what is there under the name `a`, then replace it with `b`. For `KEPT_OTHER`, under a new name if there is one.
+pub const WRITE: u32 = 6
+/// Ask the user. `a` has the title, the text and the answers, with zero bytes between them. The last answer
+/// changes nothing. One that begins with `!` loses something.
+pub const ASK: u32 = 7
+/// Get these audio files, with zero bytes between their names, and tell of each.
+pub const GET_AUDIO: u32 = 8
+/// Make a project of its own: `a` has its name and its audio files, with zero bytes between them, `b` its text.
+/// The user chooses where. `COPIED`, `CANCELLED` or `FAILED` follows.
+pub const COPY: u32 = 9
+/// Keep `b` on the iPhone until the next one, in case the app is ended. Empty for nothing.
+pub const DRAFT: u32 = 10
+/// iCloud's other version has become a project of its own.
+pub const RESOLVED: u32 = 11
+
+/// Names as the Mac app gives them.
+pub const KEPT_OWN: str = "project.json.bak"
+pub const KEPT_OTHER: str = "project.json.replaced"
+
+@derive(Copy, Eq)
+pub enum Sound { Here, Missing, Failed, Waiting }
+
+pub struct AudioFile { file: str, state: Sound = .Waiting }
+
+@derive(Copy, Eq)
+pub enum Question {
+    Unsaved
+    /// `known` if this app can read what would be replaced. If not, it never replaces it.
+    Replace { known: bool }
+    Lost
+    Version
+}
+
+/// What the app waits for.
+@derive(Copy, Eq)
+pub enum Step {
+    Idle
+    /// The user chooses, or the folder is read, which may take a download.
+    Opening
+    /// Whether the file has changed while the app was not in front.
+    Refreshing
+    /// Before writing.
+    Checking
+    Writing
+    /// `go_on` there, or stay.
+    Copying { go_on: bool }
+    Asking { what: Question }
+}
+
+/// Changes that are not saved yet, and the mark of the file they were made to.
+@derive(std.Json)
+priv struct Draft { name: str, seen: u64, text: str }
+
+pub struct Files {
+    /// Whether the host has told how the app starts.
+    started: bool = false
+    /// The path of the project's folder, empty while the host has not told it.
+    folder: str = ""
+    /// The folder's name, empty for the example.
+    name: str = ""
+    /// `project.json` with the changes made here.
+    text: str = ""
+    /// The mark of the file that was read or written last.
+    seen: u64 = 0
+    /// Whether `text` is something else than that file.
+    edited: bool = false
+    audio: Vec<AudioFile> = []
+    step: Step = .Idle
+    /// What is on its way to the file while more may be changed.
+    writing: str = ""
+    /// Choose another project once this one is saved.
+    pick_after: bool = false
+    /// Changes the app was ended with, until their project is open again.
+    draft: Option<Draft> = .None
+    /// iCloud's other version while the user is asked about it, and who saved it.
+    other: str = ""
+    other_by: str = ""
+    wishes: Vec<Wish> = []
+}
+
+@derive(Copy)
+pub enum FilesMsg {
+    Open
+    Save
+    Mute { track: u64 }
+    /// Says what the title bar has no room for.
+    About
+    /// News has changed something: draw it.
+    Show
+}
+
+pub fn Files.wish(mut f: Files, what: u32, a: str = "", b: str = "") { f.wishes.push(Wish { what, a: a.clone(), b: b.clone() }) }
+
+priv fn Files.ask(mut f: Files, what: Question, title: str, text: str, answers: [str]) {
+    f.step = .Asking { what }
+    let all = "$title\0$text"
+    for x in answers {
+        all.push("\0")
+        all.push(x)
+    }
+    f.wish(ASK, all)
+}
+
+/// Says something that needs no answer.
+priv fn Files.tell(mut f: Files, title: str, text: str) { f.wish(ASK, "$title\0$text\0OK") }
+
+/// Where a zero byte ends the first part.
+priv fn parts(text: [u8]) -> (str, [u8]) {
+    let end = text.find_byte(0, text.len(), 0)
+    (std.text.from_utf8_lossy(text[0..end]), text[std.num.min(end + 1, text.len())..text.len()])
+}
+
+pub fn update_files(mut a: App, msg: FilesMsg) {
+    let idle = a.files.step is .Idle | .Refreshing
+    match msg {
+        // Also while a folder is still being downloaded, which the user may not want to wait for.
+        .Open => if idle || a.files.step is .Opening {
+            let _ = take_draft(mut a)
+            if a.files.edited {
+                a.files.ask(.Unsaved, "Save the changes to ${a.files.name}?", "They are lost if another project is opened and you do not save them.", ["Save", "!Don't Save", "Cancel"])
+            } else { pick(mut a.files) }
+        }
+        .Save => if a.files.edited {
+            // While refreshing, the answer that is on its way will do.
+            if a.files.step is .Idle { check(mut a.files) } else if idle { a.files.step = .Checking }
+        }
+        .Mute { track } => mute(mut a, track)
+        .About => about(mut a.files)
+        .Show => {}
+    }
+}
+
+priv fn pick(mut f: Files) {
+    f.step = .Opening
+    f.wish(PICK)
+}
+
+priv fn check(mut f: Files) {
+    f.step = .Checking
+    f.wish(LOOK)
+}
+
+priv fn mute(mut a: App, track: u64) {
+    if a.files.name == "" {
+        a.files.tell("This is the example", "Open a project of yours to change it.")
+        return
+    }
+    // Another project is about to take this one's place, and would take the change with it.
+    if a.files.step is .Opening | .Copying { .. } { return }
+    let .Some(on) = a.muted(track) else { return }
+    let text = try { daw.with_mute(a.files.text, track, !on)? } catch { _ => {
+        a.files.tell("The track was not changed", "Its project.json is written in a way this app cannot change safely.")
+        return
+    } }
+    a.files.text = text
+    a.set_muted(track, !on)
+    a.files.note_edits()
+}
+
+/// After `text` or `seen` has changed.
+priv fn Files.note_edits(mut f: Files) {
+    let was = f.edited
+    f.edited = daw.mark_of(std.bytes.of_str(f.text)) != f.seen
+    if f.edited { f.wish(DRAFT, "", std.json.encode(Draft { name: f.name.clone(), seen: f.seen, text: f.text.clone() })) }
+    else if was { f.wish(DRAFT) }
+}
+
+priv fn write(mut f: Files, keep: str) {
+    f.step = .Writing
+    f.writing = f.text.clone()
+    let text = f.text.clone()
+    f.wish(WRITE, keep, text)
+}
+
+/// Makes a project of its own of `text`.
+priv fn copy(mut f: Files, name: str, text: str, go_on: bool) {
+    let files = try { daw.read_project(text)?.all_files() } catch { _ => {
+        f.step = .Idle
+        f.tell("The other version was left alone", "This app cannot read it. It may be from a newer CrimSound.")
+        return
+    } }
+    let all = name.clone()
+    for file in files {
+        all.push("\0")
+        all.push(file)
+    }
+    f.step = .Copying { go_on }
+    f.wish(COPY, all, text)
+}
+
+pub fn hear_files(mut a: App, what: u32, n: i32, text: [u8]) {
+    let step = a.files.step
+    match what {
+        STARTED => {
+            a.files.started = true
+            a.files.draft = try { .Some(std.json.decode<Draft>(std.text.from_utf8_slice(text)?)?) } catch { _ => .None }
+            if n == 1 {
+                a.files.step = .Opening
+                a.files.wish(LAST)
+            } else if a.files.draft is .Some(_) { let _ = take_draft(mut a) }
+        }
+        OPENED => {
+            let (name, bytes) = parts(text)
+            a.files.step = .Idle
+            opened(mut a, name, bytes)
+        }
+        NOT_OPENED => {
+            let (name, why) = parts(text)
+            a.files.step = .Idle
+            not_opened(mut a, name, std.text.from_utf8_lossy(why))
+        }
+        THERE => if step is .Checking {
+            let there: Option<Vec<u8>> = if n == 1 { .Some(text.to_vec()) } else { .None }
+            if daw.may_replace(there, a.files.seen) { write(mut a.files, KEPT_OWN) } else { ask_replace(mut a.files, text) }
+        } else if step is .Refreshing {
+            a.files.step = .Idle
+            if n == 1 && !a.files.edited && daw.mark_of(text) != a.files.seen {
+                let name = a.files.name.clone()
+                opened(mut a, name, text)
+            }
+        }
+        GONE => if step is .Checking {
+            a.files.ask(.Lost, "${a.files.name} is not there any more", "Its folder was moved, renamed or deleted, or cannot be reached now. Your change stays on this iPhone. You can save it as a new project, without the audio that is out of reach.", ["Save as New Project", "Cancel"])
+        } else if step is .Refreshing { a.files.step = .Idle }
+        WRITTEN => {
+            a.files.step = .Idle
+            a.files.seen = daw.mark_of(std.bytes.of_str(std.mem.take(mut a.files.writing)))
+            a.files.note_edits()
+            if a.files.count(.Failed) > 0 { get_audio(mut a.files) }
+            if a.files.pick_after {
+                // More was changed while this was written.
+                if a.files.edited { check(mut a.files); return }
+                a.files.pick_after = false
+                pick(mut a.files)
+            }
+        }
+        CHANGED => check(mut a.files)
+        FAILED => {
+            a.files.step = .Idle
+            a.files.pick_after = false
+            let why = std.text.from_utf8_lossy(text)
+            if step is .Copying { .. } { a.files.tell("The new project was not made", "$why Nothing was changed.") }
+            else if step is .Checking | .Writing { a.files.tell("The project was not saved", "$why What was saved before is as it was. Your change stays on this iPhone.") }
+        }
+        ANSWERED => if step is .Asking { what } { answered(mut a, what, n) }
+        AUDIO => {
+            let (folder, name) = parts(text)
+            // Of a project that was closed since.
+            if folder != a.files.folder { return }
+            let file = std.text.from_utf8_lossy(name)
+            let state = match n { 0 => Sound.Here, 1 => Sound.Missing, _ => Sound.Failed }
+            for x in mut a.files.audio { if x.file == file { x.state = state } }
+            a.player.hear(folder, file, state == .Here)
+        }
+        COPIED => if step is .Copying { go_on } {
+            if go_on {
+                a.files.step = .Opening
+                a.files.wish(OPEN_COPY)
+            } else {
+                a.files.step = .Idle
+                a.files.wish(RESOLVED)
+            }
+        }
+        CANCELLED => a.files.step = .Idle
+        RETURNED => if step is .Idle && a.files.name != "" {
+            get_audio(mut a.files)
+            a.player.retry()
+            if !a.files.edited {
+                a.files.step = .Refreshing
+                a.files.wish(LOOK)
+            }
+        }
+        FOLDER => {
+            let moved = a.files.folder != ""
+            a.files.folder = std.text.from_utf8_lossy(text)
+            // What was on its way came from the old place.
+            if moved { get_audio(mut a.files) }
+        }
+        VERSION => if step is .Idle {
+            let (by, other) = parts(text)
+            a.files.other = std.text.from_utf8_lossy(other)
+            a.files.other_by = by
+            a.files.ask(.Version, "Two versions of ${a.files.name}", "It was saved on two devices while they were offline. You see one, and there is another by ${a.files.other_by}. Keep Both makes a project of its own of that one.", ["Keep Both", "Not Now"])
+        }
+        _ => {}
+    }
+}
+
+/// `there` is what would be replaced.
+priv fn ask_replace(mut f: Files, there: [u8]) {
+    let title = "${f.name} has changed"
+    let known = try { let _ = daw.read_project(std.text.from_utf8_slice(there)?)?; true } catch { _ => false }
+    if known {
+        f.ask(.Replace { known }, title, "Its project.json is not the one you opened. Someone may have saved it on another device. Keep Both saves yours as a new project. Replace puts yours in its place and keeps the other as $KEPT_OTHER.", ["Keep Both", "!Replace", "Cancel"])
+    } else {
+        f.ask(.Replace { known }, title, "Its project.json is now damaged, or from a newer CrimSound. This app does not write over it. Keep Both saves yours as a new project.", ["Keep Both", "Cancel"])
+    }
+}
+
+priv fn answered(mut a: App, what: Question, n: i32) {
+    a.files.step = .Idle
+    let (name, text) = (a.files.name.clone(), a.files.text.clone())
+    match what {
+        .Unsaved => if n == 0 {
+            a.files.pick_after = true
+            check(mut a.files)
+        } else if n == 1 { pick(mut a.files) }
+        .Replace { known } => {
+            a.files.pick_after = a.files.pick_after && n == 1 && known
+            if n == 0 { copy(mut a.files, "$name iPhone", text, true) } else if n == 1 && known { write(mut a.files, KEPT_OTHER) }
+        }
+        .Lost => {
+            a.files.pick_after = false
+            if n == 0 { copy(mut a.files, "$name iPhone", text, true) }
+        }
+        .Version => if n == 0 {
+            let other = a.files.other.clone()
+            copy(mut a.files, "$name 2", other, false)
+        }
+    }
+}
+
+/// Takes over a project that was read. If it is refused, the one before stays.
+priv fn opened(mut a: App, name: str, bytes: [u8]) {
+    let draft = std.mem.take(mut a.files.draft)
+    if draft is .Some(d) {
+        // There is only a draft until the folder it belongs to is open again, whatever that is called now.
+        if take(mut a, name, d.text, d.seen) {
+            a.files.wish(ACCEPT)
+            get_audio(mut a.files)
+            return
+        }
+    }
+    let problem = try {
+        let text = std.text.from_utf8_slice(bytes)?
+        let _ = daw.read_project(text)?
+        ""
+    } catch {
+        daw.Newer { version } => "It was saved by a newer CrimSound, in version $version of the format. This app reads up to version ${daw.PROJECT_VERSION}."
+        _ => "Its project.json is damaged."
+    }
+    if problem != "" { a.files.tell("$name was not opened", "$problem ${still_open(a.files)}"); return }
+    // First, so that this draft never meets another project.
+    a.files.wish(DRAFT)
+    let _ = take(mut a, name, std.text.from_utf8_lossy(bytes), daw.mark_of(bytes))
+    a.files.wish(ACCEPT)
+    get_audio(mut a.files)
+}
+
+priv fn still_open(f: Files) -> str { if f.name == "" { "It was left as it is." } else { "It was left as it is. ${f.name} is still open." } }
+
+priv fn not_opened(mut a: App, name: str, why: str) {
+    if take_draft(mut a) { a.files.tell("$name cannot be reached", "$why Your unsaved change to it is still on this iPhone.") }
+    else { a.files.tell("$name was not opened", "$why ${still_open(a.files)}") }
+}
+
+/// Shows the changes the app was ended with, without their folder. They can be saved once that is back.
+priv fn take_draft(mut a: App) -> bool {
+    let .Some(d) = std.mem.take(mut a.files.draft) else { return false }
+    let done = take(mut a, d.name, d.text, d.seen)
+    for x in mut a.files.audio { x.state = .Failed }
+    done
+}
+
+/// Shows `text` as the project `name`. False if it cannot be read.
+priv fn take(mut a: App, name: str, text: str, seen: u64) -> bool {
+    let p = try { daw.read_project(text)? } catch { _ => return false }
+    let audio = [AudioFile { file: f.clone() } for f in p.heard_files()]
+    a.show(p, a.files.name == name)
+    a.files.audio = audio
+    a.files.folder = ""
+    a.files.name = name.clone()
+    a.files.text = text.clone()
+    a.files.seen = seen
+    a.files.edited = daw.mark_of(std.bytes.of_str(text)) != seen
+    true
+}
+
+/// Only what is heard and not here yet.
+priv fn get_audio(mut f: Files) {
+    let names = [x.file.clone() for x in f.audio if x.state != .Here]
+    if names.is_empty() { return }
+    for x in mut f.audio { if x.state != .Here { x.state = .Waiting } }
+    f.wish(GET_AUDIO, std.text.join(names, "\0"))
+}
+
+/// Whether the audio of a clip is known not to be here.
+pub fn Files.lacks(f: Files, file: str) -> bool {
+    for x in f.audio { if x.file == file { return x.state is .Missing | .Failed } }
+    false
+}
+
+priv fn Files.count(f: Files, state: Sound) -> u64 {
+    let n: u64 = 0
+    for x in f.audio { if x.state == state { n += 1 } }
+    n
+}
+
+/// What the title bar says of the files, or nothing.
+pub fn Files.status(f: Files) -> str {
+    let lacking = f.count(.Missing) + f.count(.Failed)
+    match f.step {
+        .Opening => "Opening..."
+        .Checking | .Writing => "Saving..."
+        .Copying { .. } => "Making a new project..."
+        _ => {
+            if lacking > 0 { "$lacking of ${f.audio.len()} audio files missing" }
+            else if f.count(.Waiting) > 0 { "Getting audio, ${f.count(.Here)} of ${f.audio.len()}" }
+            else if f.edited { "Not saved" }
+            else { "" }
+        }
+    }
+}
+
+priv fn about(mut f: Files) {
+    if !(f.step is .Idle) || f.count(.Missing) + f.count(.Failed) == 0 { return }
+    let text = ""
+    let missing = [x.file.clone() for x in f.audio if x.state is .Missing]
+    let failed = [x.file.clone() for x in f.audio if x.state is .Failed]
+    if !missing.is_empty() { text.push("Not in the project's audio folder: ${std.text.join(missing, ", ")}. ") }
+    if !failed.is_empty() { text.push("Could not be downloaded: ${std.text.join(failed, ", ")}. ") }
+    text.push("The project can still be changed and saved. It keeps their clips.")
+    f.tell("Missing audio", text)
+}

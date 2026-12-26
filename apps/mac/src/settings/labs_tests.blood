@@ -1,0 +1,70 @@
+namespace daw
+
+priv const OF_LABS: [str; 4] = ["compose", "talk", "add-tempo", "remove-tempo"]
+
+priv fn draw_all_labs(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_labs_row(s, mut v)
+        draw_labs_page(s, mut v)
+        draw_instrument(s, 0, 100.0, 100.0, mut v)
+    }
+}
+
+/// What is on the page, by how many pieces it is made of.
+priv fn labs_drawn(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_all_labs)
+    w.node_count()
+}
+
+test "every lab is off at first, and then has no menu item, shortcut or key" {
+    let s = State.new()
+    for l in labs() { assert !s.lab(l.lab) }
+    let menus = menu_spec(s)
+    for c in COMMANDS {
+        let of_lab = false
+        for id in OF_LABS { if id == c.id { of_lab = true } }
+        assert s.offers(c.act) != of_lab
+        if of_lab { assert !s.can(c.act) && !menus.contains(c.title) }
+    }
+    assert s.key_owner("v", 0) == .None && s.key_owner("cmd+j", 0) == .None
+    s.settings.compose_on = true
+    s.settings.tempos_on = true
+    s.settings.kits_on = true
+    for l in labs() { assert s.lab(l.lab) }
+    assert menu_spec(s).contains("Compose by Words") && menu_spec(s).contains("Add Tempo Change at Playhead")
+    assert s.key_owner("v", 0).is_some()
+}
+
+test "a tempo change that a project has can be taken away with the lab off" {
+    let s = State.new()
+    assert s.session.set_tempo(BAR_TICKS, 90.0)
+    assert s.offers(.RemoveTempo) && !s.offers(.AddTempo)
+}
+
+test "a key that the user gave to another command stays there when a lab comes on" {
+    let own: Vec<KeyChoice> = [KeyChoice { act: "rewind", key: "v" }]
+    let holds: u64 = 0
+    for b in bindings_of(own) { if b.key == "v" { holds += 1 } }
+    assert holds == 1
+}
+
+test "the kits are among the presets only with their lab on, or on a track that has one" {
+    let s = State.new()
+    s.session.tracks[0].kind = .Midi
+    s.synth_page = .Presets
+    let without = labs_drawn(s)
+    s.settings.kits_on = true
+    assert labs_drawn(s) > without
+}
+
+test "only a project with something new is written in the new version" {
+    let s = Session.new()
+    assert project_of(s).version == PLAIN_VERSION
+    s.tracks[0].synth.kit = 1
+    assert project_of(s).version == PROJECT_VERSION
+    s.tracks[0].synth.kit = 0
+    assert s.set_tempo(BAR_TICKS, 90.0)
+    assert project_of(s).version == PROJECT_VERSION
+}

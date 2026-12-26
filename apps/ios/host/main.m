@@ -2,15 +2,18 @@
 // in the window is drawn by Blood. `ui` is Blood's package of that name, which scripts/build-blood.sh puts
 // beside the build. Its surface is private to this file, so the file is included instead of compiled by itself.
 #include "ios/BloodViewController.m"
+#import "files.h"
 #import "player.h"
 
-// As in src/app/app.blood.
-enum { Pinch = 1024, PlayerNews = 1536 };
+// As in src/app/app.blood and src/files/files.blood.
+enum { Pinch = 1024, FileNews = 1280, PlayerNews = 1536 };
 
 @interface ProjectController : BloodViewController
 @end
 
-@implementation ProjectController
+@implementation ProjectController {
+    ProjectFiles *_files;
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     // Once it is a pinch, UIKit cancels the touches the surface got, which ends a drag that had begun.
@@ -19,6 +22,14 @@ enum { Pinch = 1024, PlayerNews = 1536 };
     [self.view addGestureRecognizer:pinch];
     __weak BloodSurface *surface = self.view.subviews.firstObject;
     player_begin(^{ [surface send:PlayerNews mods:0 a:0 b:0 text:nil]; });
+    _files = [[ProjectFiles alloc] initWithController:self send:^BOOL(uint32_t news, int32_t a, NSData *text) {
+        return [surface send:FileNews mods:news a:a b:0 text:text];
+    }];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [_files flush];
 }
 
 - (void)pinch:(UIPinchGestureRecognizer *)recognizer {

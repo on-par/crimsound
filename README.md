@@ -6,7 +6,7 @@ A native macOS multitrack recorder and MIDI sequencer, written in Blood 0.0.22 w
 make setup                           # first time on a Mac: checks the build tools, installs Blood if missing, fetches the packages
 make check                           # the Blood code only
 make test                            # its tests
-make verify                          # everything a change has to pass: check, tests, module uses and a build
+make verify                          # everything a change has to pass: check, tests, module uses, saving on the iPhone and a build
 make compare                         # for a change that should change nothing: compares HEAD with origin/main
 make build                           # and the C code, into build/crimsound
 make run                             # builds and starts it; or make run PROJECT=path/to/project
@@ -25,9 +25,13 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 ## The iPhone app
 
-`apps/ios` is the beginning of a companion app. It shows the tracks, clips and notes of the example project in `apps/ios/example`, read only: drag to scroll, pinch to zoom. It plays them too, without a Mac, with the same engine as the Mac app, and goes on in the background. Tap or drag on the ruler to move the playhead. It needs iOS 17 or later.
+`apps/ios` is the beginning of a companion app. It shows the tracks, clips and notes of a project: drag to scroll, pinch to zoom. It begins with the example in `apps/ios/example`. It needs iOS 17 or later.
 
-Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
+**Play** plays the project without a Mac, with the same engine as the Mac app, and goes on in the background. Tap or drag on the ruler to move the playhead. Audio that is still being downloaded joins in once it is there. Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
+
+**Open** chooses a project's folder in the Files picker: from iCloud Drive, from **On My iPhone**, or from another provider that lets apps open folders. Google Drive is reported not to. The app opens that folder again next time. It downloads the audio that is heard and marks clips whose audio is missing.
+
+**Mute** is the only edit so far. It is heard at once, and **Save** writes it. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
 
 `make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
 
@@ -89,7 +93,7 @@ Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a
 | Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
 | Cmd+K | Musical typing on or off |
-| Cmd+J, V | With Compose on: type a request; talk while V is held |
+| Cmd+J, V | With **Labs > Compose** on: type a request; talk while V is held |
 | Cmd+. | Panic: silence every note and controller |
 | Cmd+, | Settings |
 
@@ -214,19 +218,23 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
-CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from, and three drum kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from, and with **Labs > Drum kits** three kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 
 **Studio Kit**, **Analog Kit** and **Hard Kit** turn the instrument into a drum kit with the keys of General MIDI: 36 is the kick, 38 the snare, 42 and 46 the hi-hat. The piano roll writes the drums' names on its keys. The sounds are computed, not samples, and have a level but no other settings yet.
 
-## Tempo changes
+## Labs
+
+**Settings > Labs...** has features that are not finished, each with a switch that is off at first: composing by talking or typing, tempo changes, and drum kits. While one is off, it has no menu item, shortcut or control. A project that already uses one plays as it should either way.
+
+## Tempo changes (Labs)
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
 
-A project now has version 8, which an older CrimSound refuses to open.
+A project with a tempo change or a drum kit is saved in version 8 of the format, which an older CrimSound refuses to open. Others stay as they were.
 
-## Compose (experimental)
+## Compose (Labs)
 
-Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker" or "add a bass under it". It is off until you turn it on under **Settings > Experimental: compose by talking or typing**. **Set Up...** there chooses who composes:
+Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker" or "add a bass under it". It is off until you turn it on under **Settings > Labs...**. **Set Up...** there chooses who composes:
 
 - a program that you have installed and signed in to, which uses your own plan: **Claude Code**, **Codex**, **OpenCode** or **GitHub Copilot**. The page says whether you are signed in, where the program can tell.
 - a service with your own key: **OpenRouter**, **OpenAI**, **Anthropic**, or any address that speaks OpenAI's chat format, such as Ollama on this Mac. Keys are kept in your login keychain.

@@ -10,16 +10,20 @@ pub const MAX_TURNS: u64 = 6
 pub const MAX_ASK: u64 = 4_000
 priv const PLAN_ROOM: u64 = 6_000
 
-/// One request and the plan that came of it, as it was answered.
-pub struct Turn { said: str, plan: str }
+/// One request and the plan that came of it, as it was answered. `note` is what has become of that since, such as which
+/// version was chosen, and `id` whose turn it was.
+pub struct Turn { said: str, plan: str, id: str = "", note: str = "" }
 
 pub fn compose_rules() -> str {
     let presets: Vec<str> = [preset_name(i) for i in 0..PRESETS]
     let rules = r#"You are the composer inside CrimSound, a music sequencer. The person says what they want to hear, often by voice, so expect words that were misheard. You answer with a plan, which the app turns into MIDI notes on its tracks. You have no other tools.
 
 Answer with ONE JSON object and nothing else: no text around it, no code fence.
-{"say": "one short friendly sentence on what you did", "tempo": 92, "tempos": [{"bar": 9, "bpm": 120}], "remove": ["track name"], "parts": [PART, ...]}
+{"say": "one short friendly sentence on what you did", "tempo": 92, "tempos": [{"bar": 9, "bpm": 120}], "remove": ["track name"], "parts": [PART, ...], "do": ["play"]}
 Leave out what does not apply. "tempo" is that of the beginning, "tempos" are changes later on. "remove" deletes whole tracks: only when asked to.
+- "do": what the app does once the music is there, in this order. It knows only these: {orders}. Use it only when the person wants to hear, loop, mute or find something. To play a part, go to its first bar and play; to loop it, go there, loop its bars and play. A request that is only about this needs no parts.
+- "ask": if the request can mean two clearly different things, and the wrong one would be of no use, answer with {"ask": "one short question"} and nothing else. Never ask about what you can choose yourself, such as key, tempo, instrument or length, and do not ask twice in a row. If your last answer was a question, the request is the answer to it.
+- "versions": if the person asks for versions, options or variations to choose from, answer with {"say": "...", "versions": [PLAN, PLAN, PLAN]}: 2 or 3 whole plans like the one above, each with a "say" on how it differs. Choosing one takes the others away, so each has everything that was asked for, on the same tracks and bars. Beside "versions" there is only "say" and "do".
 
 A PART is what ONE track gets:
 {"track": "Piano", "instrument": "Electric Keys", "mode": "replace", "bar": 1, "bars": 4, "repeat": 2, "chords": "Am9 | Fmaj7 | C/E G | E7", "style": "arp-up"}
@@ -42,11 +46,11 @@ How to work:
 - For a change such as "make that darker", find what "that" is in the conversation and the project, and write again only the parts that change, at the same bars.
 - Put a part where the person says. If they do not say, use the bar given as "here", or after what exists if they ask to continue.
 - To tell a person that something cannot be done, answer with "say" alone."#
-    rules.replace("{presets}", std.text.join(presets, ", ")).replace("{styles}", STYLES)
+    rules.replace("{presets}", std.text.join(presets, ", ")).replace("{styles}", STYLES).replace("{orders}", ORDERS)
 }
 
-/// Where a request is made from.
-pub struct Here { bar: u64, selected: str = "" }
+/// Where a request is made from. `clip` is where the selected clip lies, in bars from 0, the end exclusive.
+pub struct Here { bar: u64, selected: str = "", clip: Option<(u64, u64)> = .None }
 
 /// A line for one clip, and its notes while there is room.
 priv fn describe_clip(c: MidiClip, mut out: str, limit: u64) {
@@ -89,6 +93,7 @@ pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str) -> s
     out.push(". Here is bar ${here.bar + 1}.")
     if s.loop_on { out.push(" Bars ${s.loop_from + 1}-${s.loop_to} loop.") }
     if here.selected != "" { out.push(" The selected track is \"${here.selected}\".") }
+    if here.clip is .Some(c) { out.push(" The clip at bars ${c.0 + 1}-${c.1} is selected.") }
     out.push("\nTracks:\n")
     for i in 0..s.tracks.len() {
         let t = s.tracks[i]
@@ -98,7 +103,7 @@ pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str) -> s
             continue
         }
         let sound = if t.insert_in(INSTRUMENT_SLOT).is_some() { "a plugin" } else if t.synth.kit != 0 { kit_name(t.synth.kit) } else if t.synth.preset() is .Some(ix) { preset_name(ix) } else { "a sound of its own" }
-        out.push(", $sound, ${std.text.fmt_f32_fixed(t.db, 1)} dB${if t.mute { ", muted" } else { "" }}\n")
+        out.push(", $sound, ${std.text.fmt_f32_fixed(t.db, 1)} dB${if t.mute { ", muted" } else { "" }}${if t.solo { ", solo" } else { "" }}\n")
         let limit = std.num.min(out.len() + TRACK_ROOM, NOTES_ROOM)
         for c in s.midi_clips { if c.track == i { describe_clip(c, mut out, limit) } }
     }
@@ -109,6 +114,7 @@ pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str) -> s
             // Only the last plan is worth its length. The notes above have the others.
             let cut = t.plan.floor_char_boundary(if i + 1 == turns.len() { PLAN_ROOM } else { 400 })
             out.push("Person: ${t.said}\nYou: ${t.plan[0..cut]}\n")
+            if t.note != "" { out.push("(${t.note})\n") }
         }
     }
     out.push("\nREQUEST\n${said[0..said.floor_char_boundary(MAX_ASK)]}")

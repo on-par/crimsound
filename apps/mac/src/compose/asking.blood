@@ -1,25 +1,220 @@
-/// Asking a provider: starting its program or calling its service, and whether it can be asked at all.
+/// Asking a provider: starting its program or calling its service, which of them can be asked at all, and the person's
+/// own programs, from `providers` in CrimSound's folder in Application Support.
+///
+/// One of their own is started nowhere but in `run_provider`, which refuses it until the person has agreed to the whole
+/// text of its description. Which provider is used changes when the person says so, and by itself only before they have
+/// ever chosen or used one.
 namespace daw
 
+/// `Unknown` is also a program that cannot say. `Waiting` is one of the person's own that they have not agreed to run.
 @derive(Copy, Eq)
-pub enum SignIn { Unknown, Checking, Missing, No, Yes }
+pub enum SignIn { Unknown, Checking, Missing, No, Yes, Waiting }
 
-/// The provider in use: whether its program is signed in, or its service has a key.
+/// How a provider is, by its id.
+pub struct Look { id: str, state: SignIn }
+
+/// A file in the folder that is no description, and why.
+pub struct RefusedProgram { file: str, why: str }
+
+/// The small question that shows whether a provider answers: whom it went to, and what came of it.
+pub struct Trial { id: str = "", running: bool = false, since_ms: u64 = 0, text: str = "", bad: bool = false }
+
+/// Whether the providers can be asked.
 pub struct Accounts {
+    /// Of the provider in use. While anything at all is being looked at it is `Checking`, which is what keeps
+    /// `read_sign_in` being called.
     sign_in: SignIn = .Unknown
+    /// The provider in use has a key.
     has_key: bool = false
     /// A key that is being typed. It is in no file, and gone once the keychain has it.
     key: str = ""
+    /// All of them, as of the last look, those still to be asked, and the one that is being asked.
+    looks: Vec<Look> = []
+    queue: Vec<str> = []
+    asking: str = ""
+    /// The person's own programs, and the files that are none.
+    own: Vec<Provider> = []
+    refused: Vec<RefusedProgram> = []
+    /// The one whose description is on the page to be agreed to, and where its program is.
+    reading: Option<Provider> = .None
+    reading_path: str = ""
+    trial: Trial = Trial {}
 }
 
 priv const ASK_SLOT: u32 = 0
 priv const CHECK_SLOT: u32 = 1
 priv const ASK_SECONDS: f64 = 240.0
 priv const CHECK_SECONDS: f64 = 15.0
+priv const TRY_SECONDS: f64 = 90.0
 /// The most of an answer that is read.
 priv const MOST_ANSWER: u64 = 4_194_304
+/// The most of a person's own programs.
+priv const MOST_OWN: u64 = 32
+priv const TRY_RULES: str = "Answer in plain text."
+priv const TRY_REQUEST: str = "Answer with the word ok."
 
-pub fn State.composer(s: State) -> Provider { provider_named(s.settings.compose_provider) }
+// Who there is
+
+/// Every provider: the built-in ones, then the person's own.
+pub fn State.all_providers(s: State) -> Vec<Provider> {
+    let all = providers()
+    for p in s.compose.accounts.own { all.push(p.clone()) }
+    all
+}
+
+/// The provider in use. One of the person's own is never replaced by another when it is gone: it then has nothing to start.
+pub fn State.composer(s: State) -> Provider {
+    let id = s.settings.compose_provider.clone()
+    for p in s.compose.accounts.own { if p.id == id { return p.clone() } }
+    let p = provider_named(id)
+    if p.id == id || id == "" { return p }
+    // The folder has not been read yet. `start_ask` does so before anything is started.
+    for text in s.settings.compose_agreed { let f = try { read_program(text)? } catch { _ => continue }; if f.id == id { return provider_of(f, text) } }
+    Provider { id: id.clone(), name: id, wire: .Program, account: "", own: true }
+}
+
+/// Whether a program may be started: a built-in, or one whose description the person has agreed to, as it is now.
+pub fn State.may_run(s: State, p: Provider) -> bool {
+    if !p.is_program() { return false }
+    if !p.own { return true }
+    if p.text == "" || !s.settings.compose_agreed.contains(p.text) { return false }
+    for q in s.compose.accounts.own { if q.id == p.id { return q.text == p.text } }
+    false
+}
+
+pub fn State.look_of(s: State, id: str) -> SignIn {
+    for l in s.compose.accounts.looks { if l.id == id { return l.state } }
+    .Unknown
+}
+
+priv fn set_look(mut s: State, id: str, state: SignIn) {
+    for i in 0..s.compose.accounts.looks.len() { if s.compose.accounts.looks[i].id == id { s.compose.accounts.looks[i].state = state; return } }
+    s.compose.accounts.looks.push(Look { id: id.clone(), state })
+}
+
+/// Whether the person has settled on a provider. Settings from before there was a `compose_chosen` have it in the others.
+priv fn State.has_chosen(s: State) -> bool {
+    s.settings.compose_chosen || s.settings.compose_provider != Settings {}.compose_provider || s.settings.compose_model.trim() != "" || s.settings.compose_url.trim() != ""
+}
+
+/// A provider that would take a request as it is, other than `not`: the first that is ready, or else the first that
+/// cannot say. `paid` includes services, which charge a key.
+priv fn State.ready_provider(s: State, not: str, paid: bool) -> Option<Provider> {
+    let maybe: Option<Provider> = .None
+    for p in s.all_providers() {
+        if p.id == not { continue }
+        let state = s.look_of(p.id)
+        if p.is_service() && paid && state == .Yes && p.model != "" { return .Some(p.clone()) }
+        if !s.may_run(p) { continue }
+        if state == .Yes { return .Some(p.clone()) }
+        if state == .Unknown && sign_in_check(p).is_empty() && maybe.is_none() && s.has_look(p.id) { maybe = .Some(p.clone()) }
+    }
+    maybe
+}
+
+priv fn State.has_look(s: State, id: str) -> bool {
+    for l in s.compose.accounts.looks { if l.id == id { return true } }
+    false
+}
+
+/// The provider to begin with, while the person has not settled on one.
+pub fn State.found_provider(s: State) -> Option<str> {
+    // Once something has gone wrong, the person is asked.
+    if s.has_chosen() || s.asks() || s.compose.trouble { return .None }
+    if s.ready_provider("", false) is .Some(p) { .Some(p.id.clone()) } else { .None }
+}
+
+/// After something went wrong and the provider in use turns out not to be ready: one that is. It is only offered.
+pub fn State.offered(s: State) -> Option<Provider> {
+    if !s.compose.trouble || s.asks() || s.compose.accounts.sign_in == .Checking { return .None }
+    let state = s.look_of(s.settings.compose_provider)
+    if state != .No && state != .Missing && state != .Waiting { return .None }
+    s.ready_provider(s.settings.compose_provider, true)
+}
+
+// The person's own programs
+
+/// Takes the files of the folder, by name, as programs or as refused.
+pub fn take_programs(mut s: State, files: Vec<(str, str)>) {
+    let own: Vec<Provider> = []
+    let refused: Vec<RefusedProgram> = []
+    for (file, text) in files {
+        if own.len() == MOST_OWN { refused.push(RefusedProgram { file: file.clone(), why: "There are $MOST_OWN already." }); continue }
+        let f = try { read_program(text)? } catch { BadProgram { why } => { refused.push(RefusedProgram { file: file.clone(), why: why.clone() }); continue } }
+        let twice = false
+        for p in own { if p.id == f.id || std.text.lower(p.name) == std.text.lower(f.name) { twice = true } }
+        if twice { refused.push(RefusedProgram { file: file.clone(), why: "Another file has that id or name." }); continue }
+        own.push(provider_of(f, text))
+    }
+    s.compose.accounts.own = own
+    s.compose.accounts.refused = refused
+}
+
+priv fn load_programs(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.support == "" { return }
+    let dir = "${s.support}/providers"
+    let names: Vec<str> = []
+    try { for e in std.sys.Fs.list(dir)? { if e.kind != .Dir && !e.hidden && e.name.ends_with(".json") { names.push(e.name.clone()) } } } catch {
+        std.sys.IoError { kind, .. } => if kind != .NotFound { log("warn", "compose.providers", "status=io $kind the folder cannot be read") }
+    }
+    names.sort()
+    let files: Vec<(str, str)> = []
+    for name in names {
+        // What cannot be read is no description, and is refused as such.
+        files.push((name.clone(), try { std.sys.Fs.read_text("$dir/$name")? } catch { _ => "" }))
+    }
+    take_programs(mut s, files)
+}
+
+/// The person agrees to run a program with this description. False if that is not what its file says, or not what they read.
+pub fn agree(mut s: State, text: str) -> bool {
+    let shown = if s.compose.accounts.reading is .Some(p) { p.text.clone() } else { "" }
+    if text == "" || text != shown { return false }
+    for p in s.compose.accounts.own.clone() {
+        if p.text != text { continue }
+        // Earlier descriptions of the same program are not agreed to any longer.
+        s.settings.compose_agreed = [t.clone() for t in s.settings.compose_agreed if t != text && program_id(t) != p.id]
+        s.settings.compose_agreed.push(text.clone())
+        s.compose.accounts.reading = .None
+        return true
+    }
+    false
+}
+
+priv fn program_id(text: str) -> str { try { read_program(text)?.id.clone() } catch { _ => "" } }
+
+pub fn allow_program(mut s: State, text: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let id = program_id(text)
+    load_programs(mut s)
+    if agree(mut s, text) { choose_provider(mut s, id); return }
+    s.message = "That description has changed. Read it again."
+    s.compose.accounts.reading = .None
+    review_program(mut s, id)
+}
+
+/// Shows what a program's description would have CrimSound run. Nothing is started for that.
+pub fn review_program(mut s: State, id: str) needs { Audio } {
+    for p in s.compose.accounts.own.clone() { if p.id == id {
+        s.compose.accounts.reading_path = path_of(p.program)
+        s.compose.accounts.reading = .Some(p.clone())
+        return
+    } }
+}
+
+/// The person's choice. One of their own that they have not agreed to is shown to them first, and not chosen yet.
+pub fn choose_provider(mut s: State, id: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    for p in s.compose.accounts.own.clone() { if p.id == id && !s.may_run(p) { review_program(mut s, id); return } }
+    cancel_compose(mut s)
+    if s.settings.compose_provider != id { s.settings.compose_model = "" }
+    s.settings.compose_provider = id.clone()
+    s.settings.compose_chosen = true
+    s.compose.accounts.key = ""
+    // What went wrong was the other's doing. The words are still in the field.
+    if s.compose.trouble { s.compose.trouble = false; s.compose.reply = "" }
+    check_sign_in(mut s)
+}
+
+// Asking
 
 /// Texts as the shim takes a list of them.
 priv fn listed(all: Vec<str>) -> Vec<u8> {
@@ -31,19 +226,45 @@ priv fn listed(all: Vec<str>) -> Vec<u8> {
     out
 }
 
-/// False if it could not even be asked. Then the words stay in the field.
-pub fn start_ask(mut s: State, p: Provider, rules: str, request: str) -> bool needs { Audio } {
-    let model = s.settings.compose_model.clone()
-    if p.is_service() && p.model == "" && model.trim() == "" { s.compose.asked = ""; say_trouble(mut s, "Name a model for ${p.name} in the settings first."); return false }
-    let status = match ask_of(p, model, s.settings.compose_url, rules, request) {
-        .Run { program, args, env, unset, input } => Audio.ask_run(ASK_SLOT, std.bytes.of_str(program), listed(args), listed(env), listed(unset), std.bytes.of_str(input), ASK_SECONDS)
-        .Post { url, headers, input } => Audio.ask_post(ASK_SLOT, std.bytes.of_str(url), listed(headers), std.bytes.of_str(p.id), std.bytes.of_str(input), ASK_SECONDS)
+/// The one place where a program is started.
+priv fn run_provider(s: State, slot: u32, p: Provider, args: Vec<str>, env: Vec<str>, unset: Vec<str>, input: str, seconds: f64) -> i32 needs { Audio } {
+    if !s.may_run(p) { return ERR_ASK_START }
+    Audio.ask_run(slot, std.bytes.of_str(p.program), listed(args), listed(env), listed(unset), std.bytes.of_str(input), seconds)
+}
+
+priv fn send_call(s: State, slot: u32, p: Provider, call: AskCall, seconds: f64) -> i32 needs { Audio } {
+    match call {
+        .Run { args, env, unset, input, .. } => run_provider(s, slot, p, args, env, unset, input, seconds)
+        .Post { url, headers, input } => Audio.ask_post(slot, std.bytes.of_str(url), listed(headers), std.bytes.of_str(p.id), std.bytes.of_str(input), seconds)
         .Nothing => ERR_ASK_START
     }
-    s.compose.since_ms = s.engine.now_ms
-    if status == 0 { return true }
+}
+
+/// Why this provider cannot be asked at all, before anything is tried, or "".
+pub fn State.cannot_ask(s: State, p: Provider, model: str) -> str {
+    if p.own && !p.is_program() { return "There is no description of \"${p.id}\" any more. Choose another provider in the settings." }
+    if p.is_program() && !s.may_run(p) { return "${p.name} is new or has changed. Read what it runs in the settings, and allow it, first." }
+    if p.is_service() && p.model == "" && model.trim() == "" { return "Name a model for ${p.name} in the settings first." }
+    ""
+}
+
+/// False if it could not even be asked. Then the words stay in the field.
+pub fn start_ask(mut s: State, p: Provider, rules: str, request: str) -> bool needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    // The file may have changed since it was last looked at, and then nobody has agreed to it.
+    let now = p.clone()
+    if p.own { load_programs(mut s); now = s.composer() }
+    let model = s.settings.compose_model.clone()
+    let why = s.cannot_ask(now, model)
+    if why == "" {
+        let status = send_call(s, ASK_SLOT, now, ask_of(now, model, s.settings.compose_url, rules, request), ASK_SECONDS)
+        s.compose.since_ms = s.engine.now_ms
+        // From here on it is the one the person uses, and no other takes its place unasked.
+        if status == 0 { s.settings.compose_chosen = true; return true }
+        why = ask_trouble(now, status)
+    }
     s.compose.asked = ""
-    say_trouble(mut s, ask_trouble(p, status))
+    say_trouble(mut s, why)
+    if now.wire == .Program { check_sign_in(mut s) }
     false
 }
 
@@ -67,26 +288,149 @@ priv fn read_slot(slot: u32, which: u32) -> str needs { Audio } {
     std.text.from_utf8_lossy(room.view_of())
 }
 
-/// Finds out whether the provider can be asked. A program is asked itself, which costs nothing.
-pub fn check_sign_in(mut s: State) needs { Audio } {
-    let p = s.composer()
-    Audio.ask_cancel(CHECK_SLOT)
-    s.compose.accounts.sign_in = .Unknown
-    s.compose.accounts.has_key = p.is_service() && Audio.ask_key_has(std.bytes.of_str(p.id)) != 0
-    if !p.is_program() { return }
-    if Audio.ask_find(std.bytes.of_str(p.program)) == 0 { s.compose.accounts.sign_in = .Missing; return }
-    let args = sign_in_check(p)
-    if args.is_empty() { return }
-    let unset = match ask_of(p, "", "", "", "") { .Run { unset, .. } => listed(unset), _ => listed([]) }
-    if Audio.ask_run(CHECK_SLOT, std.bytes.of_str(p.program), listed(args), listed([]), unset, [], CHECK_SECONDS) == 0 { s.compose.accounts.sign_in = .Checking }
+/// Where a program is, or "".
+priv fn path_of(program: str) -> str needs { Audio } {
+    let room = Vec.filled<u8>(MAX_PATH, 0)
+    let n = Audio.ask_where(std.bytes.of_str(program), mut room.items.slice_mut(0, MAX_PATH))
+    if n <= 0 || n.to_u64() > MAX_PATH { return "" }
+    std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()])
 }
 
-priv fn read_sign_in(mut s: State) needs { Audio } {
+// Whether they can be asked
+
+/// The programs that may be asked whether somebody is signed in, in the order to do it. While the person has settled on
+/// none, that is the order of the list; else theirs comes first.
+pub fn State.programs_to_check(s: State) -> Vec<str> {
+    let mine = if s.has_chosen() { s.settings.compose_provider.clone() } else { "" }
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    for p in s.all_providers() {
+        if !s.may_run(p) || sign_in_check(p).is_empty() || s.look_of(p.id) == .Missing { continue }
+        if p.id == mine { first.push(p.id.clone()) } else { rest.push(p.id.clone()) }
+    }
+    first.append_move(move rest)
+    first
+}
+
+/// Whether enough is known to stop asking. The page shows all of them.
+priv fn State.knows_enough(s: State) -> bool {
+    if s.compose.page { return false }
+    let some = false
+    for p in s.all_providers() { if p.is_program() && s.look_of(p.id) == .Yes { some = true } }
+    if some { return !s.has_chosen() || s.look_of(s.settings.compose_provider) != .Checking }
+    let state = s.look_of(s.settings.compose_provider)
+    s.has_chosen() && state != .Checking && state != .No && state != .Missing && state != .Waiting
+}
+
+/// Finds out who can be asked. A program is asked itself, which costs nothing.
+pub fn check_sign_in(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    Audio.ask_cancel(CHECK_SLOT)
+    if s.compose.accounts.trial.running { s.compose.accounts.trial = Trial {} }
+    load_programs(mut s)
+    s.compose.accounts.looks.clear()
+    for p in s.all_providers() {
+        let state: SignIn = if p.is_service() { if Audio.ask_key_has(std.bytes.of_str(p.id)) != 0 { .Yes } else { .No } }
+            else if !p.is_program() { .Yes }
+            else if !s.may_run(p) { .Waiting }
+            else if Audio.ask_find(std.bytes.of_str(p.program)) == 0 { .Missing }
+            else { .Unknown }
+        set_look(mut s, p.id, state)
+    }
+    let p = s.composer()
+    s.compose.accounts.has_key = p.is_service() && s.look_of(p.id) == .Yes
+    if p.own && !p.is_program() { set_look(mut s, p.id, .Missing) }
+    // While Compose is off, nothing of it runs.
+    s.compose.accounts.queue = if s.settings.compose_on { s.programs_to_check() } else { [] }
+    for id in s.compose.accounts.queue.clone() { set_look(mut s, id, .Checking) }
+    check_next(mut s)
+}
+
+/// Asks the next one, or if that is all, sees what it comes to.
+priv fn check_next(mut s: State) needs { Audio } {
+    while !s.compose.accounts.queue.is_empty() && !s.knows_enough() {
+        let id = s.compose.accounts.queue[0].clone()
+        s.compose.accounts.queue.drop_front(1)
+        for p in s.all_providers() {
+            if p.id != id { continue }
+            let unset: Vec<str> = if p.about is .Some(f) { f.unset.clone() } else { [] }
+            if run_provider(s, CHECK_SLOT, p, sign_in_check(p), [], unset, "", CHECK_SECONDS) == 0 {
+                s.compose.accounts.asking = id.clone()
+                s.compose.accounts.sign_in = .Checking
+                return
+            }
+        }
+        set_look(mut s, id, .Unknown)
+    }
+    for id in s.compose.accounts.queue.clone() { set_look(mut s, id, .Unknown) }
+    s.compose.accounts.queue.clear()
+    s.compose.accounts.asking = ""
+    settle_sign_in(mut s)
+}
+
+/// What follows from a look at the providers.
+pub fn settle_sign_in(mut s: State) {
+    if s.found_provider() is .Some(id) { s.settings.compose_provider = id }
+    let p = s.composer()
+    let state = s.look_of(p.id)
+    // What a service lacks may be a key, or nothing at all: that is on its page, and no reason to refuse a request.
+    s.compose.accounts.sign_in = if p.is_service() { .Unknown } else { state }
+    s.compose.accounts.has_key = p.is_service() && state == .Yes
+    let failed = !s.compose.log.is_empty() && s.compose.log[s.compose.log.len() - 1].stage == .Failed
+    if s.compose.trouble && failed && !s.asks() && state == .No && p.is_program() { s.compose.reply = "${p.name} is not signed in. Run \"${p.sign_in}\" in Terminal to change that." }
+}
+
+/// Runs with the ticks while `sign_in` is `Checking`.
+priv fn read_sign_in(mut s: State) needs { Audio, std.sys.Stdio } {
     let status: i32 = 0
     if Audio.ask_state(CHECK_SLOT, mut status) != ASK_DONE { return }
     let out = read_slot(CHECK_SLOT, 0)
+    let errors = read_slot(CHECK_SLOT, 1)
     Audio.ask_cancel(CHECK_SLOT)
-    s.compose.accounts.sign_in = if signed_in(s.composer(), status == 0, out) { .Yes } else { .No }
+    if s.compose.accounts.trial.running { end_trial(mut s, status, out, errors); return }
+    let id = s.compose.accounts.asking.clone()
+    for p in s.all_providers() { if p.id == id { set_look(mut s, id, if signed_in(p, status == 0, out) { .Yes } else { .No }) } }
+    check_next(mut s)
+}
+
+// Trying
+
+/// Whether a provider can be tried from the page.
+pub fn State.can_try(s: State, p: Provider) -> bool {
+    if !s.settings.compose_on || p.wire == .Offline || s.compose.accounts.sign_in == .Checking { return false }
+    if p.is_program() { return s.may_run(p) && s.look_of(p.id) != .Missing }
+    p.is_service() && (s.look_of(p.id) == .Yes || p.url == "") && (p.model != "" || (p.id == s.settings.compose_provider && s.settings.compose_model.trim() != ""))
+}
+
+/// Sends a provider a few words, to see whether it answers. That costs a little, so it is only done on a click.
+pub fn try_provider(mut s: State, id: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.compose.accounts.sign_in == .Checking { return }
+    load_programs(mut s)
+    for p in s.all_providers() {
+        if p.id != id || !s.can_try(p) { continue }
+        let model = if p.id == s.settings.compose_provider { s.settings.compose_model.clone() } else { "" }
+        let status = send_call(s, CHECK_SLOT, p, ask_of(p, model, s.settings.compose_url, TRY_RULES, TRY_REQUEST), TRY_SECONDS)
+        s.compose.accounts.trial = Trial { id: id.clone(), running: status == 0, since_ms: s.engine.now_ms, text: if status == 0 { "" } else { ask_trouble(p, status) }, bad: status != 0 }
+        if status == 0 { s.compose.accounts.sign_in = .Checking }
+        return
+    }
+}
+
+priv fn end_trial(mut s: State, status: i32, out: str, errors: str) needs { std.sys.Stdio } {
+    let t = s.compose.accounts.trial.clone()
+    let ms = s.engine.now_ms.saturating_sub(t.since_ms)
+    let text = "It gave no answer.".clone()
+    let bad = true
+    for p in s.all_providers() {
+        if p.id != t.id { continue }
+        try {
+            let _ = answer_of(p, status == 0, out, errors)?
+            text = "${p.name} answered in ${std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, 1)} s."
+            bad = false
+        } catch { NoAnswer { why } => { text = if status == ERR_ASK_TIME { ask_trouble(p, status) } else { why.clone() } } }
+    }
+    log(if bad { "warn" } else { "info" }, "compose.try", "status=$status provider=${t.id} ms=$ms")
+    s.compose.accounts.trial = Trial { id: t.id.clone(), text, bad }
+    settle_sign_in(mut s)
 }
 
 /// Keeps a key in the keychain, or with none deletes the one there is.
@@ -96,4 +440,5 @@ priv fn keep_key(mut s: State, key: str) needs { Audio } {
     let status = Audio.ask_key_set(std.bytes.of_str(p.id), std.bytes.of_str(key))
     if status != 0 { s.message = "The keychain did not take that (status $status)" }
     s.compose.accounts.has_key = Audio.ask_key_has(std.bytes.of_str(p.id)) != 0
+    set_look(mut s, p.id, if s.compose.accounts.has_key { .Yes } else { .No })
 }

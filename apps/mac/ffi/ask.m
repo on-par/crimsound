@@ -65,18 +65,32 @@ static NSArray<NSString *> *folders(void) {
     return all;
 }
 
+static bool can_run(NSString *path) {
+    BOOL is_folder = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&is_folder] && !is_folder && access(path.fileSystemRepresentation, X_OK) == 0;
+}
+
+// A name is looked for in the folders. A whole path is taken as it is, and any other path not at all.
 static NSString *program_named(NSString *name) {
+    if (name.isAbsolutePath) return can_run(name) ? name : nil;
     if (!name.length || [name containsString:@"/"]) return nil;
     for (NSString *folder in folders()) {
         NSString *path = [folder stringByAppendingPathComponent:name];
-        BOOL is_folder = NO;
-        if ([NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&is_folder] && !is_folder && access(path.fileSystemRepresentation, X_OK) == 0) return path;
+        if (can_run(path)) return path;
     }
     return nil;
 }
 
 int32_t daw_ask_find(const uint8_t *name, size_t len) {
     @autoreleasepool { return program_named(string_of(name, len)) != nil; }
+}
+
+int64_t daw_ask_where(const uint8_t *name, size_t len, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *path = [program_named(string_of(name, len)) dataUsingEncoding:NSUTF8StringEncoding];
+        if (path.length && out && path.length <= cap) memcpy(out, path.bytes, path.length);
+        return (int64_t)path.length;
+    }
 }
 
 static void finish(uint32_t slot, uint64_t run, int32_t status, NSData *out, NSData *said) {

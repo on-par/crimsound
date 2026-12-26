@@ -4,7 +4,8 @@ namespace daw
 /// Waveforms are one stroke per `WAVE_STEP` points, in tiles where two of them can overlap without
 /// going over a canvas's 256 strokes.
 priv const WAVE_STEP: f32 = 2.0
-pub const TILE_W: f32 = 240.0
+/// Two stereo waves that overlap have room in a tile.
+pub const TILE_W: f32 = 120.0
 pub const MAX_STROKES: u64 = 250
 priv const FADE_STEPS: u64 = 10
 
@@ -213,7 +214,7 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
                 let w = s.live_wave()
                 draw_clip_box(s, w.start, w.frames, "Recording", CRIMSON, false, mut v)
                 if s.tracks[i].is_midi() { for n in s.live_notes() { draw_note(s, n.start, n.end, n.pitch, 0.9, mut v) } }
-                if s.live_take(i) is .Some(ix) { draw_tiles(s, LANE_H, mut v) { tile, mut room, mut g => paint_wave(s, w, [], s.live[ix].peaks.view_of(), tile, mut room, mut g) } }
+                if s.live_take(i) is .Some(ix) { draw_tiles(s, LANE_H, mut v) { tile, mut room, mut g => paint_wave(s, w, [], s.live[ix].wave, tile, mut room, mut g) } }
             }
         }
         v.stack("marks", ui.Box { h: .Fill }) { mut v =>
@@ -343,31 +344,38 @@ priv fn draw_waves(s: State, track: u64, mut v: ui.View<Msg>) {
     let pieces = [p.clone() for p in track_pieces(s, track) if s.x_of(p.end) > 0.0 && s.x_of(p.start) < s.lane_w]
     if pieces.is_empty() { return }
     draw_tiles(s, LANE_H, mut v) { tile, mut room, mut g =>
-        for p in pieces { paint_wave(s, Wave { start: p.start, frames: p.end - p.start, src: p.src, gain: p.gain }, p.ramps.view_of(), s.sources[p.source].peaks.view_of(), tile, mut room, mut g) }
+        for p in pieces { paint_wave(s, Wave { start: p.start, frames: p.end - p.start, src: p.src, gain: p.gain }, p.ramps.view_of(), s.sources[p.source].wave, tile, mut room, mut g) }
     }
 }
 
-/// Strokes the part of a waveform that falls in a tile, shaped by `ramps`, as far as the canvas has `room`.
-pub fn paint_wave(s: State, k: Wave, ramps: [EngineRamp], peaks: [f32], tile: Tile, mut room: u64, mut g: ui.canvas.Ctx) {
-    let half = (tile.h - tile.top) * 0.5 - if tile.top > 4.0 { 7.0 } else { 2.0 }
-    let mid = tile.top + (tile.h - tile.top) * 0.5 - 1.0
+/// Strokes the part of a waveform that falls in a tile, the left channel above the right one, shaped by `ramps`, as far as the canvas has `room`.
+pub fn paint_wave(s: State, k: Wave, ramps: [EngineRamp], wave: Peaks, tile: Tile, mut room: u64, mut g: ui.canvas.Ctx) {
+    let n = wave.channels
+    let edge: f32 = if tile.top > 4.0 { 7.0 } else { 2.0 }
+    // What a channel has, with a gap of a point between two.
+    let each = ((tile.h - tile.top) - 2.0 * edge) / n.to_f32()
+    let half = each * 0.5 - if n > 1 { 0.5 } else { 0.0 }
+    let top = tile.top + edge - 1.0
     let style = ui.canvas.StrokeStyle { width: 1.3, ink: rgb(0xf2f4f8).with_alpha(k.ink) }
     let bins_per_pt = SAMPLE_RATE / s.pps.to_f64() / PEAK_FRAMES.to_f64()
     let from = std.f32.max(0.0, s.x_of(k.start) - tile.x)
     let to = std.f32.min(tile.w, s.x_of(k.start + k.frames) - tile.x)
     let skip = k.src.to_f64() / PEAK_FRAMES.to_f64()
     let x = std.f32.ceil(from / WAVE_STEP) * WAVE_STEP
-    while x < to && room > 0 {
+    while x < to && room >= n {
         let first = (skip + std.f32.max(0.0, x + tile.x - s.x_of(k.start)).to_f64() * bins_per_pt).to_u64()
-        let last = std.num.min(first + (WAVE_STEP.to_f64() * bins_per_pt).to_u64() + 1, peaks.len())
-        let peak: f32 = 0.0
-        for b in first..last { peak = std.f32.max(peak, peaks[b]) }
+        let last = std.num.min(first + (WAVE_STEP.to_f64() * bins_per_pt).to_u64() + 1, wave.bins())
         let gain = k.gain
         for r in ramps { gain *= r.gain_at(s.frame_at(x + tile.x)) }
-        let h = std.f32.max(0.6, std.f32.min(1.0, peak * gain) * half)
-        g.line(ui.canvas.Pt.new(x, mid - h), ui.canvas.Pt.new(x, mid + h), style)
+        for c in 0..n {
+            let peak: f32 = 0.0
+            for b in first..last { peak = std.f32.max(peak, wave.all[b * n + c]) }
+            let h = std.f32.max(0.6, std.f32.min(1.0, peak * gain) * half)
+            let mid = top + each * (c.to_f32() + 0.5)
+            g.line(ui.canvas.Pt.new(x, mid - h), ui.canvas.Pt.new(x, mid + h), style)
+        }
         x += WAVE_STEP
-        room -= 1
+        room -= n
     }
 }
 

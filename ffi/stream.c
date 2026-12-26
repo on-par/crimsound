@@ -35,7 +35,7 @@ struct Stream {
     uint32_t channels, page_frames;
     ExtAudioFileRef file; // or, if that cannot be read from anywhere in it, its samples as floats in `copy`
     int copy;
-    float *peaks;
+    float *peaks; // one per channel in every bin
     uint64_t bins, room;
     uint32_t in_bin; // frames so far in the last one
     _Atomic int32_t failed;
@@ -300,16 +300,15 @@ int32_t stream_feed(Stream *s, const float *samples, uint32_t frames) {
         if (s->in_bin == 0) {
             if (s->bins == s->room) {
                 uint64_t room = s->room ? s->room * 2 : 4096;
-                float *grown = realloc(s->peaks, room * sizeof *grown);
+                float *grown = realloc(s->peaks, room * s->channels * sizeof *grown);
                 if (!grown) return DAW_ERR_NO_MEMORY;
                 s->peaks = grown;
                 s->room = room;
             }
-            s->peaks[s->bins++] = 0;
+            memset(s->peaks + s->bins++ * s->channels, 0, s->channels * sizeof *s->peaks);
         }
         uint32_t n = DAW_PEAK_FRAMES - s->in_bin < frames - i ? DAW_PEAK_FRAMES - s->in_bin : frames - i;
-        float peak = clips_abs_peak(samples + (size_t)i * s->channels, (uint64_t)n * s->channels), *bin = &s->peaks[s->bins - 1];
-        if (peak > *bin) *bin = peak;
+        clips_raise_peaks(samples + (size_t)i * s->channels, n, s->channels, s->peaks + (s->bins - 1) * s->channels);
         s->in_bin = (s->in_bin + n) % DAW_PEAK_FRAMES;
         i += n;
     }
@@ -335,14 +334,14 @@ int32_t stream_end(Stream *s, ExtAudioFileRef file) {
 }
 
 uint64_t stream_peaks(const Stream *s, float *out, size_t cap) {
-    uint64_t n = s->bins < cap ? s->bins : cap;
-    memcpy(out, s->peaks, n * sizeof *out);
+    uint64_t most = cap / s->channels, n = s->bins < most ? s->bins : most;
+    memcpy(out, s->peaks, n * s->channels * sizeof *out);
     return n;
 }
 
 uint64_t stream_new_peaks(const Stream *s, uint64_t from, float *out, size_t cap) {
-    uint64_t whole = s->bins - (s->in_bin != 0), n = from >= whole ? 0 : whole - from < cap ? whole - from : cap;
-    if (n) memcpy(out, s->peaks + from, n * sizeof *out);
+    uint64_t whole = s->bins - (s->in_bin != 0), most = cap / s->channels, n = from >= whole ? 0 : whole - from < most ? whole - from : most;
+    if (n) memcpy(out, s->peaks + from * s->channels, n * s->channels * sizeof *out);
     return n;
 }
 

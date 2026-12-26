@@ -136,7 +136,7 @@ static int32_t add(Source source, uint64_t start, DawClip *out) {
     for (int s = 0; s < MAX_SOURCES; s++) {
         if (sources[s].frames) continue;
         sources[s] = source;
-        *out = (DawClip){.start = start, .frames = source.frames, .id = s};
+        *out = (DawClip){.start = start, .frames = source.frames, .id = s, .channels = source.channels};
         return 0;
     }
     daw_log("error", "source.add", DAW_ERR_LIMIT, "there is no place for another source");
@@ -308,6 +308,14 @@ float clips_abs_peak(const float *samples, uint64_t count) {
     return peak;
 }
 
+void clips_raise_peaks(const float *samples, uint64_t frames, uint32_t channels, float *peaks) {
+    for (uint32_t c = 0; c < channels; c++) {
+        float peak = peaks[c];
+        for (uint64_t f = 0; f < frames; f++) peak = fmaxf(peak, fabsf(samples[f * channels + c]));
+        peaks[c] = peak;
+    }
+}
+
 uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap) {
     if (id < 0 || id >= MAX_SOURCES || !sources[id].frames) {
         daw_log("warn", "source.peaks", DAW_ERR_LIMIT, "no such source");
@@ -316,9 +324,11 @@ uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap) {
     const Source *s = &sources[id];
     if (s->stream) return stream_peaks(s->stream, out, cap);
     uint64_t n = 0;
-    for (uint64_t f = 0; f < s->frames && n < cap; f += DAW_PEAK_FRAMES, n++) {
+    for (uint64_t f = 0; f < s->frames && (n + 1) * s->channels <= cap; f += DAW_PEAK_FRAMES, n++) {
         uint64_t span = s->frames - f < DAW_PEAK_FRAMES ? s->frames - f : DAW_PEAK_FRAMES;
-        out[n] = clips_abs_peak(s->samples + f * s->channels, span * s->channels);
+        float *bin = out + n * s->channels;
+        memset(bin, 0, s->channels * sizeof *bin);
+        clips_raise_peaks(s->samples + f * s->channels, span, s->channels, bin);
     }
     return n;
 }

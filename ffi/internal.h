@@ -276,6 +276,8 @@ void clips_prepare(uint64_t pos);
 void clips_poll(void); // frees region lists the renderer has let go of
 void clips_free(void); // once nothing renders any more
 float clips_abs_peak(const float *samples, uint64_t count);
+// Raises `peaks`, one per channel, to those of interleaved samples.
+void clips_raise_peaks(const float *samples, uint64_t frames, uint32_t channels, float *peaks);
 
 // stream.c: files too long to keep in memory
 typedef struct {
@@ -290,8 +292,9 @@ int32_t stream_begin(Stream **out, uint32_t channels, bool copied);
 int32_t stream_feed(Stream *s, const float *samples, uint32_t frames);
 int32_t stream_end(Stream *s, ExtAudioFileRef file);
 void stream_free(Stream *s); // once nothing plays or wants it any more
+// Both like daw_audio_source_peaks.
 uint64_t stream_peaks(const Stream *s, float *out, size_t cap);
-uint64_t stream_new_peaks(const Stream *s, uint64_t from, float *out, size_t cap); // the finished ones from `from` on
+uint64_t stream_new_peaks(const Stream *s, uint64_t from, float *out, size_t cap); // the finished bins from `from` on
 // Real-time safe unless `offline`: at most `*n` frames from `at` on, and how many. NULL if they have
 // not been read, which offline does not happen.
 const float *stream_frames(Stream *s, uint64_t at, uint32_t *n, bool offline);

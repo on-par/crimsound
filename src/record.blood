@@ -3,6 +3,7 @@ namespace daw
 
 /// The most channels of a device that can be used.
 pub const INPUT_CHANNELS: u32 = 64
+/// Peaks read at a time, an even number for both channels.
 priv const LIVE_BINS: u64 = 256
 
 /// Whether a track lets its input be heard: never, while it is armed and nothing is played back, or
@@ -21,7 +22,7 @@ pub fn monitor_named(name: str) -> Option<Monitor> {
 pub struct InputDevice { name: str, channels: u32 }
 
 /// An audio track in the take being recorded: its file, and the waveform so far.
-pub struct LiveTake { track: u64, file: str, peaks: Vec<f32> = [] }
+pub struct LiveTake { track: u64, file: str, wave: Peaks }
 
 /// The one track that live MIDI goes to.
 pub fn State.armed_midi(s: State) -> Option<u64> {
@@ -38,23 +39,25 @@ pub fn State.live_take(s: State, track: u64) -> Option<u64> {
 }
 
 /// What the chosen device is called.
-pub fn State.input_name(s: State) -> str { if s.input_device == "" { "The default input" } else { s.input_device.clone() } }
+pub fn State.input_name(s: State) -> str { if s.settings.input_device == "" { "The default input" } else { s.settings.input_device.clone() } }
 
 pub fn State.input_there(s: State) -> bool {
-    if s.input_device == "" { return true }
-    for d in s.inputs { if d.name == s.input_device { return true } }
+    if s.settings.input_device == "" { return true }
+    for d in s.inputs { if d.name == s.settings.input_device { return true } }
     false
 }
 
-/// As it is printed on the device: "3", or "3+4".
-pub fn input_text(t: Track) -> str { if t.stereo { "${t.input + 1}+${t.input + 2}" } else { "${t.input + 1}" } }
+/// As it is printed on the device: "3", or "3/4".
+pub fn input_number(channel: u32, stereo: bool) -> str { if stereo { "${channel + 1}/${channel + 2}" } else { "${channel + 1}" } }
+
+pub fn input_text(t: Track) -> str { input_number(t.input, t.stereo) }
 
 /// Why the input cannot be used, in the user's words.
 priv fn State.input_problem(s: State, status: i32) -> str {
     match status {
         ERR_MIC_PENDING => "Allow microphone access in the dialog to record"
         ERR_MIC_DENIED => "CrimSound may not use the microphone: allow it in System Settings, Privacy & Security, Microphone"
-        ERR_NO_INPUT => if s.input_device == "" { "No audio input is connected" } else { "${s.input_device} is not connected: plug it in, or choose another input in the inspector" }
+        ERR_NO_INPUT => if s.settings.input_device == "" { "No audio input is connected" } else { "${s.settings.input_device} is not connected: plug it in, or choose another input in the settings" }
         ERR_INPUT_LOST => "${s.input_name()} delivers no sound: check its connection"
         ERR_NO_CHANNEL => "A track listens to an input channel the device does not have"
         _ => "${s.input_name()} could not be opened (status $status)"
@@ -70,6 +73,20 @@ priv fn State.take_problem(s: State, status: i32) -> str {
     }
 }
 
+/// A device's name, empty if it cannot be shown, or nothing without such a device.
+priv fn device_name(ix: u32, mut room: Vec<u8>) -> Option<str> needs { Audio } {
+    let n = Audio.input_name(ix, mut room.items.slice_mut(0, 256))
+    if n < 0 { return .None }
+    .Some(if n <= 256 { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" } else { "" })
+}
+
+/// Learns which device is in use, and how many channels it has.
+priv fn read_used(mut s: State) needs { Audio } {
+    let room = Vec.filled<u8>(256, 0)
+    s.input_used = device_name(LIVE_TRACK, mut room) ?? ""
+    s.input_channels = Audio.input_channels(LIVE_TRACK)
+}
+
 /// Learns which devices there are after one has come or gone, and tells how the input fares.
 pub fn read_inputs(mut s: State, was: EngineStatus) needs { Audio } {
     let setup = Audio.input_setup()
@@ -79,13 +96,11 @@ pub fn read_inputs(mut s: State, was: EngineStatus) needs { Audio } {
         let room = Vec.filled<u8>(256, 0)
         let ix: u32 = 0
         loop {
-            let n = Audio.input_name(ix, mut room.items.slice_mut(0, 256))
-            if n < 0 { break }
-            let name = if n <= 256 { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" } else { "" }
+            let .Some(name) = device_name(ix, mut room) else { break }
             if name != "" { s.inputs.push(InputDevice { name, channels: Audio.input_channels(ix) }) }
             ix += 1
         }
-        s.input_channels = Audio.input_channels(LIVE_TRACK)
+        read_used(mut s)
     }
     let now = s.engine.input_status
     if now == was.input_status || s.engine.recording != 0 { return }
@@ -105,8 +120,68 @@ pub fn sync_inputs(s: State) -> i32 needs { Audio } {
         Audio.set_track_input(i.to_u32(), t.input, if t.stereo { 1 } else { 0 }, if t.arm { 1 } else { 0 }, match t.monitor { .Off => 0, .Auto => 1, .On => 2 })
     }
     if !needed { Audio.input_close() }
-    let status = Audio.input_choose(std.bytes.of_str(s.input_device))
+    let status = Audio.input_choose(std.bytes.of_str(s.settings.input_device))
     if needed { Audio.input_open() } else if status == ERR_LIMIT { status } else { 0 }
+}
+
+/// The device whose channels are named: the chosen one, or what the system's default is now.
+priv fn State.named_device(s: State) -> str { if s.settings.input_device == "" { s.input_used.clone() } else { s.settings.input_device.clone() } }
+
+/// What the user has set for an input or, with `stereo`, for the pair that begins there.
+pub fn State.input_choice(s: State, channel: u32, stereo: bool) -> InputChoice {
+    let device = s.named_device()
+    let ix = if stereo { channel / 2 } else { channel }.to_u64()
+    for d in s.settings.input_setups {
+        if d.device != device { continue }
+        let list = if stereo { d.stereo } else { d.mono }
+        if ix < list.len() { return InputChoice { name: list[ix].name.clone(), hidden: list[ix].hidden } }
+    }
+    InputChoice {}
+}
+
+/// An input or a pair, by number and name: "3", "3 Vocals" or "3/4 Keys". A pair without a name of its
+/// own has those of its inputs.
+pub fn State.input_label(s: State, channel: u32, stereo: bool) -> str {
+    let number = input_number(channel, stereo)
+    let name = s.input_choice(channel, stereo).name
+    if stereo && name == "" {
+        let (a, b) = (s.input_choice(channel, false).name, s.input_choice(channel + 1, false).name)
+        name = if b == "" || a == b { a } else if a == "" { b } else { "$a / $b" }
+    }
+    if name == "" { number } else { "$number $name" }
+}
+
+/// Changes what is set for an input or a pair of the device in use.
+priv fn change_input(mut s: State, channel: u32, stereo: bool, change: |mut InputChoice| -> ()) {
+    let device = s.named_device()
+    if device == "" || channel >= INPUT_CHANNELS { return }
+    let at = s.settings.input_setups.len()
+    for i in 0..s.settings.input_setups.len() { if s.settings.input_setups[i].device == device { at = i } }
+    if at == s.settings.input_setups.len() { s.settings.input_setups.push(InputSetup { device }) }
+    let ix = if stereo { channel / 2 } else { channel }.to_u64()
+    if stereo {
+        while s.settings.input_setups[at].stereo.len() <= ix { s.settings.input_setups[at].stereo.push(InputChoice {}) }
+        change(mut s.settings.input_setups[at].stereo[ix])
+    } else {
+        while s.settings.input_setups[at].mono.len() <= ix { s.settings.input_setups[at].mono.push(InputChoice {}) }
+        change(mut s.settings.input_setups[at].mono[ix])
+    }
+}
+
+pub fn name_input(mut s: State, channel: u32, stereo: bool, name: str) { change_input(mut s, channel, stereo) { mut c => c.name = name.clone() } }
+
+pub fn show_input(mut s: State, channel: u32, stereo: bool, on: bool) { change_input(mut s, channel, stereo) { mut c => c.hidden = !on } }
+
+/// Whether the tracks' lists show any single input, or any pair.
+pub fn State.shows_inputs(s: State, stereo: bool) -> bool {
+    let by: u32 = if stereo { 2 } else { 1 }
+    for i in 0..s.input_channels / by { if !s.input_choice(i * by, stereo).hidden { return true } }
+    false
+}
+
+pub fn show_inputs(mut s: State, stereo: bool, on: bool) {
+    let by: u32 = if stereo { 2 } else { 1 }
+    for i in 0..s.input_channels / by { show_input(mut s, i * by, stereo, on) }
 }
 
 /// What the inspector says about a track's input while a take is on.
@@ -117,9 +192,10 @@ priv fn State.busy_recording(mut s: State) -> bool {
 
 pub fn choose_input(mut s: State, name: str) needs { Audio } {
     if s.busy_recording() { return }
-    s.input_device = name.clone()
+    s.settings.input_device = name.clone()
+    s.settings.input_set = true
     let status = sync_inputs(s)
-    s.input_channels = Audio.input_channels(LIVE_TRACK)
+    read_used(mut s)
     s.message = if status != 0 { s.input_problem(status) } else if s.input_channels == 0 { s.input_problem(ERR_NO_INPUT) } else { "Recording from ${if name == "" { "the system's default input" } else { name }}, ${s.input_channels} channel(s)" }
 }
 
@@ -128,7 +204,7 @@ pub fn set_track_input(mut s: State, track: u64, channel: u32, stereo: bool) nee
     s.tracks[track].input = std.num.min(channel, INPUT_CHANNELS - if stereo { 2 } else { 1 })
     s.tracks[track].stereo = stereo
     let _ = sync_inputs(s)
-    s.message = "${s.tracks[track].name} records input ${input_text(s.tracks[track])}${if s.lacks_channel(track) { ", which this device does not have" } else { "" }}"
+    s.message = "${s.tracks[track].name} records input ${s.input_label(s.tracks[track].input, stereo)}${if s.lacks_channel(track) { ", which this device does not have" } else { "" }}"
 }
 
 pub fn State.lacks_channel(s: State, track: u64) -> bool {
@@ -210,7 +286,7 @@ pub fn start_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
             s.message = "No file could be made for the take (${s.take_problem(status)})"
             return
         }
-        s.live.push(LiveTake { track, file })
+        s.live.push(LiveTake { track, file, wave: Peaks { channels: if t.stereo { 2 } else { 1 } } })
     }
     let status = Audio.record_start(if midi.is_some() { 1 } else { 0 })
     if status != 0 {
@@ -227,8 +303,8 @@ pub fn read_take(mut s: State) needs { Audio } {
     for ix in 0..s.live.len() {
         let n = LIVE_BINS
         while n == LIVE_BINS {
-            n = Audio.take_peaks(ix.to_u32(), s.live[ix].peaks.len(), mut bins.items.slice_mut(0, LIVE_BINS))
-            for i in 0..n { s.live[ix].peaks.push(bins[i]) }
+            n = Audio.take_peaks(ix.to_u32(), s.live[ix].wave.bins(), mut bins.items.slice_mut(0, LIVE_BINS)) * s.live[ix].wave.channels
+            for i in 0..n { s.live[ix].wave.all.push(bins[i]) }
         }
     }
 }

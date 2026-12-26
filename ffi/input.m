@@ -237,11 +237,17 @@ static AudioDeviceID chosen_device(void) {
     return device;
 }
 
-uint32_t input_channels_there(void) {
+// The same as an index into `found`, or `found_count`.
+static uint32_t chosen_index(void) {
     AudioDeviceID device = chosen_device();
-    for (uint32_t i = 0; i < found_count; i++)
-        if (found[i].device == device) return found[i].channels;
-    return 0;
+    uint32_t i = 0;
+    while (i < found_count && found[i].device != device) i++;
+    return i;
+}
+
+uint32_t input_channels_there(void) {
+    uint32_t i = chosen_index();
+    return i < found_count ? found[i].channels : 0;
 }
 
 // Opening and closing
@@ -486,6 +492,7 @@ int32_t daw_audio_input_choose(const uint8_t *name, size_t len) {
 uint32_t daw_audio_input_setup(void) { return setup; }
 
 int64_t daw_audio_input_name(uint32_t ix, uint8_t *out, size_t cap) {
+    if (ix == DAW_LIVE) ix = chosen_index();
     if (ix >= found_count) return -1;
     size_t len = strlen(found[ix].name);
     if (len <= cap) memcpy(out, found[ix].name, len);

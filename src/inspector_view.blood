@@ -32,7 +32,7 @@ pub fn draw_inspector(s: State, mut v: ui.View<Msg>) {
         draw_pan(s, bus, s.inner(), mut v)
         if bus != MASTER_BUS { v.row("buttons", ui.Box { h: .Fixed { pt: 18.0 }, gap: 2.0 }) { mut v => strip_buttons(t, bus, s.inner(), mut v) } }
         // Whatever height is left, up to a fader's most useful length.
-        let above = 26.0 + ROUTING_H + if bus < AUX_BUS { 20.0 } else { 0.0 } + if bus < AUX_BUS && !t.is_midi() { 20.0 } else { 0.0 } + slots_height(SLOT_TALL) + 26.0 + PAN_H + if bus == MASTER_BUS { MASTERING_H } else { t.sends.len().to_f32() * (SEND_TALL + 4.0) + 14.0 + 18.0 }
+        let above = 26.0 + ROUTING_H + if bus < AUX_BUS { 20.0 } else { 0.0 } + slots_height(SLOT_TALL) + 26.0 + PAN_H + if bus == MASTER_BUS { MASTERING_H } else { t.sends.len().to_f32() * (SEND_TALL + 4.0) + 14.0 + 18.0 }
         let h = std.f32.clamp(s.window_h - TOP_H - STATUS_H - 2.0 - 20.0 - 13.0 - above - 66.0, 60.0, 260.0)
         v.row("strip", ui.Box { h: .Fixed { pt: h } }) { mut v =>
             v.space()
@@ -65,31 +65,15 @@ priv fn draw_routing(s: State, t: Track, bus: u64, mut v: ui.View<Msg>) {
     }
 }
 
-/// The project's input device, which channels of it an audio track records, and whether they are heard.
-/// A click on the device takes the next one.
+/// Which channels of the input device an audio track records, and whether they are heard. The device is
+/// chosen in the settings.
 priv fn draw_audio_input(s: State, t: Track, track: u64, mut v: ui.View<Msg>) {
-    let ix: Option<u64> = .None
-    for i in 0..s.inputs.len() { if s.inputs[i].name == s.input_device { ix = .Some(i) } }
-    let after = if ix is .Some(i) { i + 1 } else { 0 }
-    let next = if after < s.inputs.len() && (s.input_device == "" || ix.is_some()) { s.inputs[after].name.clone() } else { "" }
-    let missing = !s.input_there()
-    let name = if s.input_device == "" { "System default" } else { s.input_device }
-    let from = "$name${if missing { " (off)" } else if s.input_channels > 0 { ", ${s.input_channels} ch" } else { "" }}"
+    let off = s.input_channels == 0 || s.lacks_channel(track)
+    let from = "${if t.stereo { "Inputs" } else { "Input" }} ${s.input_label(t.input, t.stereo)}${if off { " (off)" } else { "" }}"
     let label = v.style(ink(10.5, ui.FACE_MEDIUM, MUTED, .Left))
     v.row("input", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
         v.text_box("label", "Input", .Fixed { pt: 48.0 }, .Fixed { pt: 14.0 }, label)
-        small_chip(mut v, "device", from, missing || s.engine.input_status != 0, AMBER, s.inner() - 51.0, 16.0, .ChooseInput { name: next })
-    }
-    v.row("channel", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
-        let by: u32 = if t.stereo { 2 } else { 1 }
-        let there = if s.input_channels == 0 { INPUT_CHANNELS } else { s.input_channels }
-        let last = (std.num.max(there, by) - by) / by * by
-        let at = t.input / by * by
-        v.text_box("label", "Channel", .Fixed { pt: 48.0 }, .Fixed { pt: 14.0 }, label)
-        small_chip(mut v, "less", "-", false, LIT, 20.0, 16.0, .TrackInput { track, channel: if at == 0 || at > last { last } else { at - by }, stereo: t.stereo })
-        small_chip(mut v, "which", input_text(t), s.lacks_channel(track), AMBER, 48.0, 16.0, .TrackInput { track, channel: 0, stereo: t.stereo })
-        small_chip(mut v, "more", "+", false, LIT, 20.0, 16.0, .TrackInput { track, channel: if at >= last { 0 } else { at + by }, stereo: t.stereo })
-        small_chip(mut v, "width", if t.stereo { "Stereo" } else { "Mono" }, t.stereo, GREEN, s.inner() - 48.0 - 88.0 - 12.0, 16.0, .TrackInput { track, channel: if t.stereo { t.input } else { t.input / 2 * 2 }, stereo: !t.stereo })
+        dropdown(s, mut v, "which", "Input", from, off || s.engine.input_status != 0, s.inner() - 51.0, 17.0, .TrackInput { track })
     }
     v.row("monitor", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
         v.text_box("label", "Monitor", .Fixed { pt: 48.0 }, .Fixed { pt: 14.0 }, label)
@@ -100,17 +84,14 @@ priv fn draw_audio_input(s: State, t: Track, track: u64, mut v: ui.View<Msg>) {
     }
 }
 
-/// Which source and channel a MIDI track listens to. A click takes the next one.
+/// Which source and channel a MIDI track listens to.
 priv fn draw_midi_input(s: State, t: Track, track: u64, mut v: ui.View<Msg>) {
-    let ix: Option<u64> = .None
-    for i in 0..s.midi_inputs.len() { if s.midi_inputs[i] == t.midi_from { ix = .Some(i) } }
-    let after = if ix is .Some(i) { i + 1 } else { 0 }
-    let next = if after < s.midi_inputs.len() && (t.midi_from == "" || ix.is_some()) { s.midi_inputs[after].clone() } else { "" }
-    let from = if t.midi_from == "" { "All sources" } else if ix.is_some() { t.midi_from.clone() } else { "${t.midi_from} (off)" }
+    let off = t.midi_from != "" && !s.midi_inputs.contains(t.midi_from)
+    let from = if t.midi_from == "" { "All sources" } else { "${t.midi_from}${if off { " (off)" } else { "" }}" }
     v.row("input", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
         v.text_box("label", "Input", .Fixed { pt: 40.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_MEDIUM, MUTED, .Left)))
-        small_chip(mut v, "from", from, t.midi_from != "", GREEN, s.inner() - 40.0 - 48.0 - 6.0, 16.0, .MidiFrom { track, from: next })
-        small_chip(mut v, "channel", if t.midi_channel == 0 { "All ch" } else { "Ch ${t.midi_channel}" }, t.midi_channel > 0, GREEN, 48.0, 16.0, .MidiChannel { track, channel: (t.midi_channel + 1) % 17 })
+        dropdown(s, mut v, "from", "MIDI input", from, off, s.inner() - 40.0 - 56.0 - 6.0, 17.0, .MidiFrom { track })
+        dropdown(s, mut v, "channel", "MIDI channel", if t.midi_channel == 0 { "All ch" } else { "Ch ${t.midi_channel}" }, false, 56.0, 17.0, .MidiChannel { track })
     }
 }
 

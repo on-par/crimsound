@@ -1,0 +1,76 @@
+namespace companion
+
+/// A delay plugin and a bypassed one on a track, an instrument on another, one on a return and one on the master.
+priv const PLUGGED: str = r#"{"version":7,"bpm":120,"metronome":false,"loop_on":false,"loop_from":2,"loop_to":40,"master_db":0,
+"master_inserts":[{"slot":1,"id":"vst3:Glue","name":"Glue","state":"bWFzdGVy"}],
+"tracks":[{"name":"Voice","kind":"audio","db":-3,"pan":0,"mute":false,"solo":false,"inserts":[{"slot":0,"id":"aufx:dely:appl","name":"AUDelay","state":"ZGVsYXk="},{"slot":3,"id":"aufx:filt:appl","name":"AUFilter","bypass":true,"state":"ZmlsdGVy"}]},
+{"name":"Keys","kind":"midi","db":0,"pan":0,"mute":false,"solo":false,"inserts":[{"slot":4,"id":"aumu:dls :appl","name":"DLSMusicDevice","state":"a2V5cw=="}]}],
+"auxes":[{"name":"Echo","db":0,"pan":0,"mute":false,"solo":false,"inserts":[{"slot":0,"id":"aufx:dely:appl","name":"AUDelay","state":"cmV0dXJu"}]}],
+"clips":[{"track":0,"file":"voice.wav","start":0,"frames":1920000}]}"#
+
+priv fn inserts_text(p: daw.ProjectFile) -> str {
+    let all = ""
+    let lists = [std.json.encode(t.inserts) for t in p.tracks]
+    for t in p.auxes { lists.push(std.json.encode(t.inserts)) }
+    lists.push(std.json.encode(p.master_inserts))
+    for l in lists { all.push("$l;") }
+    all
+}
+
+test "plugins that do not run here keep slot, settings and state, in memory and when written" {
+    let was = daw.read_project(PLUGGED)?
+    let p = Player {}
+    p.open(was, "/nowhere")
+    assert p.session.tracks[0].inserts[0].state == "ZGVsYXk=" && p.session.tracks[0].inserts[1].bypass
+    assert p.session.tracks[1].inserts[0].slot == daw.INSTRUMENT_SLOT
+    // They stay through what the player changes.
+    p.phase = .Ready
+    update_player(mut p, .Loop)
+    let written = daw.read_project(daw.write_project(daw.project_of(p.session)))?
+    assert inserts_text(written) == inserts_text(was)
+    assert inserts_text(written).contains("a2V5cw==") && inserts_text(written).contains("bWFzdGVy") && inserts_text(written).contains("cmV0dXJu")
+}
+
+test "the app says which plugins are missed, each once and none that is bypassed" {
+    let p = Player {}
+    p.open(daw.read_project(PLUGGED)?, "/nowhere")
+    assert p.absent == ["AUDelay", "DLSMusicDevice", "Glue"]
+    assert absent_notice(p.absent).starts_with("AUDelay, DLSMusicDevice and Glue do not run on iPhone, so the mix sounds different here.")
+    assert absent_notice(["A"]).starts_with("A does not run")
+    assert absent_notice(["A", "B", "C", "D", "E"]).starts_with("A, B, C and 2 more do not run")
+    assert absent_notice([]) == ""
+}
+
+test "it stops a little after the last clip, or not before the end of a loop" {
+    let s = daw.session_of(daw.read_project(PLUGGED)?)
+    assert end_frame(s) == 1920000 + 96000
+    s.loop_on = true
+    assert end_frame(s) > bar_frame(s, 40)
+}
+
+test "nothing is asked of the engine before the project has been loaded" {
+    let p = Player {}
+    update_player(mut p, .PlayOrStop)
+    p.open(daw.read_project(PLUGGED)?, "/nowhere")
+    update_player(mut p, .PlayOrStop)
+    assert p.wishes.is_empty()
+}
+
+test "positions read as bars and as minutes" {
+    assert bars_text(0) == "001.01.01"
+    assert bars_text(4 * daw.PPQ * 2 + daw.PPQ + daw.PPQ / 2) == "003.02.03"
+    assert time_text(48000 * 61 + 24000) == "01:01.500"
+    assert meter_share(1.0) == 1.0 && meter_share(0.0) == 0.0 && meter_share(0.0001) == 0.0
+}
+
+test "the timeline turns the page with a playhead in view, not with one scrolled away from" {
+    let t = Timeline { project: daw.read_project(PLUGGED)? }
+    t.resize(HEAD_W + 320.0, 300.0)
+    let page = 320.0 / t.zoom
+    t.keep_in_view(page - 0.1, page + 0.1)
+    assert t.left == page + 0.1
+    t.keep_in_view(1.0, 1.1)
+    assert t.left == page + 0.1
+    t.keep_in_view(page + 1.0, 0.0)
+    assert t.left == 0.0
+}

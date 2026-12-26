@@ -1,0 +1,248 @@
+namespace companion
+
+priv const MAC: str = "Studio"
+
+priv fn mac_offers(control: bool, pairing: bool) -> Vec<daw.FoundMac> { [daw.FoundMac { name: MAC, control, pairing }] }
+
+priv fn told(mut r: Remote, text: str) { r.hears(std.bytes.of_str(text)) }
+
+priv fn mac_state(db: f32, mute: bool, recording: bool) -> daw.RemoteState {
+    daw.RemoteState {
+        project: "Song", recording, playing: recording, loop_from: 2, loop_to: 4, undo: "Undo Volume"
+        tracks: [daw.RemoteTrack { id: 7, name: "Drums", kind: "midi", db, pan: 0.0, mute, solo: false, arm: false }], ..daw.RemoteState {}
+    }
+}
+
+/// Connected to a Mac that has one track, 7.
+priv fn connected() -> Remote {
+    let r = Remote { w: 375.0, h: 600.0, now: 1000, looking: true, macs: mac_offers(true, false), paired: [MAC] }
+    r.step()
+    r.link_is(daw.WIRE_READY)
+    told(mut r, std.json.encode(mac_state(-6.0, false, false)))
+    r.todo.clear()
+    r
+}
+
+/// The commands that wait to be sent.
+priv fn sent(mut r: Remote) -> Vec<daw.RemoteCommand> {
+    let out: Vec<daw.RemoteCommand> = []
+    for act in std.mem.take(mut r.todo) {
+        if act is .Send { text } { try { out.push(daw.read_remote_command(std.bytes.of_str(text))?.command) } catch { daw.RemoteRefused { .. } => out.push(.Stop) } }
+    }
+    out
+}
+
+priv fn answer(mut r: Remote, why: str) { told(mut r, std.json.encode(daw.RemoteAnswer { id: r.last_id, why: why.clone(), ..daw.RemoteAnswer {} })) }
+
+priv fn type_code(mut r: Remote, letters: str) { for i in 0..letters.len() { update_remote(mut r, .Type { letter: letters[i..i + 1].clone() }) } }
+
+priv fn finger(mut r: Remote, knob: Knob, kind: ui.DragKind, dx: f32, dy: f32) {
+    update_remote(mut r, .Drag { knob, w: 66.0, ev: ui.DragEvent { kind, x: dx, y: dy, start_x: 0.0, start_y: 0.0, dx, dy, rect: ui.Rect.zero() } })
+}
+
+test "it connects by itself to a paired Mac, and shows nothing before the Mac's state" {
+    let r = Remote { macs: mac_offers(true, false), paired: [MAC] }
+    r.step()
+    assert r.stage == .Connecting && r.goal == MAC
+    assert r.todo.len() == 1 && r.todo[0] is .Connect { .. }
+    r.link_is(daw.WIRE_READY)
+    assert r.stage == .On && !r.live()
+    told(mut r, std.json.encode(mac_state(-6.0, false, false)))
+    assert r.live() && r.at(.Fader { track: 7 }) == .Some(-6.0)
+}
+
+test "a state that comes before the connection was seen to be there is not missed" {
+    let r = Remote { macs: mac_offers(true, false), paired: [MAC] }
+    r.step()
+    told(mut r, std.json.encode(mac_state(-6.0, false, false)))
+    r.link_is(daw.WIRE_CONNECTING)
+    assert r.stage == .On && r.live()
+}
+
+test "it does not connect to a Mac it is not paired with, nor after Leave" {
+    let r = Remote { macs: mac_offers(true, false) }
+    r.step()
+    assert r.stage == .Off && r.todo.is_empty()
+    let s = connected()
+    update_remote(mut s, .Leave)
+    s.step()
+    assert s.stage == .Off && s.goal == "" && !s.live()
+}
+
+test "a switch asks for the opposite of what the Mac has, and shows that until the Mac says otherwise" {
+    let r = connected()
+    update_remote(mut r, .Do { what: .Mute { track: 7 } })
+    update_remote(mut r, .Do { what: .Mute { track: 7 } })
+    assert sent(mut r) == [daw.RemoteCommand.Mute { track: 7, on: true }, .Mute { track: 7, on: true }]
+    assert r.track(7) is .Some(t) && !t.mute
+    told(mut r, std.json.encode(mac_state(-6.0, true, false)))
+    assert r.track(7) is .Some(t) && t.mute
+}
+
+test "a refused command changes nothing that is shown, and says why" {
+    let r = connected()
+    told(mut r, std.json.encode(mac_state(-6.0, false, true)))
+    update_remote(mut r, .Step { knob: .Tempo, by: 1.0 })
+    assert sent(mut r) == [daw.RemoteCommand.Tempo { bpm: 121.0 }]
+    answer(mut r, "recording")
+    assert r.at(.Tempo) == .Some(120.0) && r.note.contains("records")
+    r.now += 10_000
+    r.step()
+    assert r.note == ""
+}
+
+test "a fader starts from where the Mac has it, sends one message at a time and the last value before Release" {
+    let r = connected()
+    let fader = Knob.Fader { track: 7 }
+    finger(mut r, fader, .Start, 0.0, 0.0)
+    finger(mut r, fader, .Move, 3.0, 0.0)
+    assert sent(mut r).is_empty()
+    finger(mut r, fader, .Move, 10.0, 0.0)
+    assert sent(mut r).is_empty() // from here on it moves
+    finger(mut r, fader, .Move, 8.0, 0.0)
+    finger(mut r, fader, .Move, 6.0, 0.0)
+    finger(mut r, fader, .Move, 5.0, 0.0)
+    assert sent(mut r) == [daw.RemoteCommand.Fader { track: 7, db: -8.0 }]
+    assert r.at(fader) == .Some(-6.0) && r.wanted(fader) == .Some(-11.0)
+    answer(mut r, "")
+    assert sent(mut r) == [daw.RemoteCommand.Fader { track: 7, db: -11.0 }]
+    finger(mut r, fader, .Move, 0.0, 0.0)
+    finger(mut r, fader, .End, 0.0, 0.0)
+    assert sent(mut r) == [daw.RemoteCommand.Fader { track: 7, db: -16.0 }, .Release]
+    assert r.wanted(fader) == .None
+}
+
+test "a refused fader lets go of the finger" {
+    let r = connected()
+    let fader = Knob.Fader { track: 7 }
+    finger(mut r, fader, .Start, 0.0, 0.0)
+    finger(mut r, fader, .Move, 10.0, 0.0)
+    finger(mut r, fader, .Move, 20.0, 0.0)
+    r.todo.clear()
+    answer(mut r, "busy")
+    finger(mut r, fader, .Move, 30.0, 0.0)
+    assert sent(mut r).is_empty() && r.wanted(fader) == .None
+}
+
+test "a finger that goes up or down scrolls and moves no fader" {
+    let r = connected()
+    let fader = Knob.Fader { track: 7 }
+    finger(mut r, fader, .Start, 0.0, 0.0)
+    finger(mut r, fader, .Move, 1.0, -10.0)
+    finger(mut r, fader, .Move, 30.0, -25.0)
+    finger(mut r, fader, .End, 30.0, -25.0)
+    assert sent(mut r).is_empty() && r.scroll == -15.0
+}
+
+test "tempo, bars and loop are set when the finger is lifted" {
+    let r = connected()
+    finger(mut r, .Tempo, .Start, 0.0, 0.0)
+    finger(mut r, .Tempo, .Move, 10.0, 0.0)
+    finger(mut r, .Tempo, .Move, 50.0, 0.0)
+    assert sent(mut r).is_empty() && r.wanted(.Tempo) == .Some(130.0)
+    finger(mut r, .Tempo, .End, 50.0, 0.0)
+    assert sent(mut r) == [daw.RemoteCommand.Tempo { bpm: 130.0 }]
+    update_remote(mut r, .Step { knob: .Bar, by: 1.0 })
+    assert sent(mut r) == [daw.RemoteCommand.Locate { frame: 96000 }]
+    // Never an empty loop.
+    update_remote(mut r, .Step { knob: .LoopFrom, by: 5.0 })
+    assert sent(mut r) == [daw.RemoteCommand.LoopBars { on: false, from: 3, to: 4 }]
+}
+
+test "when the connection ends, nothing of the Mac's state is left, and it is made again" {
+    let r = connected()
+    told(mut r, std.json.encode(mac_state(-6.0, false, true)))
+    r.link_is(daw.WIRE_CLOSED)
+    assert !r.live() && r.state is .None && r.at(.Tempo) is .None
+    assert r.lost is .Some(l) && l.recording
+    update_remote(mut r, .Do { what: .Stop })
+    assert sent(mut r).is_empty()
+    r.macs.clear()
+    r.step()
+    assert r.stage == .Off
+    r.macs = mac_offers(true, false)
+    r.step()
+    assert r.stage == .Connecting
+}
+
+test "a Mac that is silent is asked, and one that does not answer counts as gone" {
+    let r = connected()
+    r.now += 1600
+    r.step()
+    assert sent(mut r) == [daw.RemoteCommand.Ping]
+    answer(mut r, "unknown command") // an older CrimSound, but there
+    assert r.live()
+    r.now += 1600
+    r.step()
+    r.now += 2600
+    r.step()
+    assert r.quiet && !r.live()
+    r.now += 100
+    answer(mut r, "")
+    r.step()
+    assert r.live()
+    r.now += 1600
+    r.step()
+    r.now += 9000
+    r.step()
+    assert r.stage == .Off && r.todo[r.todo.len() - 1] is .Close
+}
+
+test "after three refusals in a row the Mac is not asked again" {
+    let r = Remote { macs: mac_offers(true, false), paired: [MAC] }
+    for _ in 0..3 {
+        r.now += 5000
+        r.step()
+        assert r.stage == .Connecting
+        r.link_is(daw.WIRE_REFUSED)
+    }
+    r.now += 5000
+    r.step()
+    assert r.stage == .Off && r.goal == "" && r.stranger_to == MAC
+}
+
+test "pairing asks once, keeps the key when the Mac says so, and then connects" {
+    let r = Remote { now: 1000, macs: mac_offers(false, true) }
+    update_remote(mut r, .EnterCode { mac: MAC })
+    type_code(mut r, "01234567")
+    update_remote(mut r, .Pair)
+    assert r.todo.is_empty() && r.note != ""
+    type_code(mut r, "88")
+    update_remote(mut r, .Erase)
+    type_code(mut r, "9ABCDEFGH") // no more than there is room for
+    update_remote(mut r, .Pair)
+    assert r.todo.len() == 1 && r.todo[0] is .Pair { code, .. } && code == "0123456789ABCDEF"
+    r.todo.clear()
+    r.link_is(daw.WIRE_READY)
+    r.link_is(daw.WIRE_READY)
+    assert r.todo.len() == 1 && r.todo[0] is .Send { .. }
+    r.todo.clear()
+    told(mut r, r#"{"v":1,"news":"paired","id":1}"#)
+    r.link_is(daw.WIRE_CLOSED)
+    assert r.todo.len() == 1 && r.todo[0] is .Keep && r.code == "" && r.goal == MAC
+    r.paired = [MAC]
+    r.macs = mac_offers(true, false)
+    r.now += 1000
+    r.step()
+    assert r.stage == .Connecting
+}
+
+test "a code the Mac refuses can be corrected" {
+    let r = Remote { macs: mac_offers(false, true) }
+    update_remote(mut r, .EnterCode { mac: MAC })
+    type_code(mut r, "0123456789ABCDEF")
+    update_remote(mut r, .Pair)
+    r.link_is(daw.WIRE_REFUSED)
+    assert r.stage == .Off && r.code_for == .Some(MAC) && r.code != "" && r.note.contains("did not take")
+}
+
+test "a key is only forgotten when asked twice" {
+    let r = connected()
+    update_remote(mut r, .Forget { mac: MAC })
+    assert r.todo.is_empty()
+    update_remote(mut r, .Page { page: .Mixer })
+    update_remote(mut r, .Forget { mac: MAC })
+    assert r.todo.is_empty()
+    update_remote(mut r, .Forget { mac: MAC })
+    assert r.todo[r.todo.len() - 1] is .Forget { .. } && !r.live()
+}

@@ -4,9 +4,10 @@
 #include "ios/BloodViewController.m"
 #import "files.h"
 #import "player.h"
+#import "remote.h"
 
 // As in src/app/app.blood and src/files/files.blood.
-enum { Pinch = 1024, FileNews = 1280, PlayerNews = 1536 };
+enum { Pinch = 1024, Remote = 1025, FileNews = 1280, PlayerNews = 1536 };
 
 @interface ProjectController : BloodViewController
 @end
@@ -22,6 +23,7 @@ enum { Pinch = 1024, FileNews = 1280, PlayerNews = 1536 };
     [self.view addGestureRecognizer:pinch];
     __weak BloodSurface *surface = self.view.subviews.firstObject;
     player_begin(^{ [surface send:PlayerNews mods:0 a:0 b:0 text:nil]; });
+    remote_begin(^{ [surface send:Remote mods:0 a:0 b:0 text:nil]; });
     _files = [[ProjectFiles alloc] initWithController:self send:^BOOL(uint32_t news, int32_t a, NSData *text) {
         return [surface send:FileNews mods:news a:a b:0 text:text];
     }];

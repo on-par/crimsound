@@ -1,0 +1,517 @@
+/// The remote control: which Mac it is connected to, and what that Mac last said. Nothing here is what a finger
+/// wants: what is shown is always the Mac's own state, and gone when the Mac is.
+///
+/// It uses no service, so it can be tested. What has to be done is left in `todo`, for `remote_wire.blood`.
+namespace companion
+
+@derive(Copy, Eq)
+pub enum RemotePage { Transport, Mixer }
+
+@derive(Copy, Eq)
+pub enum LinkStage {
+    Off
+    Connecting
+    On
+    /// `asked` once the Mac was asked to keep this device, under the code.
+    Pairing { asked: bool }
+}
+
+/// What a finger can move. Bars count from 0.
+@derive(Copy, Eq)
+pub enum Knob { Fader { track: u64 }, Pan { track: u64 }, Tempo, Bar, LoopFrom, LoopTo }
+
+/// A finger on a knob.
+@derive(Copy)
+pub struct Hand {
+    knob: Knob
+    /// Whether it moves the knob or scrolls. Nobody knows until it has moved a little.
+    turns: Option<bool> = .None
+    /// Where the knob was when it began to move, and how far the finger was then.
+    from: f32 = 0.0
+    from_dx: f32 = 0.0
+    /// Where the finger would have it, and what the Mac was told last.
+    want: f32 = 0.0
+    told: f32 = 0.0
+    /// The message that has not been answered yet, or 0.
+    asked: u64 = 0
+    dy: f32 = 0.0
+}
+
+/// A command the Mac has not answered yet.
+@derive(Copy)
+pub struct Asked { id: u64, at: u64, command: daw.RemoteCommand }
+
+pub enum WireAct {
+    /// Reads the keys and starts to look for Macs.
+    Look
+    Connect { mac: str }
+    Pair { mac: str, code: str }
+    Send { text: str }
+    Keep
+    Forget { mac: str }
+    Close
+}
+
+/// How a connection ended that nobody wanted to end.
+@derive(Copy)
+pub struct Lost { recording: bool }
+
+pub struct Remote {
+    /// The page's size.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    now: u64 = 0
+    page: RemotePage = .Transport
+    looking: bool = false
+    /// Why the network cannot be searched, or 0.
+    look_error: i32 = 0
+    macs: Vec<daw.FoundMac> = []
+    /// Those there is a key for, the one paired last first.
+    paired: Vec<str> = []
+    /// The Mac to be connected to, again and again until it works, or none.
+    goal: str = ""
+    /// Whether to choose a Mac without being asked.
+    by_itself: bool = true
+    stage: LinkStage = .Off
+    /// Not before this.
+    retry_at: u64 = 0
+    /// How often in a row the Mac did not take the key.
+    refusals: u64 = 0
+    /// The Mac that has forgotten this device.
+    stranger_to: str = ""
+    lost: Option<Lost> = .None
+    /// The Mac's own state. Without it no control is shown.
+    state: Option<daw.RemoteState> = .None
+    position: u64 = 0
+    meters: Vec<daw.RemoteMeter> = []
+    heard_at: u64 = 0
+    /// The Mac has not answered for a while.
+    quiet: bool = false
+    last_id: u64 = 0
+    asked: Vec<Asked> = []
+    hand: Option<Hand> = .None
+    /// Scrolling that a finger on a knob asks for, and where it is.
+    scroll: f32 = 0.0
+    scroll_x: f32 = 0.0
+    scroll_y: f32 = 0.0
+    /// The Mac whose code is being typed, and the code so far.
+    code_for: Option<str> = .None
+    code: str = ""
+    /// A Mac that is about to be forgotten, if asked once more.
+    forgetting: str = ""
+    note: str = ""
+    note_at: u64 = 0
+    todo: Vec<WireAct> = []
+}
+
+/// As the Mac knows it. iOS tells no app a more personal name.
+pub const DEVICE_NAME: str = "iPhone"
+priv const RETRY_MS: u64 = 1500
+/// The Mac is asked for a sign when it has been silent for so long.
+priv const PING_MS: u64 = 1500
+/// It counts as gone when it leaves a message unanswered for so long, and the connection too after that.
+priv const QUIET_MS: u64 = 2500
+priv const GIVE_UP_MS: u64 = 8000
+/// The Mac's keys change while a device is paired or forgotten there, so one refusal says little.
+priv const MOST_REFUSALS: u64 = 3
+priv const NOTE_MS: u64 = 4500
+/// A finger has to move so far before it counts, in points.
+priv const SLACK: f32 = 6.0
+
+pub enum RemoteMsg {
+    Page { page: RemotePage }
+    Connect { mac: str }
+    /// Ends the connection, or stops trying.
+    Leave
+    EnterCode { mac: str }
+    /// One more letter of the code, or one less.
+    Type { letter: str }
+    Erase
+    Pair
+    CancelPairing
+    Forget { mac: str }
+    Do { what: Press }
+    /// So much further than the Mac has it.
+    Step { knob: Knob, by: f32 }
+    Set { knob: Knob, to: f32 }
+    /// A drag, `w` points wide from end to end.
+    Drag { knob: Knob, ev: ui.DragEvent, w: f32 }
+}
+
+@derive(Copy, Eq)
+pub enum Press { ToStart, Stop, Play, Record, Undo, Loop, Arm { track: u64 }, Mute { track: u64 }, Solo { track: u64 } }
+
+/// The Mac's state while there is reason to believe it.
+pub fn Remote.live(r: Remote) -> bool { r.stage == .On && !r.quiet && r.state is .Some(_) }
+
+pub fn Remote.mac(r: Remote, name: str) -> Option<daw.FoundMac> {
+    for m in r.macs { if m.name == name { return .Some(m.clone()) } }
+    .None
+}
+
+pub fn Remote.offers_control(r: Remote, name: str) -> bool { if r.mac(name) is .Some(m) { m.control } else { false } }
+pub fn Remote.offers_pairing(r: Remote, name: str) -> bool { if r.mac(name) is .Some(m) { m.pairing } else { false } }
+
+pub fn Remote.say(mut r: Remote, text: str) {
+    r.note = text.clone()
+    r.note_at = r.now
+}
+
+/// The page is on screen. The first time, iOS may ask whether the app may use the local network.
+pub fn Remote.opened(mut r: Remote) {
+    if r.looking { return }
+    r.looking = true
+    r.todo.push(.Look)
+}
+
+// What the wire reports
+
+/// `status` is the connection's, after all its messages were heard.
+pub fn Remote.link_is(mut r: Remote, status: i32) {
+    match r.stage {
+        .Off => ()
+        .Connecting => {
+            if status == daw.WIRE_READY { r.stage = .On; r.heard_at = r.now; r.quiet = false; r.asked.clear() }
+                else if status != daw.WIRE_CONNECTING { r.not_connected(status) }
+        }
+        // Read before the message that showed the connection to be there.
+        .On => if status != daw.WIRE_READY && status != daw.WIRE_CONNECTING {
+            r.lose()
+            r.retry_at = r.now
+            // This end closed it, when the app went out of sight.
+            if status == daw.WIRE_NONE && !(r.lost is .Some(l) && l.recording) { r.lost = .None }
+        }
+        .Pairing { asked } => {
+            if status == daw.WIRE_READY && !asked {
+                r.stage = .Pairing { asked: true }
+                r.todo.push(.Send { text: daw.write_pair_request(1, DEVICE_NAME) })
+            } else if status <= 0 {
+                r.stage = .Off
+                r.say(if status == daw.WIRE_REFUSED { "The Mac did not take this code. Check it, or let the Mac show a new one." }
+                    else if asked { "The Mac did not pair this iPhone. Let it show a new code." }
+                    else { "The Mac could not be reached. Does it still show the code?" })
+            }
+        }
+    }
+}
+
+priv fn Remote.not_connected(mut r: Remote, status: i32) {
+    r.stage = .Off
+    r.retry_at = r.now + RETRY_MS
+    if status == daw.WIRE_REFUSED { r.refusals += 1 } else { r.refusals = 0 }
+    if r.refusals < MOST_REFUSALS && status != daw.WIRE_NO_KEY { return }
+    r.refusals = 0
+    r.stranger_to = std.mem.take(mut r.goal)
+    r.by_itself = false
+    r.lost = .None
+}
+
+/// Forgets what the Mac said, as nothing of it may be so any more.
+priv fn Remote.lose(mut r: Remote) {
+    if r.state is .Some(s) { r.lost = .Some(Lost { recording: s.recording }) }
+    r.stage = .Off
+    r.quiet = false
+    r.clear()
+}
+
+priv fn Remote.clear(mut r: Remote) {
+    r.state = .None
+    r.meters.clear()
+    r.asked.clear()
+    r.hand = .None
+    r.scroll = 0.0
+}
+
+pub fn Remote.hears(mut r: Remote, bytes: [u8]) {
+    let news = try { daw.read_remote_news(bytes)? } catch {
+        daw.RemoteRefusal.Version => {
+            r.say("${r.goal} has a newer CrimSound than this iPhone. Update this app.")
+            r.leave()
+            return
+        }
+        // Newer kinds of news can be skipped.
+        _ => return
+    }
+    if r.stage is .Pairing { .. } {
+        if news is .Paired { .. } { r.paired_now() } else if news is .Answer(_) { r.say("The Mac did not pair this iPhone."); r.stage = .Off; r.todo.push(.Close) }
+        return
+    }
+    // It came over a connection that was made after its status was read.
+    if r.stage == .Connecting { r.link_is(daw.WIRE_READY) }
+    if r.stage != .On { return }
+    r.heard_at = r.now
+    match move news {
+        .State(s) => { r.state = .Some(move s); r.lost = .None; r.refusals = 0; r.stranger_to = "" }
+        .Meters(m) => { r.position = m.position; r.meters = m.meters.clone() }
+        .Answer(a) => r.answered(a)
+        .Paired { .. } => ()
+    }
+}
+
+/// The Mac hangs up now, and offers control under the new key a moment later.
+priv fn Remote.paired_now(mut r: Remote) {
+    r.todo.push(.Keep)
+    r.stage = .Off
+    r.goal = std.mem.replace(mut r.code_for, .None) ?? ""
+    r.by_itself = true
+    r.code = ""
+    r.refusals = 0
+    r.retry_at = r.now + 300
+}
+
+priv fn Remote.answered(mut r: Remote, a: daw.RemoteAnswer) {
+    let .Some(ix) = r.asked.find_index { x => x.id == a.id } else { return }
+    let was = r.asked[ix].command
+    r.asked.retain { x => x.id != a.id }
+    let mine = if r.hand is .Some(h) { h.asked == a.id } else { false }
+    if a.why != "" {
+        // The Mac's own state shows where things are. The finger does not go on asking.
+        if mine { r.hand = .None }
+        r.say(refusal_text(a.why, was))
+        return
+    }
+    if !mine { return }
+    if r.hand is .Some(h) {
+        let next = h
+        next.asked = 0
+        r.hand = .Some(next)
+        r.tell_hand()
+    }
+}
+
+priv fn refusal_text(why: str, command: daw.RemoteCommand) -> str {
+    match why {
+        "recording" => "Not while the Mac records. Stop first."
+        "busy" => "The Mac is busy: it waits for an answer there, or exports."
+        "track" => "The Mac no longer has this track."
+        "failed" => if command == .Record { "The Mac could not record. It says there what is wrong." } else if command == .Undo { "There is nothing to undo." } else { "The Mac could not do that." }
+        "value" => "The Mac does not go that far."
+        _ => "The Mac did not understand that. It may have another version of CrimSound."
+    }
+}
+
+/// Runs after everything else, and at least twice a second.
+pub fn Remote.step(mut r: Remote) {
+    if r.note != "" && r.code_for == .None && r.now >= r.note_at + NOTE_MS { r.note = "" }
+    if r.code_for is .Some(_) || r.stage is .Pairing { .. } { return }
+    if r.stage == .Off {
+        if r.goal == "" && r.by_itself {
+            for name in r.paired { if r.goal == "" && r.offers_control(name) { r.goal = name.clone() } }
+        }
+        if r.goal != "" && r.now >= r.retry_at && r.offers_control(r.goal) {
+            r.stage = .Connecting
+            r.todo.push(.Connect { mac: r.goal.clone() })
+        }
+        return
+    }
+    if r.stage != .On { return }
+    // A Mac that says nothing may only have nothing to say, so it is asked.
+    let waits = if r.asked.is_empty() { 0 } else { r.now.saturating_sub(r.asked[0].at) }
+    r.quiet = waits >= QUIET_MS && r.now.saturating_sub(r.heard_at) >= QUIET_MS
+    if r.quiet { r.hand = .None }
+    if r.asked.is_empty() && r.now >= r.heard_at + PING_MS { let _ = r.ask(.Ping) }
+    if r.now.saturating_sub(r.heard_at) >= GIVE_UP_MS {
+        r.todo.push(.Close)
+        r.lose()
+        r.retry_at = r.now
+    }
+}
+
+// What fingers do
+
+priv fn Remote.ask(mut r: Remote, command: daw.RemoteCommand) -> u64 {
+    r.last_id += 1
+    r.asked.push(Asked { id: r.last_id, at: r.now, command })
+    r.todo.push(.Send { text: daw.write_remote_command(r.last_id, command) })
+    r.last_id
+}
+
+pub fn Remote.leave(mut r: Remote) {
+    if r.stage != .Off { r.todo.push(.Close) }
+    r.stage = .Off
+    r.goal = ""
+    r.by_itself = false
+    r.lost = .None
+    r.clear()
+}
+
+pub fn update_remote(mut r: Remote, move msg: RemoteMsg) {
+    let was_forgetting = std.mem.take(mut r.forgetting)
+    match move msg {
+        .Page { page } => { r.page = page; r.hand = .None }
+        .Connect { mac } => { r.goal = mac.clone(); r.by_itself = true; r.refusals = 0; r.retry_at = r.now; r.note = "" }
+        .Leave => r.leave()
+        .EnterCode { mac } => { r.leave(); r.code_for = .Some(mac.clone()); r.code = ""; r.note = "" }
+        .Type { letter } => if r.code.len() < daw.PAIRING_CODE_LEN { r.code.push(letter); r.note = "" }
+        .Erase => { r.code = r.code[0..r.code.len().saturating_sub(1)].clone(); r.note = "" }
+        .Pair => r.pair()
+        .CancelPairing => {
+            if r.stage is .Pairing { .. } { r.todo.push(.Close) }
+            r.stage = .Off
+            r.code_for = .None
+            r.code = ""
+            r.note = ""
+        }
+        .Forget { mac } => {
+            if was_forgetting != mac { r.forgetting = mac.clone(); return }
+            if r.goal == mac { r.leave() }
+            r.todo.push(.Forget { mac: mac.clone() })
+        }
+        .Do { what } => r.press(what)
+        .Step { knob, by } => if r.at(knob) is .Some(at) { r.set(knob, at + by) }
+        .Set { knob, to } => r.set(knob, to)
+        .Drag { knob, ev, w } => r.drag(knob, ev, w)
+    }
+}
+
+priv fn Remote.pair(mut r: Remote) {
+    let mac = r.code_for.clone() ?? ""
+    if mac == "" || r.stage is .Pairing { .. } { return }
+    let .Some(code) = daw.pairing_code(r.code) else { r.say("The code has ${daw.PAIRING_CODE_LEN} letters and figures."); return }
+    r.note = ""
+    r.stage = .Pairing { asked: false }
+    r.todo.push(.Pair { mac, code })
+}
+
+pub fn Remote.track(r: Remote, id: u64) -> Option<daw.RemoteTrack> {
+    if r.state is .Some(s) { for t in s.tracks { if t.id == id { return .Some(t.clone()) } } }
+    .None
+}
+
+/// A switch asks for the opposite of what the Mac has, not of what was last asked for.
+priv fn Remote.press(mut r: Remote, what: Press) {
+    if !r.live() { return }
+    let .Some(s) = r.state.clone() else { return }
+    let command: daw.RemoteCommand = match what {
+        .ToStart => .Locate { frame: 0 }, .Stop => .Stop, .Play => .Play, .Record => .Record, .Undo => .Undo
+        .Loop => .Loop { on: !s.loop_on }
+        .Arm { track } => { let .Some(t) = r.track(track) else { return }; .Arm { track, on: !t.arm } }
+        .Mute { track } => { let .Some(t) = r.track(track) else { return }; .Mute { track, on: !t.mute } }
+        .Solo { track } => { let .Some(t) = r.track(track) else { return }; .Solo { track, on: !t.solo } }
+    }
+    let _ = r.ask(command)
+}
+
+/// Frames in a bar at the Mac's tempo.
+priv fn bar_frames(s: daw.RemoteState) -> f64 { daw.SAMPLE_RATE * 60.0 / std.f64.max(s.bpm.to_f64(), 1.0) * daw.BEATS_PER_BAR.to_f64() }
+
+/// The playhead's bar and beat, both from 1, and the time in seconds.
+pub fn Remote.place(r: Remote) -> (u64, u64, f64) {
+    let .Some(s) = r.state else { return (1, 1, 0.0) }
+    // A frame may be rounded down to just before its beat.
+    let beat = ((r.position.to_f64() + 1.0) / (bar_frames(s) / daw.BEATS_PER_BAR.to_f64())).to_u64()
+    (beat / daw.BEATS_PER_BAR + 1, beat % daw.BEATS_PER_BAR + 1, r.position.to_f64() / daw.SAMPLE_RATE)
+}
+
+/// Where the Mac has a knob.
+pub fn Remote.at(r: Remote, knob: Knob) -> Option<f32> {
+    let .Some(s) = r.state else { return .None }
+    match knob {
+        .Fader { track } => if track == daw.REMOTE_MASTER { .Some(s.master_db) } else { .Some(r.track(track)?.db) }
+        .Pan { track } => .Some(r.track(track)?.pan)
+        .Tempo => .Some(s.bpm)
+        .Bar => .Some((r.place().0 - 1).to_f32())
+        .LoopFrom => .Some(s.loop_from.to_f32())
+        .LoopTo => .Some(s.loop_to.to_f32())
+    }
+}
+
+/// A value the Mac takes, in steps one can see.
+priv fn Remote.fit(r: Remote, knob: Knob, x: f32) -> f32 {
+    let (from, to): (f32, f32) = if r.state is .Some(s) { (s.loop_from.to_f32(), s.loop_to.to_f32()) } else { (0.0, 1.0) }
+    let most = daw.MAX_BARS.to_f32()
+    match knob {
+        .Fader { .. } => { let db = std.f32.clamp(x, daw.DB_FLOOR, daw.DB_TOP); std.f32.round(db * 10.0) / 10.0 }
+        .Pan { .. } => { let pan = std.f32.clamp(x, -1.0, 1.0); if pan.abs() < 0.04 { 0.0 } else { std.f32.round(pan * 100.0) / 100.0 } }
+        .Tempo => std.f32.clamp(std.f32.round(x), daw.BPM_MIN, daw.BPM_MAX)
+        .Bar => std.f32.clamp(std.f32.round(x), 0.0, 9999.0)
+        .LoopFrom => std.f32.clamp(std.f32.round(x), 0.0, std.f32.max(to - 1.0, 0.0))
+        .LoopTo => std.f32.clamp(std.f32.round(x), from + 1.0, most)
+    }
+}
+
+priv fn Remote.command_for(r: Remote, knob: Knob, x: f32) -> Option<daw.RemoteCommand> {
+    let .Some(s) = r.state else { return .None }
+    .Some(match knob {
+        .Fader { track } => .Fader { track, db: x }
+        .Pan { track } => .Pan { track, pan: x }
+        .Tempo => .Tempo { bpm: x }
+        .Bar => .Locate { frame: std.f64.ceil(x.to_f64() * bar_frames(s)).to_u64() }
+        .LoopFrom => .LoopBars { on: s.loop_on, from: x.to_u64(), to: s.loop_to }
+        .LoopTo => .LoopBars { on: s.loop_on, from: s.loop_from, to: x.to_u64() }
+    })
+}
+
+/// Faders and pans are heard while they move. The others are set when the finger is lifted.
+pub fn Knob.is_live(k: Knob) -> bool { k is .Fader { .. } | .Pan { .. } }
+
+priv fn Remote.set(mut r: Remote, knob: Knob, to: f32) {
+    if !r.live() { return }
+    let .Some(command) = r.command_for(knob, r.fit(knob, to)) else { return }
+    let _ = r.ask(command)
+    if knob.is_live() { let _ = r.ask(.Release) }
+}
+
+/// How much a point of a finger's way is worth.
+priv fn per_point(knob: Knob, w: f32) -> f32 {
+    match knob {
+        .Fader { .. } => (daw.DB_TOP - daw.DB_FLOOR) / std.f32.max(w, 1.0)
+        .Pan { .. } => 2.0 / std.f32.max(w, 1.0)
+        .Tempo => 0.25
+        .Bar => 0.1
+        .LoopFrom | .LoopTo => 0.05
+    }
+}
+
+/// The finger is relative to where the Mac has the knob, so touching a fader never makes it jump.
+priv fn Remote.drag(mut r: Remote, knob: Knob, ev: ui.DragEvent, w: f32) {
+    if ev.kind is .Start { r.hand = if r.live() { .Some(Hand { knob }) } else { .None }; return }
+    let .Some(h) = r.hand else { return }
+    if h.knob != knob { return }
+    if h.turns is .None && std.f32.max(ev.dx.abs(), ev.dy.abs()) >= SLACK {
+        h.turns = .Some(ev.dx.abs() >= ev.dy.abs())
+        h.from = r.at(knob) ?? 0.0
+        h.from_dx = ev.dx
+        h.want = h.from
+        h.told = h.from
+        h.dy = ev.dy
+    }
+    if h.turns == .Some(false) {
+        r.scroll += ev.dy - h.dy
+        r.scroll_x = ev.start_x
+        r.scroll_y = ev.start_y
+        h.dy = ev.dy
+    }
+    if h.turns == .Some(true) { h.want = r.fit(knob, h.from + (ev.dx - h.from_dx) * per_point(knob, w)) }
+    r.hand = .Some(h)
+    let ends = ev.kind is .End | .Cancel
+    if h.turns == .Some(true) && knob.is_live() { if ends { r.tell_last(h) } else { r.tell_hand() } }
+        else if h.turns == .Some(true) && ev.kind is .End && h.want != h.from { r.set(knob, h.want) }
+    if ends { r.hand = .None }
+}
+
+/// One message at a time: the next goes out when the Mac has answered, so a slow network gets fewer, never old ones.
+priv fn Remote.tell_hand(mut r: Remote) {
+    let .Some(h) = r.hand else { return }
+    if h.asked != 0 || h.want == h.told || !h.knob.is_live() { return }
+    let .Some(command) = r.command_for(h.knob, h.want) else { return }
+    h.asked = r.ask(command)
+    h.told = h.want
+    r.hand = .Some(h)
+}
+
+priv fn Remote.tell_last(mut r: Remote, h: Hand) {
+    if h.want != h.told { if r.command_for(h.knob, h.want) is .Some(command) { let _ = r.ask(command) } }
+    let _ = r.ask(.Release)
+}
+
+/// Where a finger would have a knob that the Mac has elsewhere.
+pub fn Remote.wanted(r: Remote, knob: Knob) -> Option<f32> {
+    let .Some(h) = r.hand else { return .None }
+    if h.knob == knob && h.turns == .Some(true) { .Some(h.want) } else { .None }
+}
+
+pub fn Remote.peaks(r: Remote, track: u64) -> (f32, f32) {
+    for m in r.meters { if m.id == track { return (m.l, m.r) } }
+    (0.0, 0.0)
+}

@@ -25,9 +25,12 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 ## The iPhone app
 
-`apps/ios` is the beginning of a companion app. It shows the tracks, clips and notes of a project: drag to scroll, pinch to zoom. It begins with the example in `apps/ios/example`. It needs iOS 17 or later.
+`apps/ios` is the beginning of a companion app, for iOS 17 or later. It has two pages:
 
-**Play** plays the project without a Mac, with the same engine as the Mac app, and goes on in the background. Tap or drag on the ruler to move the playhead. Audio that is still being downloaded joins in once it is there. Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
+- **Timeline** shows the tracks, clips and notes of a project, and opens, plays and saves it without a Mac: drag to scroll, pinch to zoom. It begins with the example in `apps/ios/example`.
+- **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
+
+**Play** plays the project without a Mac, with the same engine as the Mac app, and goes on in the background and while **Remote** is shown. Tap or drag on the ruler to move the playhead. Audio that is still being downloaded joins in once it is there. Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
 
 **Open** chooses a project's folder in the Files picker: from iCloud Drive, from **On My iPhone**, or from another provider that lets apps open folders. Google Drive is reported not to. The app opens that folder again next time. It downloads the audio that is heard and marks clips whose audio is missing.
 
@@ -254,7 +257,7 @@ Drag the strip above the ruler to set the loop, and the ruler itself to move the
 
 The keys of paired devices are in your login keychain. After you replace CrimSound with another build, macOS may ask whether it may use them.
 
-There is no phone app yet. `make remote-client` builds a client for the terminal: see [docs/remote.md](docs/remote.md).
+The iPhone app has a page for this: see [The iPhone app](#the-iphone-app). `make remote-client` builds a client for the terminal: see [docs/remote.md](docs/remote.md).
 
 ## The code
 

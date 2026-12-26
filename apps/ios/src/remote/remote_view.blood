@@ -1,0 +1,185 @@
+/// The Remote page around its controls: which Macs there are, pairing, and what is said while there is no connection.
+namespace companion
+
+pub const REMOTE_BG: u32 = 0x111317
+pub const BOX: u32 = 0x191c22
+pub const WELL: u32 = 0x0e1013
+pub const KEY_EDGE: u32 = 0x3a404a
+pub const REMOTE_TEXT: u32 = 0xe6e8ec
+pub const SOFT: u32 = 0x9aa0aa
+pub const DARK: u32 = 0x0a0b0d
+pub const CRIMSON: u32 = 0xe53935
+pub const AMBER: u32 = 0xf59e0b
+pub const GREEN: u32 = 0x22c55e
+pub const BLUE: u32 = 0x3b82f6
+/// The least that a thumb hits without looking.
+pub const THUMB: f32 = 44.0
+pub const MARGIN: f32 = 12.0
+pub const GAP: f32 = 8.0
+
+/// How a button looks. `lit` is its colour while what it stands for is on.
+pub struct Key { on: bool = false, lit: u32 = CRIMSON, faint: bool = false, size: f32 = 15.0, w: ui.Sizing = .Fill, h: f32 = THUMB }
+
+pub fn key(mut v: ui.View<Msg>, name: str, text: str, k: Key, move msg: RemoteMsg) {
+    let bg = rgb(if k.on { k.lit } else { 0x272c35 })
+    let letters: u32 = if !k.on { if k.faint { 0x6e7480 } else { REMOTE_TEXT } } else if k.lit == CRIMSON || k.lit == BLUE { 0xffffff } else { DARK }
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(k.size, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(rgb(letters))
+        bg: .Some(bg)
+        pressed_bg: .Some(ui.Color.over_srgb(bg, rgb(0xffffff), 0.25))
+        border_w: 1.0
+        border: .Some(rgb(if k.on { k.lit } else { KEY_EDGE }))
+        radius: 9.0
+        pad: ui.Insets.xy(4.0, std.f32.max((k.h - k.size - 5.0) * 0.5, 1.0))
+    })
+    v.button_box(name, text, k.w, .Fixed { pt: k.h }, st, .Remote(msg))
+}
+
+pub fn pt(x: f32) -> ui.Sizing { .Fixed { pt: x } }
+
+pub fn line(mut v: ui.View<Msg>, name: str, text: str, size: f32, face: u8, color: u32) {
+    v.text_box(name, text, .Fill, pt(size + 5.0), v.style(ink(size, face, color)))
+}
+
+priv fn paragraph(mut v: ui.View<Msg>, name: str, text: str, lines: f32, color: u32) {
+    v.text_box(name, text, .Fill, pt(lines * 20.0), v.style(ink(15.0, ui.FACE_REGULAR, color)))
+}
+
+pub fn draw_remote(r: Remote, mut v: ui.View<Msg>) {
+    v.col("remote", ui.Box { h: .Fill, style: v.style(filled(REMOTE_BG)) }) { mut v =>
+        if r.live() {
+            draw_link(r, mut v)
+            match r.page { .Transport => draw_transport(r, mut v), .Mixer => draw_mixer(r, mut v) }
+            return
+        }
+        let st = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+        if r.code_for is .None && r.goal == "" {
+            v.col("macs", ui.Box { h: .Fill, gap: 14.0, style: st }) { mut v => draw_macs(r, mut v) }
+        } else {
+            v.scroll("apart", ui.Box { h: .Fill, gap: 14.0, style: st }) { mut v => if r.code_for is .Some(mac) { draw_code(r, mac, mut v) } else { draw_waiting(r, mut v) } }
+        }
+        if r.note != "" { draw_note(r, mut v) }
+    }
+}
+
+priv fn draw_note(r: Remote, mut v: ui.View<Msg>) {
+    v.row("note", ui.Box { h: pt(58.0), align: .Center, style: v.style(ui.Style { bg: .Some(rgb(AMBER)), pad: ui.Insets.xy(20.0, 8.0) }) }) { mut v =>
+        v.text_box("text", r.note, .Fill, pt(40.0), v.style(ink(14.0, ui.FACE_SEMIBOLD, DARK)))
+    }
+}
+
+/// Which Mac this is, or for a moment what it said, and the two pages.
+priv fn draw_link(r: Remote, mut v: ui.View<Msg>) {
+    let wide = r.w > r.h
+    v.row("head", ui.Box { h: pt(52.0), gap: GAP, align: .Center, style: v.style(ui.Style { bg: .Some(rgb(if r.note == "" { BOX } else { AMBER })), pad: ui.Insets.xy(MARGIN, 0.0) }) }) { mut v =>
+        if r.note != "" {
+            v.text_box("said", r.note, .Fill, pt(38.0), v.style(ink(14.0, ui.FACE_SEMIBOLD, DARK)))
+        } else {
+            v.col("mac", ui.Box { gap: 1.0 }) { mut v =>
+                line(mut v, "name", "Connected to ${r.goal}", 14.0, ui.FACE_SEMIBOLD, GREEN)
+                line(mut v, "project", if r.state is .Some(s) { s.project.clone() } else { "" }, 12.0, ui.FACE_REGULAR, SOFT)
+            }
+            if wide { v.row("pages", ui.Box { w: pt(240.0), h: pt(THUMB), gap: GAP }) { mut v => draw_pages(r, mut v) } }
+            key(mut v, "leave", "Leave", Key { w: pt(72.0), size: 13.0 }, .Leave)
+        }
+    }
+    if wide { return }
+    v.row("pages", ui.Box { h: pt(THUMB + 8.0), gap: GAP, style: v.style(ui.Style { bg: .Some(rgb(BOX)), pad: ui.Insets { left: MARGIN, top: 0.0, right: MARGIN, bottom: 8.0 } }) }) { mut v => draw_pages(r, mut v) }
+}
+
+/// The height below the head.
+pub fn Remote.room(r: Remote) -> f32 { std.f32.max(r.h - if r.w > r.h { 52.0 } else { 52.0 + THUMB + 8.0 }, 1.0) }
+
+priv fn draw_pages(r: Remote, mut v: ui.View<Msg>) {
+    key(mut v, "transport", "Transport", Key { on: r.page == .Transport, lit: 0xd3d7de }, .Page { page: .Transport })
+    key(mut v, "mixer", "Mixer", Key { on: r.page == .Mixer, lit: 0xd3d7de }, .Page { page: .Mixer })
+}
+
+/// There is a Mac to be connected to, and no connection. No control is on screen, as nothing is known of the Mac.
+priv fn draw_waiting(r: Remote, mut v: ui.View<Msg>) {
+    let was = r.lost is .Some(_) || r.quiet
+    let title = if r.quiet { "No answer" } else if was { "Connection lost" } else { "Connecting..." }
+    line(mut v, "title", title, 24.0, ui.FACE_BOLD, if was { AMBER } else { REMOTE_TEXT })
+    let there = r.stage != .Off || r.offers_control(r.goal)
+    let next = if r.look_error != 0 { look_text(r) }
+        else if there { "Trying to reach ${r.goal}. This happens by itself." }
+        else { "Looking for ${r.goal}. The connection comes back by itself once CrimSound runs there, on the same network, and has this iPhone among its paired devices." }
+    paragraph(mut v, "next", next, 4.0, REMOTE_TEXT)
+    let recording = if r.lost is .Some(l) { l.recording } else if r.state is .Some(s) { r.quiet && s.recording } else { false }
+    if recording { paragraph(mut v, "take", "The Mac was recording. If CrimSound still runs, the take goes on without this iPhone.", 3.0, AMBER) }
+    if was { paragraph(mut v, "why", "The controls are hidden until it is known again how the Mac stands.", 2.0, SOFT) }
+    key(mut v, "stop", "Stop Trying", Key {}, .Leave)
+}
+
+priv fn look_text(r: Remote) -> str {
+    // kDNSServiceErr_PolicyDenied and kDNSServiceErr_NoAuth
+    if r.look_error == -65570 || r.look_error == -65555 { "This iPhone does not let CrimSound use the local network. Turn it on in Settings > Privacy & Security > Local Network." }
+        else { "The network cannot be searched (error ${r.look_error}). Is Wi-Fi on?" }
+}
+
+priv fn draw_macs(r: Remote, mut v: ui.View<Msg>) {
+    line(mut v, "title", "Control a Mac", 24.0, ui.FACE_BOLD, REMOTE_TEXT)
+    if r.look_error != 0 { paragraph(mut v, "look", look_text(r), 4.0, AMBER) }
+    v.scroll("list", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        let at: u64 = 0
+        for m in r.macs {
+            draw_mac(r, at, m.name, mut v)
+            at += 1
+        }
+        for name in r.paired {
+            if r.mac(name) is .Some(_) { continue }
+            draw_mac(r, at, name, mut v)
+            at += 1
+        }
+        if r.macs.is_empty() { paragraph(mut v, "none", "Looking for Macs on this network...", 1.0, SOFT) }
+        paragraph(mut v, "how", "To pair a Mac, open CrimSound there. In its settings, turn on \"Let paired devices control CrimSound\", then choose Devices... and Pair a Device. The Mac shows a code, and appears here.", 7.0, SOFT)
+    }
+}
+
+priv fn draw_mac(r: Remote, at: u64, name: str, mut v: ui.View<Msg>) {
+    let known = r.paired.contains(name)
+    let (control, pairing) = if r.mac(name) is .Some(m) { (m.control, m.pairing) } else { (false, false) }
+    v.col_ix(at, ui.Box { gap: GAP, style: v.style(ui.Style { bg: .Some(rgb(BOX)), radius: 12.0, pad: ui.Insets.all(14.0) }) }) { mut v =>
+        line(mut v, "name", name, 17.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+        let about = if pairing { "Shows a pairing code" } else if r.stranger_to == name { "It does not know this iPhone any more. Pair again" } else if known && control { "Paired" } else if known { "Paired, but not to be found right now" } else { "Not paired with this iPhone" }
+        line(mut v, "about", about, 13.0, ui.FACE_REGULAR, SOFT)
+        if !known && !pairing { return }
+        v.row("do", ui.Box { h: pt(THUMB), gap: GAP }) { mut v =>
+            if known && control { key(mut v, "connect", "Connect", Key { on: true }, .Connect { mac: name.clone() }) }
+            if pairing { key(mut v, "code", "Enter Code", Key { on: !(known && control) }, .EnterCode { mac: name.clone() }) }
+            if known { key(mut v, "forget", if r.forgetting == name { "Really Forget" } else { "Forget" }, Key { on: r.forgetting == name }, .Forget { mac: name.clone() }) }
+        }
+    }
+}
+
+priv fn draw_code(r: Remote, mac: str, mut v: ui.View<Msg>) {
+    line(mut v, "title", "Pair with $mac", 24.0, ui.FACE_BOLD, REMOTE_TEXT)
+    let there = r.stage != .Off || r.offers_pairing(mac)
+    paragraph(mut v, "how", if there { "Type the code that the Mac shows." } else { "$mac shows no code any more. Let it show a new one." }, 2.0, if there { SOFT } else { AMBER })
+    let shown = r.code.clone()
+    while shown.len() < daw.PAIRING_CODE_LEN { shown.push("_") }
+    let look = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(KEY_EDGE)), radius: 9.0, color: .Some(rgb(0xffd7b0)), font: ui.Font.aligned(23.0, ui.FACE_MONO, .Center), pad: ui.Insets.xy(4.0, 11.0) })
+    v.text_box("code", daw.code_groups(shown), .Fill, pt(52.0), look)
+    draw_letters(r, mut v)
+    let busy = r.stage is .Pairing { .. }
+    v.row("do", ui.Box { h: pt(THUMB), gap: GAP }) { mut v =>
+        key(mut v, "cancel", "Cancel", Key {}, .CancelPairing)
+        key(mut v, "erase", "Erase", Key { faint: r.code == "" }, .Erase)
+        key(mut v, "pair", if busy { "Pairing..." } else { "Pair" }, Key { on: !busy && daw.pairing_code(r.code) is .Some(_), faint: true }, .Pair)
+    }
+}
+
+/// Only what a code can have, all at once: the system's keyboard has letters and figures on two pages.
+priv fn draw_letters(r: Remote, mut v: ui.View<Msg>) {
+    // Four rows upright, two lying, where the height is what is short.
+    let across: u64 = if r.w > r.h { 16 } else { 8 }
+    for row in 0..daw.PAIRING_LETTERS.len() / across {
+        v.row_ix(row, ui.Box { h: pt(THUMB), gap: 4.0 }) { mut v =>
+            for i in row * across..(row + 1) * across {
+                let letter = daw.PAIRING_LETTERS[i..i + 1].clone()
+                key(mut v, letter, letter, Key { size: 18.0 }, .Type { letter: letter.clone() })
+            }
+        }
+    }
+}

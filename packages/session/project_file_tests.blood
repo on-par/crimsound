@@ -75,8 +75,8 @@ test "a project of the first version is read, and gets defaults for what came la
 }
 
 test "a project of a newer version is refused by its number, whatever else it holds" {
-    let version = try { let _ = read_project(r#"{"version":9,"tracks":"elsewhere"}"#)?; 0 } catch { Newer { version } => version, _ => 0 }
-    assert version == 9
+    let version = try { let _ = read_project(r#"{"version":10,"tracks":"elsewhere"}"#)?; 0 } catch { Newer { version } => version, _ => 0 }
+    assert version == 10
 }
 
 test "text that is no project is refused" {
@@ -100,4 +100,29 @@ test "a project with values out of bounds is refused" {
     // Points out of order, which the audio thread could not follow.
     assert refused(small(8, r#""clips":[],"master_autos":[{"kind":0,"points":[{"at":960,"value":0},{"at":0,"value":0}]}]"#))
     assert refused(small(8, r#""clips":[],"master_inserts":[{"slot":0,"id":"a","name":"A"},{"slot":0,"id":"b","name":"B"}]"#))
+}
+
+test "a project with a setting of a drum is written in version 9 and read back" {
+    let s = session_of(read_project(saved())?)
+    assert project_of(s).version == KIT_VERSION
+    s.tracks[1].synth.kit = 2
+    assert project_of(s).version == KIT_VERSION && !write_project(project_of(s)).contains("\"drums\"")
+    s.tracks[1].synth.drums.snare = DrumTone { db: -4.5, semitones: 2.5 }
+    let text = write_project(project_of(s))
+    assert text.contains("\"version\":9") && text.contains("\"snare\":{\"db\":-4.5,\"semitones\":2.5}")
+    // Only the track that has some says anything of drums.
+    assert text.split("\"drums\"").len() == 2
+    let again = session_of(read_project(text)?)
+    assert again.tracks[1].synth == s.tracks[1].synth && again.tracks[2].synth == s.tracks[2].synth
+    assert write_project(project_of(again)) == text
+    s.tracks[1].synth.drums = DrumMix {}
+    assert project_of(s).version == KIT_VERSION && !write_project(project_of(s)).contains("\"drums\"")
+}
+
+test "a drum's settings out of range are pulled in, and one written as -0 counts as none" {
+    let text = saved().replace("\"kit\":0}", "\"kit\":1,\"drums\":{\"kick\":{\"db\":-0.0,\"semitones\":-0.0}}}")
+    let s = session_of(read_project(text)?)
+    assert project_of(s).version == KIT_VERSION && !write_project(project_of(s)).contains("\"drums\"")
+    let loud = session_of(read_project(text.replace("\"db\":-0.0", "\"db\":40"))?)
+    assert loud.tracks[1].synth.drums.kick == DrumTone { db: 6.0 }
 }

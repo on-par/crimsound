@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_SYNTH_WORDS 64
+#define MAX_SYNTH_WORDS 96
 #define MAX_EVENTS 768 // per track and chunk
 #define RING 4096      // a power of two
 #define TAKE_RING 8192 // as well

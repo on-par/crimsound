@@ -27,15 +27,88 @@ pub const SHAKER: u32 = 70
 
 pub fn kit_name(kit: u32) -> str { match kit { 0 => "Synth", 1 => "Studio Kit", 2 => "Analog Kit", _ => "Hard Kit" } }
 
-/// What a key plays, short enough for the piano roll's keys.
-pub fn drum_name(pitch: u32) -> str {
+/// The drums that a kit tells apart, each with settings of its own. They are numbered as `DrumMix` has them.
+pub const DRUM_KINDS: u32 = 16
+
+/// Which of them a key plays.
+pub fn drum_kind(pitch: u32) -> u32 {
     match pitch {
-        35 | 36 => "Kick", 37 => "Rim", 38 | 40 => "Snare", 39 => "Clap"
-        41 | 43 | 45 => "Low Tom", 47 | 48 => "Mid Tom", 50 => "Hi Tom"
-        42 | 44 => "Hat", 46 => "Open Hat", 49 | 52 | 55 | 57 => "Crash", 51 | 53 | 59 => "Ride"
-        54 => "Tamb", 56 => "Cowbell", 69 | 70 | 82 => "Shaker", 75 | 76 | 77 => "Claves"
+        35 | 36 => 0, 37 => 1, 38 | 40 => 2, 39 => 3
+        41 | 43 | 45 => 4, 47 | 48 => 5, 50 => 6
+        42 | 44 => 7, 46 => 8, 49 | 52 | 55 | 57 => 9, 51 | 53 | 59 => 10
+        54 => 11, 56 => 12, 69 | 70 | 82 => 13, 75 | 76 | 77 => 14
+        _ => 15
+    }
+}
+
+pub fn drum_kind_name(drum: u32) -> str {
+    match drum {
+        0 => "Kick", 1 => "Rim", 2 => "Snare", 3 => "Clap"
+        4 => "Low Tom", 5 => "Mid Tom", 6 => "Hi Tom", 7 => "Hat"
+        8 => "Open Hat", 9 => "Crash", 10 => "Ride", 11 => "Tamb"
+        12 => "Cowbell", 13 => "Shaker", 14 => "Claves"
         _ => "Conga"
     }
+}
+
+/// What a key plays, short enough for the piano roll's keys.
+pub fn drum_name(pitch: u32) -> str { drum_kind_name(drum_kind(pitch)) }
+
+pub const DRUM_DB: Range = Range { min: -24.0, max: 6.0 }
+pub const DRUM_TUNING: Range = Range { min: -12.0, max: 12.0 }
+
+/// What is set of one drum, from its next stroke on. Tuning moves all of its sound: the tone, the noise's filter and the ring.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct DrumTone { db: f32 = 0.0, semitones: f32 = 0.0 }
+
+/// Every drum's settings, whichever kit plays. Automation knows them by their place, as it does `SynthParams`.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct DrumMix {
+    kick: DrumTone = DrumTone {}
+    rim: DrumTone = DrumTone {}
+    snare: DrumTone = DrumTone {}
+    clap: DrumTone = DrumTone {}
+    low_tom: DrumTone = DrumTone {}
+    mid_tom: DrumTone = DrumTone {}
+    high_tom: DrumTone = DrumTone {}
+    hat: DrumTone = DrumTone {}
+    open_hat: DrumTone = DrumTone {}
+    crash: DrumTone = DrumTone {}
+    ride: DrumTone = DrumTone {}
+    tambourine: DrumTone = DrumTone {}
+    cowbell: DrumTone = DrumTone {}
+    shaker: DrumTone = DrumTone {}
+    claves: DrumTone = DrumTone {}
+    conga: DrumTone = DrumTone {}
+}
+
+pub fn DrumMix.tone(m: DrumMix, drum: u32) -> DrumTone {
+    match drum {
+        0 => m.kick, 1 => m.rim, 2 => m.snare, 3 => m.clap
+        4 => m.low_tom, 5 => m.mid_tom, 6 => m.high_tom, 7 => m.hat
+        8 => m.open_hat, 9 => m.crash, 10 => m.ride, 11 => m.tambourine
+        12 => m.cowbell, 13 => m.shaker, 14 => m.claves
+        _ => m.conga
+    }
+}
+
+pub fn DrumMix.set_tone(mut m: DrumMix, drum: u32, t: DrumTone) {
+    match drum {
+        0 => m.kick = t, 1 => m.rim = t, 2 => m.snare = t, 3 => m.clap = t
+        4 => m.low_tom = t, 5 => m.mid_tom = t, 6 => m.high_tom = t, 7 => m.hat = t
+        8 => m.open_hat = t, 9 => m.crash = t, 10 => m.ride = t, 11 => m.tambourine = t
+        12 => m.cowbell = t, 13 => m.shaker = t, 14 => m.claves = t
+        _ => m.conga = t
+    }
+}
+
+/// Adding 0 turns -0 into 0: a drum that is as it was must also be written like one.
+priv fn DrumTone.clamped(t: DrumTone) -> DrumTone { DrumTone { db: DRUM_DB.clamp(t.db) + 0.0, semitones: DRUM_TUNING.clamp(t.semitones) + 0.0 } }
+
+pub fn DrumMix.clamped(m: DrumMix) -> DrumMix {
+    let out = m
+    for i in 0..DRUM_KINDS { out.set_tone(i, m.tone(i).clamped()) }
+    out
 }
 
 /// How a drum is struck. Times are how long a part takes to fall by 60 dB. `tone` falls from `high` to
@@ -50,7 +123,7 @@ priv struct Strike {
 }
 
 /// One drum while it sounds. The falls are what a level keeps per frame; `cut` is that of a drum on its
-/// way out. The shim allocates it zeroed, and `on` is 0 then.
+/// way out. `tune` is how many times as fast its ring goes. The shim allocates it zeroed, and `on` is 0 then.
 @repr(C) @derive(Copy)
 pub struct DrumVoice {
     on: u32 = 0
@@ -79,6 +152,7 @@ pub struct DrumVoice {
     drive: f32 = 0.0
     level: f32 = 0.0
     cut: f32 = 0.0
+    tune: f32 = 0.0
     left: f32 = 0.0
     right: f32 = 0.0
     ring: [f32; 6] = [0.0; 6]
@@ -130,8 +204,8 @@ priv fn fall_of(ms: f32) -> f32 { std.f32.exp(-6.9078 / (std.f32.max(ms, 1.0) * 
 /// Lets a drum go within 5 ms.
 pub fn DrumVoice.stop(mut d: DrumVoice) { if d.on != 0 { d.cut = 0.98 } }
 
-/// Strikes the drum of a key. The same drum struck before makes room, and a closed hat closes an open one.
-pub fn hit(mut drums: [DrumVoice], kit: u32, pitch: u32, velocity: u8, order: u64) {
+/// Strikes the drum of a key, as loud and as high as `mix` has it. The same drum struck before makes room, and a closed hat closes an open one.
+pub fn hit(mut drums: [DrumVoice], kit: u32, mix: DrumMix, pitch: u32, velocity: u8, order: u64) {
     let hat = pitch == 42 || pitch == 44 || pitch == 46
     let at: u64 = 0
     let first: u64 = std.u64.MAX
@@ -145,15 +219,17 @@ pub fn hit(mut drums: [DrumVoice], kit: u32, pitch: u32, velocity: u8, order: u6
         }
     }
     let s = strike(kit, pitch)
+    let own = mix.tone(drum_kind(pitch))
+    let tune = std.f32.exp2(own.semitones / 12.0)
     let force = velocity.to_f32() / 127.0
     // Harder strikes are brighter as well as louder.
-    let hz = std.f32.clamp(s.hz * (0.8 + 0.25 * force), 40.0, 16000.0)
+    let hz = std.f32.clamp(s.hz * (0.8 + 0.25 * force) * tune, 40.0, 16000.0)
     let turn = std.f32.PI * 0.25 * (1.0 + std.f32.clamp(s.pan, -1.0, 1.0) * 0.6)
     drums[at] = DrumVoice {
         on: 1, pitch, order, claps: s.claps, band: if s.band { 1 } else { 0 }, seed: scatter((order & 0xffff_ffff).to_u32())
-        low: s.low / SAMPLE_RATE.to_f32(), above: (s.high - s.low) / SAMPLE_RATE.to_f32(), drop: fall_of(s.drop * 2.0), ratio: s.ratio
+        low: s.low / SAMPLE_RATE.to_f32() * tune, above: (s.high - s.low) / SAMPLE_RATE.to_f32() * tune, drop: fall_of(s.drop * 2.0), ratio: s.ratio
         tone: s.tone, over: s.over, tone_fall: fall_of(s.tone_ms), noise: s.noise * (0.6 + 0.4 * force), metal: s.metal, air: 1.0, noise_fall: fall_of(s.noise_ms)
-        g: std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32()), drive: s.drive, level: force * (0.35 + 0.65 * force), cut: 1.0
+        g: std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32()), drive: s.drive, level: force * (0.35 + 0.65 * force) * gain_of(own.db), cut: 1.0, tune
         left: std.f32.cos(turn) * 1.414, right: std.f32.sin(turn) * 1.414
     }
 }
@@ -190,7 +266,7 @@ priv fn DrumVoice.run(mut d: DrumVoice, level: f32, from: u64, to: u64, mut l: [
                 let sum: f32 = 0.0
                 for k in 0..6u64 {
                     sum += if d.ring[k] < 0.5 { 1.0 } else { -1.0 }
-                    d.ring[k] = step_phase(d.ring[k], RING[k])
+                    d.ring[k] = step_phase(d.ring[k], RING[k] * d.tune)
                 }
                 z += sum * d.metal
             }

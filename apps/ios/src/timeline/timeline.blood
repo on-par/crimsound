@@ -1,0 +1,128 @@
+/// What part of a project is on screen, and how fingers move it. Times are in seconds.
+namespace companion
+
+pub const HEAD_W: f32 = 92.0
+pub const BAR_H: f32 = 40.0
+pub const RULER_H: f32 = 24.0
+pub const LANE_H: f32 = 84.0
+/// Points per second when zoomed in as far as it goes.
+priv const MAX_ZOOM: f64 = 600.0
+/// Bars across the lanes when a project opens.
+priv const BARS_AT_FIRST: f64 = 8.0
+
+/// Where a gesture began. The view follows from there, not from the last event, so nothing adds up.
+@derive(Copy)
+pub enum Hold {
+    Nothing
+    Pan { left: f64, top: f32 }
+    /// `under` is the time that was between the fingers.
+    Pinch { zoom: f64, under: f64 }
+}
+
+/// `left` is the time at the left edge of the lanes, `top` how far the tracks are scrolled, `zoom` in points per second.
+pub struct Timeline {
+    project: daw.ProjectFile
+    w: f32 = 0.0
+    h: f32 = 0.0
+    left: f64 = 0.0
+    top: f32 = 0.0
+    zoom: f64 = 0.0
+    hold: Hold = .Nothing
+}
+
+@derive(Copy)
+pub enum TimelineMsg {
+    Pan { kind: ui.DragKind, dx: f32, dy: f32 },
+    /// `scale` is 1 where the fingers began. `x` is the middle between them, in the window.
+    Pinch { first: bool, scale: f64, x: f32 },
+}
+
+/// The tempo, within the limits the Mac app puts on it.
+pub fn Timeline.bpm(t: Timeline) -> f64 { std.f64.clamp(t.project.bpm.to_f64(), 40.0, 240.0) }
+
+pub fn Timeline.seconds(t: Timeline, ticks: u64) -> f64 { ticks.to_f64() * 60.0 / t.bpm() / daw.PPQ.to_f64() }
+
+pub fn Timeline.bar(t: Timeline) -> f64 { t.seconds(daw.BAR_TICKS) }
+
+pub fn frames_s(frames: u64) -> f64 { frames.to_f64() / daw.SAMPLE_RATE }
+
+pub fn Timeline.lane_w(t: Timeline) -> f32 { std.f32.max(t.w - HEAD_W, 1.0) }
+
+pub fn Timeline.lanes_h(t: Timeline) -> f32 { std.f32.max(t.h - BAR_H - RULER_H, 1.0) }
+
+/// Where a time is in the lanes.
+pub fn Timeline.x_of(t: Timeline, at: f64) -> f32 { ((at - t.left) * t.zoom).to_f32() }
+
+/// The end of the last clip, and at least four bars.
+pub fn Timeline.end(t: Timeline) -> f64 {
+    let end = 4.0 * t.bar()
+    for c in t.project.clips { end = std.f64.max(end, frames_s(c.start + c.frames)) }
+    for c in t.project.midi_clips { end = std.f64.max(end, t.seconds(c.start + c.len)) }
+    end
+}
+
+/// Takes a new size over. The first one also decides the zoom.
+pub fn Timeline.resize(mut t: Timeline, w: f32, h: f32) {
+    t.w = w
+    t.h = h
+    if t.zoom <= 0.0 { t.zoom = t.lane_w().to_f64() / (BARS_AT_FIRST * t.bar()) }
+    t.keep_inside()
+}
+
+/// No further out than the whole project, and never past its ends.
+priv fn Timeline.keep_inside(mut t: Timeline) {
+    let all = t.end() + t.bar()
+    let w = t.lane_w().to_f64()
+    t.zoom = std.f64.clamp(t.zoom, std.f64.min(w / all, MAX_ZOOM), MAX_ZOOM)
+    t.left = std.f64.clamp(t.left, 0.0, std.f64.max(all - w / t.zoom, 0.0))
+    t.top = std.f32.clamp(t.top, 0.0, std.f32.max(t.project.tracks.len().to_f32() * LANE_H - t.lanes_h(), 0.0))
+}
+
+pub fn update_timeline(mut t: Timeline, msg: TimelineMsg) {
+    match msg {
+        .Pan { kind, dx, dy } => {
+            if kind is .Start { t.hold = .Pan { left: t.left, top: t.top } }
+            if t.hold is .Pan { left, top } {
+                t.left = left - dx.to_f64() / t.zoom
+                t.top = top - dy
+                // Not when a pinch took over: UIKit cancels the drag only after that began.
+                if kind is .End | .Cancel { t.hold = .Nothing }
+            }
+        }
+        .Pinch { first, scale, x } => {
+            let at = (x - HEAD_W).to_f64()
+            if first { t.hold = .Pinch { zoom: t.zoom, under: t.left + at / t.zoom } }
+            if t.hold is .Pinch { zoom, under } {
+                t.zoom = zoom * std.f64.max(scale, 0.01)
+                t.keep_inside()
+                t.left = under - at / t.zoom
+            }
+        }
+    }
+    t.keep_inside()
+}
+
+/// A note as heard, in ticks on the timeline.
+@derive(Copy)
+pub struct Heard { start: u64, end: u64, pitch: u32, mute: bool }
+
+/// What of a clip is heard from `from` to `to`, repeats included. Notes that begin before the clip does are not.
+pub fn heard(c: daw.MidiClipFile, from: u64, to: u64) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let last = c.offset + c.len
+    let lo = c.offset + from.saturating_sub(c.start)
+    let hi = std.num.min(c.offset + to.saturating_sub(c.start), last)
+    let round = if c.loop_len > 0 { lo / c.loop_len * c.loop_len } else { 0 }
+    while round < hi {
+        let stop = if c.loop_len > 0 { std.num.min(round + c.loop_len, last) } else { last }
+        for n in c.notes {
+            let a = round + n.start
+            let b = std.num.min(a + n.len, stop)
+            if a < c.offset || a >= stop || a >= hi || b <= lo { continue }
+            out.push(Heard { start: c.start + a - c.offset, end: c.start + b - c.offset, pitch: n.pitch, mute: n.mute })
+        }
+        if c.loop_len == 0 { break }
+        round += c.loop_len
+    }
+    out
+}

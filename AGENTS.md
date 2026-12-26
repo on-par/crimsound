@@ -8,7 +8,7 @@ A macOS multitrack recorder and MIDI sequencer: a Blood UI over a CoreAudio engi
 make verify    # check, tests, module uses, build
 ```
 
-It must pass. It needs no window and no audio device. `make test` alone takes seconds. If a change should change nothing, as when files move, commit it and run this too:
+It must pass. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs `make verify` on every pull request too (`.github/workflows/verify.yml`). If a change should change nothing, as when files move, commit it and run this too:
 
 ```sh
 make compare              # BASE=origin/main unless you name another commit

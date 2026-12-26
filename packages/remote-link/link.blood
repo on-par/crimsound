@@ -1,0 +1,83 @@
+/// The calls into `ffi/link.m`. There is one connection at a time, and only `wait` waits.
+namespace daw
+
+pub extern service RemoteWire {
+    /// First of all. `store` is what the keys are kept under, `most` the longest message in bytes. Gives the
+    /// keychain's status.
+    fn set_up(store: [u8], most: u32) -> i32 = "crl_set_up"
+    /// Starts or stops looking for Macs on the network.
+    fn look(on: u32) = "crl_look"
+    /// Why it cannot look, or 0.
+    fn look_error() -> i32 = "crl_look_error"
+    /// The name of a Mac that was found, and what it `offers`. -1 when there are no more.
+    fn mac(ix: u32, mut offers: u32, mut name: [u8]) -> i64 = "crl_mac"
+    /// The name of a Mac there is a key for, the one paired last first. -1 when there are no more.
+    fn paired(ix: u32, mut name: [u8]) -> i64 = "crl_paired"
+    /// Connects to a Mac in place of what there was. `code` is for `WIRE_USE_CODE`.
+    fn open(pairing: u32, use: u32, mac: [u8], code: [u8]) = "crl_open"
+    fn close() = "crl_close"
+    /// `WIRE_CONNECTING`, `WIRE_READY`, or why there is no connection.
+    fn state() -> i32 = "crl_state"
+    /// With `claim`, only announces a message of that length.
+    fn send(text: [u8], claim: u32) -> i32 = "crl_send"
+    /// The next message's length, or 0.
+    fn next(mut out: [u8]) -> i64 = "crl_next"
+    /// Keeps the key from pairing, once the Mac has said that it is paired.
+    fn keep() -> i32 = "crl_keep"
+    fn forget(mac: [u8]) -> i32 = "crl_forget"
+    fn wait(ms: u32) = "crl_wait"
+    fn now_ms() -> u64 = "crl_now_ms"
+}
+
+/// What a Mac offers.
+pub const WIRE_CONTROL: u32 = 1
+pub const WIRE_PAIRING: u32 = 2
+
+pub const WIRE_USE_KEY: u32 = 0
+pub const WIRE_USE_CODE: u32 = 1
+/// These three are for tests of the Mac, which has to refuse them. They are not in the iPhone's build.
+pub const WIRE_USE_WRONG_KEY: u32 = 2
+pub const WIRE_USE_NO_TLS: u32 = 3
+pub const WIRE_USE_WEAK_SUITE: u32 = 4
+
+pub const WIRE_NONE: i32 = 0
+pub const WIRE_CONNECTING: i32 = 1
+pub const WIRE_READY: i32 = 2
+/// The code or the key is not one the Mac takes, or the encryption is too weak.
+pub const WIRE_REFUSED: i32 = -2
+pub const WIRE_NO_KEY: i32 = -3
+pub const WIRE_CLOSED: i32 = -4
+pub const WIRE_FAILED: i32 = -5
+pub const WIRE_UNREACHABLE: i32 = -6
+
+pub struct FoundMac { name: str, control: bool, pairing: bool }
+
+/// The Macs on the network, by name.
+pub fn found_macs() -> Vec<FoundMac> needs { RemoteWire } {
+    let out: Vec<FoundMac> = []
+    let room = Vec.filled<u8>(256, 0)
+    let ix: u32 = 0
+    loop {
+        let offers: u32 = 0
+        let n = RemoteWire.mac(ix, mut offers, mut room.items.slice_mut(0, 256))
+        if n < 0 { break }
+        let name = std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? ""
+        if name != "" { out.push(FoundMac { name, control: offers & WIRE_CONTROL != 0, pairing: offers & WIRE_PAIRING != 0 }) }
+        ix += 1
+    }
+    out
+}
+
+/// The Macs there is a key for, the one paired last first.
+pub fn paired_macs() -> Vec<str> needs { RemoteWire } {
+    let out: Vec<str> = []
+    let room = Vec.filled<u8>(256, 0)
+    let ix: u32 = 0
+    loop {
+        let n = RemoteWire.paired(ix, mut room.items.slice_mut(0, 256))
+        if n < 0 { break }
+        out.push(std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "")
+        ix += 1
+    }
+    out
+}

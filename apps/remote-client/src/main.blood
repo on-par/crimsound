@@ -1,23 +1,7 @@
 /// The test client's commands: pairing, sending what is typed or listed, and printing what the Mac says.
 namespace remote_client
 
-pub extern service Wire {
-    fn open(pairing: u32, use: u32, code: [u8], most: u32) -> i32 = "crc_open"
-    fn send(text: [u8], claim: u32) -> i32 = "crc_send"
-    fn next(ms: u32, mut out: [u8]) -> i64 = "crc_next"
-    fn keep() -> i32 = "crc_keep"
-    fn forget() -> i32 = "crc_forget"
-    fn now_ms() -> u64 = "crc_now_ms"
-}
-
-priv const USE_KEY: u32 = 0
-priv const USE_CODE: u32 = 1
-priv const USE_WRONG_KEY: u32 = 2
-priv const USE_NO_TLS: u32 = 3
-priv const USE_WEAK_SUITE: u32 = 4
 priv const NOTHING_FOUND: i32 = -1
-priv const REFUSED: i32 = -2
-priv const NO_KEY: i32 = -3
 
 priv const HELP: str = r#"remote-client: a remote control for tests. See docs/remote.md.
 
@@ -33,16 +17,54 @@ priv const HELP: str = r#"remote-client: a remote control for tests. See docs/re
   forget              deletes this client's key
 "#
 
+/// Beside the Mac app's own keys, so both can be on one Mac. REMOTE_CLIENT=2 is another device, with a key of its own.
+priv fn set_up() needs { daw.RemoteWire, std.sys.Env } {
+    let status = daw.RemoteWire.set_up(std.bytes.of_str("dev.blood.crimsound.remote-client${std.os.env("REMOTE_CLIENT") ?? ""}"), daw.MAX_REMOTE_NEWS.to_u32())
+    let _ = status // whoever has no key hears of it later
+}
+
+/// Connects to the first Mac that offers it, and says how that went.
+priv fn open(pairing: bool, use: u32, code: str) -> i32 needs { daw.RemoteWire } {
+    daw.RemoteWire.look(1)
+    let until = daw.RemoteWire.now_ms() + 4000
+    let mac = ""
+    while mac == "" && daw.RemoteWire.now_ms() < until {
+        for m in daw.found_macs() { if mac == "" && (if pairing { m.pairing } else { m.control }) { mac = m.name.clone() } }
+        if mac == "" { daw.RemoteWire.wait(200) }
+    }
+    daw.RemoteWire.look(0)
+    if mac == "" { return NOTHING_FOUND }
+    daw.RemoteWire.open(if pairing { 1 } else { 0 }, use, std.bytes.of_str(mac), std.bytes.of_str(code))
+    while daw.RemoteWire.state() == daw.WIRE_CONNECTING { daw.RemoteWire.wait(200) }
+    let now = daw.RemoteWire.state()
+    if now == daw.WIRE_READY { 0 } else { now }
+}
+
+/// The next message's length, 0 if none came in time, or -1 if there is no connection.
+priv fn next(ms: u64, mut out: [u8]) -> i64 needs { daw.RemoteWire } {
+    let until = daw.RemoteWire.now_ms() + ms
+    loop {
+        // Before the message: what came last is still there after the end.
+        let over = daw.RemoteWire.state() != daw.WIRE_READY
+        let n = daw.RemoteWire.next(mut out)
+        if n != 0 { return n }
+        if over { return -1 }
+        let now = daw.RemoteWire.now_ms()
+        if now >= until { return 0 }
+        daw.RemoteWire.wait((until - now).to_u32())
+    }
+}
+
 priv struct Link { next_id: u64 = 1, began: u64 = 0, state: daw.RemoteState = daw.RemoteState {}, known: bool = false, meters: u64 = 0, loudest: f32 = 0.0, position: u64 = 0, closed: bool = false }
 
 priv fn say(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => () } }
 
-priv fn stamp(l: Link) -> str needs { Wire } { "${std.text.fmt_f64_fixed((Wire.now_ms() - l.began).to_f64() / 1000.0, 2)} s" }
+priv fn stamp(l: Link) -> str needs { daw.RemoteWire } { "${std.text.fmt_f64_fixed((daw.RemoteWire.now_ms() - l.began).to_f64() / 1000.0, 2)} s" }
 
 priv fn db(x: f32) -> str { if x <= daw.DB_FLOOR { "-inf" } else { std.text.fmt_f32_fixed(x, 1) } }
 
 /// Says what is different in a new state.
-priv fn show_state(mut l: Link, now: daw.RemoteState) needs { Wire, std.sys.Stdio } {
+priv fn show_state(mut l: Link, now: daw.RemoteState) needs { daw.RemoteWire, std.sys.Stdio } {
     let at = stamp(l)
     let was = l.state
     if !l.known { say("$at  Mac: ${now.project}, ${now.tracks.len()} tracks, ${std.text.fmt_f32_fixed(now.bpm, 1)} BPM, master ${db(now.master_db)} dB") }
@@ -60,12 +82,12 @@ priv fn show_state(mut l: Link, now: daw.RemoteState) needs { Wire, std.sys.Stdi
 }
 
 /// Reads what comes until `ms` have passed.
-priv fn listen(mut l: Link, ms: u64) needs { Wire, std.sys.Stdio } {
-    let until = Wire.now_ms() + ms
+priv fn listen(mut l: Link, ms: u64) needs { daw.RemoteWire, std.sys.Stdio } {
+    let until = daw.RemoteWire.now_ms() + ms
     let room = Vec.filled<u8>(daw.MAX_REMOTE_NEWS, 0)
     while !l.closed {
-        let now = Wire.now_ms()
-        let n = Wire.next((if until > now { until - now } else { 0 }).to_u32(), mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
+        let now = daw.RemoteWire.now_ms()
+        let n = next(if until > now { until - now } else { 0 }, mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
         if n == 0 { return }
         if n < 0 {
             say("${stamp(l)}  the Mac closed the connection")
@@ -87,9 +109,15 @@ priv fn listen(mut l: Link, ms: u64) needs { Wire, std.sys.Stdio } {
     }
 }
 
-priv fn send(mut l: Link, command: daw.RemoteCommand) needs { Wire } {
-    if Wire.send(std.bytes.of_str(daw.write_remote_command(l.next_id, command)), 0) != 0 { l.closed = true }
+priv fn send(mut l: Link, command: daw.RemoteCommand) needs { daw.RemoteWire } {
+    if daw.RemoteWire.send(std.bytes.of_str(daw.write_remote_command(l.next_id, command)), 0) != 0 { l.closed = true }
     l.next_id += 1
+}
+
+priv fn forget_all() -> i32 needs { daw.RemoteWire } {
+    let status: i32 = -25300 // not found
+    for mac in daw.paired_macs() { status = daw.RemoteWire.forget(std.bytes.of_str(mac)) }
+    status
 }
 
 priv struct Unclear {}
@@ -111,7 +139,7 @@ priv fn switched(words: Vec<str>, ix: u64) -> bool fails { Unclear } {
 }
 
 /// Does one step, and says which.
-priv fn do_step(mut l: Link, step: str) needs { Wire, std.sys.Stdio } fails { Unclear } {
+priv fn do_step(mut l: Link, step: str) needs { daw.RemoteWire, std.sys.Stdio } fails { Unclear } {
     let words = [w.clone() for w in step.split(" ") if w != ""]
     if words.is_empty() { return }
     say("${stamp(l)}  > $step")
@@ -143,8 +171,8 @@ priv fn do_step(mut l: Link, step: str) needs { Wire, std.sys.Stdio } fails { Un
             send(mut l, .Release)
         }
         "wait" => listen(mut l, (number(words, 1)? * 1000.0).to_u64())
-        "raw" => if Wire.send(std.bytes.of_str(step[4..step.len()].clone()), 0) != 0 { l.closed = true }
-        "claim" => if Wire.send([], number(words, 1)?.to_u32()) != 0 { l.closed = true }
+        "raw" => if daw.RemoteWire.send(std.bytes.of_str(step[4..step.len()].clone()), 0) != 0 { l.closed = true }
+        "claim" => if daw.RemoteWire.send([], number(words, 1)?.to_u32()) != 0 { l.closed = true }
         _ => fail Unclear {}
     }
     listen(mut l, 120)
@@ -153,32 +181,32 @@ priv fn do_step(mut l: Link, step: str) needs { Wire, std.sys.Stdio } fails { Un
 priv fn why_not(status: i32) -> str {
     match status {
         NOTHING_FOUND => "no Mac offers this on the network"
-        REFUSED => "the Mac refused the connection"
-        NO_KEY => "this client is not paired"
+        daw.WIRE_REFUSED => "the Mac refused the connection"
+        daw.WIRE_NO_KEY => "this client is not paired"
         _ => "it failed (status $status)"
     }
 }
 
-priv fn pair(code: str, name: str) -> u8 needs { Wire, std.sys.Stdio } {
+priv fn pair(code: str, name: str) -> u8 needs { daw.RemoteWire, std.sys.Stdio } {
     let .Some(plain) = daw.pairing_code(code) else { say("that is no pairing code"); return 2 }
-    let status = Wire.open(1, USE_CODE, std.bytes.of_str(plain), daw.MAX_REMOTE_NEWS.to_u32())
+    let status = open(true, daw.WIRE_USE_CODE, plain)
     if status != 0 { say("not paired: ${why_not(status)}"); return 1 }
-    let _ = Wire.send(std.bytes.of_str(daw.write_pair_request(1, name)), 0)
+    let _ = daw.RemoteWire.send(std.bytes.of_str(daw.write_pair_request(1, name)), 0)
     let room = Vec.filled<u8>(daw.MAX_REMOTE_NEWS, 0)
-    let n = Wire.next(10000, mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
+    let n = next(10000, mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
     if n <= 0 { say("not paired: the Mac did not answer"); return 1 }
     let paired = try { daw.read_remote_news(room.view_of()[0..n.to_u64()])? is .Paired { .. } } catch { _ => false }
     if !paired { say("not paired: the Mac refused the request"); return 1 }
-    let kept = Wire.keep()
+    let kept = daw.RemoteWire.keep()
     if kept != 0 { say("not paired: the keychain refused the key (status $kept)"); return 1 }
     say("paired as $name. The key is in the keychain")
     0
 }
 
-priv fn connect() -> Option<Link> needs { Wire, std.sys.Stdio } {
-    let status = Wire.open(0, USE_KEY, [], daw.MAX_REMOTE_NEWS.to_u32())
+priv fn connect() -> Option<Link> needs { daw.RemoteWire, std.sys.Stdio } {
+    let status = open(false, daw.WIRE_USE_KEY, "")
     if status != 0 { say("not connected: ${why_not(status)}"); return .None }
-    let l = Link { began: Wire.now_ms() }
+    let l = Link { began: daw.RemoteWire.now_ms() }
     say("connected, encrypted")
     listen(mut l, 400)
     .Some(l)
@@ -189,8 +217,9 @@ priv fn sum_up(l: Link) needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Wire } {
+    provide { std.sys.Host, daw.RemoteWire } {
         let args = std.os.args()
+        set_up()
         let what = if args.is_empty() { "" } else { args[0].clone() }
         match what {
             "pair" => if args.len() > 1 { pair(args[1], if args.len() > 2 { args[2] } else { "Test client" }) } else { say(HELP); 2 }
@@ -211,19 +240,19 @@ pub fn main() -> u8 {
                 0
             }
             "knock" => {
-                let named: Vec<(str, u32)> = [("a key of its own", USE_WRONG_KEY), ("no encryption", USE_NO_TLS), ("the key of a paired device, but without a fresh key exchange", USE_WEAK_SUITE)]
+                let named: Vec<(str, u32)> = [("a key of its own", daw.WIRE_USE_WRONG_KEY), ("no encryption", daw.WIRE_USE_NO_TLS), ("the key of a paired device, but without a fresh key exchange", daw.WIRE_USE_WEAK_SUITE)]
                 for (how, use) in named {
-                    let status = Wire.open(0, use, [], daw.MAX_REMOTE_NEWS.to_u32())
+                    let status = open(false, use, "")
                     if status != 0 { say("with $how: ${why_not(status)}"); continue }
                     // The connection may open before the Mac can refuse. What counts is what it says.
-                    let _ = Wire.send(std.bytes.of_str(daw.write_remote_command(1, .Play)), 0)
+                    let _ = daw.RemoteWire.send(std.bytes.of_str(daw.write_remote_command(1, .Play)), 0)
                     let room = Vec.filled<u8>(daw.MAX_REMOTE_NEWS, 0)
-                    let n = Wire.next(3000, mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
+                    let n = next(3000, mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
                     say("with $how: ${if n > 0 { "$n BYTES RECEIVED" } else if n < 0 { "the Mac closed the connection and sent nothing" } else { "no answer" }}")
                 }
                 1
             }
-            "forget" => { let status = Wire.forget(); say(if status == 0 { "the key is deleted" } else { "there was no key (status $status)" }); 0 }
+            "forget" => { let status = forget_all(); say(if status == 0 { "the key is deleted" } else { "there was no key (status $status)" }); 0 }
             _ => { say(HELP); 2 }
         }
     }

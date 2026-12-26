@@ -1,0 +1,123 @@
+/// The mixer page: a strip for each track, lying on its side so that its fader is as long as the screen is wide, and
+/// the master below them.
+namespace companion
+
+priv const FADER_H: f32 = 48.0
+priv const STRIP_H: f32 = THUMB + FADER_H + 14.0
+priv const MASTER_H: f32 = FADER_H + 34.0
+priv const PAN_W: f32 = 92.0
+priv const CAP_W: f32 = 26.0
+priv const CAP_H: f32 = 34.0
+
+pub fn draw_mixer(r: Remote, mut v: ui.View<Msg>) {
+    let .Some(s) = r.state else { return }
+    let w = r.w - 2.0 * MARGIN
+    v.scroll("strips", ui.Box { h: pt(std.f32.max(r.room() - MASTER_H, 1.0)), gap: GAP, style: v.style(ui.Style { pad: ui.Insets.xy(MARGIN, GAP) }) }) { mut v =>
+        for i in 0..s.tracks.len() { draw_strip(r, s.tracks[i], i, w, mut v) }
+    }
+    v.col("master", ui.Box { h: pt(MASTER_H), style: v.style(ui.Style { bg: .Some(rgb(BOX)), pad: ui.Insets.xy(MARGIN + 8.0, 4.0) }) }) { mut v =>
+        v.row("top", ui.Box { h: pt(22.0) }) { mut v =>
+            line(mut v, "name", "Master", 14.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+            db_label(r, mut v, .Fader { track: daw.REMOTE_MASTER }, s.master_db)
+        }
+        fader(r, mut v, daw.REMOTE_MASTER, "Master", s.master_db, w - 16.0)
+    }
+}
+
+pub fn db_text(db: f32) -> str { if db <= daw.DB_FLOOR { "-inf dB" } else { "${std.text.fmt_f32_fixed(db, 1)} dB" } }
+
+pub fn pan_text(pan: f32) -> str {
+    let n = std.f32.round(pan.abs() * 100.0).to_u64()
+    if n == 0 { "C" } else if pan < 0.0 { "L$n" } else { "R$n" }
+}
+
+/// What the Mac has, and beside it in amber where a finger wants it, for as long as they differ.
+priv fn db_label(r: Remote, mut v: ui.View<Msg>, knob: Knob, db: f32) {
+    let wanted = r.wanted(knob) ?? db
+    let text = if (wanted - db).abs() < 0.06 { db_text(db) } else { "${db_text(wanted)} > ${db_text(db)}" }
+    v.text_box("db", text, pt(150.0), pt(19.0), v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(rgb(SOFT)), pad: ui.Insets.zero() }))
+}
+
+priv fn draw_strip(r: Remote, t: daw.RemoteTrack, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let inner = w - 20.0
+    v.col_ix(i, ui.Box { h: pt(STRIP_H), gap: 4.0, style: v.style(ui.Style { bg: .Some(rgb(BOX)), radius: 9.0, pad: ui.Insets { left: 12.0, top: 5.0, right: 8.0, bottom: 5.0 } }) }) { mut v =>
+        fill(mut v, 0.0, 8.0, 4.0, STRIP_H - 16.0, rgb(track_color(i)), 2.0)
+        v.row("top", ui.Box { h: pt(THUMB), gap: 6.0, align: .Center }) { mut v =>
+            v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                line(mut v, "name", t.name, 15.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+                line(mut v, "db", db_text(t.db), 12.0, ui.FACE_TABULAR_MONO, SOFT)
+            }
+            let small = Key { w: pt(THUMB + 4.0) }
+            key(mut v, "mute", "M", Key { on: t.mute, lit: BLUE, ..small }, .Do { what: .Mute { track: t.id } })
+            key(mut v, "solo", "S", Key { on: t.solo, lit: AMBER, ..small }, .Do { what: .Solo { track: t.id } })
+            key(mut v, "arm", "R", Key { on: t.arm, ..small }, .Do { what: .Arm { track: t.id } })
+        }
+        v.row("knobs", ui.Box { h: pt(FADER_H), gap: 10.0 }) { mut v =>
+            fader(r, mut v, t.id, t.name, t.db, inner - PAN_W - 10.0)
+            pan(r, mut v, t)
+        }
+    }
+}
+
+/// 0 at the bottom of the scale, 1 at its top, for a peak where 1 is full scale.
+pub fn peak_ratio(peak: f32) -> f32 { if peak <= 0.001 { 0.0 } else { daw.db_ratio(20.0 * std.f32.log10(peak)) } }
+
+/// The cap is where the Mac has the fader, and the outline where the finger wants it. The meter runs behind both.
+priv fn fader(r: Remote, mut v: ui.View<Msg>, track: u64, name: str, db: f32, w: f32) {
+    let knob = Knob.Fader { track }
+    let way = w - CAP_W
+    v.stack("fader", ui.Box { w: pt(w), h: pt(FADER_H) }) { mut v =>
+        let (l, rr) = r.peaks(track)
+        let mid = FADER_H * 0.5
+        fill(mut v, CAP_W * 0.5, mid - 7.0, way, 14.0, rgb(WELL), 3.0)
+        meter(mut v, l, mid - 5.0, way)
+        meter(mut v, rr, mid + 1.0, way)
+        fill(mut v, CAP_W * 0.5 + daw.db_ratio(0.0) * way - 0.5, mid - 12.0, 1.0, 24.0, rgb(SOFT))
+        cap(mut v, daw.db_ratio(db) * way, mid, false)
+        if r.wanted(knob) is .Some(x) { cap(mut v, daw.db_ratio(x) * way, mid, true) }
+        touch(mut v, "$name volume", db_text(db), knob, 0.0, way)
+    }
+}
+
+priv fn meter(mut v: ui.View<Msg>, peak: f32, y: f32, way: f32) {
+    let at = peak_ratio(peak)
+    let x = CAP_W * 0.5
+    // As on the Mac: green to -12 dB, amber to -3, crimson above.
+    for (from, to, color) in [(0.0f32, 0.727f32, GREEN), (0.727, 0.864, AMBER), (0.864, 1.0, CRIMSON)] {
+        if at > from { fill(mut v, x + from * way, y, (std.f32.min(at, to) - from) * way, 4.0, rgb(color), 1.0) }
+    }
+}
+
+priv fn cap(mut v: ui.View<Msg>, x: f32, mid: f32, outline: bool) {
+    let at = ui.Rect.new(x, mid - CAP_H * 0.5, CAP_W, CAP_H)
+    if outline {
+        let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: 6.0, border_w: 2.0, border_color: rgb(AMBER) })
+        return
+    }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: rgb(0xd3d7de), radius: 6.0 })
+    fill(mut v, x + CAP_W * 0.5 - 1.0, mid - CAP_H * 0.5 + 5.0, 2.0, CAP_H - 10.0, rgb(DARK))
+}
+
+priv fn pan(r: Remote, mut v: ui.View<Msg>, t: daw.RemoteTrack) {
+    let knob = Knob.Pan { track: t.id }
+    let way = PAN_W - 14.0
+    v.stack("pan", ui.Box { w: pt(PAN_W), h: pt(FADER_H) }) { mut v =>
+        fill(mut v, 0.0, 2.0, PAN_W, FADER_H - 4.0, rgb(WELL), 7.0)
+        let x = 7.0 + (t.pan + 1.0) * 0.5 * way
+        let middle = 7.0 + 0.5 * way
+        fill(mut v, middle - 0.5, 28.0, 1.0, 12.0, rgb(SOFT))
+        fill(mut v, std.f32.min(x, middle), 32.0, (x - middle).abs(), 4.0, rgb(0xd3d7de), 2.0)
+        fill(mut v, x - 3.0, 26.0, 6.0, 16.0, rgb(0xd3d7de), 3.0)
+        if r.wanted(knob) is .Some(p) { fill(mut v, 7.0 + (p + 1.0) * 0.5 * way - 1.0, 24.0, 2.0, 20.0, rgb(AMBER), 1.0) }
+        let _ = v.paint_text("Pan ${pan_text(t.pan)}", ui.PaintText { at: ui.Rect.new(0.0, 6.0, PAN_W, 17.0), color: rgb(SOFT), font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center) })
+        touch(mut v, "${t.name} pan", pan_text(t.pan), knob, 0.0, way)
+    }
+}
+
+/// Takes the finger. A screen reader, which cannot drag here, hears the value and can set it back to `home`.
+priv fn touch(mut v: ui.View<Msg>, label: str, value: str, knob: Knob, home: f32, way: f32) {
+    let clear = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.button_box("hit", label, .Fill, .Fill, clear, .Remote(.Set { knob, to: home }))
+    v.describe(0, value)
+    v.on_drag { ev => .Some(.Remote(.Drag { knob, ev, w: way })) }
+}

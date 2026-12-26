@@ -1,0 +1,95 @@
+/// The transport page: position, play, stop, record, loop, tempo, undo, and which tracks are armed.
+namespace companion
+
+priv const PLACE_H: f32 = 80.0
+priv const KEYS_H: f32 = 64.0
+priv const STEPPER_KEY_W: f32 = 44.0
+
+pub fn draw_transport(r: Remote, mut v: ui.View<Msg>) {
+    let .Some(s) = r.state else { return }
+    let st = v.style(ui.Style { pad: ui.Insets.all(MARGIN) })
+    if r.w > r.h {
+        v.row("transport", ui.Box { h: .Fill, gap: MARGIN, style: st }) { mut v =>
+            v.scroll("controls", ui.Box { w: pt(r.w * 0.56), h: .Fill, gap: GAP }) { mut v => draw_controls(r, s, r.w * 0.56, mut v) }
+            v.col("arming", ui.Box { h: .Fill, gap: GAP }) { mut v => draw_arming(s, mut v) }
+        }
+    } else {
+        v.col("transport", ui.Box { h: .Fill, gap: GAP, style: st }) { mut v =>
+            draw_controls(r, s, r.w - 2.0 * MARGIN, mut v)
+            draw_arming(s, mut v)
+        }
+    }
+}
+
+priv fn draw_controls(r: Remote, s: daw.RemoteState, w: f32, mut v: ui.View<Msg>) {
+    draw_place(r, s, mut v)
+    v.row("keys", ui.Box { h: pt(KEYS_H), gap: GAP }) { mut v =>
+        let big = Key { h: KEYS_H, size: 16.0 }
+        key(mut v, "start", "To Start", Key { size: 13.0, faint: s.recording, ..big }, .Do { what: .ToStart })
+        key(mut v, "stop", "Stop", big, .Do { what: .Stop })
+        key(mut v, "play", "Play", Key { on: s.playing, lit: GREEN, ..big }, .Do { what: .Play })
+        key(mut v, "record", if s.recording { "Recording" } else { "Record" }, Key { on: s.recording, size: if s.recording { 13.0 } else { 16.0 }, ..big }, .Do { what: .Record })
+    }
+    let part = (w - 64.0 - 2.0 * GAP) * 0.5
+    v.row("loop", ui.Box { h: pt(THUMB), gap: GAP }) { mut v =>
+        key(mut v, "switch", "Loop", Key { on: s.loop_on, lit: AMBER, faint: s.recording, w: pt(64.0) }, .Do { what: .Loop })
+        // Shown as bars are counted: from 1, and the last one that is in it.
+        stepper(r, mut v, "from", .LoopFrom, "from", 1.0, part, s.recording)
+        stepper(r, mut v, "to", .LoopTo, "to", 0.0, part, s.recording)
+    }
+    v.row("tempo", ui.Box { h: pt(THUMB), gap: GAP }) { mut v =>
+        stepper(r, mut v, "bpm", .Tempo, "bpm", 0.0, 172.0, s.recording)
+        key(mut v, "undo", if s.undo == "" { "Undo" } else { s.undo.clone() }, Key { faint: s.undo == "" || s.recording, size: 14.0 }, .Do { what: .Undo })
+    }
+}
+
+/// The value the Mac has, or in amber where the finger would set it.
+priv fn stepper(r: Remote, mut v: ui.View<Msg>, name: str, knob: Knob, what: str, from: f32, w: f32, faint: bool) {
+    v.row(name, ui.Box { w: pt(w), h: pt(THUMB), style: v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 9.0, pad: ui.Insets.zero() }) }) { mut v =>
+        key(mut v, "less", "-", Key { w: pt(STEPPER_KEY_W), size: 20.0, faint }, .Step { knob, by: -1.0 })
+        v.col("value", ui.Box { h: .Fill }) { mut v =>
+            v.on_drag { ev => .Some(.Remote(.Drag { knob, ev, w: 1.0 })) }
+            let wanted = r.wanted(knob)
+            let x = (wanted ?? r.at(knob) ?? 0.0) + from
+            let text = std.text.fmt_f32_fixed(x, if knob == .Tempo && x != std.f32.round(x) { 1 } else { 0 })
+            v.text_box("number", text, .Fill, pt(24.0), v.style(ui.Style { font: ui.Font.aligned(17.0, ui.FACE_TABULAR_MONO, .Center), color: .Some(rgb(if wanted is .Some(_) { AMBER } else if faint { SOFT } else { REMOTE_TEXT })), pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }))
+            v.text_box("what", what, .Fill, pt(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), color: .Some(rgb(SOFT)), pad: ui.Insets.zero() }))
+        }
+        key(mut v, "more", "+", Key { w: pt(STEPPER_KEY_W), size: 20.0, faint }, .Step { knob, by: 1.0 })
+    }
+}
+
+pub fn clock_text(seconds: f64) -> str {
+    let tenths = (seconds * 10.0).to_u64()
+    let s = tenths / 10
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}.${tenths % 10}"
+}
+
+priv fn draw_place(r: Remote, s: daw.RemoteState, mut v: ui.View<Msg>) {
+    let (bar, beat, seconds) = r.place()
+    let wanted = r.wanted(.Bar)
+    v.row("place", ui.Box { h: pt(PLACE_H), style: v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 9.0, pad: ui.Insets.zero() }) }) { mut v =>
+        key(mut v, "less", "- bar", Key { w: pt(56.0), h: PLACE_H, size: 13.0, faint: s.recording }, .Step { knob: .Bar, by: -1.0 })
+        v.col("value", ui.Box { h: .Fill }) { mut v =>
+            v.on_drag { ev => .Some(.Remote(.Drag { knob: .Bar, ev, w: 1.0 })) }
+            let text = if wanted is .Some(x) { "${x.to_u64() + 1}.1" } else { "$bar.$beat" }
+            let color = if wanted is .Some(_) { AMBER } else if s.recording { CRIMSON } else { 0xffd7b0 }
+            v.text_box("bar", text, .Fill, pt(50.0), v.style(ui.Style { font: ui.Font.aligned(36.0, ui.FACE_TABULAR_MONO, .Center), color: .Some(rgb(color)), pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }))
+            v.text_box("time", if s.recording { "Recording  ${clock_text(seconds)}" } else { clock_text(seconds) }, .Fill, pt(20.0), v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_TABULAR_MONO, .Center), color: .Some(rgb(SOFT)), pad: ui.Insets.zero() }))
+        }
+        key(mut v, "more", "+ bar", Key { w: pt(56.0), h: PLACE_H, size: 13.0, faint: s.recording }, .Step { knob: .Bar, by: 1.0 })
+    }
+}
+
+priv fn draw_arming(s: daw.RemoteState, mut v: ui.View<Msg>) {
+    v.scroll("tracks", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        for i in 0..s.tracks.len() {
+            let t = s.tracks[i]
+            v.row_ix(i, ui.Box { h: pt(THUMB + 6.0), gap: GAP, align: .Center, style: v.style(ui.Style { bg: .Some(rgb(BOX)), radius: 9.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 3.0, bottom: 0.0 } }) }) { mut v =>
+                fill(mut v, 0.0, 8.0, 4.0, THUMB - 10.0, rgb(track_color(i)), 2.0)
+                line(mut v, "name", t.name, 15.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+                key(mut v, "arm", if t.arm { "Armed" } else { "Arm" }, Key { on: t.arm, faint: s.recording && !t.arm, w: pt(84.0) }, .Do { what: .Arm { track: t.id } })
+            }
+        }
+    }
+}

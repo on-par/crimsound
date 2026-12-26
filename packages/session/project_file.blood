@@ -1,0 +1,227 @@
+/// `project.json`: what a project is on disk, reading it and writing it. It knows nothing of the audio it
+/// names, of the engine or of plugins: opening those is up to the app.
+namespace daw
+
+/// Version 2 added sends, returns and racks, version 3 plugin inserts, version 4 MIDI tracks and
+/// clips, instruments and shortened audio clips, version 5 trims, fades, takes and automation, version 6
+/// the master limiter and the export settings, version 7 controllers, input choices, reordered plugins
+/// and window layout. Every field they added has a default, so older projects still load.
+pub const PROJECT_VERSION: u64 = 7
+
+@derive(Copy, std.Json)
+pub struct SendFile { db: f32, pre: bool = false }
+
+/// Slot `INSTRUMENT_SLOT` holds a MIDI track's plugin instrument. `state` is the plugin's own, a property list in base64. `name` is only for show.
+@derive(std.Json)
+pub struct InsertFile { slot: u64, id: str, name: str, bypass: bool = false, state: str = "" }
+
+@derive(Copy, std.Json)
+pub struct PointFile { at: u64, value: f32, curve: f32 = 0.0 }
+
+/// The first three are a `Target`'s. `name` is only for show.
+@derive(std.Json)
+pub struct AutoFile { kind: u32, slot: u32 = 0, param: u32 = 0, name: str = "", hand: f32 = 0.0, points: Vec<PointFile> = [] }
+
+/// A track, or an aux return, which has no sends. `kind` is `audio` or `midi`, `auto_mode` is `off`, `read`, `touch`, `latch` or `write`.
+@derive(std.Json)
+pub struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, uid: u64 = 0, rack: u32 = 0, midi_from: str = "", midi_channel: u32 = 0, input: u32 = 0, stereo: bool = false, monitor: str = "off" }
+
+/// The present form of a rack in `TrackFile.rack`. In form 0 the reverb's size was its decay.
+pub const RACK_FORM: u32 = 1
+
+@derive(std.Json)
+pub struct TakeFile { file: str, src: u64 = 0, frames: u64, at: u64 = 0, gain_db: f32 = 0.0 }
+
+/// `take` is -1 for silence.
+@derive(Copy, std.Json)
+pub struct SegFile { from: u64, take: i64 }
+
+/// Times are in frames, curves 0 for linear and 1 for equal power. Without `takes`, as before
+/// version 5, the clip shows the beginning of `file`; with them `file` only repeats the first.
+@derive(std.Json)
+pub struct ClipFile {
+    track: u64
+    file: str
+    start: u64
+    frames: u64
+    offset: u64 = 0
+    gain_db: f32 = 0.0
+    fade_in: u64 = 0
+    fade_out: u64 = 0
+    in_curve: u32 = 0
+    out_curve: u32 = 0
+    cross_curve: u32 = 1
+    in_skip: u64 = 0
+    out_skip: u64 = 0
+    link: u64 = 0
+    takes: Vec<TakeFile> = []
+    comp: Vec<SegFile> = []
+}
+
+/// Times are in ticks, `PPQ` to a beat.
+@derive(Copy, std.Json)
+pub struct NoteFile { start: u64, len: u64, pitch: u32, velocity: u32, channel: u32 = 0, mute: bool = false }
+
+/// `status` is the kind of MIDI message: 176, 208 or 224.
+@derive(Copy, std.Json)
+pub struct ControlFile { at: u64, status: u32, channel: u32 = 0, a: u32, b: u32 = 0 }
+
+@derive(std.Json)
+pub struct MidiTakeFile { notes: Vec<NoteFile> = [], controls: Vec<ControlFile> = [] }
+
+/// The take that plays is in `notes` and `controls`, and its place in `takes` is empty.
+@derive(std.Json)
+pub struct MidiClipFile { track: u64, start: u64, len: u64, offset: u64 = 0, loop_len: u64 = 0, notes: Vec<NoteFile> = [], controls: Vec<ControlFile> = [], takes: Vec<MidiTakeFile> = [], take: u64 = 0 }
+
+/// How the piano roll edits: its grid in ticks, 0 for one that follows the zoom, quantizing, and the
+/// scale it keeps to, by its number.
+@derive(Copy, std.Json)
+pub struct RollFile { grid: u64 = 0, strength: f32 = 1.0, swing: f32 = 0.0, root: u32 = 0, scale: u32 = 0 }
+
+priv fn RollFile.valid(r: RollFile) -> bool {
+    (r.grid == 0 || grid_name(r.grid) != "") && r.strength >= 0.0 && r.strength <= 1.0 && r.swing >= 0.0 && r.swing <= 1.0 && r.root < 12 && r.scale < SCALES
+}
+
+@derive(std.Json)
+pub struct ProjectFile {
+    version: u64
+    bpm: f32
+    metronome: bool
+    count_in: bool = false
+    loop_on: bool
+    loop_from: u64
+    loop_to: u64
+    master_db: f32
+    master_fx: FxParams = FxParams {}
+    master_inserts: Vec<InsertFile> = []
+    master_rack: u32 = 0
+    loudness_auto: bool = false
+    master_pan: f32 = 0.0
+    master_autos: Vec<AutoFile> = []
+    master_auto_mode: str = "read"
+    master_show_auto: bool = false
+    limiter: LimiterParams = LimiterParams {}
+    export: ExportSettings = ExportSettings {}
+    snap: str = ""
+    /// Empty in version 1, which gets the default returns.
+    auxes: Vec<TrackFile> = []
+    tracks: Vec<TrackFile>
+    clips: Vec<ClipFile>
+    midi_clips: Vec<MidiClipFile> = []
+    record_offset_ms: f32 = 0.0
+    /// Only read: it is one of the Mac app's settings now.
+    input_device: str = ""
+    loop_merge: bool = false
+    roll: RollFile = RollFile {}
+}
+
+/// The file may have been edited by hand, so everything later used as an index, a file name or
+/// in frame arithmetic is checked before anyone gets to use it.
+pub fn ProjectFile.valid(p: ProjectFile) -> bool {
+    if p.version == 0 || p.version > PROJECT_VERSION || p.auxes.len() > MAX_AUXES { return false }
+    if p.tracks.is_empty() || p.tracks.len() > MAX_TRACKS { return false }
+    if p.loop_from > MAX_BARS || p.loop_to > MAX_BARS || !p.roll.valid() { return false }
+    for c in p.clips {
+        if c.track >= p.tracks.len() || p.tracks[c.track].kind != "audio" || !c.valid() { return false }
+    }
+    for c in p.midi_clips { if c.track >= p.tracks.len() || p.tracks[c.track].kind != "midi" || !c.valid() { return false } }
+    for t in p.tracks {
+        if (t.kind != "audio" && t.kind != "midi") || t.midi_channel > 16 || t.uid > MAX_FRAMES { return false }
+        if t.input >= INPUT_CHANNELS || (t.stereo && t.input + 1 >= INPUT_CHANNELS) || monitor_named(t.monitor) is .None { return false }
+        if !autos_valid(t.autos, 0) || mode_named(t.auto_mode) is .None { return false }
+        if !slots_valid(t.inserts, if t.kind == "midi" { INSTRUMENT_SLOT + 1 } else { INSERTS }) { return false }
+    }
+    for t in p.auxes { if !slots_valid(t.inserts, INSERTS) || !autos_valid(t.autos, AUX_BUS) || mode_named(t.auto_mode) is .None { return false } }
+    if !autos_valid(p.master_autos, MASTER_BUS) || mode_named(p.master_auto_mode) is .None { return false }
+    slots_valid(p.master_inserts, INSERTS)
+}
+
+priv fn ClipFile.valid(c: ClipFile) -> bool {
+    if c.file.contains("/") || c.start > MAX_FRAMES || c.frames > MAX_FRAMES || c.offset > MAX_FRAMES { return false }
+    if c.fade_in > MAX_FRAMES || c.fade_out > MAX_FRAMES || c.in_skip > c.fade_in || c.out_skip > c.fade_out || c.link > MAX_FRAMES || c.in_curve > EQUAL_POWER || c.out_curve > EQUAL_POWER || c.cross_curve > EQUAL_POWER { return false }
+    if c.takes.len() > MAX_TAKES || c.takes.is_empty() != c.comp.is_empty() { return false }
+    for t in c.takes { if t.file.contains("/") || t.src > MAX_FRAMES || t.frames > MAX_FRAMES || t.at > MAX_FRAMES { return false } }
+    for i in 0..c.comp.len() {
+        let g = c.comp[i]
+        if g.take < -1 || g.take >= c.takes.len().to_i64() { return false }
+        if if i == 0 { g.from != 0 } else { g.from <= c.comp[i - 1].from } { return false }
+    }
+    true
+}
+
+/// Every lane drives something automation can on a bus like `bus`, once, with its points in order. The
+/// audio thread relies on it.
+priv fn autos_valid(autos: Vec<AutoFile>, bus: u64) -> bool {
+    if autos.len() > MAX_AUTO_LANES { return false }
+    for i in 0..autos.len() {
+        let a = autos[i]
+        let known = match a.kind {
+            VOLUME | PAN => a.param == 0
+            SEND => bus < AUX_BUS && a.param.to_u64() < MAX_AUXES
+            FX => fx_name(a.param) != ""
+            SYNTH => bus < AUX_BUS && synth_name(a.param) != ""
+            PLUGIN => a.slot.to_u64() < INSERTS || (bus < AUX_BUS && a.slot.to_u64() == INSTRUMENT_SLOT)
+            LIMITER => bus == MASTER_BUS && (a.param == DRIVE_IX || a.param == CEILING_IX)
+            _ => false
+        }
+        if !known || (a.kind != PLUGIN && a.slot != 0) { return false }
+        for j in 0..i { if autos[j].kind == a.kind && autos[j].slot == a.slot && autos[j].param == a.param { return false } }
+        for k in 0..a.points.len() {
+            let p = a.points[k]
+            if p.at > MAX_BARS * BAR_TICKS || !(p.value >= 0.0 && p.value <= 1.0) || !(p.curve.abs() <= 1.0) { return false }
+            if k > 0 && p.at < a.points[k - 1].at { return false }
+        }
+    }
+    true
+}
+
+priv fn MidiClipFile.valid(c: MidiClipFile) -> bool {
+    let most = MAX_BARS * BAR_TICKS
+    if c.start > most || c.len == 0 || c.len > most || c.offset > most || c.loop_len > most { return false }
+    if c.loop_len > 0 && (c.loop_len < MIN_TICKS || c.offset >= c.loop_len) { return false }
+    if c.takes.len() > MAX_TAKES || (c.take > 0 && c.take >= c.takes.len()) { return false }
+    for t in c.takes { if !NoteFile.valid(t.notes) || !ControlFile.valid(t.controls) { return false } }
+    NoteFile.valid(c.notes) && ControlFile.valid(c.controls)
+}
+
+priv fn NoteFile.valid(notes: Vec<NoteFile>) -> bool {
+    let most = MAX_BARS * BAR_TICKS
+    for n in notes { if n.start > most || n.len == 0 || n.len > most || n.pitch > 127 || n.velocity == 0 || n.velocity > 127 || n.channel > 15 { return false } }
+    true
+}
+
+priv fn ControlFile.valid(controls: Vec<ControlFile>) -> bool {
+    for e in controls {
+        if e.status != CONTROL_CHANGE && e.status != PRESSURE && e.status != PITCH_BEND { return false }
+        if e.at > MAX_BARS * BAR_TICKS || e.channel > 15 || e.a > 127 || e.b > 127 || (e.status == CONTROL_CHANGE && e.a >= CC_MODES) { return false }
+    }
+    true
+}
+
+/// Every slot is below `count` and filled once.
+priv fn slots_valid(inserts: Vec<InsertFile>, count: u64) -> bool {
+    for i in 0..inserts.len() {
+        if inserts[i].slot >= count { return false }
+        for j in 0..i { if inserts[j].slot == inserts[i].slot { return false } }
+    }
+    true
+}
+
+/// A project of a version that this code does not know yet.
+pub struct Newer { version: u64 }
+
+/// All that is read of such a project.
+@derive(std.Json)
+priv struct AnyVersion { version: u64 }
+
+/// The project that `text` describes, checked. Numbers that only have to lie in a range are left as they
+/// are, for whoever takes them over to clamp.
+pub fn read_project(text: str) -> ProjectFile fails { std.Malformed, std.json.Bad, Newer } {
+    let version = std.json.decode<AnyVersion>(text)?.version
+    if version > PROJECT_VERSION { fail Newer { version } }
+    let p = std.json.decode<ProjectFile>(text)?
+    if !p.valid() { fail std.Malformed { at: 0 } }
+    p
+}
+
+pub fn write_project(p: ProjectFile) -> str { std.json.encode(p) }

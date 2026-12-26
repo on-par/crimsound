@@ -39,6 +39,15 @@ pub struct Compose {
     work: u64 = 0
     /// The next exchange begins a new conversation.
     fresh: bool = false
+    /// What is asked for was said, not typed: then the V key stays free for the answer to a question.
+    spoken: bool = false
+    /// The app is reading an answer out.
+    says: bool = false
+    /// The log is shown over the bar. `foot` is the height of all that as it was laid out last.
+    shows_log: bool = false
+    foot: f32 = 0.0
+    /// `History.last_id` as it was seen last: it only goes down when another song is opened.
+    seen_id: u64 = 0
 }
 
 /// The bar is on screen. A plan that one has to pay for would be checked here, and nowhere else.
@@ -47,10 +56,13 @@ pub fn State.asks(s: State) -> bool { s.compose.asked != "" }
 
 /// Runs after every message. What has arrived is only acted on with a tick, so never within another message.
 pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    keep_quiet(mut s, ticked)
+    drop_old_versions(mut s)
     if !s.settings.compose_on {
         if s.compose.listening || s.asks() || s.compose.accounts.sign_in == .Checking { cancel_compose(mut s); Audio.ask_cancel(CHECK_SLOT); s.compose.accounts.sign_in = .Unknown }
         return
     }
+    if s.compose.foot != s.foot() { s.compose.foot = s.foot(); lay_out(mut s) }
     if !ticked { return }
     if s.compose.listening { hear(mut s) }
     if s.compose.accounts.sign_in == .Checking { read_sign_in(mut s) }
@@ -63,6 +75,7 @@ pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.
 priv fn say_trouble(mut s: State, why: str) { s.compose.reply = why.clone(); s.compose.trouble = true }
 
 pub fn cancel_compose(mut s: State) needs { Audio } {
+    hush(mut s)
     if s.compose.listening { Audio.speech_cancel(); s.compose.listening = false; s.compose.level = 0.0 }
     if s.asks() { drop_request(mut s) }
 }
@@ -82,22 +95,39 @@ priv fn drop_request(mut s: State) needs { Audio } {
 /// Where a part goes that names no place: the loop, or else the bar the playhead is in.
 pub fn State.bar_here(s: State) -> u64 { if s.session.loop_on { s.session.loop_from } else { s.ticks_at(s.engine.position) / BAR_TICKS } }
 
+/// Where the selected clip lies, in bars from 0, the end exclusive.
+priv fn State.clip_bars(s: State) -> Option<(u64, u64)> {
+    let .Some(clip) = s.arrange.selected else { return .None }
+    let (from, to) = match clip {
+        .Midi { ix } => if ix < s.session.midi_clips.len() { (s.session.midi_clips[ix].start, s.session.midi_clips[ix].end()) } else { return .None }
+        .Audio { ix } => if ix < s.session.clips.len() { (s.ticks_at(s.session.clips[ix].start), s.ticks_at(s.session.clips[ix].end())) } else { return .None }
+    }
+    .Some((from / BAR_TICKS, (to + BAR_TICKS - 1) / BAR_TICKS))
+}
+
 /// Asks for something that `request_compose` has let through. Only the bar's own words leave its field.
 priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let here = from == .Bar
+    let spoken = std.mem.take(mut s.compose.spoken) && here
     if here { s.compose.typing = false }
+    hush(mut s)
     s.compose.trouble = false
     s.compose.reply = ""
     open_exchange(mut s, from, req, said)
     s.compose.work = s.new_work()
     // What can be done at once needs no model.
-    if read_act(said) is .Some(act) {
+    let acts = read_acts(said)
+    if !acts.is_empty() {
         if here { s.compose.text = "" }
         let before = s.history.now_id
-        do_act(mut s, act)
-        end_exchange(mut s, if s.compose.trouble { .Failed } else { .Done }, before, "")
+        let (changed, wrong) = do_acts(mut s, acts, "")
+        s.compose.reply = if wrong == "" { "Done." } else { wrong.clone() }
+        s.compose.trouble = wrong != ""
+        end_exchange(mut s, if s.compose.trouble { .Failed } else { .Done }, before, changed)
+        if wrong != "" { speak(mut s, here) }
         return
     }
+    s.compose.spoken = spoken
     let p = s.composer()
     s.compose.bar = s.bar_here()
     if p.wire == .Offline {
@@ -110,7 +140,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
         }
         return
     }
-    let at = Here { bar: s.compose.bar, selected: s.session.tracks[s.selected_track].name.clone() }
+    let at = Here { bar: s.compose.bar, selected: s.session.tracks[s.selected_track].name.clone(), clip: s.clip_bars() }
     s.compose.request = compose_request(s.session, at, s.compose.turns, said)
     s.compose.again = false
     s.compose.asked = said.clone()
@@ -156,64 +186,160 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 }
 
 /// The words come back, to be changed and sent again.
-priv fn fail_request(mut s: State, why: str) {
+priv fn fail_request(mut s: State, why: str) needs { Audio } {
+    let here = s.asked_here()
     if s.compose.text == "" && s.asked_here() { s.compose.text = s.compose.asked.clone() }
     s.compose.asked = ""
     s.compose.request = ""
     say_trouble(mut s, why)
     end_exchange(mut s, .Failed, s.history.now_id, "")
+    speak(mut s, here)
 }
 
 priv fn finish_request(mut s: State, plan: Plan, said: str, answer: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let before = s.history.now_id
-    if !plan.is_empty() {
-        if carry_out(mut s, s.compose.work, "", .Write { plan: plan.clone(), bar: .Some(s.compose.bar) }) is .Some(why) {
+    let here = s.asked_here()
+    if plan.is_question() {
+        s.compose.asked = ""
+        s.compose.request = ""
+        s.compose.reply = plan.ask.trim()
+        s.compose.trouble = false
+        keep_turn(mut s, said, answer)
+        end_exchange(mut s, .Question, before, "")
+        if s.takes_answer(here) { s.compose.typing = true }
+        speak(mut s, here)
+        return
+    }
+    // Of versions the first is written, and the others wait for `choose_version`.
+    let music = if plan.versions.is_empty() { plan.clone() } else { plan.versions[0].clone() }
+    if !music.is_empty() {
+        if carry_out(mut s, s.compose.work, "", .Write { plan: music.clone(), bar: .Some(s.compose.bar) }) is .Some(why) {
             fail_request(mut s, if why == .Recording { "Stop recording first." } else { "Nothing can be written while CrimSound asks something or exports." })
             return
         }
     }
+    let acts: Vec<PhraseAct> = []
+    for o in plan.r#do { if read_order(o) is .Some(act) { acts.push(act.clone()) } }
+    let (changed, wrong) = do_acts(mut s, acts, if music.is_empty() { "Compose" } else { "" })
     s.compose.asked = ""
     s.compose.request = ""
-    s.compose.reply = if plan.say.trim() == "" { "Done." } else { plan.say.trim() }
+    let line = if plan.say.trim() != "" { plan.say.trim() } else if music.say.trim() != "" { music.say.trim() } else { "Done." }
+    s.compose.reply = if wrong == "" { line } else { "$line $wrong" }
     s.compose.trouble = false
-    // Forgotten in the meantime, it is no part of the new conversation.
-    if !s.compose.fresh {
-        s.compose.turns.push(Turn { said: said.clone(), plan: answer.clone() })
-        while s.compose.turns.len() > MAX_TURNS { s.compose.turns.drop_front(1) }
-    }
-    for p in plan.parts { if p.chords.trim() != "" { s.compose.chords = p.chords.clone() } }
-    end_exchange(mut s, .Done, before, plan_changes(plan, s.compose.bar))
+    keep_turn(mut s, said, answer)
+    keep_chords(mut s, music)
+    offer_versions(mut s, plan, acts)
+    end_exchange(mut s, .Done, before, both(plan_changes(music, s.compose.bar), changed))
+    speak(mut s, here)
 }
 
-// What a phrase does without a model
+/// Forgotten in the meantime, it is no part of the new conversation.
+priv fn keep_turn(mut s: State, said: str, answer: str) {
+    if s.compose.fresh { return }
+    s.compose.turns.push(Turn { said: said.clone(), plan: answer.clone(), id: s.compose.req.clone() })
+    while s.compose.turns.len() > MAX_TURNS { s.compose.turns.drop_front(1) }
+}
 
-/// The first track whose name has these words, or the instrument they name.
-priv fn State.track_said(s: State, name: str) -> Option<u64> {
-    let said = std.text.lower(name).trim()
-    if said == "" { return .None }
-    for i in 0..s.session.tracks.len() { if std.text.lower(s.session.tracks[i].name) == said { return .Some(i) } }
-    for i in 0..s.session.tracks.len() { if std.text.lower(s.session.tracks[i].name).contains(said) { return .Some(i) } }
+priv fn keep_chords(mut s: State, plan: Plan) { for p in plan.parts { if p.chords.trim() != "" { s.compose.chords = p.chords.clone() } } }
+
+/// Whether the bar takes the keyboard for the answer to a question: only if it was typed at the bar, and nothing else
+/// is being typed or asked.
+pub fn State.takes_answer(s: State, here: bool) -> bool { here && !s.compose.spoken && s.composes() && s.arrange.rename.is_none() && !s.in_dialog() }
+
+// Versions
+
+/// Puts another version that a request offered on the timeline, from 1. The one that is there is taken back first, so
+/// they replace each other and undo still has one step. It is refused with `.Failed` once anything else has changed.
+priv fn choose_version(mut s: State, req: str, version: u64) -> Option<RemoteRefusal> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let first = s.pick_way(req, version)
+    if first is .Refused { why } && why != .Failed { return .Some(why) }
+    if first == .Stays { return .None }
+    // What the person did last may not be a step yet, and would be taken back in place of the version.
+    flush_inserts(mut s)
+    commit(mut s)
+    let way = s.pick_way(req, version)
+    if way is .Refused { why } {
+        if why == .Failed { say_trouble(mut s, SONG_CHANGED) }
+        return .Some(why)
+    }
+    let .Some(i) = s.exchange_of(req) else { return .Some(.Value) }
+    let (base, bar, plan, acts) = (s.compose.log[i].base, s.compose.log[i].bar, s.compose.log[i].options[version - 1].clone(), s.compose.log[i].mutes.clone())
+    hush(mut s)
+    if way == .Replace {
+        step(mut s, false)
+        if s.history.now_id != base {
+            say_trouble(mut s, "The version before it could not be taken back.")
+            return .Some(.Failed)
+        }
+    }
+    s.compose.work = s.new_work()
+    if carry_out(mut s, s.compose.work, "", .Write { plan: plan.clone(), bar: .Some(bar) }) is .Some(why) {
+        if way == .Replace { step(mut s, true) }
+        return .Some(why)
+    }
+    // What was muted for all of them went with the step.
+    let (changed, wrong) = do_acts(mut s, acts, "")
+    let line = if plan.say.trim() == "" { "Version $version." } else { plan.say.trim() }
+    s.compose.reply = if wrong == "" { line } else { "$line $wrong" }
+    s.compose.trouble = false
+    keep_chords(mut s, plan)
+    note_version(mut s, i, version, both(plan_changes(plan, bar), changed))
     .None
 }
 
-priv fn do_act(mut s: State, act: PhraseAct) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    let messages: Vec<Msg> = match act {
-        .Play => if s.engine.playing == 0 { [.Transport(.TogglePlay)] } else { [] }
-        .Stop => if s.engine.playing != 0 { [.Transport(.Stop)] } else { [] }
-        .Undo => [.Undo]
-        .Redo => [.Redo]
-        .Metronome { on } => if s.session.metronome != on { [.Transport(.ToggleMetronome)] } else { [] }
-        .LoopOff => if s.session.loop_on { [.Transport(.ToggleLoop)] } else { [] }
-        .LoopBars { from, to } => if to <= MAX_BARS / 2 { [.Transport(.LoopBars { from, to })] } else { [] }
+// What is done without a model
+
+/// The first track of this name, or whose name has these words.
+priv fn State.track_said(s: State, name: str) -> Option<u64> {
+    let said = std.text.lower(name).trim()
+    let short = if said.starts_with("the ") { said[4..said.len()].trim() } else { said.clone() }
+    if short == "" { return .None }
+    for i in 0..s.session.tracks.len() { if std.text.lower(s.session.tracks[i].name).trim() == said { return .Some(i) } }
+    for i in 0..s.session.tracks.len() { if std.text.lower(s.session.tracks[i].name).trim() == short { return .Some(i) } }
+    for i in 0..s.session.tracks.len() { if std.text.lower(s.session.tracks[i].name).contains(short) { return .Some(i) } }
+    .None
+}
+
+/// How an act is done: by a remote control's command, which has its rules, or by a message where there is no command.
+pub enum ActWay { Command { command: RemoteCommand }, Send { msg: Msg }, Nothing, Cannot { why: str } }
+
+pub fn State.way_of(s: State, act: PhraseAct) -> ActWay {
+    let last = MAX_BARS / 2
+    match act {
+        .Play => .Command { command: .Play }
+        .Stop => .Command { command: .Stop }
+        .Undo => if s.history.undo.is_empty() && s.history.open.is_none() { .Cannot { why: "There is nothing to undo." } } else { .Command { command: .Undo } }
+        .Redo => if s.history.redo.is_empty() { .Cannot { why: "There is nothing to redo." } } else { .Send { msg: .Redo } }
+        .Metronome { on } => if s.session.metronome != on { .Send { msg: .Transport(.ToggleMetronome) } } else { .Nothing }
+        .LoopOff => .Command { command: .Loop { on: false } }
+        .LoopBars { from, to } => if to <= last { .Command { command: .LoopBars { on: true, from, to } } } else { .Cannot { why: "There are only $last bars." } }
+        .GoTo { bar } => if bar < last { .Command { command: .Locate { frame: s.bar_start(bar) } } } else { .Cannot { why: "There are only $last bars." } }
         .Mute { track, on } => {
-            let .Some(i) = s.track_said(track) else { say_trouble(mut s, "There is no track called \"$track\"."); return }
-            if s.session.tracks[i].mute != on { [.Mixer(.Mute { bus: i })] } else { [] }
+            let .Some(i) = s.track_said(track) else { return .Cannot { why: "There is no track called \"$track\"." } }
+            .Command { command: .Mute { track: s.session.tracks[i].uid, on } }
         }
         .Solo { track, on } => {
-            let .Some(i) = s.track_said(track) else { say_trouble(mut s, "There is no track called \"$track\"."); return }
-            if s.session.tracks[i].solo != on { [.Mixer(.Solo { bus: i })] } else { [] }
+            let .Some(i) = s.track_said(track) else { return .Cannot { why: "There is no track called \"$track\"." } }
+            .Command { command: .Solo { track: s.session.tracks[i].uid, on } }
         }
     }
-    for m in move messages { update(mut s, m) }
-    s.compose.reply = "Done."
+}
+
+/// Does all of it in order, as part of the request's step of undo. What it changed in the song, and what went wrong.
+priv fn do_acts(mut s: State, acts: Vec<PhraseAct>, name: str) -> (str, str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let done = ""
+    let wrong = ""
+    for act in acts {
+        let why = match s.way_of(act) {
+            .Nothing => ""
+            .Cannot { why } => why.clone()
+            .Send { msg } => { update(mut s, msg.clone()); "" }
+            .Command { command } => match carry_out(mut s, s.compose.work, name, .Control { command }) {
+                .None => ""
+                .Some(refusal) => match refusal { .Recording => "Stop recording first.", .Busy => "Not while CrimSound asks something or exports.", _ => "That could not be done." }
+            }
+        }
+        if why == "" { done = both(done, act_changes(act)) } else if !wrong.contains(why) { wrong = if wrong == "" { why } else { "$wrong $why" } }
+    }
+    (done, wrong)
 }

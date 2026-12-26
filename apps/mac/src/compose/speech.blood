@@ -1,4 +1,5 @@
-/// Talking to Compose: listening while a key or the microphone is held, and the words that were heard.
+/// Talking to Compose: listening while a key or the microphone is held, and the words that were heard. And the other way
+/// round, answers that are read out.
 namespace daw
 
 /// What a recognizer is told to expect: the words of music, and the names of the tracks.
@@ -20,8 +21,34 @@ priv fn talk(mut s: State, by_key: bool) needs { Audio, std.sys.Fs, std.sys.Stdi
     lay_out(mut s)
     s.compose.typing = false
     s.compose.text = ""
+    hush(mut s)
     let status = Audio.speech_start(std.bytes.of_str(terms(s)))
     if status != 0 { say_trouble(mut s, speech_trouble(status)) } else { s.compose.listening = true; s.compose.trouble = false }
+}
+
+/// Whether the app may make itself heard: only if that is wanted, never during a recording, and never while an input is
+/// open, or a microphone would hear it. `speech.m` looks at the same things while it speaks.
+pub fn State.may_speak(s: State) -> bool {
+    s.lab(.Compose) && s.settings.compose_speak && s.engine.recording == 0 && s.engine.input_open == 0 && !s.compose.listening
+}
+
+/// Reads the reply out, if it is an answer to someone at this Mac. A device shows it, and may be listening itself.
+priv fn speak(mut s: State, here: bool) needs { Audio } {
+    if !here || !s.may_speak() { return }
+    Audio.speech_say(std.bytes.of_str(s.compose.reply))
+    s.compose.says = true
+}
+
+priv fn hush(mut s: State) needs { Audio } {
+    if !s.compose.says { return }
+    Audio.speech_hush()
+    s.compose.says = false
+}
+
+/// Stops speaking as soon as it may not any more.
+priv fn keep_quiet(mut s: State, ticked: bool) needs { Audio } {
+    if !s.compose.says { return }
+    if !s.may_speak() { hush(mut s) } else if ticked && Audio.speech_saying() == 0 { s.compose.says = false }
 }
 
 priv fn speech_trouble(status: i32) -> str {
@@ -47,5 +74,9 @@ priv fn hear(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     Audio.speech_cancel()
     if status != 0 { say_trouble(mut s, speech_trouble(status)); return }
     if s.compose.text.trim() == "" { say_trouble(mut s, "I did not hear anything. Hold V while you talk, or tap it and tap it again when you are done."); return }
-    if s.settings.compose_send { let text = s.compose.text.clone(); let _ = request_compose(mut s, .Bar, "", text) } else { s.compose.typing = true }
+    if s.settings.compose_send {
+        let text = s.compose.text.clone()
+        s.compose.spoken = true
+        if request_compose(mut s, .Bar, "", text).is_some() { s.compose.spoken = false }
+    } else { s.compose.typing = true }
 }

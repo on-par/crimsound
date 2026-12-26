@@ -27,6 +27,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | Folder | What is in it | C code that goes with it, in `apps/mac/ffi` |
 |---|---|---|
 | `packages/dsp` | Effects, synth, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
+| `packages/session` | A project without an app: reading, checking and writing `project.json`, its limits, and the settings it stores by name or number. No service, no C, no UI | |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `output.c`, `delays.c`, `master.c`, `resample.c` |
 | `apps/mac/src/app` | `state` (the session), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
@@ -41,7 +42,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/mixer` | Mixer, inspector, mastering | |
 | `apps/mac/src/plugins` | Audio Units and VST3 in their slots | `plugins.m`, `plugin_*.m`, `vst3_*` |
 | `apps/mac/src/export` | Export and its presets | `bounce.m`, `sink.c` |
-| `apps/mac/src/project` | A project as text, opening, saving, recovery | |
+| `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project | |
 
 `*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp` or `apps/mac/ffi/`.
@@ -68,7 +69,7 @@ Tests go beside the code as `*_tests.blood`.
 - Give each stream its own git worktree. The store (`.blood/`), `build/` and `projects/` are inside it, so builds do not disturb each other. Settings and recovery files in `~/Library/Application Support/CrimSound` are shared, so run one app at a time.
 - These files are shared by every feature. Make small additions, do not reorder or reformat, and merge changes to them early:
   - `apps/mac/src/app/state.blood`, `msg.blood`, `update.blood`, `commands.blood`
-  - `apps/mac/src/project/project.blood`, the saved format
+  - `packages/session/project_file.blood`, the saved format, and `apps/mac/src/project/project.blood`, which fills it and reads it into the session
   - `apps/mac/src/engine/audio.blood` with `apps/mac/ffi/daw_audio.h` and `internal.h`. A struct or function in both must change in both
   - `apps/mac/package.blood`: C files are one to a line, sorted
 - A change to one of those that is more than an addition is a stream of its own. Land it first.

@@ -1,238 +1,25 @@
-/// Projects on disk: `project.json` beside an `audio/` folder of WAV takes.
+/// Projects on disk, `project.json` beside an `audio/` folder of WAV takes, to and from the session.
+/// `packages/session` has the format itself.
 namespace daw
 
-/// Version 2 added sends, returns and racks, version 3 plugin inserts, version 4 MIDI tracks and
-/// clips, instruments and shortened audio clips, version 5 trims, fades, takes and automation, version 6
-/// the master limiter and the export settings, version 7 controllers, input choices, reordered plugins
-/// and window layout. Every field they added has a default, so older projects still load.
-pub const PROJECT_VERSION: u64 = 7
-/// A day at 48 kHz.
-pub const MAX_FRAMES: u64 = 4_147_200_000
+priv fn note_files(notes: Vec<Note>) -> Vec<NoteFile> { [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in notes] }
 
-@derive(Copy, std.Json)
-priv struct SendFile { db: f32, pre: bool = false }
+priv fn notes_of(files: Vec<NoteFile>) -> Vec<Note> { [Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in files] }
 
-/// Slot `INSTRUMENT_SLOT` holds a MIDI track's plugin instrument. `state` is the plugin's own, a property list in base64. `name` is only for show.
-@derive(std.Json)
-priv struct InsertFile { slot: u64, id: str, name: str, bypass: bool = false, state: str = "" }
+priv fn control_files(controls: Vec<Control>) -> Vec<ControlFile> { [ControlFile { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in controls] }
 
-@derive(Copy, std.Json)
-priv struct PointFile { at: u64, value: f32, curve: f32 = 0.0 }
-
-/// The first three are a `Target`'s. `name` is only for show.
-@derive(std.Json)
-priv struct AutoFile { kind: u32, slot: u32 = 0, param: u32 = 0, name: str = "", hand: f32 = 0.0, points: Vec<PointFile> = [] }
-
-/// A track, or an aux return, which has no sends. `kind` is `audio` or `midi`, `auto_mode` is `off`, `read`, `touch`, `latch` or `write`.
-@derive(std.Json)
-priv struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, uid: u64 = 0, rack: u32 = 0, midi_from: str = "", midi_channel: u32 = 0, input: u32 = 0, stereo: bool = false, monitor: str = "off" }
-
-/// The present form of a rack in `TrackFile.rack`. In form 0 the reverb's size was its decay.
-priv const RACK_FORM: u32 = 1
-
-@derive(std.Json)
-priv struct TakeFile { file: str, src: u64 = 0, frames: u64, at: u64 = 0, gain_db: f32 = 0.0 }
-
-/// `take` is -1 for silence.
-@derive(Copy, std.Json)
-priv struct SegFile { from: u64, take: i64 }
-
-/// Times are in frames, curves 0 for linear and 1 for equal power. Without `takes`, as before
-/// version 5, the clip shows the beginning of `file`; with them `file` only repeats the first.
-@derive(std.Json)
-priv struct ClipFile {
-    track: u64
-    file: str
-    start: u64
-    frames: u64
-    offset: u64 = 0
-    gain_db: f32 = 0.0
-    fade_in: u64 = 0
-    fade_out: u64 = 0
-    in_curve: u32 = 0
-    out_curve: u32 = 0
-    cross_curve: u32 = 1
-    in_skip: u64 = 0
-    out_skip: u64 = 0
-    link: u64 = 0
-    takes: Vec<TakeFile> = []
-    comp: Vec<SegFile> = []
-}
-
-/// Times are in ticks, `PPQ` to a beat.
-@derive(Copy, std.Json)
-priv struct NoteFile { start: u64, len: u64, pitch: u32, velocity: u32, channel: u32 = 0, mute: bool = false }
-
-/// `status` is the kind of MIDI message: 176, 208 or 224.
-@derive(Copy, std.Json)
-priv struct ControlFile { at: u64, status: u32, channel: u32 = 0, a: u32, b: u32 = 0 }
-
-@derive(std.Json)
-priv struct MidiTakeFile { notes: Vec<NoteFile> = [], controls: Vec<ControlFile> = [] }
-
-/// The take that plays is in `notes` and `controls`, and its place in `takes` is empty.
-@derive(std.Json)
-priv struct MidiClipFile { track: u64, start: u64, len: u64, offset: u64 = 0, loop_len: u64 = 0, notes: Vec<NoteFile> = [], controls: Vec<ControlFile> = [], takes: Vec<MidiTakeFile> = [], take: u64 = 0 }
-
-/// How the piano roll edits: its grid in ticks, 0 for one that follows the zoom, quantizing, and the
-/// scale it keeps to, by its number.
-@derive(Copy, std.Json)
-priv struct RollFile { grid: u64 = 0, strength: f32 = 1.0, swing: f32 = 0.0, root: u32 = 0, scale: u32 = 0 }
-
-priv fn RollFile.valid(r: RollFile) -> bool {
-    (r.grid == 0 || grid_name(r.grid) != "") && r.strength >= 0.0 && r.strength <= 1.0 && r.swing >= 0.0 && r.swing <= 1.0 && r.root < 12 && r.scale < SCALES
-}
-
-@derive(std.Json)
-priv struct ProjectFile {
-    version: u64
-    bpm: f32
-    metronome: bool
-    count_in: bool = false
-    loop_on: bool
-    loop_from: u64
-    loop_to: u64
-    master_db: f32
-    master_fx: FxParams = FxParams {}
-    master_inserts: Vec<InsertFile> = []
-    master_rack: u32 = 0
-    loudness_auto: bool = false
-    master_pan: f32 = 0.0
-    master_autos: Vec<AutoFile> = []
-    master_auto_mode: str = "read"
-    master_show_auto: bool = false
-    limiter: LimiterParams = LimiterParams {}
-    export: ExportSettings = ExportSettings {}
-    snap: str = ""
-    /// Empty in version 1, which gets the default returns.
-    auxes: Vec<TrackFile> = []
-    tracks: Vec<TrackFile>
-    clips: Vec<ClipFile>
-    midi_clips: Vec<MidiClipFile> = []
-    record_offset_ms: f32 = 0.0
-    /// Only read: it is one of the settings now.
-    input_device: str = ""
-    loop_merge: bool = false
-    roll: RollFile = RollFile {}
-}
-
-/// The file may have been edited by hand, so everything later used as an index, a file name or
-/// in frame arithmetic is checked before the current session is replaced.
-priv fn ProjectFile.valid(p: ProjectFile) -> bool {
-    if p.version == 0 || p.version > PROJECT_VERSION || p.auxes.len() > MAX_AUXES { return false }
-    if p.tracks.is_empty() || p.tracks.len() > MAX_TRACKS { return false }
-    if p.loop_from > MAX_BARS || p.loop_to > MAX_BARS || !p.roll.valid() { return false }
-    for c in p.clips {
-        if c.track >= p.tracks.len() || p.tracks[c.track].kind != "audio" || !c.valid() { return false }
-    }
-    for c in p.midi_clips { if c.track >= p.tracks.len() || p.tracks[c.track].kind != "midi" || !c.valid() { return false } }
-    for t in p.tracks {
-        if (t.kind != "audio" && t.kind != "midi") || t.midi_channel > 16 || t.uid > MAX_FRAMES { return false }
-        if t.input >= INPUT_CHANNELS || (t.stereo && t.input + 1 >= INPUT_CHANNELS) || monitor_named(t.monitor) is .None { return false }
-        if !autos_valid(t.autos, 0) || mode_named(t.auto_mode) is .None { return false }
-        if !slots_valid(t.inserts, if t.kind == "midi" { INSTRUMENT_SLOT + 1 } else { INSERTS }) { return false }
-    }
-    for t in p.auxes { if !slots_valid(t.inserts, INSERTS) || !autos_valid(t.autos, AUX_BUS) || mode_named(t.auto_mode) is .None { return false } }
-    if !autos_valid(p.master_autos, MASTER_BUS) || mode_named(p.master_auto_mode) is .None { return false }
-    slots_valid(p.master_inserts, INSERTS)
-}
-
-priv fn ClipFile.valid(c: ClipFile) -> bool {
-    if c.file.contains("/") || c.start > MAX_FRAMES || c.frames > MAX_FRAMES || c.offset > MAX_FRAMES { return false }
-    if c.fade_in > MAX_FRAMES || c.fade_out > MAX_FRAMES || c.in_skip > c.fade_in || c.out_skip > c.fade_out || c.link > MAX_FRAMES || c.in_curve > EQUAL_POWER || c.out_curve > EQUAL_POWER || c.cross_curve > EQUAL_POWER { return false }
-    if c.takes.len() > MAX_TAKES || c.takes.is_empty() != c.comp.is_empty() { return false }
-    for t in c.takes { if t.file.contains("/") || t.src > MAX_FRAMES || t.frames > MAX_FRAMES || t.at > MAX_FRAMES { return false } }
-    for i in 0..c.comp.len() {
-        let g = c.comp[i]
-        if g.take < -1 || g.take >= c.takes.len().to_i64() { return false }
-        if if i == 0 { g.from != 0 } else { g.from <= c.comp[i - 1].from } { return false }
-    }
-    true
-}
-
-/// Every lane drives something automation can on a bus like `bus`, once, with its points in order. The
-/// audio thread relies on it.
-priv fn autos_valid(autos: Vec<AutoFile>, bus: u64) -> bool {
-    if autos.len() > MAX_AUTO_LANES { return false }
-    for i in 0..autos.len() {
-        let a = autos[i]
-        let known = match a.kind {
-            VOLUME | PAN => a.param == 0
-            SEND => bus < AUX_BUS && a.param.to_u64() < MAX_AUXES
-            FX => fx_name(a.param) != ""
-            SYNTH => bus < AUX_BUS && synth_name(a.param) != ""
-            PLUGIN => a.slot.to_u64() < INSERTS || (bus < AUX_BUS && a.slot.to_u64() == INSTRUMENT_SLOT)
-            LIMITER => bus == MASTER_BUS && (a.param == DRIVE_IX || a.param == CEILING_IX)
-            _ => false
-        }
-        if !known || (a.kind != PLUGIN && a.slot != 0) { return false }
-        for j in 0..i { if autos[j].kind == a.kind && autos[j].slot == a.slot && autos[j].param == a.param { return false } }
-        for k in 0..a.points.len() {
-            let p = a.points[k]
-            if p.at > MAX_BARS * BAR_TICKS || !(p.value >= 0.0 && p.value <= 1.0) || !(p.curve.abs() <= 1.0) { return false }
-            if k > 0 && p.at < a.points[k - 1].at { return false }
-        }
-    }
-    true
-}
-
-priv fn mode_named(name: str) -> Option<AutoMode> {
-    for m in [AutoMode.Off, AutoMode.Read, AutoMode.Touch, AutoMode.Latch, AutoMode.Write] { if mode_key(m) == name { return .Some(m) } }
-    .None
-}
-
-priv fn mode_key(m: AutoMode) -> str { match m { .Off => "off", .Read => "read", .Touch => "touch", .Latch => "latch", .Write => "write" } }
-
-priv fn MidiClipFile.valid(c: MidiClipFile) -> bool {
-    let most = MAX_BARS * BAR_TICKS
-    if c.start > most || c.len == 0 || c.len > most || c.offset > most || c.loop_len > most { return false }
-    if c.loop_len > 0 && (c.loop_len < MIN_TICKS || c.offset >= c.loop_len) { return false }
-    if c.takes.len() > MAX_TAKES || (c.take > 0 && c.take >= c.takes.len()) { return false }
-    for t in c.takes { if !NoteFile.valid(t.notes) || !ControlFile.valid(t.controls) { return false } }
-    NoteFile.valid(c.notes) && ControlFile.valid(c.controls)
-}
-
-priv fn NoteFile.valid(notes: Vec<NoteFile>) -> bool {
-    let most = MAX_BARS * BAR_TICKS
-    for n in notes { if n.start > most || n.len == 0 || n.len > most || n.pitch > 127 || n.velocity == 0 || n.velocity > 127 || n.channel > 15 { return false } }
-    true
-}
-
-priv fn ControlFile.valid(controls: Vec<ControlFile>) -> bool {
-    for e in controls {
-        if e.status != CONTROL_CHANGE && e.status != PRESSURE && e.status != PITCH_BEND { return false }
-        if e.at > MAX_BARS * BAR_TICKS || e.channel > 15 || e.a > 127 || e.b > 127 || (e.status == CONTROL_CHANGE && e.a >= CC_MODES) { return false }
-    }
-    true
-}
-
-priv fn NoteFile.all_of(notes: Vec<Note>) -> Vec<NoteFile> { [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in notes] }
-
-priv fn NoteFile.notes(files: Vec<NoteFile>) -> Vec<Note> { [Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in files] }
-
-priv fn ControlFile.all_of(controls: Vec<Control>) -> Vec<ControlFile> { [ControlFile { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in controls] }
-
-priv fn ControlFile.controls(files: Vec<ControlFile>) -> Vec<Control> {
+priv fn controls_of(files: Vec<ControlFile>) -> Vec<Control> {
     let out = [Control { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in files]
     sort_controls(mut out)
     out
 }
 
-/// Every slot is below `count` and filled once.
-priv fn slots_valid(inserts: Vec<InsertFile>, count: u64) -> bool {
-    for i in 0..inserts.len() {
-        if inserts[i].slot >= count { return false }
-        for j in 0..i { if inserts[j].slot == inserts[i].slot { return false } }
-    }
-    true
-}
-
-priv fn InsertFile.all_of(inserts: Vec<Insert>) -> Vec<InsertFile> {
+priv fn insert_files(inserts: Vec<Insert>) -> Vec<InsertFile> {
     [InsertFile { slot: x.slot, id: x.id.clone(), name: x.name.clone(), bypass: x.bypass, state: x.state.clone() } for x in inserts]
 }
 
 /// The inserts of a strip, not running yet.
-priv fn InsertFile.inserts(files: Vec<InsertFile>) -> Vec<Insert> {
+priv fn inserts_of(files: Vec<InsertFile>) -> Vec<Insert> {
     [Insert { slot: x.slot, id: x.id.clone(), name: x.name.clone(), bypass: x.bypass, state: x.state.clone() } for x in files]
 }
 
@@ -249,7 +36,7 @@ pub fn State.source_named(s: State, file: str) -> Option<u64> {
     .None
 }
 
-priv fn AutoFile.all_of(autos: Vec<AutoLane>) -> Vec<AutoFile> {
+priv fn auto_files(autos: Vec<AutoLane>) -> Vec<AutoFile> {
     let out: Vec<AutoFile> = []
     for a in autos {
         let points = [PointFile { at: p.at, value: p.value, curve: p.curve } for p in a.points]
@@ -258,7 +45,7 @@ priv fn AutoFile.all_of(autos: Vec<AutoLane>) -> Vec<AutoFile> {
     out
 }
 
-priv fn AutoFile.lanes(files: Vec<AutoFile>) -> Vec<AutoLane> {
+priv fn lanes_of(files: Vec<AutoFile>) -> Vec<AutoLane> {
     let out: Vec<AutoLane> = []
     for a in files {
         let points = [AutoPoint { at: p.at, value: p.value, curve: p.curve } for p in a.points]
@@ -267,7 +54,7 @@ priv fn AutoFile.lanes(files: Vec<AutoFile>) -> Vec<AutoLane> {
     out
 }
 
-priv fn ClipFile.of(s: State, c: Clip) -> ClipFile {
+priv fn clip_file(s: State, c: Clip) -> ClipFile {
     let takes = [TakeFile { file: s.sources[t.source].file.clone(), src: t.src, frames: t.frames, at: t.at, gain_db: t.gain_db } for t in c.takes]
     let comp = [SegFile { from: g.from, take: if g.take == SILENCE { -1 } else { g.take.to_i64() } } for g in c.comp]
     ClipFile {
@@ -277,14 +64,14 @@ priv fn ClipFile.of(s: State, c: Clip) -> ClipFile {
     }
 }
 
-priv fn TrackFile.of(t: Track) -> TrackFile {
+priv fn track_file(t: Track) -> TrackFile {
     let sends: Vec<SendFile> = []
     for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
-    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: InsertFile.all_of(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: AutoFile.all_of(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor) }
+    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: insert_files(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: auto_files(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor) }
 }
 
 /// The strip for a stored one, with exactly `auxes` sends whatever the file held.
-priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
+priv fn strip_of(t: TrackFile, auxes: u64) -> Track {
     let sends = Vec.filled<Send>(auxes, Send {})
     for a in 0..std.num.min(auxes, t.sends.len()) {
         sends[a] = Send { db: std.f32.clamp(t.sends[a].db, DB_FLOOR, DB_TOP), pre: t.sends[a].pre }
@@ -300,8 +87,8 @@ priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
         solo: t.solo
         fx: t.fx.clamped()
         sends
-        inserts: InsertFile.inserts(t.inserts)
-        autos: AutoFile.lanes(t.autos)
+        inserts: inserts_of(t.inserts)
+        autos: lanes_of(t.autos)
         auto_mode: mode_named(t.auto_mode) ?? .Read
         show_auto: t.show_auto
         show_takes: t.show_takes
@@ -315,11 +102,11 @@ priv fn TrackFile.strip(t: TrackFile, auxes: u64) -> Track {
     out
 }
 
-priv fn ProjectFile.of(s: State) -> ProjectFile {
+priv fn project_file(s: State) -> ProjectFile {
     let midi_clips: Vec<MidiClipFile> = []
     for c in s.midi_clips {
-        let takes = [MidiTakeFile { notes: NoteFile.all_of(t.notes), controls: ControlFile.all_of(t.controls) } for t in c.takes]
-        midi_clips.push(MidiClipFile { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: NoteFile.all_of(c.notes), controls: ControlFile.all_of(c.controls), takes, take: c.take })
+        let takes = [MidiTakeFile { notes: note_files(t.notes), controls: control_files(t.controls) } for t in c.takes]
+        midi_clips.push(MidiClipFile { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: note_files(c.notes), controls: control_files(c.controls), takes, take: c.take })
     }
     ProjectFile {
         version: PROJECT_VERSION
@@ -331,19 +118,19 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         loop_to: s.loop_to
         master_db: s.master.db
         master_fx: s.master.fx
-        master_inserts: InsertFile.all_of(s.master.inserts)
+        master_inserts: insert_files(s.master.inserts)
         master_rack: RACK_FORM
         loudness_auto: s.loudness_auto
         master_pan: s.master.pan
-        master_autos: AutoFile.all_of(s.master.autos)
+        master_autos: auto_files(s.master.autos)
         master_auto_mode: mode_key(s.master.auto_mode)
         master_show_auto: s.master.show_auto
         limiter: s.limiter
         export: s.export.settings.clone()
         snap: snap_text(s.snap)
-        auxes: [TrackFile.of(t) for t in s.auxes]
-        tracks: [TrackFile.of(t) for t in s.tracks]
-        clips: [ClipFile.of(s, c) for c in s.clips]
+        auxes: [track_file(t) for t in s.auxes]
+        tracks: [track_file(t) for t in s.tracks]
+        clips: [clip_file(s, c) for c in s.clips]
         midi_clips
         record_offset_ms: s.record_offset_ms
         loop_merge: s.loop_merge
@@ -353,7 +140,7 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
 
 /// The session as undo keeps it: a project without what undoing leaves alone.
 pub fn session_text(s: State) -> str {
-    let p = ProjectFile.of(s)
+    let p = project_file(s)
     p.metronome = false
     p.count_in = false
     p.loop_on = false
@@ -380,16 +167,16 @@ priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in
 
 /// Whether the session could be opened again. Nothing is known to lead beyond the limits, but a file that
 /// cannot be read must never take the place of one that can.
-pub fn State.storable(s: State) -> bool { ProjectFile.of(s).valid() }
+pub fn State.storable(s: State) -> bool { project_file(s).valid() }
 
 /// The session as `project.json` holds it.
 pub fn project_text(s: State) -> str {
-    let p = ProjectFile.of(s)
+    let p = project_file(s)
     // A pass that is still being recorded is saved as far as it has come, and goes on.
     for i in 0..s.tracks.len() { save_passes(mut p.tracks[i].autos, s.tracks[i].autos) }
     for i in 0..s.auxes.len() { save_passes(mut p.auxes[i].autos, s.auxes[i].autos) }
     save_passes(mut p.master_autos, s.master.autos)
-    std.json.encode(p)
+    write_project(p)
 }
 
 priv fn save_passes(mut files: Vec<AutoFile>, autos: Vec<AutoLane>) {
@@ -403,7 +190,7 @@ pub struct Parts { strips: Vec<str>, clips: Vec<str>, bpm: f32, limiter: Limiter
 pub fn parts_of(s: State) -> Parts {
     let strips = Vec.filled<str>(MASTER_BUS + 1, "")
     for bus in s.buses() {
-        let t = TrackFile.of(s.strip(bus))
+        let t = track_file(s.strip(bus))
         t.name = ""
         t.show_auto = false
         t.show_takes = false
@@ -412,32 +199,21 @@ pub fn parts_of(s: State) -> Parts {
         strips[bus] = std.json.encode(t)
     }
     let clips = Vec.filled<str>(MAX_TRACKS, "")
-    let p = ProjectFile.of(s)
+    let p = project_file(s)
     for c in p.clips { clips[c.track].push(std.json.encode(c)) }
     for c in p.midi_clips { clips[c.track].push(std.json.encode(c)) }
     Parts { strips, clips, bpm: s.bpm, limiter: s.limiter }
 }
 
-/// A project of a version that this app does not know yet.
-pub struct Newer { version: u64 }
-
-/// All that is read of such a project.
-@derive(std.Json)
-priv struct AnyVersion { version: u64 }
-
 /// Replaces the session with the project `text` describes, which is kept at `place`, and returns how many
 /// clips have no readable audio. `s` is untouched if the text is refused.
 pub fn load(mut s: State, text: str, move place: Project) -> u64 needs { Audio } fails { std.Malformed, std.json.Bad, Newer } {
-    let version = std.json.decode<AnyVersion>(text)?.version
-    if version > PROJECT_VERSION { fail Newer { version } }
-    let p = std.json.decode<ProjectFile>(text)?
-    if !p.valid() { fail std.Malformed { at: 0 } }
-    take_project(mut s, p, place)
+    take_project(mut s, read_project(text)?, place)
 }
 
 /// Replaces the session with an empty one.
 pub fn start_empty(mut s: State, move place: Project) needs { Audio } {
-    let _ = take_project(mut s, ProjectFile.of(State.new()), place)
+    let _ = take_project(mut s, project_file(State.new()), place)
 }
 
 priv fn take_project(mut s: State, p: ProjectFile, move place: Project) -> u64 needs { Audio } {
@@ -575,7 +351,7 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.point = .None
     s.hover = .None
     s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
-    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), pan: std.f32.clamp(p.master_pan, -1.0, 1.0), fx: p.master_fx.clamped(), inserts: InsertFile.inserts(p.master_inserts), autos: AutoFile.lanes(p.master_autos), auto_mode: mode_named(p.master_auto_mode) ?? .Read, show_auto: p.master_show_auto }
+    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), pan: std.f32.clamp(p.master_pan, -1.0, 1.0), fx: p.master_fx.clamped(), inserts: inserts_of(p.master_inserts), autos: lanes_of(p.master_autos), auto_mode: mode_named(p.master_auto_mode) ?? .Read, show_auto: p.master_show_auto }
     if p.master_rack < RACK_FORM { s.master.renew_rack() }
     s.limiter = p.limiter.clamped()
     s.record_offset_ms = std.f32.clamp(p.record_offset_ms, -OFFSET_MOST, OFFSET_MOST)
@@ -586,8 +362,8 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
         // Has `read_inputs` look at it.
         s.input_setup = 0
     }
-    s.auxes = if p.auxes.is_empty() { default_auxes() } else { [t.strip(0) for t in p.auxes] }
-    s.tracks = [t.strip(s.auxes.len()) for t in p.tracks]
+    s.auxes = if p.auxes.is_empty() { default_auxes() } else { [strip_of(t, 0) for t in p.auxes] }
+    s.tracks = [strip_of(t, s.auxes.len()) for t in p.tracks]
     number_tracks(mut s)
 }
 
@@ -628,8 +404,8 @@ priv fn take_clips(mut s: State, p: ProjectFile) -> u64 needs { Audio } {
         s.clips.push(clip)
     }
     for c in p.midi_clips {
-        let takes = [MidiTake { notes: NoteFile.notes(t.notes), controls: ControlFile.controls(t.controls) } for t in c.takes]
-        s.midi_clips.push(MidiClip { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: NoteFile.notes(c.notes), controls: ControlFile.controls(c.controls), takes, take: c.take })
+        let takes = [MidiTake { notes: notes_of(t.notes), controls: controls_of(t.controls) } for t in c.takes]
+        s.midi_clips.push(MidiClip { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: notes_of(c.notes), controls: controls_of(c.controls), takes, take: c.take })
         s.midi_clips[s.midi_clips.len() - 1].tidy()
     }
     missing

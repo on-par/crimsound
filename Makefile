@@ -34,8 +34,9 @@ verify:
 	@$(need_blood) && blood check && blood test && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && ./apps/mac/scripts/test-gate.sh && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client && blood build crimsound_mcp.main -o build/crimsound-mcp
 
 # The part of verify that needs no Mac: what GitHub runs, on Linux, for every pull request.
+# It names the files of the tests: given a folder, Blood adds the apps' tests that use it, and those need the C code.
 verify-portable:
-	@$(need_blood) && blood check && blood test packages/* && ./scripts/check-modules.sh
+	@$(need_blood) && blood check && blood test packages/*/*_tests.blood && ./scripts/check-modules.sh
 
 # For a change that should change nothing, such as moving files: builds and starts BASE and HEAD, and compares.
 compare:

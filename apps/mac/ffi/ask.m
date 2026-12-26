@@ -5,7 +5,7 @@
 // A program runs in an empty folder of its own, in a group of its own, so that stopping it stops what it started. It
 // gets no shell: its arguments are passed as they are. Only the UI thread calls in here; what the UI reads is behind
 // `gate`. Questions, answers and keys are never logged, and a key never leaves this file but for its service.
-#include "internal.h"
+#include "mac.h"
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #include <fcntl.h>

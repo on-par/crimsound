@@ -1,4 +1,5 @@
-// Shared between the shim's own files only.
+// The engine's inside: shared between its own files and those of the program around it. What the program has to bring
+// is at the end.
 #pragma once
 #include "daw_audio.h"
 #include <AudioToolbox/AudioToolbox.h>
@@ -178,30 +179,6 @@ uint64_t master_stats_bytes(void);
 void bounce_poll(void);
 void bounce_stop(void);      // cancels and waits, for shutdown
 
-// app.m
-// While any reason holds, neither App Nap nor idle sleep comes. Holding one twice is the same as once.
-typedef enum { AWAKE_BOUNCE = 1, AWAKE_TRANSPORT = 2 } Awake;
-void app_keep_awake(Awake why, bool on);
-void app_take_title_bar(void); // before the UI opens its window
-void app_take_files(void); // before the UI starts: projects opened from the Finder reach it
-void app_watch_power(void); // tells output.c when the computer goes to sleep and wakes up
-
-// plugins.m
-void plugins_begin_chunk(void); // audio thread, before each chunk
-// Runs a bus's inserts in place on audio that is `lag` frames late. Real-time safe as far as the
-// plugins are.
-void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n);
-uint32_t plugins_latency(uint32_t bus, uint32_t slot);
-// Both while nothing renders: puts every plugin back to silence, and says for what it renders next.
-void plugins_reset(bool offline);
-double plugins_tail(void);   // the longest that any plugin rings on, in seconds
-// Plays a track's plugin instrument, adding to `l` and `r`.
-void plugins_play(uint32_t track, const PluginTime *now, const DawMidi *events, uint32_t count, float *l, float *r, uint32_t n);
-// Which plugin that is now, to tell one from the next, or NULL while there is none. Audio thread.
-const void *plugins_instrument(uint32_t track);
-void plugins_poll(void); // destroys plugins the renderer has let go of, and logs render failures
-void plugins_free(void); // once nothing renders any more
-
 // midi.c
 int32_t midi_init(uint64_t state_bytes, uint64_t params_bytes);
 void midi_poll(void); // frees note lists the renderer has let go of, and logs faults
@@ -224,11 +201,6 @@ void midi_device_gone(uint32_t source);
 // Which sources, a bit each, and which channel, from 1 or 0 for all, a track listens to. `release` lets
 // go of what it has been hearing.
 void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool release);
-
-// midi_input.m
-void midi_input_start(void);
-void midi_input_stop(void);
-uint32_t midi_input_sources(void);
 
 // engine.c
 #define CHUNK 512
@@ -317,30 +289,50 @@ float stream_megabytes(void);
 void stream_stop(void);      // ends the reader
 void stream_forget(void);
 
-// output.c
+// What the program around the engine brings, each app its own. An app without inputs or plugins still has these, and
+// they do nothing.
+
+// Any thread that may block. While any reason holds, the system neither slows the program down nor goes to sleep.
+// Holding one twice is the same as once.
+typedef enum { AWAKE_BOUNCE = 1, AWAKE_TRANSPORT = 2 } Awake;
+void app_keep_awake(Awake why, bool on);
+void app_watch_power(void); // from now on it tells the output when the computer goes to sleep and wakes up
+bool app_mouse_down(void);  // the left button is held, anywhere on screen
+
+// What drives engine_render. Without a device something else has to, or nothing is ever freed.
 int32_t output_start(void);
 void output_stop(void);
-// Main thread, often: reopens the device if it has changed, and if it is gone or has stopped calling us
-// plays to the software transport and tries again now and then.
-void output_watch(void);
-void output_sleep(void);
-void output_wake(void);
+void output_watch(void); // main thread, often
 int32_t output_status(void);
-AudioDeviceID output_device(void);           // the one that is open, or kAudioObjectUnknown
-bool output_shares_clock(AudioDeviceID other); // the output is rendered by the clock of that device. Any thread that may block.
 
-// input.m
+// Plugins
+void plugins_begin_chunk(void); // audio thread, before each chunk
+// Runs a bus's inserts in place on audio that is `lag` frames late. Real-time safe as far as the
+// plugins are.
+void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n);
+uint32_t plugins_latency(uint32_t bus, uint32_t slot);
+// Both while nothing renders: puts every plugin back to silence, and says for what it renders next.
+void plugins_reset(bool offline);
+double plugins_tail(void);   // the longest that any plugin rings on, in seconds
+// Plays a track's plugin instrument, adding to `l` and `r`.
+void plugins_play(uint32_t track, const PluginTime *now, const DawMidi *events, uint32_t count, float *l, float *r, uint32_t n);
+// Which plugin that is now, to tell one from the next, or NULL while there is none. Audio thread.
+const void *plugins_instrument(uint32_t track);
+void plugins_poll(void); // destroys plugins the renderer has let go of, and logs render failures
+void plugins_free(void); // once nothing renders any more
+
+// Inputs, and what MIDI devices and the computer's keyboard play
 void input_start(void);
 void input_stop(void);
-void input_poll(void); // main thread, often: opens the input again if it has changed
+void input_poll(void); // main thread, often
 bool input_is_open(void);
 int32_t input_status(void);
-
-// record.c
+void midi_input_start(void);
+void midi_input_stop(void); // also lets go of the keys of the computer's keyboard
+uint32_t midi_input_sources(void);
 int32_t record_status(void);
 void record_quit(void);
-
-// monitor.c, on the audio thread: reads the input for a chunk, then adds it to a track that wants it.
+// On the audio thread: reads the input for a chunk, then adds it to a track that wants it.
 void monitor_begin_block(uint32_t frames, uint64_t host_time); // before the chunks of a block that is heard then
 void monitor_begin(const Clock *c, uint32_t n);
 void monitor_mix(uint32_t track, const Clock *c, float *l, float *r, uint32_t n);

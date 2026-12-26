@@ -1,4 +1,4 @@
-/// How the MIDI clips of `packages/session/midi_clip.blood` turn into what the engine plays.
+/// Gives the engine the MIDI clips and instruments, and what a take of notes consists of.
 namespace daw
 
 /// A note of the take being recorded, in frames; `end` is 0 while its key is down. `source` is who
@@ -12,9 +12,9 @@ pub struct TakeControl { c: Control, source: u32 = 0 }
 
 /// What the arrange view shows, in ticks, and how many of them a point is.
 pub fn State.ticks_shown(s: State) -> (u64, u64, u64) {
-    let from = s.ticks_at(s.view_start)
-    let to = s.ticks_at(s.frame_at(s.lane_w)) + 1
-    (from, to, std.num.max(((to - from).to_f32() / s.lane_w).to_u64(), 1))
+    let from = s.ticks_at(s.arrange.view_start)
+    let to = s.ticks_at(s.frame_at(s.arrange.lane_w)) + 1
+    (from, to, std.num.max(((to - from).to_f32() / s.arrange.lane_w).to_u64(), 1))
 }
 
 pub fn State.frames_of(s: State, ticks: u64) -> u64 { s.session.frames_of(ticks) }
@@ -23,63 +23,23 @@ pub fn State.ticks_at(s: State, frame: u64) -> u64 { s.session.ticks_at(frame) }
 
 /// Passes everything a track plays on to the engine.
 pub fn sync_notes(s: State, track: u64) needs { Audio, std.sys.Stdio } {
-    let notes: Vec<EngineNote> = []
-    for c in s.session.midi_clips {
-        if c.track != track { continue }
-        for n in c.sounds() {
-            if n.mute { continue }
-            let start = s.frames_of(n.start)
-            notes.push(EngineNote { start, end: std.num.max(s.frames_of(n.end), start + 1), pitch: n.pitch, velocity: n.velocity, channel: n.channel })
-        }
-    }
-    notes.sort_by { a, b => a.start.cmp(b.start) }
-    if notes.len() > MAX_SOUNDS {
-        log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS notes")
-        while notes.len() > MAX_SOUNDS { let _ = notes.pop() ?? EngineNote {} }
-    }
-    let controls = track_controls(s, track)
+    let (notes, more_notes) = engine_notes(s.session, track)
+    if more_notes { log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS notes") }
+    let (controls, more_controls) = engine_controls(s.session, track)
+    if more_controls { log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS controller events") }
     // The shim logs a failure, and the track then keeps what it had.
     let _ = Audio.midi_set_notes(track.to_u32(), notes.view_of(), controls.view_of())
-}
-
-/// The controllers of all of a track's clips, in order. Where one clip takes over from another, as after
-/// a split, what the first leaves behind and the second finds set stays as it is.
-priv fn track_controls(s: State, track: u64) -> Vec<EngineControl> needs { std.sys.Stdio } {
-    let all: Vec<Change> = []
-    for c in s.session.midi_clips { if c.track == track { for e in c.changes() { all.push(e) } } }
-    let order: Vec<(u64, u64, u64)> = []
-    for i in 0..all.len() { order.push((all[i].c.at, if all[i].leave { 0 } else if all[i].entry { 1 } else { 2 }, i)) }
-    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
-    let out: Vec<EngineControl> = []
-    for i in 0..order.len() {
-        let e = all[order[i].2]
-        let taken = false
-        let k = i + 1
-        while e.leave && !taken && k < order.len() && order[k].0 == order[i].0 && order[k].1 < 2 {
-            let o = all[order[k].2]
-            taken = o.entry && o.c.same(e.c)
-            k += 1
-        }
-        if taken { continue }
-        if out.len() >= MAX_SOUNDS {
-            log("warn", "midi.sync", "status=$ERR_LIMIT track=$track plays only its first $MAX_SOUNDS controller events")
-            break
-        }
-        out.push(EngineControl { frame: s.frames_of(e.c.at), status: (e.c.status | e.c.channel).to_u8(), a: e.c.a.to_u8(), b: e.c.b.to_u8() })
-    }
-    out
 }
 
 pub fn sync_all_notes(s: State) needs { Audio, std.sys.Stdio } {
     for i in 0..s.session.tracks.len() { if s.session.tracks[i].is_midi() { sync_notes(s, i) } }
 }
 
-/// The track plays its plugin instrument if it has one, else the built-in synth.
+/// Gives the engine the track's instrument, and what that listens to.
 pub fn sync_instrument(t: Track, track: u64) -> i32 needs { Audio } {
     Audio.midi_set_synth(track.to_u32(), t.synth)
     sync_filter(t, track)
-    let plays = if !t.is_midi() { NO_INSTRUMENT } else if t.insert_in(INSTRUMENT_SLOT).is_some() { PLUGIN_INSTRUMENT } else { SYNTH_INSTRUMENT }
-    Audio.midi_set_instrument(track.to_u32(), plays)
+    Audio.midi_set_instrument(track.to_u32(), instrument_of(t))
 }
 
 /// What of the connected keyboards the track listens to.

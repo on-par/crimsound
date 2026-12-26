@@ -1,6 +1,6 @@
 // What the UI package does not pass on: files dropped on the window and pinches on a trackpad. Also
 // the chooser for audio files. Everything waits here until the UI asks, and a pipe wakes it.
-#include "internal.h"
+#include "mac.h"
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>

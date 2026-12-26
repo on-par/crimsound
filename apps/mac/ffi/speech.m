@@ -3,7 +3,7 @@
 //
 // All of it is on the main thread but for the tap, which only hands buffers on.
 #include "input.h"
-#include "internal.h"
+#include "mac.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>

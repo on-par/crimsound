@@ -6,7 +6,7 @@
 // has no room for stays where it is and comes with the next one: cursors do not advance, live events
 // wait on, and a key that nobody holds stays marked as down until its note-off has been sent.
 #include "internal.h"
-#include <CoreAudio/HostTime.h>
+#include "host_time.h"
 #include <stdlib.h>
 #include <string.h>
 

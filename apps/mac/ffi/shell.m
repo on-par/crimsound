@@ -1,7 +1,7 @@
 // What the UI needs of macOS for projects and menus: panels that ask for a project, the menu bar, the
 // window's edited mark and place, the folders of the user, and a tick for every frame of the display.
 // Everything here belongs to the main thread. What the user chose waits until the UI asks for it.
-#include "internal.h"
+#include "mac.h"
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>

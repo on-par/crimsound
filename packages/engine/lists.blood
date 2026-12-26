@@ -1,0 +1,69 @@
+/// What a track's MIDI clips, instrument and automation are to the engine: lists in timeline frames. Its audio clips are
+/// in pieces.blood.
+namespace daw
+
+/// The tempo at the beginning and every change of it.
+pub fn engine_tempos(s: Session) -> Vec<EngineTempo> {
+    let marks: Vec<EngineTempo> = [EngineTempo { bpm: s.bpm.to_f64() }]
+    for m in s.tempos { marks.push(EngineTempo { frame: s.frames_of(m.at), beat: m.at.to_f64() / PPQ.to_f64(), bpm: m.bpm.to_f64() }) }
+    marks
+}
+
+/// The notes of all of a track's clips that sound, in order, and whether there were more than the engine takes.
+pub fn engine_notes(s: Session, track: u64) -> (Vec<EngineNote>, bool) {
+    let notes: Vec<EngineNote> = []
+    for c in s.midi_clips {
+        if c.track != track { continue }
+        for n in c.sounds() {
+            if n.mute { continue }
+            let start = s.frames_of(n.start)
+            notes.push(EngineNote { start, end: std.num.max(s.frames_of(n.end), start + 1), pitch: n.pitch, velocity: n.velocity, channel: n.channel })
+        }
+    }
+    notes.sort_by { a, b => a.start.cmp(b.start) }
+    let more = notes.len() > MAX_SOUNDS
+    while notes.len() > MAX_SOUNDS { let _ = notes.pop() ?? EngineNote {} }
+    (notes, more)
+}
+
+/// The controllers of all of a track's clips, in order. Where one clip takes over from another, as after
+/// a split, what the first leaves behind and the second finds set stays as it is. Also whether there were more
+/// than the engine takes.
+pub fn engine_controls(s: Session, track: u64) -> (Vec<EngineControl>, bool) {
+    let all: Vec<Change> = []
+    for c in s.midi_clips { if c.track == track { for e in c.changes() { all.push(e) } } }
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..all.len() { order.push((all[i].c.at, if all[i].leave { 0 } else if all[i].entry { 1 } else { 2 }, i)) }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    let out: Vec<EngineControl> = []
+    for i in 0..order.len() {
+        let e = all[order[i].2]
+        let taken = false
+        let k = i + 1
+        while e.leave && !taken && k < order.len() && order[k].0 == order[i].0 && order[k].1 < 2 {
+            let o = all[order[k].2]
+            taken = o.entry && o.c.same(e.c)
+            k += 1
+        }
+        if taken { continue }
+        if out.len() >= MAX_SOUNDS { return (out, true) }
+        out.push(EngineControl { frame: s.frames_of(e.c.at), status: (e.c.status | e.c.channel).to_u8(), a: e.c.a.to_u8(), b: e.c.b.to_u8() })
+    }
+    (out, false)
+}
+
+/// The track plays its plugin instrument if it has one, else the built-in synth.
+pub fn instrument_of(t: Track) -> u32 { if !t.is_midi() { NO_INSTRUMENT } else if t.insert_in(INSTRUMENT_SLOT).is_some() { PLUGIN_INSTRUMENT } else { SYNTH_INSTRUMENT } }
+
+/// The lanes a bus should follow, for the engine.
+pub fn engine_lanes(s: Session, bus: u64) -> (Vec<EngineLane>, Vec<AutoPoint>) {
+    let lanes: Vec<EngineLane> = []
+    let points: Vec<AutoPoint> = []
+    let t = s.strip(bus)
+    for l in t.autos {
+        if t.auto_mode == .Off || l.held || l.points.is_empty() { continue }
+        lanes.push(EngineLane { kind: l.target.kind, slot: l.target.slot, param: l.target.param, first: points.len().to_u32(), count: l.points.len().to_u32() })
+        for p in l.points { points.push(AutoPoint { at: s.frames_of(p.at), ..p }) }
+    }
+    (lanes, points)
+}

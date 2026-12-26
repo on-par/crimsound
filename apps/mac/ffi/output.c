@@ -5,7 +5,7 @@
 // under the audio thread. As long as no device works the timer keeps the transport moving, silently, and
 // opening one is tried again at growing intervals and whenever the list of devices changes. The timer
 // also bridges the time until a device that was started asks for its first block, and then leaves to it.
-#include "internal.h"
+#include "mac.h"
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/HostTime.h>
 #include <dispatch/dispatch.h>

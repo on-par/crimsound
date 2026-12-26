@@ -1,0 +1,141 @@
+/// What the engine's C interface (`ffi/daw_audio.h`) takes and gives, and the few constants both sides share. A program
+/// declares the functions it uses as a service of its own.
+namespace daw
+
+pub const PEAK_FRAMES: u64 = 512
+
+/// A waveform: for every `PEAK_FRAMES` frames a peak of each channel in turn.
+pub struct Peaks { channels: u64 = 1, all: Vec<f32> = [] }
+
+pub fn Peaks.bins(p: Peaks) -> u64 { p.all.len() / p.channels }
+
+/// What `midi_set_instrument` takes.
+pub const NO_INSTRUMENT: u32 = 0
+pub const SYNTH_INSTRUMENT: u32 = 1
+pub const PLUGIN_INSTRUMENT: u32 = 2
+/// As a track number: no track, or for `midi_send` the one live input goes to.
+pub const LIVE_TRACK: u32 = std.u32.MAX
+pub const ERR_NO_MEMORY: i32 = -20004
+pub const ERR_LIMIT: i32 = -20005
+pub const ERR_NO_PLUGIN: i32 = -20007
+pub const ERR_NO_ENCODER: i32 = -20013
+pub const ERR_TOO_LONG: i32 = -20014
+
+@repr(C) @derive(Copy)
+pub struct EngineStatus {
+    position: u64 = 0
+    rec_start: u64 = 0
+    rec_frames: u64 = 0
+    output_status: i32 = 0
+    playing: u32 = 0
+    recording: u32 = 0
+    input_open: u32 = 0
+    midi_sources: u32 = 0
+    /// The left mouse button is held, anywhere on screen.
+    mouse_down: u32 = 0
+    /// What the take being recorded repeats, or 0 and 0.
+    cycle_from: u64 = 0
+    cycle_to: u64 = 0
+    /// A clock, from no particular beginning.
+    now_ms: u64 = 0
+    /// Frames by which plugins and the limiter delay the output, and the device's block size.
+    latency: u32 = 0
+    block: u32 = 0
+    /// Share of its time the renderer has needed lately.
+    load: f32 = 0.0
+    /// Beats left until the take that `recording` announces begins, or 0.
+    count_in: u32 = 0
+    /// The computer went to sleep, which stopped the transport.
+    interrupted: u32 = 0
+    /// Why the input that is needed is not open, and why the take cannot go on, or 0.
+    input_status: i32 = 0
+    take_status: i32 = 0
+}
+
+/// What the diagnostics panel shows, since its last reset.
+@repr(C) @derive(Copy)
+pub struct EngineDiag {
+    callbacks: u64 = 0
+    elapsed_ms: u64 = 0
+    longest_ms: f32 = 0.0
+    most_load: f32 = 0.0
+    overloads: u32 = 0
+    underruns: u32 = 0
+    allocations: u32 = 0
+    lost_notes: u32 = 0
+    lost_midi: u32 = 0
+    lost_loudness: u32 = 0
+    restarts: u32 = 0
+    streamed_mb: f32 = 0.0
+    lost_input: u32 = 0
+}
+
+/// How the C side learns the sizes of the engine's internal state.
+@repr(C) @derive(Copy)
+pub struct EngineSizes { strip: u64, strip_params: u64, space_floats: u64, synth: u64, synth_params: u64, limiter: u64, limiter_params: u64, loudness_tap: u64, loudness_stats: u64, tracks: u64, returns: u64 }
+
+pub fn engine_sizes() -> EngineSizes {
+    return EngineSizes {
+        strip: std.mem.size_of<StripDsp>()
+        strip_params: std.mem.size_of<RackParams>()
+        space_floats: SPACE_LEN
+        synth: std.mem.size_of<SynthState>()
+        synth_params: std.mem.size_of<SynthParams>()
+        limiter: std.mem.size_of<LimiterState>()
+        limiter_params: std.mem.size_of<LimiterParams>()
+        loudness_tap: std.mem.size_of<LoudnessTap>()
+        loudness_stats: std.mem.size_of<LoudnessStats>()
+        tracks: MAX_TRACKS
+        returns: MAX_AUXES
+    }
+}
+
+/// The master's loudness, and the limiter's most gain reduction since the last look.
+@repr(C) @derive(Copy)
+pub struct MasterReadout { loudness: Loudness = Loudness {}, limiter_db: f32 = 0.0 }
+
+/// Timeline frames, and the format and options as `ExportSettings` has them.
+@repr(C) @derive(Copy)
+pub struct BounceSpec { from: u64 = 0, to: u64 = 0, format: u32 = WAV, bits: u32 = 24, kbps: u32 = 320, dither: u32 = 0, tail: u32 = TAIL_AUTO, tail_seconds: f32 = 0.0, normalize: u32 = KEEP_LEVEL, target_db: f32 = -1.0, gap_seconds: f32 = 0.0, live_plugins: u32 = 0 }
+
+pub const BOUNCE_IDLE: u32 = 0
+pub const BOUNCE_RUNNING: u32 = 1
+pub const BOUNCE_DONE: u32 = 2
+pub const BOUNCE_CANCELLED: u32 = 3
+pub const BOUNCE_FAILED: u32 = 4
+
+/// `frames` is the length of each file, `speed` in seconds of audio per second, `loudness` the first file's.
+@repr(C) @derive(Copy)
+pub struct BounceStatus { state: u32 = BOUNCE_IDLE, status: i32 = 0, progress: f32 = 0.0, files: u32 = 0, frames: u64 = 0, speed: f32 = 0.0, gain_db: f32 = 0.0, loudness: Loudness = Loudness {} }
+
+@repr(C) @derive(Copy)
+pub struct Levels { peak_l: f32 = 0.0, peak_r: f32 = 0.0, rms_l: f32 = 0.0, rms_r: f32 = 0.0, reduction_db: f32 = 0.0 }
+
+/// A take, or a file's audio. `id` names the engine's source, and stays negative if there is none.
+@repr(C) @derive(Copy)
+pub struct EngineClip { start: u64 = 0, frames: u64 = 0, id: i32 = -1, channels: u32 = 1 }
+
+/// A gain that rises from 0 at `from` to 1 at `to` if `up`, else falls from 1 to 0, in timeline
+/// frames. `curve` is `LINEAR` or `EQUAL_POWER`.
+@repr(C) @derive(Copy)
+pub struct EngineRamp { from: u64 = 0, to: u64 = 0, up: u32 = 0, curve: u32 = 0 }
+
+/// Part of a source on the timeline, from its frame `src` on, with `count` ramps from `first`.
+@repr(C) @derive(Copy)
+pub struct EngineRegion { start: u64 = 0, end: u64 = 0, src: u64 = 0, source: i32 = -1, gain: f32 = 1.0, first: u32 = 0, count: u32 = 0 }
+
+/// An automation lane: a `Target`, and `count` points from `first`.
+@repr(C) @derive(Copy)
+pub struct EngineLane { kind: u32 = 0, slot: u32 = 0, param: u32 = 0, first: u32 = 0, count: u32 = 0 }
+
+/// A note in timeline frames, `end` exclusive.
+@repr(C) @derive(Copy)
+pub struct EngineNote { start: u64 = 0, end: u64 = 0, pitch: u32 = 0, velocity: u32 = 0, channel: u32 = 0, spare: u32 = 0 }
+
+/// A controller, pitch bend or channel pressure as its MIDI message, at a timeline frame.
+@repr(C) @derive(Copy)
+pub struct EngineControl { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
+
+/// From `frame` on, which is `beat` beats into the music, it goes at `bpm`.
+@repr(C) @derive(Copy)
+pub struct EngineTempo { frame: u64 = 0, beat: f64 = 0.0, bpm: f64 = 120.0 }

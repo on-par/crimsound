@@ -2,7 +2,7 @@
 // each implement one PluginKind, and plugin_window.m shows editors. All of it runs on the main
 // thread except what says otherwise. Plugins call back on any thread they like: see PluginRing.
 #pragma once
-#include "internal.h"
+#include "mac.h"
 #import <Cocoa/Cocoa.h>
 
 typedef struct Plugin Plugin;

@@ -44,17 +44,17 @@ pub fn file_name(name: str, otherwise: str) -> str {
 
 /// Where the last clip ends or the last breakpoint lies, whichever is later. 0 without clips.
 priv fn State.last_frame(s: State) -> u64 {
-    if s.clips.is_empty() && s.midi_clips.is_empty() { return 0 }
+    if s.session.clips.is_empty() && s.session.midi_clips.is_empty() { return 0 }
     let end: u64 = 0
     for bus in s.buses() { for l in s.strip(bus).autos { if !l.points.is_empty() { end = std.num.max(end, s.frames_of(l.points[l.points.len() - 1].at)) } } }
-    for c in s.clips { end = std.num.max(end, c.end()) }
-    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
+    for c in s.session.clips { end = std.num.max(end, c.end()) }
+    for c in s.session.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
     end
 }
 
 priv fn State.has_clips(s: State, track: u64) -> bool {
-    for c in s.clips { if c.track == track { return true } }
-    for c in s.midi_clips { if c.track == track { return true } }
+    for c in s.session.clips { if c.track == track { return true } }
+    for c in s.session.midi_clips { if c.track == track { return true } }
     false
 }
 
@@ -83,10 +83,10 @@ priv fn longest(set: f32, param: u32, lanes: Vec<AutoLane>) -> f32 {
 /// return's delay, and that through the master's.
 priv fn State.echo_gap(s: State) -> f32 {
     let track: f32 = 0.0
-    for t in s.tracks { track = std.f32.max(track, rack_gap(t.fx, s.bpm, t.autos)) }
+    for t in s.session.tracks { track = std.f32.max(track, rack_gap(t.fx, s.session.bpm, t.autos)) }
     let aux: f32 = 0.0
-    for a in s.auxes { aux = std.f32.max(aux, rack_gap(a.fx, s.bpm, a.autos)) }
-    track + aux + rack_gap(s.master.fx, s.bpm, s.master.autos)
+    for a in s.session.auxes { aux = std.f32.max(aux, rack_gap(a.fx, s.session.bpm, a.autos)) }
+    track + aux + rack_gap(s.session.master.fx, s.session.bpm, s.session.master.autos)
 }
 
 /// The buses worth a file of their own: tracks with clips, and the returns they feed, as far as mute
@@ -94,16 +94,16 @@ priv fn State.echo_gap(s: State) -> f32 {
 /// tracks still feed it but are not heard themselves, so they get no file.
 priv fn State.stem_buses(s: State) -> Vec<u64> {
     let solo = false
-    for t in s.tracks { solo = solo || t.solo }
-    let open = [i for i in 0..s.tracks.len() if !s.tracks[i].mute && (!solo || s.tracks[i].solo) && s.has_clips(i)]
+    for t in s.session.tracks { solo = solo || t.solo }
+    let open = [i for i in 0..s.session.tracks.len() if !s.session.tracks[i].mute && (!solo || s.session.tracks[i].solo) && s.has_clips(i)]
     let aux_solo = false
-    for a in s.auxes { aux_solo = aux_solo || a.solo }
-    let found = [i for i in open if !aux_solo || s.tracks[i].solo]
-    for a in 0..s.auxes.len() {
-        if s.auxes[a].mute || (aux_solo && !s.auxes[a].solo) { continue }
+    for a in s.session.auxes { aux_solo = aux_solo || a.solo }
+    let found = [i for i in open if !aux_solo || s.session.tracks[i].solo]
+    for a in 0..s.session.auxes.len() {
+        if s.session.auxes[a].mute || (aux_solo && !s.session.auxes[a].solo) { continue }
         let fed = false
         for k in open {
-            let t = s.tracks[k]
+            let t = s.session.tracks[k]
             fed = fed || t.sends[a].db > DB_FLOOR || t.lane_of(Target { kind: SEND, param: a.to_u32() }).is_some()
         }
         if fed { found.push(AUX_BUS + a) }
@@ -181,7 +181,7 @@ priv fn await_plugins(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 
 pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let p = s.export.settings.clamped()
-    let (from, to) = if p.loop_only { (s.bar_start(s.loop_from), s.bar_start(s.loop_to)) } else { (0u64, s.last_frame()) }
+    let (from, to) = if p.loop_only { (s.bar_start(s.session.loop_from), s.bar_start(s.session.loop_to)) } else { (0u64, s.last_frame()) }
     s.export.note = s.export_problem(to)
     if s.export.note != "" {
         log("warn", "export.start", "status=2 ${s.export.note}")

@@ -18,7 +18,7 @@ pub fn draw_arrange(s: State, mut v: ui.View<Msg>) {
         v.stack("view", ui.Box { h: .Fill }) { mut v =>
             v.list("tracks", ui.Box { h: .Fill }, lanes_shown(s)) { mut v =>
                 let at = lanes_shown(s)
-                for i in at.first..at.end { v.col_ix(i, ui.Box {}) { mut v => if i < s.tracks.len() { draw_track(s, i, mut v) } else { draw_bus_autos(s, s.under_tracks()[i - s.tracks.len()], mut v) } } }
+                for i in at.first..at.end { v.col_ix(i, ui.Box {}) { mut v => if i < s.session.tracks.len() { draw_track(s, i, mut v) } else { draw_bus_autos(s, s.under_tracks()[i - s.session.tracks.len()], mut v) } } }
             }
             draw_lanes_over(s, mut v)
         }
@@ -28,7 +28,7 @@ pub fn draw_arrange(s: State, mut v: ui.View<Msg>) {
 
 /// The tracks in view, and after the last the lanes of returns and the master. All of them during a drag, whose track has to stay even when it scrolls away.
 priv fn lanes_shown(s: State) -> ui.ListAt {
-    let heights = [s.track_h(i) for i in 0..s.tracks.len()]
+    let heights = [s.track_h(i) for i in 0..s.session.tracks.len()]
     for bus in s.under_tracks() { heights.push(s.under_h(bus)) }
     let n = heights.len()
     if !(s.drag is .Nothing) { return ui.ListAt { first: 0, end: n, anchor: 0, top: -s.lanes_top, sticky: .None, count: n } }
@@ -102,10 +102,10 @@ pub fn bar_lines(s: State, min_gap: f32) -> Vec<BarLine> {
 priv fn draw_ruler(s: State, mut v: ui.View<Msg>) {
     let clip = v.style(ui.Style { clip_children: true, ..filled(PANEL) })
     v.stack("ruler", ui.Box { h: .Fill, style: clip }) { mut v =>
-        let from = s.x_of(s.bar_start(s.loop_from))
-        let to = s.x_of(s.bar_start(s.loop_to))
+        let from = s.x_of(s.bar_start(s.session.loop_from))
+        let to = s.x_of(s.bar_start(s.session.loop_to))
         fill(mut v, 0.0, 0.0, s.lane_w, LOOP_H, rgb(WELL))
-        fill(mut v, from, 1.0, to - from, LOOP_H - 2.0, rgb(if s.loop_on { AMBER } else { 0x4b515c }), 3.0)
+        fill(mut v, from, 1.0, to - from, LOOP_H - 2.0, rgb(if s.session.loop_on { AMBER } else { 0x4b515c }), 3.0)
         for l in bar_lines(s, 46.0) {
             fill(mut v, l.x, LOOP_H, 1.0, RULER_H - LOOP_H, rgb(0x4b515c))
             write_at(mut v, "${l.bar + 1}", l.x + 4.0, LOOP_H + 3.0, 40.0, 10.0, rgb(MUTED))
@@ -137,7 +137,7 @@ pub fn rename_id(track: u64) -> ui.Id {
 }
 
 priv fn draw_header(s: State, i: u64, mut v: ui.View<Msg>) {
-    let t = s.tracks[i]
+    let t = s.session.tracks[i]
     let chosen = s.selected_track == i
     let st = v.style(ui.Style { bg: .Some(rgb(if chosen { PANEL_HI } else { PANEL })), pad: ui.Insets { left: 12.0, top: 6.0, right: 8.0, bottom: 4.0 } })
     v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, style: st }) { mut v =>
@@ -199,10 +199,10 @@ pub fn track_buttons(t: Track, i: u64, mut v: ui.View<Msg>) {
 
 priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { clip_children: true, ..filled(LANE) })
-    let live = s.engine.recording != 0 && (s.live_take(i).is_some() || (s.tracks[i].arm && s.tracks[i].is_midi()))
+    let live = s.engine.recording != 0 && (s.live_take(i).is_some() || (s.session.tracks[i].arm && s.session.tracks[i].is_midi()))
     v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
         draw_grid_lines(s, LANE_H, mut v)
-        v.stack("clips", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: if s.tracks[i].mute { 0.4 } else { 1.0 }, pad: ui.Insets.zero() }) }) { mut v =>
+        v.stack("clips", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: if s.session.tracks[i].mute { 0.4 } else { 1.0 }, pad: ui.Insets.zero() }) }) { mut v =>
             v.decorative()
             draw_clips(s, i, mut v)
             draw_waves(s, i, mut v)
@@ -213,7 +213,7 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
                 v.decorative()
                 let w = s.live_wave()
                 draw_clip_box(s, w.start, w.frames, "Recording", CRIMSON, false, mut v)
-                if s.tracks[i].is_midi() { for n in s.live_notes() { draw_note(s, n.start, n.end, n.pitch, 0.9, mut v) } }
+                if s.session.tracks[i].is_midi() { for n in s.live_notes() { draw_note(s, n.start, n.end, n.pitch, 0.9, mut v) } }
                 if s.live_take(i) is .Some(ix) { draw_tiles(s, LANE_H, mut v) { tile, mut room, mut g => paint_wave(s, w, [], s.record.live[ix].wave, tile, mut room, mut g) } }
             }
         }
@@ -248,25 +248,26 @@ priv fn draw_grid_lines(s: State, h: f32, mut v: ui.View<Msg>) {
 
 priv fn draw_clips(s: State, i: u64, mut v: ui.View<Msg>) {
     let picked = s.picked()
-    for c in 0..s.clips.len() {
-        let clip = s.clips[c]
+    for c in 0..s.session.clips.len() {
+        let clip = s.session.clips[c]
         if clip.track != i { continue }
-        let source = s.sources[clip.takes[0].source]
-        let color = if source.id < 0 { 0x4b515c } else { track_color(i) }
-        let name = if source.id < 0 { "${source.file} (missing)" } else if clip.takes.len() > 1 { "Comp of ${clip.takes.len()} takes" } else { source.file.clone() }
+        let source = s.session.sources[clip.takes[0].source]
+        let missing = s.loaded[clip.takes[0].source].id < 0
+        let color = if missing { 0x4b515c } else { track_color(i) }
+        let name = if missing { "${source.file} (missing)" } else if clip.takes.len() > 1 { "Comp of ${clip.takes.len()} takes" } else { source.file.clone() }
         draw_clip_box(s, clip.start, clip.frames, name, color, picked.contains(.Audio { ix: c }), mut v)
     }
     draw_crossings(s, i, mut v)
-    for c in 0..s.midi_clips.len() { if s.midi_clips[c].track == i { draw_midi_clip(s, c, picked.contains(.Midi { ix: c }), mut v) } }
+    for c in 0..s.session.midi_clips.len() { if s.session.midi_clips[c].track == i { draw_midi_clip(s, c, picked.contains(.Midi { ix: c }), mut v) } }
 }
 
 /// A MIDI clip: its notes as short strokes, and a line where each repeat begins.
 priv fn draw_midi_clip(s: State, ix: u64, picked: bool, mut v: ui.View<Msg>) {
-    let c = s.midi_clips[ix]
+    let c = s.session.midi_clips[ix]
     let start = s.frames_of(c.start)
     let end = s.frames_of(c.end())
     if s.x_of(end) < 0.0 || s.x_of(start) > s.lane_w { return }
-    draw_clip_box(s, start, end - start, "${s.tracks[c.track].name}${if c.loop_len > 0 { " (loop)" } else { "" }}${if c.take_count() > 1 { ", take ${c.take + 1}/${c.take_count()}" } else { "" }}", track_color(c.track), picked, mut v)
+    draw_clip_box(s, start, end - start, "${s.session.tracks[c.track].name}${if c.loop_len > 0 { " (loop)" } else { "" }}${if c.take_count() > 1 { ", take ${c.take + 1}/${c.take_count()}" } else { "" }}", track_color(c.track), picked, mut v)
     if c.loop_len > 0 {
         let at = c.start + c.loop_len - c.offset
         while at < c.end() {
@@ -340,11 +341,11 @@ pub fn draw_tiles(s: State, h: f32, mut v: ui.View<Msg>, paint: |Tile, mut u64, 
 
 /// The waveforms as they are heard, fades and gains included.
 priv fn draw_waves(s: State, track: u64, mut v: ui.View<Msg>) {
-    if s.tracks[track].is_midi() { return }
+    if s.session.tracks[track].is_midi() { return }
     let pieces = [p.clone() for p in track_pieces(s, track) if s.x_of(p.end) > 0.0 && s.x_of(p.start) < s.lane_w]
     if pieces.is_empty() { return }
     draw_tiles(s, LANE_H, mut v) { tile, mut room, mut g =>
-        for p in pieces { paint_wave(s, Wave { start: p.start, frames: p.end - p.start, src: p.src, gain: p.gain }, p.ramps.view_of(), s.sources[p.source].wave, tile, mut room, mut g) }
+        for p in pieces { paint_wave(s, Wave { start: p.start, frames: p.end - p.start, src: p.src, gain: p.gain }, p.ramps.view_of(), s.loaded[p.source].wave, tile, mut room, mut g) }
     }
 }
 
@@ -382,7 +383,7 @@ pub fn paint_wave(s: State, k: Wave, ramps: [EngineRamp], wave: Peaks, tile: Til
 /// Shades what two clips share, and marks where a comp changes takes.
 priv fn draw_crossings(s: State, track: u64, mut v: ui.View<Msg>) {
     for x in track_crossings(s, track) { span_fill(s, x.from, x.to, 3.0, LANE_H - 7.0, rgb(AMBER).with_alpha(0.22), mut v) }
-    for c in s.clips {
+    for c in s.session.clips {
         if c.track != track { continue }
         let runs = c.runs()
         for k in 1..runs.len() {
@@ -394,10 +395,10 @@ priv fn draw_crossings(s: State, track: u64, mut v: ui.View<Msg>) {
 
 /// The lines of fades and crossfades, and for the selected clip the handles that set the fades.
 priv fn draw_fades(s: State, track: u64, mut v: ui.View<Msg>) {
-    if s.tracks[track].is_midi() { return }
+    if s.session.tracks[track].is_midi() { return }
     v.canvas_static("fades", ui.Size { w: s.lane_w, h: LANE_H }) { mut g =>
         let room = MAX_STROKES
-        for c in s.clips {
+        for c in s.session.clips {
             if c.track != track { continue }
             let (x0, x1) = (s.x_of(c.start), s.x_of(c.end()))
             let per_frame = s.pps / SAMPLE_RATE.to_f32()
@@ -411,7 +412,7 @@ priv fn draw_fades(s: State, track: u64, mut v: ui.View<Msg>) {
         }
     }
     let .Some(ix) = s.audio_clip() else { return }
-    let c = s.clips[ix]
+    let c = s.session.clips[ix]
     if c.track != track { return }
     v.stack("handles", ui.Box { h: .Fill }) { mut v =>
         v.decorative()

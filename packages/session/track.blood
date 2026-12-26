@@ -1,0 +1,151 @@
+/// Tracks, aux returns and the master: what a strip holds, and its settings by number.
+namespace daw
+
+/// How much of a track feeds one aux return, tapped before or after the track's fader.
+@derive(Copy)
+pub struct Send { db: f32 = DB_FLOOR, pre: bool = false }
+
+/// What a track holds: takes, or notes for its instrument.
+@derive(Copy, Eq)
+pub enum TrackKind { Audio, Midi }
+
+/// A mixer strip. The aux returns and the master are strips too: they never arm and have no sends.
+pub struct Track {
+    name: str
+    /// Tells tracks apart whatever their order.
+    uid: u64 = 0
+    kind: TrackKind = .Audio
+    db: f32 = 0.0
+    pan: f32 = 0.0
+    mute: bool = false
+    solo: bool = false
+    /// Whether it records. Not saved.
+    arm: bool = false
+    /// What an audio track records: this channel of the input, from 0, or it and the next.
+    input: u32 = 0
+    stereo: bool = false
+    monitor: Monitor = .Off
+    fx: FxParams = FxParams {}
+    /// One per aux return, in the same order.
+    sends: Vec<Send> = []
+    /// The built-in instrument of a MIDI track, silent while a plugin is in `INSTRUMENT_SLOT`.
+    synth: SynthParams = SynthParams {}
+    /// What a MIDI track listens to: the CoreMIDI source of this name, or all, and a channel from 1, or all.
+    midi_from: str = ""
+    midi_channel: u32 = 0
+    /// Plugins that follow the rack, and a MIDI track's plugin instrument.
+    inserts: Vec<Insert> = []
+    autos: Vec<AutoLane> = []
+    auto_mode: AutoMode = .Read
+    /// Whether the track's automation and take lanes are unfolded.
+    show_auto: bool = false
+    show_takes: bool = false
+}
+
+/// Adding a return here, up to `MAX_AUXES`, gives it a strip and every track a send to it.
+pub fn default_auxes() -> Vec<Track> {
+    let delay = DelayParams { on: true, mix: 1.0, ..DelayParams {} }
+    let reverb = ReverbParams { on: true, mix: 1.0, ..ReverbParams {} }
+    [
+        Track { name: "Aux 1 Delay", fx: FxParams { delay, ..FxParams {} } },
+        Track { name: "Aux 2 Reverb", fx: FxParams { reverb, ..FxParams {} } },
+    ]
+}
+
+pub fn new_track(kind: TrackKind, number: u64, auxes: u64) -> Track {
+    Track { name: "${if kind == .Midi { "MIDI" } else { "Audio" }} $number", kind, sends: Vec.filled<Send>(auxes, Send {}) }
+}
+
+pub fn db_ratio(db: f32) -> f32 { std.f32.clamp((db - DB_FLOOR) / (DB_TOP - DB_FLOOR), 0.0, 1.0) }
+
+/// A filled insert slot. `status` is 0 while the plugin runs, `PLUGIN_LOADING`, or why it does not
+/// run; then it keeps its place and its `state`, so saving again never drops either. `status`, `uid` and
+/// what follows are for an app that runs plugins, and not saved.
+pub struct Insert {
+    slot: u64
+    id: str
+    name: str
+    bypass: bool = false
+    status: i32 = 0
+    state: str = ""
+    /// Who it is, wherever it moves, and where undo keeps its state. See `History.states`.
+    uid: u64 = 0
+    key: u64 = 0
+    /// Its own editor is open.
+    editing: bool = false
+    /// What it reports before this time is an echo of undoing.
+    calm_ms: u64 = 0
+}
+
+/// Where `slot`'s plugin is in the strip's `inserts`.
+pub fn Track.insert_in(t: Track, slot: u64) -> Option<u64> {
+    for i in 0..t.inserts.len() { if t.inserts[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+/// True if a plugin follows the rack; an instrument does not count.
+pub fn Track.has_effects(t: Track) -> bool {
+    for x in t.inserts { if x.slot != INSTRUMENT_SLOT { return true } }
+    false
+}
+
+pub fn Track.is_midi(t: Track) -> bool { t.kind == .Midi }
+
+pub fn Track.lane_of(t: Track, target: Target) -> Option<u64> {
+    for i in 0..t.autos.len() { if t.autos[i].target == target { return .Some(i) } }
+    .None
+}
+
+/// Every setting of a strip that has a name here, so all but a plugin's.
+pub fn Track.targets(t: Track) -> Vec<Target> {
+    let all = [Target { kind: VOLUME }, Target { kind: PAN }]
+    for a in 0..t.sends.len() { all.push(Target { kind: SEND, param: a.to_u32() }) }
+    if t.is_midi() { for i in DETUNE_IX..SYNTH_WORDS { if synth_name(i) != "" { all.push(Target.synth(i)) } } }
+    for i in 0..FX_WORDS { if fx_name(i) != "" { all.push(Target.fx(i)) } }
+    all
+}
+
+/// Where a strip's own control stands.
+pub fn Track.height(t: Track, at: Target) -> f32 {
+    if at.kind == VOLUME { return db_ratio(t.db) }
+    if at.kind == PAN { return (t.pan + 1.0) * 0.5 }
+    if at.kind == SEND { return if at.param.to_u64() < t.sends.len() { db_ratio(t.sends[at.param.to_u64()].db) } else { 0.0 } }
+    if at.kind == FX { return fx_range(at.param).ratio(t.fx.get(at.param)) }
+    if at.kind == SYNTH { return synth_range(at.param).ratio(t.synth.get(at.param)) }
+    0.0
+}
+
+pub fn Track.set_height(mut t: Track, at: Target, height: f32) {
+    let h = std.f32.clamp(height, 0.0, 1.0)
+    let db = DB_FLOOR + h * (DB_TOP - DB_FLOOR)
+    if at.kind == VOLUME { t.db = db }
+    else if at.kind == PAN { t.pan = h * 2.0 - 1.0 }
+    else if at.kind == SEND { if at.param.to_u64() < t.sends.len() { t.sends[at.param.to_u64()].db = db } }
+    else if at.kind == FX { t.fx.set(at.param, fx_range(at.param).at(h)) }
+    else if at.kind == SYNTH { t.synth.set(at.param, synth_range(at.param).at(h)) }
+}
+
+/// Points put between two of an old size lane, so that the decay it becomes takes the same course.
+priv const STEPS: u64 = 16
+
+/// Before the reverb had a decay in seconds its size set how long it rang, and all lines were as long
+/// as they now are at middle size. Its automation moves to the decay as well.
+pub fn Track.renew_rack(mut t: Track) {
+    t.fx.room.decay_s = old_decay(t.fx.reverb.size)
+    t.fx.reverb.size = 0.5
+    for a in mut t.autos {
+        if a.target != Target.fx(SIZE_IX) { continue }
+        a.target = Target.fx(DECAY_IX)
+        a.name = "Reverb Decay"
+        let old = std.mem.take(mut a.points)
+        for i in 0..old.len() {
+            a.points.push(AutoPoint { at: old[i].at, value: DECAY_S.ratio(old_decay(old[i].value)) })
+            if i + 1 == old.len() || old[i + 1].value == old[i].value { continue }
+            let span = old[i + 1].at - old[i].at
+            for k in 1..STEPS {
+                let at = old[i].at + span * k / STEPS
+                if at > a.points[a.points.len() - 1].at && at < old[i + 1].at { a.points.push(AutoPoint { at, value: DECAY_S.ratio(old_decay(auto_at(old.view_of(), at, 0))) }) }
+            }
+        }
+    }
+}

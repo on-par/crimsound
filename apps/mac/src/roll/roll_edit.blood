@@ -175,9 +175,9 @@ pub fn clamp_roll(mut s: State) {
     s.roll.top = std.f32.clamp(s.roll.top, std.f32.min(s.roll_rows(), 128.0), 128.0)
     let most: u64 = 0
     if s.roll_clip() is .Some(ix) {
-        let (_, to) = s.midi_clips[ix].region()
-        let n = s.midi_clips[ix].notes.len()
-        most = std.num.max(to, if n > 0 { s.midi_clips[ix].notes[n - 1].start } else { 0 })
+        let (_, to) = s.session.midi_clips[ix].region()
+        let n = s.session.midi_clips[ix].notes.len()
+        most = std.num.max(to, if n > 0 { s.session.midi_clips[ix].notes[n - 1].start } else { 0 })
     }
     s.roll.view = std.f64.clamp(s.roll.view, 0.0, most.to_f64())
 }
@@ -185,7 +185,7 @@ pub fn clamp_roll(mut s: State) {
 /// The tick of the clip's content the playhead is at, if it is in the clip.
 priv fn State.roll_head(s: State) -> Option<u64> {
     let .Some(ix) = s.roll_clip() else { return .None }
-    s.midi_clips[ix].content_at(s.ticks_at(s.engine.position))
+    s.session.midi_clips[ix].content_at(s.ticks_at(s.engine.position))
 }
 
 priv fn State.roll_shows(s: State, tick: u64) -> bool { s.roll_x(tick) >= 0.0 && s.roll_x(tick) <= s.roll_width() }
@@ -229,12 +229,12 @@ pub fn zoom_roll(mut s: State, x: f32, y: f32, at_x: f32, at_y: f32) {
 /// Shows the part of the clip that plays, and all its notes if the rows can be low enough.
 pub fn fit_roll(mut s: State) {
     let .Some(ix) = s.roll_clip() else { return }
-    let (from, to) = s.midi_clips[ix].region()
+    let (from, to) = s.session.midi_clips[ix].region()
     s.roll.per_beat = std.f32.clamp(s.roll_width() / ((to - from).to_f32() / PPQ.to_f32()), PER_BEAT_MIN, PER_BEAT_MAX)
     s.roll.view = from.to_f64()
     let low: u32 = 127
     let high: u32 = 0
-    for n in s.midi_clips[ix].notes {
+    for n in s.session.midi_clips[ix].notes {
         low = std.num.min(low, n.pitch)
         high = std.num.max(high, n.pitch)
     }
@@ -254,12 +254,12 @@ pub fn toggle_follow(mut s: State) {
 
 /// The clip's notes in order again, and what the engine plays of them.
 priv fn changed(mut s: State, ix: u64) needs { Audio, std.sys.Stdio } {
-    s.midi_clips[ix].tidy()
-    sync_notes(s, s.midi_clips[ix].track)
+    s.session.midi_clips[ix].tidy()
+    sync_notes(s, s.session.midi_clips[ix].track)
 }
 
 priv fn begin(mut s: State, ix: u64) {
-    s.roll_base = RollBase { clip: ix, len: s.midi_clips[ix].len, notes: s.midi_clips[ix].notes.clone(), controls: s.midi_clips[ix].controls.clone() }
+    s.roll_base = RollBase { clip: ix, len: s.session.midi_clips[ix].len, notes: s.session.midi_clips[ix].notes.clone(), controls: s.session.midi_clips[ix].controls.clone() }
 }
 
 /// Lets go of what is dragged in the piano roll: something else is about to change the clip.
@@ -270,38 +270,38 @@ pub fn drop_roll_drag(mut s: State) {
 /// Deletes the selected notes. False if the piano roll is closed or has none selected.
 pub fn delete_notes(mut s: State) -> bool needs { Audio, std.sys.Stdio } {
     let .Some(ix) = s.roll_clip() else { return false }
-    if !s.roll.open || !s.midi_clips[ix].any_selected() { return false }
+    if !s.roll.open || !s.session.midi_clips[ix].any_selected() { return false }
     s.drag = .Nothing
-    s.midi_clips[ix].notes = [n for n in s.midi_clips[ix].notes if !n.selected]
+    s.session.midi_clips[ix].notes = [n for n in s.session.midi_clips[ix].notes if !n.selected]
     changed(mut s, ix)
     true
 }
 
 pub fn select_all_notes(mut s: State) {
-    if s.roll_clip() is .Some(ix) { for n in mut s.midi_clips[ix].notes { n.selected = true } }
+    if s.roll_clip() is .Some(ix) { for n in mut s.session.midi_clips[ix].notes { n.selected = true } }
 }
 
 /// Mutes the selected notes, or lets them sound again if all of them are muted.
 pub fn mute_notes(mut s: State) needs { Audio, std.sys.Stdio } {
     let .Some(ix) = s.roll_clip() else { return }
     let sounding = false
-    for n in s.midi_clips[ix].notes { sounding = sounding || (n.selected && !n.mute) }
-    if !s.midi_clips[ix].any_selected() {
+    for n in s.session.midi_clips[ix].notes { sounding = sounding || (n.selected && !n.mute) }
+    if !s.session.midi_clips[ix].any_selected() {
         s.message = "Select the notes to mute"
         return
     }
-    for n in mut s.midi_clips[ix].notes { if n.selected { n.mute = sounding } }
+    for n in mut s.session.midi_clips[ix].notes { if n.selected { n.mute = sounding } }
     changed(mut s, ix)
 }
 
 /// Moves the selected notes by keys.
 pub fn nudge(mut s: State, ticks: i64, rise: Rise) needs { Audio, std.sys.Stdio } {
     let .Some(ix) = s.roll_clip() else { return }
-    if !s.midi_clips[ix].any_selected() { return }
-    let (from, _) = s.midi_clips[ix].region()
-    let by = s.roll.fitting(s.midi_clips[ix].notes, rise)
-    s.midi_clips[ix].notes = s.roll.moved(s.midi_clips[ix].notes, from, ticks, by, false)
-    s.midi_clips[ix].make_room()
+    if !s.session.midi_clips[ix].any_selected() { return }
+    let (from, _) = s.session.midi_clips[ix].region()
+    let by = s.roll.fitting(s.session.midi_clips[ix].notes, rise)
+    s.session.midi_clips[ix].notes = s.roll.moved(s.session.midi_clips[ix].notes, from, ticks, by, false)
+    s.session.midi_clips[ix].make_room()
     changed(mut s, ix)
 }
 
@@ -319,13 +319,13 @@ priv fn Roll.line_near(r: Roll, tick: u64, step: u64) -> u64 {
 /// Moves the starts of the selected notes, or of all if none is, towards the grid. Lengths stay.
 pub fn quantize(mut s: State) needs { Audio, std.sys.Stdio } {
     let .Some(ix) = s.roll_clip() else { return }
-    let some = s.midi_clips[ix].any_selected()
+    let some = s.session.midi_clips[ix].any_selected()
     let step = s.grid()
     let r = s.roll
-    let (from, to) = s.midi_clips[ix].region()
-    let loops = s.midi_clips[ix].loop_len > 0
+    let (from, to) = s.session.midi_clips[ix].region()
+    let loops = s.session.midi_clips[ix].loop_len > 0
     let count: u64 = 0
-    for n in mut s.midi_clips[ix].notes {
+    for n in mut s.session.midi_clips[ix].notes {
         if some && !n.selected { continue }
         count += 1
         let line = r.line_near(n.start, step)
@@ -346,8 +346,8 @@ pub fn quantize(mut s: State) needs { Audio, std.sys.Stdio } {
 /// The topmost note at a point of the piano roll.
 priv fn note_at(s: State, ix: u64, x: f32, pitch: u32) -> Option<u64> {
     let found: Option<u64> = .None
-    for i in s.midi_clips[ix].notes_between(s.roll_tick(x - 4.0).to_u64(), s.roll_tick(x).to_u64() + 1) {
-        let n = s.midi_clips[ix].notes[i]
+    for i in s.session.midi_clips[ix].notes_between(s.roll_tick(x - 4.0).to_u64(), s.roll_tick(x).to_u64() + 1) {
+        let n = s.session.midi_clips[ix].notes[i]
         if n.pitch == pitch && x >= s.roll_x(n.start) && x < std.f32.max(s.roll_x(n.start + n.len), s.roll_x(n.start) + 4.0) { found = .Some(i) }
     }
     found
@@ -374,16 +374,16 @@ priv fn grid_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
     s.roll.menu = .Closed
     if note_at(s, ix, p.x, pitch) is .Some(i) {
         if p.clicks == 2 {
-            s.midi_clips[ix].select_only(.Some(i))
+            s.session.midi_clips[ix].select_only(.Some(i))
             let _ = delete_notes(mut s)
             return
         }
-        let n = s.midi_clips[ix].notes[i]
+        let n = s.session.midi_clips[ix].notes[i]
         if p.shift && n.selected {
-            s.midi_clips[ix].notes[i].selected = false
+            s.session.midi_clips[ix].notes[i].selected = false
             return
         }
-        if p.shift { s.midi_clips[ix].notes[i].selected = true } else if !n.selected { s.midi_clips[ix].select_only(.Some(i)) }
+        if p.shift { s.session.midi_clips[ix].notes[i].selected = true } else if !n.selected { s.session.midi_clips[ix].select_only(.Some(i)) }
         let x = s.roll_x(n.start)
         let width = s.roll_x(n.start + n.len) - x
         let left = p.x - x < std.f32.min(NOTE_EDGE, width * 0.25)
@@ -394,7 +394,7 @@ priv fn grid_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
         return
     }
     if s.roll.tool == .Select && p.clicks < 2 {
-        if !p.shift { s.midi_clips[ix].select_only(.None) }
+        if !p.shift { s.session.midi_clips[ix].select_only(.None) }
         begin(mut s, ix)
         let at = s.roll.top - p.y / s.roll.row
         s.drag = .Marquee { from: tick, pitch: at, to: tick, to_pitch: at }
@@ -405,18 +405,18 @@ priv fn grid_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
 
 /// Adds a note, which goes on to be stretched.
 priv fn draw_new(mut s: State, ix: u64, start: u64, pitch: u32, x: f32) needs { Audio, std.sys.Stdio } {
-    let (from, to) = s.midi_clips[ix].region()
-    if start < from || (s.midi_clips[ix].loop_len > 0 && start >= to) || start > MOST_TICKS {
+    let (from, to) = s.session.midi_clips[ix].region()
+    if start < from || (s.session.midi_clips[ix].loop_len > 0 && start >= to) || start > MOST_TICKS {
         s.message = "That is outside the clip"
         return
     }
-    s.midi_clips[ix].select_only(.None)
+    s.session.midi_clips[ix].select_only(.None)
     let len = if s.roll.last_len > 0 { s.roll.last_len } else { s.grid() }
-    s.midi_clips[ix].notes.push(Note { start, len, pitch, velocity: NEW_VELOCITY, selected: true })
-    s.midi_clips[ix].tidy()
+    s.session.midi_clips[ix].notes.push(Note { start, len, pitch, velocity: NEW_VELOCITY, selected: true })
+    s.session.midi_clips[ix].tidy()
     begin(mut s, ix)
     for i in 0..s.roll_base.notes.len() { if s.roll_base.notes[i].selected { s.drag = .SizeNotes { ix: i, left: false, from_x: x, moved: false } } }
-    s.midi_clips[ix].make_room()
+    s.session.midi_clips[ix].make_room()
     audition(mut s, .Some(pitch))
     changed(mut s, ix)
 }
@@ -424,7 +424,7 @@ priv fn draw_new(mut s: State, ix: u64, start: u64, pitch: u32, x: f32) needs { 
 priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdio } {
     let tick = s.roll_tick(p.x)
     let step = s.grid_for(p)
-    let (from, _) = s.midi_clips[ix].region()
+    let (from, _) = s.session.midi_clips[ix].region()
     match s.drag {
         .MoveNotes { ix: i, grab, from_x, from_y, moved, copy } => {
             if !moved && (p.x - from_x).abs() <= DRAG_START && (p.y - from_y).abs() <= DRAG_START { return }
@@ -434,9 +434,9 @@ priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
             let start = if (p.x - from_x).abs() > DRAG_START { nearest(tick - grab, step) } else { anchor.start }
             let row = s.roll_pitch(p.y)
             let rise = if row == anchor.pitch { Rise.Level } else { s.roll.fitting(s.roll_base.notes, .Steps { n: s.roll.steps(anchor.pitch, s.roll.snapped(row)) }) }
-            s.midi_clips[ix].notes = s.roll.moved(s.roll_base.notes, from, start.to_i64() - anchor.start.to_i64(), rise, copy)
-            s.midi_clips[ix].len = s.roll_base.len
-            s.midi_clips[ix].make_room()
+            s.session.midi_clips[ix].notes = s.roll.moved(s.roll_base.notes, from, start.to_i64() - anchor.start.to_i64(), rise, copy)
+            s.session.midi_clips[ix].len = s.roll_base.len
+            s.session.midi_clips[ix].make_room()
             audition(mut s, s.roll.lift(anchor.pitch, rise))
             changed(mut s, ix)
         }
@@ -458,9 +458,9 @@ priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
                 } else { n.len = std.num.clamp(n.len.to_i64() + by, std.num.min(least, n.len).to_i64(), MOST_TICKS.to_i64()).to_u64() }
             }
             s.roll.last_len = out[i].len
-            s.midi_clips[ix].notes = out
-            s.midi_clips[ix].len = s.roll_base.len
-            s.midi_clips[ix].make_room()
+            s.session.midi_clips[ix].notes = out
+            s.session.midi_clips[ix].len = s.roll_base.len
+            s.session.midi_clips[ix].make_room()
             changed(mut s, ix)
         }
         .Marquee { from: began, pitch, .. } => {
@@ -470,10 +470,10 @@ priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
             let right = std.f64.max(began, tick)
             let low = std.f32.min(pitch, to_pitch)
             let high = std.f32.max(pitch, to_pitch)
-            for i in 0..s.midi_clips[ix].notes.len() {
-                let n = s.midi_clips[ix].notes[i]
+            for i in 0..s.session.midi_clips[ix].notes.len() {
+                let n = s.session.midi_clips[ix].notes[i]
                 let inside = n.start.to_f64() < right && (n.start + n.len).to_f64() > left && n.pitch.to_f32() < high && n.pitch.to_f32() + 1.0 > low
-                s.midi_clips[ix].notes[i].selected = inside || s.roll_base.notes[i].selected
+                s.session.midi_clips[ix].notes[i].selected = inside || s.roll_base.notes[i].selected
             }
         }
         _ => {}
@@ -508,15 +508,15 @@ pub fn velocity_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio }
     if p.kind == .Down {
         let own: Option<f32> = .None
         let count: u64 = 0
-        for n in s.midi_clips[ix].notes { if n.selected { count += 1 } }
+        for n in s.session.midi_clips[ix].notes { if n.selected { count += 1 } }
         let (lo, hi) = stalks_between(s, ix, p.x - HIT, p.x + HIT)
-        for i in lo..hi { if s.midi_clips[ix].notes[i].selected { own = .Some(s.midi_clips[ix].notes[i].velocity.to_f32()) } }
+        for i in lo..hi { if s.session.midi_clips[ix].notes[i].selected { own = .Some(s.session.midi_clips[ix].notes[i].velocity.to_f32()) } }
         // One selected note is most often just the last one drawn.
         s.drag = if own is .Some(from) && count > 1 && !p.opt { .ShiftVelocity { from } } else { .DrawVelocity { from_x: p.x, x: p.x, value, away: false, chosen: p.opt } }
     }
     match s.drag {
-        .ShiftVelocity { from } => for i in 0..s.midi_clips[ix].notes.len() {
-            if s.midi_clips[ix].notes[i].selected { s.midi_clips[ix].notes[i].velocity = velocity_of(s.roll_base.notes[i].velocity.to_f32() + value - from) }
+        .ShiftVelocity { from } => for i in 0..s.session.midi_clips[ix].notes.len() {
+            if s.session.midi_clips[ix].notes[i].selected { s.session.midi_clips[ix].notes[i].velocity = velocity_of(s.roll_base.notes[i].velocity.to_f32() + value - from) }
         }
         .DrawVelocity { from_x, x, value: was, away, chosen } => {
             let swept = away || (p.x - from_x).abs() > HIT
@@ -530,7 +530,7 @@ pub fn velocity_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio }
 
 /// The notes that start between two places of the view, as the first and the one after the last.
 pub fn stalks_between(s: State, ix: u64, x0: f32, x1: f32) -> (u64, u64) {
-    let c = s.midi_clips[ix]
+    let c = s.session.midi_clips[ix]
     let from = c.note_from(std.f64.ceil(s.roll_tick(x0)).to_u64())
     (from, std.num.max(from, c.note_from(s.roll_tick(x1).to_u64() + 1)))
 }
@@ -541,15 +541,15 @@ priv fn draw_velocities_between(mut s: State, ix: u64, x0: f32, v0: f32, x1: f32
     let (lo, hi) = stalks_between(s, ix, std.f32.min(x0, x1), std.f32.max(x0, x1))
     let i = lo
     while i < hi {
-        let start = s.midi_clips[ix].notes[i].start
+        let start = s.session.midi_clips[ix].notes[i].start
         let end = i
         let picks = chosen
-        while end < hi && s.midi_clips[ix].notes[end].start == start {
-            picks = picks || s.midi_clips[ix].notes[end].selected
+        while end < hi && s.session.midi_clips[ix].notes[end].start == start {
+            picks = picks || s.session.midi_clips[ix].notes[end].selected
             end += 1
         }
         let along = if x1 == x0 { 1.0 } else { std.f32.clamp((s.roll_x(start) - x0) / (x1 - x0), 0.0, 1.0) }
-        for k in i..end { if !picks || s.midi_clips[ix].notes[k].selected { s.midi_clips[ix].notes[k].velocity = velocity_of(std.f32.lerp(v0, v1, along)) } }
+        for k in i..end { if !picks || s.session.midi_clips[ix].notes[k].selected { s.session.midi_clips[ix].notes[k].velocity = velocity_of(std.f32.lerp(v0, v1, along)) } }
         i = end
     }
 }
@@ -594,7 +594,7 @@ priv fn MidiClip.lane_channel(c: MidiClip, l: RollLane) -> u32 {
 
 /// The controller of the lane whose point is nearest to a place, if it is on it.
 priv fn control_near(s: State, ix: u64, x: f32, y: f32) -> Option<u64> {
-    let c = s.midi_clips[ix]
+    let c = s.session.midi_clips[ix]
     let found: Option<u64> = .None
     let least = HIT + 2.0
     for i in c.control_from(s.roll_tick(x - HIT).to_u64())..c.controls.len() {
@@ -612,7 +612,7 @@ priv fn control_near(s: State, ix: u64, x: f32, y: f32) -> Option<u64> {
 
 /// The tick a controller at `x` is put at: on the grid, and where the clip plays.
 priv fn control_tick(s: State, ix: u64, p: Pointer) -> u64 {
-    let (from, to) = s.midi_clips[ix].region()
+    let (from, to) = s.session.midi_clips[ix].region()
     let at = nearest(s.roll_tick(p.x), s.grid_for(p))
     if at < from { from } else if at >= to { std.num.max(to - std.num.min(s.grid_for(p), to - from), from) } else { at }
 }
@@ -627,13 +627,13 @@ priv fn control_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.S
     }
     if control_near(s, ix, p.x, p.y) is .Some(i) {
         if p.clicks == 2 {
-            let gone = s.midi_clips[ix].controls[i]
-            s.midi_clips[ix].controls = [e for e in s.midi_clips[ix].controls if !(e.at == gone.at && e.same(gone))]
+            let gone = s.session.midi_clips[ix].controls[i]
+            s.session.midi_clips[ix].controls = [e for e in s.session.midi_clips[ix].controls if !(e.at == gone.at && e.same(gone))]
             changed(mut s, ix)
         } else { s.drag = .MoveControl { ix: i, from_x: p.x, from_y: p.y, moved: false } }
         return
     }
-    let (from, to) = s.midi_clips[ix].region()
+    let (from, to) = s.session.midi_clips[ix].region()
     let tick = s.roll_tick(p.x)
     if tick < from.to_f64() || tick >= to.to_f64() {
         s.message = "That is outside the clip"
@@ -662,7 +662,7 @@ priv fn control_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.S
             let out = [e for e in s.roll_base.controls if !(e.same(own) && (e.at == own.at || e.at == at))]
             out.push(now)
             sort_controls(mut out)
-            s.midi_clips[ix].controls = out
+            s.session.midi_clips[ix].controls = out
             changed(mut s, ix)
         }
         .DrawControl { at, value } => {
@@ -680,7 +680,7 @@ priv fn control_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.S
 /// is level and goes on to the right one is enough.
 priv fn draw_controls(mut s: State, ix: u64, at: u64, from: f32, to: u64, value: f32, step: u64) needs { Audio, std.sys.Stdio } {
     let lane = s.roll.lane
-    let channel = s.midi_clips[ix].lane_channel(lane)
+    let channel = s.session.midi_clips[ix].lane_channel(lane)
     let line: Vec<Control> = []
     if to > at {
         let held = lane.control(at, channel, from)
@@ -701,13 +701,13 @@ priv fn draw_controls(mut s: State, ix: u64, at: u64, from: f32, to: u64, value:
         if to == at { line.push(lane.control(to, channel, value)) }
     }
     let out: Vec<Control> = []
-    for e in s.midi_clips[ix].controls {
+    for e in s.session.midi_clips[ix].controls {
         let covered = if to > at { e.at > at && e.at <= to } else if to < at { e.at >= to && e.at < at } else { e.at == at }
         if !covered || !lane.holds(e) || e.channel != channel { out.push(e) }
     }
     for e in line { out.push(e) }
     sort_controls(mut out)
-    s.midi_clips[ix].controls = out
+    s.session.midi_clips[ix].controls = out
     changed(mut s, ix)
 }
 
@@ -716,7 +716,7 @@ priv fn erase_controls(mut s: State, ix: u64, x0: f32, x1: f32) needs { Audio, s
     let lane = s.roll.lane
     let from = s.roll_tick(x0)
     let to = s.roll_tick(x1)
-    let count = s.midi_clips[ix].controls.len()
-    s.midi_clips[ix].controls = [e for e in s.midi_clips[ix].controls if !lane.holds(e) || e.at.to_f64() < from || e.at.to_f64() > to]
-    if s.midi_clips[ix].controls.len() != count { changed(mut s, ix) }
+    let count = s.session.midi_clips[ix].controls.len()
+    s.session.midi_clips[ix].controls = [e for e in s.session.midi_clips[ix].controls if !lane.holds(e) || e.at.to_f64() < from || e.at.to_f64() > to]
+    if s.session.midi_clips[ix].controls.len() != count { changed(mut s, ix) }
 }

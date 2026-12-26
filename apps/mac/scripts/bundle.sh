@@ -1,21 +1,23 @@
 #!/bin/zsh
-# Builds build/CrimSound.app from build/crimsound, which it compiles first unless SKIP_BUILD is set.
+# Builds build/CrimSound.app from build/crimsound and build/crimsound-mcp, which it compiles first unless SKIP_BUILD is set.
 # BLOOD names another compiler command, LAME another folder with lib/libmp3lame.0.dylib.
 set -euo pipefail
 cd "${0:A:h}/../../.." # the repository: Blood's store and build/ are there
 mac=apps/mac
 program=build/crimsound
+helper=build/crimsound-mcp
 app=build/CrimSound.app
 new=build/CrimSound.new
 LAME=${LAME:-/opt/homebrew/opt/lame}
 
-[[ -n ${SKIP_BUILD:-} ]] || ${=BLOOD:-blood} build daw.main -o $program
-[[ -x $program ]] || { echo "bundle: $program is missing" >&2; exit 1 }
+[[ -n ${SKIP_BUILD:-} ]] || { ${=BLOOD:-blood} build daw.main -o $program && ${=BLOOD:-blood} build crimsound_mcp.main -o $helper }
+for file in $program $helper; do [[ -x $file ]] || { echo "bundle: $file is missing" >&2; exit 1 }; done
 
 # Built beside its place, so that a failure leaves the last good one.
 rm -rf $new
 mkdir -p $new/Contents/{MacOS,Resources,Frameworks}
 cp $program $new/Contents/MacOS/CrimSound
+cp $helper $new/Contents/MacOS/crimsound-mcp
 cp $mac/scripts/Info.plist $new/Contents/Info.plist
 oldest=$(vtool -show-build $program | awk '$1 == "minos" { print $2; exit }')
 plutil -replace LSMinimumSystemVersion -string $oldest $new/Contents/Info.plist
@@ -62,7 +64,7 @@ else
 fi
 
 # Ad hoc, the libraries first. Without the hardened runtime, which would refuse other makers' plugins.
-for file in $frameworks/*.dylib(N); do codesign --force --sign - $file; done
+for file in $frameworks/*.dylib(N) $new/Contents/MacOS/crimsound-mcp; do codesign --force --sign - $file; done
 codesign --force --sign - --entitlements $mac/scripts/CrimSound.entitlements $new
 codesign --verify --deep --strict $new
 

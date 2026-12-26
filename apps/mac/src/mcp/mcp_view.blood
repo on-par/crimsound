@@ -1,9 +1,61 @@
-/// The MCP server's page in the settings.
+/// The MCP server's page in the settings: its switch, how it is, and what adds it to each AI program.
 namespace daw
 
+priv fn mcp_line(mut v: ui.View<Msg>, key: str, text: str, color: u32) { v.text_box(key, text, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, color, .Left))) }
+
+/// What adds the helper to an AI program: its name, where that goes, and the text.
+pub fn mcp_ways(helper: str) -> Vec<(str, str, str)> {
+    let path = shell_quoted(helper)
+    [
+        ("Claude Code", "in Terminal", "claude mcp add --scope user crimsound -- $path")
+        ("Codex", "in Terminal", "codex mcp add crimsound -- $path")
+        ("OpenCode", "in Terminal", "opencode mcp add --global crimsound -- $path")
+        ("Copilot", "in ~/.copilot/mcp-config.json", "{\"mcpServers\":{\"crimsound\":{\"type\":\"local\",\"command\":${std.json.encode(helper.clone())},\"args\":[],\"tools\":[\"*\"]}}}")
+    ]
+}
+
+/// A path as one word of a shell, whatever is in it.
+priv fn shell_quoted(path: str) -> str {
+    for b in std.bytes.of_str(path) {
+        let plain = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 45 && b <= 57) || b == 95
+        if !plain { return "'${path.replace("'", "'\\''")}'" }
+    }
+    path.clone()
+}
+
+/// How the server is, and whether that needs attention.
+pub fn State.mcp_status_text(s: State) -> (str, bool) {
+    if !s.settings.mcp_on { return ("Off: nothing listens.", false) }
+    match s.mcp.status {
+        0 => (if s.mcp.clients == 0 { "On. No AI program is connected." } else if s.mcp.clients == 1 { "On. 1 AI program is connected." } else { "On. ${s.mcp.clients} AI programs are connected." }, false)
+        ERR_GATE_TAKEN => ("Another CrimSound has it. Quit that one, then turn this off and on again.", true)
+        ERR_GATE_PATH => ("It cannot listen: the path of your home folder is too long.", true)
+        ERR_GATE_FOLDER => ("It cannot listen: its folder in Application Support is not yours alone.", true)
+        _ => ("It cannot listen (status ${s.mcp.status}). Turn it off and on again.", true)
+    }
+}
+
 /// What takes the place of the other settings.
-pub fn draw_mcp_page(_s: State, mut v: ui.View<Msg>) {
+pub fn draw_mcp_page(s: State, mut v: ui.View<Msg>) {
+    let on = s.settings.mcp_on
     caption(mut v, "mcp_cap", "MCP SERVER (EXPERIMENTAL)")
+    v.row("mcp", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+        v.text_box("label", "Let AI programs on this Mac read and change the open project", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        chip(mut v, "switch", if on { "On" } else { "Off" }, on, GREEN, 40.0, .Settings(.ToggleLab { lab: .Mcp }))
+    }
+    let (text, bad) = s.mcp_status_text()
+    mcp_line(mut v, "status", text, if bad { AMBER } else { MUTED })
+    mcp_line(mut v, "who", "Only programs that you run yourself, never over a network.", MUTED)
+    mcp_line(mut v, "sent", "What they read goes to their AI: names, notes and settings. Never audio.", MUTED)
+    mcp_line(mut v, "not", "They cannot record, export, open or save. Undo takes back what they change.", MUTED)
+    if s.mcp.helper != "" {
+        if !s.mcp.helper_there { mcp_line(mut v, "gone", "The helper is not built yet: run make mcp.", AMBER) }
+        for (name, place, what) in mcp_ways(s.mcp.helper) {
+            caption(mut v, "${name}_label", "To add it to $name, $place:")
+            let look = v.style(ui.Style { bg: .Some(rgb(CONTROL)), radius: 4.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(6.0, 3.0), ..ink(11.0, ui.FACE_MEDIUM, TEXT, .Left) })
+            v.field(name, name, what, ui.FieldSpec { h: .Fixed { pt: 22.0 }, style: look }) { move _text => Msg.Mcp(.Typed) }
+        }
+    }
     v.row("foot", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
         chip(mut v, "back", "Back", false, LIT, 64.0, .Mcp(.ShowPage { on: false }))
         v.space()

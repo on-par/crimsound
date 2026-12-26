@@ -1,6 +1,7 @@
-// Stands in for files.m and player.m in `blood test`, which runs on the Mac, where there is no UIKit. Nothing is heard: the
+// Stands in for files.m, speech.m and player.m in `blood test`, which runs on the Mac, where there is no UIKit. Nothing is heard: the
 // tests ask for the engine's sound themselves, and measure it.
 #include "player.h"
+#include "speech.h"
 #include "../../../packages/engine/ffi/internal.h"
 #include "../../../packages/engine/ffi/host_time.h"
 #include <math.h>
@@ -11,6 +12,14 @@
 void crimsound_files_wish(uint32_t what, const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
     (void)what; (void)a; (void)a_len; (void)b; (void)b_len;
 }
+
+void crimsound_speech_start(const uint8_t *terms, size_t len) { (void)terms; (void)len; }
+void crimsound_speech_stop(void) {}
+void crimsound_speech_cancel(void) {}
+int32_t crimsound_speech_state(int32_t *why, float *peak) { *why = 0; *peak = 0; return SPEECH_IDLE; }
+int64_t crimsound_speech_text(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+uint64_t crimsound_speech_clock(void) { return 0; }
+uint32_t crimsound_speech_random(void) { return 0; }
 
 // Only one thread may render at a time.
 static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;

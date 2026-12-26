@@ -9,6 +9,7 @@ A device on the local network can control CrimSound once it is paired. This is o
 | `apps/mac/src/remote` | The settings page and the service. `remote_session.blood` alone turns commands into ordinary messages and the session into state |
 | `packages/remote-link` | The other end of the connection: finds Macs, pairs, keeps the keys. For the two below |
 | `apps/ios/src/remote` | The iPhone app's Remote page |
+| `apps/ios/src/compose` | The iPhone app's Compose page |
 | `apps/remote-client` | A client for the terminal |
 
 ## Who gets in
@@ -75,6 +76,15 @@ There is nothing else: no files, no projects, no plugins. The Mac's own rules ho
 - In the background it hangs up, and it connects again afterwards: iOS stops the app there, or while the iPhone plays a project, lets it go on without anyone to see the Mac. A take goes on without it.
 - It resolves the Mac's Bonjour name and connects to the address: a connection to the name itself goes on looking after TLS has failed, and never says that the key was refused.
 - Its keys are in the iPhone's keychain, for this device alone and only while it is unlocked, one for each Mac by its name.
+
+**Compose** sends requests in words to the Mac it is connected to, and shows what the Mac's `log` says of them. The iPhone composes nothing itself.
+
+- It checks what is missing in this order, and says the first thing that is: a paired Mac, a connection, `on`, `allowed`, `ready`. Until nothing is missing it sends nothing, and keeps the words in the field.
+- One request is under way at a time. It has a `req` of its own, `ph-` with the time, a random number and a count, and it keeps that name until it is over: after 3 seconds without an answer, and after a new connection, it goes out again under the same name, unless the Mac took it or the `log` has it. The Mac carries out a name once. So a lost connection neither loses a request nor runs it twice. Only the answer to the last try counts.
+- A refused request, and one that was taken but is in no `log`, puts its words back into the field. The iPhone keeps nothing of a request that is over, beyond the `log` the Mac sends. It goes to no other Mac than the one it was meant for.
+- A question from the Mac is answered by the next request. Versions are chosen with `compose_pick`, on the last exchange only, and only on one a device began: the Mac's own start with `mac-`.
+- **Hold to Talk** listens while it is held, or from one tap to the next. Only the iPhone recognises the words: `apps/ios/host/speech.m` asks for recognition on the device, and does not listen at all where there is none for the language. No audio is stored or sent, and the Mac gets text only. What is heard goes into the field, where it can be changed, and is sent with **Send**. If the iPhone may not or cannot listen, it says why, and typing still works.
+- While it listens, the iPhone's own playing stops. In the background it stops listening.
 
 ## Trying it
 

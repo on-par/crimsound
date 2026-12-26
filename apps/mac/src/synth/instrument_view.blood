@@ -1,9 +1,15 @@
 /// The rack for a MIDI track: its instrument, and the built-in synth's settings.
 namespace daw
 
-/// What the rack shows of the built-in synth.
+/// What the rack shows of the built-in synth. A drum kit has only the presets and the drums, which no other sound has.
 @derive(Copy, Eq)
-pub enum SynthPage { Presets, Sound, Motion }
+pub enum SynthPage { Presets, Sound, Motion, Drums }
+
+/// The page there is for a sound, where `picked` is the one that was asked for last.
+priv fn page_for(p: SynthParams, picked: SynthPage) -> SynthPage {
+    if (p.kit != 0) == (picked == .Drums) { return picked }
+    .Presets
+}
 
 /// Columns of bars beside the instrument's own: the pages are equally wide.
 priv const PAGE_COLUMNS: f32 = 7.0
@@ -22,9 +28,8 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
         return
     }
     // Every panel takes padding, and every bar but the first a gap.
-    // Drums have nothing to set but their level.
-    let page = if t.synth.kit != 0 { SynthPage.Presets } else { s.synth_page }
-    let panels: f32 = match page { .Presets => 2.0, .Sound => 5.0, .Motion => 4.0 }
+    let page = page_for(t.synth, s.synth_page)
+    let panels: f32 = match page { .Presets | .Drums => 2.0, .Sound => 5.0, .Motion => 4.0 }
     let columns = PAGE_COLUMNS + 2.0
     let w = std.f32.floor((room - (columns - 1.0) * GAP - 2.0 * panels * PAD) / columns)
     let p = t.synth
@@ -42,6 +47,7 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
             draw_envelope(s, p, track, false, w, mut v)
             draw_lfo(s, p, track, w, mut v)
         }
+        .Drums => draw_drums(p, track, w, mut v)
     }
 }
 
@@ -54,6 +60,8 @@ priv fn draw_synth_source(s: State, page: SynthPage, track: u64, w: f32, mut v: 
         column(mut v, "pages", w) { mut v =>
             if t.synth.kit != 0 {
                 synth_knob(s, track, LEVEL_IX, w, 0.0, 0.0, mut v)
+                small_chip(mut v, "presets", "Presets", page == .Presets, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Presets }))
+                small_chip(mut v, "drums", "Drums", page == .Drums, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Drums }))
                 return
             }
             small_chip(mut v, "presets", "Presets", page == .Presets, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Presets }))
@@ -109,6 +117,59 @@ priv fn draw_preset_row(r: u64, in_row: u64, now: Option<u64>, track: u64, w: f3
             v.col_ix(ix, fixed(w, ROW_H)) { mut v => small_chip(mut v, "preset", preset_name(ix), now == .Some(ix), if ix >= FIRST_KIT { AMBER } else { GREEN }, w, ROW_H, .Synth(.SynthPreset { track, preset: ix })) }
         }
     }
+}
+
+/// How many drums stand side by side: all rows of the kit fit into a rack of its usual height.
+priv const DRUMS_ACROSS: u32 = 4
+priv const DRUM_NAME_W: f32 = 48.0
+
+/// A level and a tuning for each drum, which scroll in a low rack.
+priv fn draw_drums(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let across = DRUMS_ACROSS.to_f32()
+    let each = std.f32.floor((PAGE_COLUMNS * w + (PAGE_COLUMNS - 1.0) * GAP - (across - 1.0) * 2.0 * GAP) / across)
+    section(mut v, "drums", "Level and Tuning", PAGE_COLUMNS, w) { mut v => draw_drum_list(p, track, each, mut v) }
+}
+
+priv fn draw_drum_list(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+    v.scroll("list", ui.Box { h: .Fill, gap: 4.0 }) { mut v => draw_drum_rows(p, track, w, mut v) }
+}
+
+priv fn draw_drum_rows(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+    for r in 0..DRUM_KINDS / DRUMS_ACROSS {
+        v.row_ix(r.to_u64(), ui.Box { h: .Fixed { pt: ROW_H }, gap: 2.0 * GAP }) { mut v =>
+            for i in 0..DRUMS_ACROSS { draw_drum(p, r * DRUMS_ACROSS + i, track, w, mut v) }
+        }
+    }
+}
+
+priv fn draw_drum(p: SynthParams, drum: u32, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let bar = std.f32.floor((w - DRUM_NAME_W - 2.0 * GAP) * 0.5)
+    v.row_ix(drum.to_u64(), ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: ROW_H }, gap: GAP, align: .Center }) { mut v =>
+        v.text_box("name", drum_kind_name(drum), .Fixed { pt: DRUM_NAME_W }, .Fixed { pt: 15.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        draw_drum_bar(p, drum, false, track, bar, mut v)
+        draw_drum_bar(p, drum, true, track, bar, mut v)
+    }
+}
+
+/// Its unit says which of the two it is; there is no room for a name.
+priv fn draw_drum_bar(p: SynthParams, drum: u32, tuning: bool, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let param = drum_word(drum, tuning)
+    let r = synth_range(param)
+    let x = p.get(param)
+    let what = if tuning { "tuning" } else { "level" }
+    let text = if tuning { tuning_text(x) } else { gain_text(x) }
+    value_bar(mut v, what, "${drum_kind_name(drum)} $what", "", text, Bar { ratio: r.ratio(x), home: r.ratio(0.0), from: r.ratio(0.0), w, h: ROW_H }) { h => Msg.Synth(.Synth { track, synth: with_drum(p, drum, tuning, h) }) }
+}
+
+priv fn tuning_text(x: f32) -> str { "${if x > 0.0 { "+" } else { "" }}${std.text.fmt_f32_fixed(x, 1)} st" }
+
+/// `p` with a drum's setting at a height of its bar: tenths of a dB or half semitones, so that a bar can come back to exactly 0.
+priv fn with_drum(p: SynthParams, drum: u32, tuning: bool, height: f32) -> SynthParams {
+    let param = drum_word(drum, tuning)
+    let steps: f32 = if tuning { 2.0 } else { 10.0 }
+    let out = p
+    out.set(param, std.f32.round(synth_range(param).at(height) * steps) / steps)
+    out.clamped()
 }
 
 priv fn draw_first(s: State, p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {

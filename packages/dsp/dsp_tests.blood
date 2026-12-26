@@ -146,3 +146,130 @@ test "a height goes to a setting and back" {
     assert auto_value(VOLUME, 0, 0.0) == 0.0
     assert auto_value(PAN, 0, 0.5) == 0.0
 }
+
+/// What every key from 30 to 89 plays, a tenth of a second each: how much of it is on the left and on the right, and on the
+/// left how late it comes.
+priv fn kit_marks(p: SynthParams) -> [f64; 3] {
+    let marks: [f64; 3] = [0.0; 3]
+    let st = SynthState {}
+    for key in 30..90u64 {
+        let l = Vec.filled<f32>(4800, 0.0)
+        let r = Vec.filled<f32>(4800, 0.0)
+        let on: Vec<MidiEvent> = [MidiEvent { offset: 7, status: 0x90, a: key.to_u8(), b: (key + 37).to_u8() }]
+        assert synth_render(mut st, p, 120.0, -1.0, on, mut l, mut r)
+        for i in 0..l.len() {
+            marks[0] += l[i].abs().to_f64()
+            marks[1] += r[i].abs().to_f64()
+            marks[2] += l[i].abs().to_f64() * i.to_f64() / 4800.0
+        }
+    }
+    marks
+}
+
+test "drums with nothing set sound as they did before they had settings" {
+    // Taken at c2fe6dc. The room is for another system's sines, which may differ in the last digits.
+    let was: [[f64; 3]; 3] = [[14943.2436, 16342.2961, 5017.2877], [16145.0426, 17565.0517, 5673.4204], [15601.0328, 16972.3101, 5428.3170]]
+    for kit in 1..KITS {
+        let now = kit_marks(SynthParams { kit })
+        for i in 0..3u64 { assert (now[i] / was[(kit - 1).to_u64()][i] - 1.0).abs() < 0.00002 }
+    }
+}
+
+/// One stroke of a key, on the left.
+priv fn stroke_of(p: SynthParams, key: u32, frames: u64) -> Vec<f32> {
+    let l = Vec.filled<f32>(frames, 0.0)
+    let r = Vec.filled<f32>(frames, 0.0)
+    let st = SynthState {}
+    let on: Vec<MidiEvent> = [MidiEvent { offset: 0, status: 0x90, a: key.to_u8(), b: 100 }]
+    assert synth_render(mut st, p, 120.0, -1.0, on, mut l, mut r)
+    l
+}
+
+/// A key for each drum, as they are numbered.
+priv const KEYS_OF_DRUMS: [u32; 16] = [KICK, RIM, SNARE, CLAP, LOW_TOM, MID_TOM, HIGH_TOM, CLOSED_HAT, OPEN_HAT, CRASH, RIDE, TAMBOURINE, COWBELL, SHAKER, 75, CONGA]
+
+test "a drum's level makes it louder or softer, and no other" {
+    for kit in 1..KITS {
+        let plain = SynthParams { kit }
+        for drum in 0..DRUM_KINDS {
+            let p = plain
+            p.set(drum_word(drum, false), 6.0)
+            for other in 0..DRUM_KINDS {
+                let key = KEYS_OF_DRUMS[other.to_u64()]
+                assert drum_kind(key) == other
+                let was = stroke_of(plain, key, 960)
+                let now = stroke_of(p, key, 960)
+                if other == drum { assert (peak_of(now, 0) / peak_of(was, 0) - 1.9953).abs() < 0.001 } else { assert now == was }
+            }
+            p.set(drum_word(drum, false), -24.0)
+            let key = KEYS_OF_DRUMS[drum.to_u64()]
+            assert (peak_of(stroke_of(p, key, 960), 0) / peak_of(stroke_of(plain, key, 960), 0) - 0.0631).abs() < 0.001
+        }
+    }
+}
+
+priv fn crossings(x: Vec<f32>, from: u64) -> f32 {
+    let n: f32 = 0.0
+    for i in from + 1..x.len() { if (x[i] < 0.0) != (x[i - 1] < 0.0) { n += 1.0 } }
+    n
+}
+
+test "a drum's tuning moves its pitch by as much, and no other drum" {
+    // The analog tom is all tone, and past its first tenth of a second no longer falls.
+    let was = crossings(stroke_of(SynthParams { kit: 2 }, LOW_TOM, 24000), 9600)
+    assert was > 40.0
+    for (semitones, times) in [(12.0f32, 2.0f32), (-12.0, 0.5), (7.0, 1.4983)] {
+        let p = SynthParams { kit: 2, drums: DrumMix { low_tom: DrumTone { semitones } } }
+        assert (crossings(stroke_of(p, LOW_TOM, 24000), 9600) / was - times).abs() < 0.05
+    }
+    // Those without a tone have a filter and a ring to tune.
+    for drum in 0..DRUM_KINDS {
+        let p = SynthParams { kit: 1 }
+        p.set(drum_word(drum, true), 12.0)
+        for other in 0..DRUM_KINDS {
+            let key = KEYS_OF_DRUMS[other.to_u64()]
+            assert (stroke_of(p, key, 960) == stroke_of(SynthParams { kit: 1 }, key, 960)) == (other != drum)
+        }
+    }
+}
+
+test "every drum of every kit stays sound and ends at the ends of its settings" {
+    for kit in 1..KITS {
+        for (db, semitones) in [(6.0f32, 12.0f32), (6.0, -12.0), (-24.0, 12.0)] {
+            let p = SynthParams { kit }
+            for drum in 0..DRUM_KINDS { p.drums.set_tone(drum, DrumTone { db, semitones }) }
+            for key in KEYS_OF_DRUMS {
+                let x = stroke_of(p, key, 150_000)
+                assert peak_of(x, 0) > 0.0 && peak_of(x, 0) < 2.0 && peak_of(x, 149_000) == 0.0
+            }
+        }
+    }
+}
+
+test "a drum's settings are held within their limits, and nothing else is touched" {
+    let p = SynthParams { kit: 1, level_db: -3.0 }
+    for drum in 0..DRUM_KINDS { p.drums.set_tone(drum, DrumTone { db: 40.0, semitones: -40.0 }) }
+    let high = p.clamped()
+    for drum in 0..DRUM_KINDS {
+        assert high.drums.tone(drum) == DrumTone { db: 6.0, semitones: -12.0 }
+        p.drums.set_tone(drum, DrumTone { db: -40.0, semitones: 40.0 })
+    }
+    let low = p.clamped()
+    for drum in 0..DRUM_KINDS { assert low.drums.tone(drum) == DrumTone { db: -24.0, semitones: 12.0 } }
+    p.drums = DrumMix {}
+    assert p.clamped() == p
+}
+
+test "the synth's settings are as many words as it says, and each drum's word is its own" {
+    assert std.mem.size_of<SynthParams>() == SYNTH_WORDS.to_u64() * 4
+    let p = SynthParams {}
+    for i in DRUMS_IX..SYNTH_WORDS {
+        assert p.changed(p).is_none()
+        let q = p
+        q.set(i, i.to_f32())
+        assert q.get(i) == i.to_f32() && p.changed(q) == .Some(i)
+        p = q
+    }
+    // One drum after the other, its level first.
+    assert p.drums.kick == DrumTone { db: 35.0, semitones: 36.0 } && p.drums.conga == DrumTone { db: 65.0, semitones: 66.0 }
+}

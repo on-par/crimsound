@@ -1,11 +1,149 @@
-/// The MCP server, through which AI programs on this Mac are to read and change the open project. It is not there yet:
-/// nothing listens, whatever the setting says.
+/// The MCP server, through which AI programs on this Mac read and change the open project. They start a helper
+/// (`apps/mcp`), which speaks MCP with them and passes calls of tools on over a Unix socket. The socket is the shim's
+/// (`ffi/gate.m`), as is who gets in there. What the messages say is `packages/mcp`'s, and what a tool does to the session
+/// is in `mcp_session.blood`. See docs/mcp.md.
 namespace daw
+
+/// A helper that has said what it is.
+@derive(Copy)
+pub struct McpLink {
+    link: u32
+    /// Whose steps of undo its changes are, see `fold_step`.
+    work: u64
+    /// Compose started its program for one request, so all its changes are that request's.
+    fixed: bool = false
+    /// When it last changed something, in `EngineStatus.now_ms`.
+    last_ms: u64 = 0
+}
 
 pub struct Mcp {
     /// The settings panel shows its page.
     page: bool = false
+    /// The socket was asked for. Whether it should be there is in the settings.
+    on: bool = false
+    /// Why there is no socket: 0, `ERR_GATE_*` or errno.
+    status: i32 = 0
+    clients: u32 = 0
+    links: Vec<McpLink> = []
+    /// Where the helper is, looked up when the page is opened, and whether it is there.
+    helper: str = ""
+    helper_there: bool = false
 }
 
-/// Runs after every message.
-pub fn serve_mcp(mut _s: State, _ticked: bool) {}
+/// As many calls as are carried out at one tick: no program can hold up the window for longer.
+priv const MOST_CALLS: u64 = 8
+/// After this long without a change, the next one is a step of undo of its own.
+priv const NEW_STEP_MS: u64 = 60_000
+
+/// Runs after every message. Calls are only taken with a tick, so that none is carried out within another message, and
+/// not while the person holds something: they wait until it is let go.
+pub fn serve_mcp(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.lab(.Mcp) != s.mcp.on { turn_mcp(mut s) }
+    if s.mcp.page && s.mcp.helper == "" { find_helper(mut s) }
+    if !s.mcp.on || s.mcp.status != 0 { return }
+    let clients: u32 = 0
+    if Audio.gate_state(mut clients) != GATE_ON { s.mcp.status = ERR_GATE_FOLDER }
+    s.mcp.clients = clients
+    if !ticked { return }
+    let room: Vec<u8> = []
+    for _ in 0..MOST_CALLS {
+        if s.holds_something() { return }
+        if room.is_empty() { room = Vec.filled<u8>(MAX_MCP_LINE, 0) }
+        let link: u32 = 0
+        let first: u32 = 0
+        let n = Audio.gate_next(mut link, mut first, mut room.items.slice_mut(0, MAX_MCP_LINE))
+        if n == 0 { return }
+        if n < 0 { s.mcp.drop_link(link); continue }
+        let line = room.slice(0, n.to_u64())
+        if first != 0 { greet(mut s, link, line) } else { answer_mcp(mut s, link, line) }
+        // What was just done may have been the switch, or the end of the app.
+        if !s.mcp.on { return }
+    }
+}
+
+priv fn turn_mcp(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.mcp = Mcp { page: s.mcp.page, on: s.lab(.Mcp) }
+    if !s.mcp.on { Audio.gate_stop(); return }
+    // Without a folder for settings, as in tests, there is none for the socket.
+    if s.support == "" { s.mcp.status = ERR_GATE_FOLDER; return }
+    let _ = try { std.sys.Fs.make_dir_all(s.support)? } catch { std.sys.IoError { .. } => {} }
+    s.mcp.status = Audio.gate_start(std.bytes.of_str("${s.support}/mcp/gate.sock"))
+    log(if s.mcp.status == 0 { "info" } else { "error" }, "mcp.start", "status=${s.mcp.status}")
+}
+
+/// Whether the person is in the middle of a movement.
+pub fn State.holds_something(s: State) -> bool { s.engine.mouse_down != 0 || s.touch.is_some() || s.history.open.is_some() || !(s.drag is .Nothing) }
+
+pub fn Mcp.drop_link(mut m: Mcp, link: u32) { m.links = [l for l in m.links if l.link != link] }
+
+/// Which work the changes of a helper with this token are, or nothing if the token is not known here. A helper that a
+/// person's own AI program started has none, and gets a work of its own.
+///
+/// Compose does not start programs with tools yet, so no token is known. Once it does, it gives one with every request,
+/// and what belongs here is the work of the request in flight, with `fixed` true.
+pub fn mcp_admit(mut s: State, link: u32, token: str) -> Option<McpLink> {
+    if token != "" { return .None }
+    .Some(McpLink { link, work: s.new_work() })
+}
+
+priv fn send_mcp(link: u32, text: str) needs { Audio } { Audio.gate_send(link, std.bytes.of_str(text)) }
+
+/// The first line says what the program is and for whom it works. Without that nothing else it says is read.
+priv fn greet(mut s: State, link: u32, line: Vec<u8>) needs { Audio } {
+    s.mcp.drop_link(link)
+    let why = "This is not CrimSound's helper, or one of another version."
+    if read_mcp_hello(line.view_of()) is .Some(token) {
+        if mcp_admit(mut s, link, token) is .Some(l) {
+            s.mcp.links.push(l)
+            send_mcp(link, std.json.encode(McpWelcome { ok: true, ..McpWelcome {} }))
+            return
+        }
+        why = "The request this belongs to is over."
+    }
+    send_mcp(link, std.json.encode(McpWelcome { why, ..McpWelcome {} }))
+    Audio.gate_close(link)
+}
+
+priv fn answer_mcp(mut s: State, link: u32, line: Vec<u8>) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let at = s.mcp.links.len()
+    for i in 0..s.mcp.links.len() { if s.mcp.links[i].link == link { at = i } }
+    if at == s.mcp.links.len() { Audio.gate_close(link); return }
+    let text = try {
+        let .Some(r) = read_mcp(line.view_of())? else { return }
+        match r.ask {
+            .Call { name, args } => {
+                try { mcp_text(r, call_tool(mut s, at, read_mcp_tool(name, args)?)?, false) } catch { BadCall { why } => mcp_text(r, why, true) }
+            }
+            _ => mcp_answer(r) ?? return
+        }
+    } catch { bad => mcp_error(bad) }
+    send_mcp(link, text)
+}
+
+/// Gives the link another work for its next change if the last one was long ago.
+pub fn McpLink.keep_work(mut l: McpLink, mut s: State) {
+    if !l.fixed && l.last_ms != 0 && s.engine.now_ms > l.last_ms + NEW_STEP_MS { l.work = s.new_work(); l.last_ms = 0 }
+}
+
+priv fn call_tool(mut s: State, at: u64, tool: McpTool) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } fails { BadCall } {
+    let l = s.mcp.links[at]
+    if tool is .BeginStep {
+        if !l.fixed { l.work = s.new_work(); l.last_ms = 0 }
+        s.mcp.links[at] = l
+        return "What you change from here on is a new step of undo."
+    }
+    l.keep_work(mut s)
+    let before = s.history.now_id
+    let text = run_mcp_tool(mut s, l.work, tool)?
+    if s.history.now_id != before { l.last_ms = std.num.max(s.engine.now_ms, 1) }
+    if at < s.mcp.links.len() { s.mcp.links[at] = l }
+    text
+}
+
+/// The helper lies beside the app's own program: in the bundle, and in build/ after `make mcp`.
+priv fn find_helper(mut s: State) needs { Audio, std.sys.Fs } {
+    let room = Vec.filled<u8>(1024, 0)
+    let n = Audio.gate_helper(mut room.items.slice_mut(0, 1024))
+    s.mcp.helper = if n <= 0 { "crimsound-mcp" } else { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "crimsound-mcp" }
+    s.mcp.helper_there = try { std.sys.Fs.exists(s.mcp.helper)? } catch { std.sys.IoError { .. } => false }
+}

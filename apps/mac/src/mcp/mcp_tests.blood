@@ -1,0 +1,78 @@
+namespace daw
+
+priv fn mcp_drawn(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(4096, 900.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_mcp_page)
+    w.node_count()
+}
+
+test "a helper without a token gets a work of its own, and one with a token nobody gave is not let in" {
+    let s = State.new()
+    let (.Some(a), .Some(b)) = (mcp_admit(mut s, 1, ""), mcp_admit(mut s, 2, "")) else { assert false; return }
+    assert a.work != 0 && b.work != 0 && a.work != b.work && !a.fixed
+    assert mcp_admit(mut s, 3, "guess").is_none()
+}
+
+test "a program's changes are one step until it has been still for a minute" {
+    let s = State.new()
+    let l = McpLink { link: 1, work: s.new_work() }
+    let first = l.work
+    s.engine.now_ms = 500_000
+    l.keep_work(mut s)
+    assert l.work == first
+    l.last_ms = 500_000
+    s.engine.now_ms = 560_000
+    l.keep_work(mut s)
+    assert l.work == first
+    s.engine.now_ms = 560_001
+    l.keep_work(mut s)
+    assert l.work != first && l.last_ms == 0
+}
+
+test "the changes of a request that Compose made stay that request's" {
+    let s = State.new()
+    let l = McpLink { link: 1, work: s.new_work(), fixed: true, last_ms: 1 }
+    let first = l.work
+    s.engine.now_ms = 900_000
+    l.keep_work(mut s)
+    assert l.work == first
+}
+
+test "a connection that ends is forgotten" {
+    let m = Mcp { links: [McpLink { link: 1, work: 1 }, McpLink { link: 2, work: 2 }] }
+    m.drop_link(1)
+    m.drop_link(7)
+    assert m.links.len() == 1 && m.links[0].link == 2
+}
+
+test "calls wait while the person holds something" {
+    let s = State.new()
+    assert !s.holds_something()
+    s.engine.mouse_down = 1
+    assert s.holds_something()
+    s.engine.mouse_down = 0
+    s.history.open = .Some(.Tempo)
+    assert s.holds_something()
+}
+
+test "only a lane's points are a step of undo among the server's messages" {
+    assert McpMsg.ShowPage { on: true }.aside() && McpMsg.Typed.aside()
+    assert !McpMsg.Lane { bus: 0, target: Target { kind: PAN }, points: [] }.aside()
+}
+
+test "the page is drawn off, on, in trouble and with the ways to add the helper" {
+    let s = State.new()
+    let off = mcp_drawn(s)
+    s.settings.mcp_on = true
+    for status in [0i32, ERR_GATE_FOLDER, ERR_GATE_PATH, ERR_GATE_TAKEN, 13] { s.mcp.status = status; assert mcp_drawn(s) == off; assert s.mcp_status_text().1 == (status != 0) }
+    s.mcp.helper = "/Applications/CrimSound.app/Contents/MacOS/crimsound-mcp"
+    s.mcp.helper_there = true
+    assert mcp_drawn(s) > off
+}
+
+test "the helper's path is one word for a shell, whatever is in it" {
+    assert mcp_ways("/a/b-1.app/c")[0].2 == "claude mcp add --scope user crimsound -- /a/b-1.app/c"
+    assert mcp_ways("/My Apps/it's")[1].2 == "codex mcp add crimsound -- '/My Apps/it'\\''s'"
+    assert mcp_ways("/My \"Apps\"")[3].2.contains(r#""command":"/My \"Apps\"","args""#)
+}

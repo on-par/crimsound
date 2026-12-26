@@ -1,0 +1,41 @@
+/// Between the Compose page's state and `host/speech.m`, which listens. Only text comes from there.
+namespace companion
+
+pub extern service Speech {
+    fn start(terms: [u8]) = "crimsound_speech_start"
+    fn stop() = "crimsound_speech_stop"
+    fn cancel() = "crimsound_speech_cancel"
+    fn state(mut why: i32, mut level: f32) -> i32 = "crimsound_speech_state"
+    fn text(mut out: [u8]) -> i64 = "crimsound_speech_text"
+    fn clock() -> u64 = "crimsound_speech_clock"
+    fn random() -> u32 = "crimsound_speech_random"
+}
+
+priv const HEARD_MOST: u64 = 16384
+
+/// Before anything else in an event.
+pub fn Compose.listen_in(mut c: Compose, now: u64) needs { Speech } {
+    c.now = now
+    if c.seed == "" { c.seed = "${Speech.clock()}-${Speech.random() % 100_000_000}" }
+    if !c.talks() { return }
+    let why: i32 = 0
+    let level: f32 = 0.0
+    let state = Speech.state(mut why, mut level)
+    let room = Vec.filled<u8>(HEARD_MOST, 0)
+    let n = Speech.text(mut room.items.slice_mut(0, HEARD_MOST))
+    let text = if n > 0 && n.to_u64() <= HEARD_MOST { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" } else { "" }
+    c.hears(match state { 1 => .Asking, 2 => .Listening, 3 => .Ending, 4 => .Done, _ => .Idle }, why, level, text)
+}
+
+/// After everything else in an event.
+pub fn Compose.carry_out(mut c: Compose, mut r: Remote) needs { Speech } {
+    c.settle(mut r)
+    c.step(mut r)
+    for act in std.mem.take(mut c.todo) {
+        match act {
+            .Listen { terms } => Speech.start(std.bytes.of_str(terms))
+            .Finish => Speech.stop()
+            .Drop => Speech.cancel()
+        }
+    }
+}

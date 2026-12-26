@@ -2,16 +2,18 @@
 /// sends every touch and frame through `blood_ios_event`; `host/surface.m` adds the pinch.
 namespace companion
 
-pub enum Msg { Show { page: Page }, Timeline(TimelineMsg), Files(FilesMsg), Player(PlayerMsg), Remote(RemoteMsg) }
+pub enum Msg { Show { page: Page }, Timeline(TimelineMsg), Files(FilesMsg), Player(PlayerMsg), Remote(RemoteMsg), Compose(ComposeMsg) }
 
 /// Without a `timeline` the project could not be read, and `refused` says why.
-pub struct App { page: Page = .Timeline, timeline: Option<Timeline> = .None, refused: str = "", files: Files = Files {}, player: Player = Player {}, remote: Remote = Remote {} }
+pub struct App { page: Page = .Timeline, timeline: Option<Timeline> = .None, refused: str = "", files: Files = Files {}, player: Player = Player {}, remote: Remote = Remote {}, compose: Compose = Compose {} }
 
 /// The host's own kind of event: two fingers, `a` their spread in 1/65536 of what it was at first, `b` the
 /// middle between them in 1/16 of a point, `mods` 1 at first.
 pub const EV_PINCH: u32 = 1024
 /// Another of its own: there may be news from the Mac, or it is time to look.
 pub const EV_REMOTE: u32 = 1025
+/// Another of its own: `host/speech.m` has heard something, or has stopped.
+pub const EV_SPEECH: u32 = 1026
 /// Another of its own: `host/player.m` went on playing without being asked.
 pub const EV_PLAYER: u32 = 1536
 
@@ -25,9 +27,11 @@ pub fn open_project(text: str) -> App {
 }
 
 priv fn draw(a: App, mut v: ui.View<Msg>) {
-    v.col("app", ui.Box { h: .Fill, style: v.style(filled(if a.page == .Remote { REMOTE_BG } else { 0x191c22 })) }) { mut v =>
-        v.col("page", ui.Box { h: .Fixed { pt: std.f32.max(a.remote.h, 1.0) } }) { mut v => if a.page == .Remote { draw_remote(a.remote, mut v) } else { draw_project(a, mut v) } }
-        draw_pages_bar(a, mut v)
+    v.col("app", ui.Box { h: .Fill, style: v.style(filled(if a.page == .Timeline { 0x191c22 } else { REMOTE_BG })) }) { mut v =>
+        v.col("page", ui.Box { h: .Fixed { pt: std.f32.max(if a.compose.typing { a.remote.h + PAGES_H } else { a.remote.h }, 1.0) } }) { mut v =>
+            match a.page { .Timeline => draw_project(a, mut v), .Remote => draw_remote(a.remote, mut v), .Compose => draw_compose(a.compose, a.remote, mut v) }
+        }
+        if !a.compose.typing { draw_pages_bar(a, mut v) }
     }
 }
 
@@ -46,11 +50,23 @@ priv fn draw_project(a: App, mut v: ui.View<Msg>) {
 
 priv fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
-        .Show { page } => { a.page = page; if page == .Remote { a.remote.opened() } }
+        .Show { page } => {
+            a.page = page
+            if page != .Timeline { a.remote.opened() }
+            if page != .Compose { a.compose.left() }
+        }
         .Timeline(m) => a.with_timeline { mut t => update_timeline(mut t, m) }
         .Files(m) => update_files(mut a, m)
         .Player(m) => update_player(mut a.player, m)
         .Remote(m) => update_remote(mut a.remote, move m)
+        .Compose(m) => {
+            if m is .FindMac { a.page = .Remote; a.compose.left() }
+            // The keyboard goes, or it would hide what comes of it.
+            if m is .FindMac | .DoneTyping | .Send | .Press | .Hold { .. } { cmds.focus(ui.Id.none()) }
+            // Whoever clears the field while typing goes on typing.
+            if m is .Clear && a.compose.typing { cmds.focus(words_field()) }
+            update_compose(mut a.compose, mut a.remote, move m)
+        }
     }
     cmds
 }
@@ -110,8 +126,10 @@ pub fn ios_open(project: [u8]) -> u64 {
 
 @export("blood_ios_event")
 pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _reduce_motion: bool, text: [u8]) -> u32 {
-    provide { ui.WindowHost, FileHost, Engine, daw.RemoteWire } {
+    provide { ui.WindowHost, FileHost, Engine, daw.RemoteWire, Speech } {
         let r = std.hot.box_take<Running>(handle)
+        r.app.compose.listen_in(t_ns / 1_000_000)
+        let typed = r.app.compose.typing
         if kind == EV_PINCH {
             let msg = Msg.Timeline(.Pinch { first: mods == 1, scale: a.to_f64() / 65536.0, x: b.to_f32() / 16.0 })
             if r.app.page == .Timeline { ui.dispatch_with(mut r.surface.window, mut r.app, msg, draw, on) }
@@ -121,7 +139,14 @@ pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _
             ui.dispatch_with(mut r.surface.window, mut r.app, Msg.Files(.Show), draw, on)
         } else if kind == EV_REMOTE {
             r.app.remote.listen(t_ns / 1_000_000)
-            if r.app.page == .Remote { r.surface.window.invalidate() }
+            if r.app.page != .Timeline { r.surface.window.invalidate() }
+        } else if kind == EV_SPEECH {
+            if r.app.page == .Compose { r.surface.window.invalidate() }
+        } else if typed && (kind == ui.engine.EV_COMMIT || kind == ui.engine.EV_PREEDIT) {
+            // UIKit's own field has the whole text, also while a letter is being put together.
+            ui.dispatch_with(mut r.surface.window, mut r.app, Msg.Compose(.Type { text: std.text.from_utf8_lossy(text) }), draw, on)
+        } else if typed && kind == ui.engine.EV_KEY && a == ui.engine.HOST_KEY_ENTER {
+            ui.dispatch_with(mut r.surface.window, mut r.app, Msg.Compose(.DoneTyping), draw, on)
         } else {
             if kind == ui.engine.EV_RESIZE {
                 r.w = a.to_f32() / 16.0
@@ -132,6 +157,13 @@ pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _
             }
             ui.ios.route_with(mut r.surface.window, mut r.app, ui.engine.HostEvent { kind, mods, a, b, t_ns }, draw, on)
         }
+        // A finger on a button takes the focus at once. The page stays as it is until the finger is lifted, or the button
+        // would move away under it.
+        if r.app.page != .Compose || r.surface.window.focused() == words_field() || r.surface.window.pressed().is_none() {
+            r.app.compose.typing = r.app.page == .Compose && r.surface.window.focused() == words_field()
+        }
+        if r.app.compose.typing != typed { r.surface.window.invalidate() }
+        r.app.compose.carry_out(mut r.app.remote)
         r.app.remote.carry_out()
         scroll_strips(mut r.app.remote, mut r.surface.window)
         if r.app.example_stays() { r.app.play_from(first_folder()) }
@@ -143,7 +175,7 @@ pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _
         if r.app.page == .Timeline && (moved || r.app.player.moves()) { r.surface.window.invalidate() }
         r.surface.frame_with(r.app, handle, draw)
         send_wishes(mut r.app.files)
-        let wants = r.surface.requests(0, false) | if r.app.player.moves() { ui.ios.REQ_WANTS_FRAME } else { 0 }
+        let wants = r.surface.requests(if r.app.compose.typing { WORDS_MOST } else { 0 }, false) | if r.app.player.moves() { ui.ios.REQ_WANTS_FRAME } else { 0 }
         std.hot.box_put<Running>(handle, move r)
         wants
     }

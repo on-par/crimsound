@@ -1,0 +1,304 @@
+namespace companion
+
+priv const HOST: str = "Studio"
+priv const WISH: str = "four bars of chords"
+
+priv fn hears_compose(mut r: Remote, s: daw.RemoteComposeState) {
+    let state = daw.RemoteState { project: "Song", undo: "Undo Compose", compose: s.clone(), tracks: [daw.RemoteTrack { id: 7, name: "Drums", kind: "midi", db: 0.0, pan: 0.0, mute: false, solo: false, arm: false }], ..daw.RemoteState {} }
+    r.hears(std.bytes.of_str(std.json.encode(state)))
+}
+
+priv fn able(move log: Vec<daw.RemoteExchange>) -> daw.RemoteComposeState { daw.RemoteComposeState { on: true, allowed: true, ready: true, who: "Claude Code", log: move log, ..daw.RemoteComposeState {} } }
+
+priv fn said(req: str, stage: str) -> daw.RemoteExchange { daw.RemoteExchange { req: req.clone(), said: WISH, stage: stage.clone(), ..daw.RemoteExchange {} } }
+
+/// A page connected to a Mac that can compose, at 10 seconds.
+priv fn ready_page() -> (Compose, Remote) {
+    let r = Remote { now: 10_000, looking: true, macs: [daw.FoundMac { name: HOST, control: true, pairing: false }], paired: [HOST] }
+    r.step()
+    r.link_is(daw.WIRE_READY)
+    hears_compose(mut r, able([]))
+    r.todo.clear()
+    (Compose { now: 10_000, seed: "1766700000000-123" }, r)
+}
+
+priv fn later(mut c: Compose, mut r: Remote, ms: u64) {
+    c.now += ms
+    r.now += ms
+    r.heard_at = r.now
+    c.step(mut r)
+}
+
+/// The requests in words that wait to be sent, each as the Mac reads it.
+priv fn words_sent(mut r: Remote) -> Vec<daw.RemoteWords> {
+    let out: Vec<daw.RemoteWords> = []
+    for act in std.mem.take(mut r.todo) {
+        if act is .Send { text } {
+            let read = try { daw.read_remote_words(std.bytes.of_str(text))? } catch { daw.RemoteRefused { .. } => .None }
+            if read is .Some(x) { out.push(x.words.clone()) }
+        }
+    }
+    out
+}
+
+priv fn answers(mut c: Compose, mut r: Remote, why: str) {
+    r.hears(std.bytes.of_str(std.json.encode(daw.RemoteAnswer { id: r.last_id, why: why.clone(), ..daw.RemoteAnswer {} })))
+    c.step(mut r)
+}
+
+priv fn asks_for(mut c: Compose, mut r: Remote, text: str) {
+    update_compose(mut c, mut r, .Type { text: text.clone() })
+    update_compose(mut c, mut r, .Send)
+}
+
+priv fn pending_req(c: Compose) -> str { if c.pending is .Some(p) { p.req.clone() } else { "" } }
+
+priv fn reconnects(mut r: Remote, s: daw.RemoteComposeState) {
+    r.link_is(daw.WIRE_CLOSED)
+    r.step()
+    r.link_is(daw.WIRE_READY)
+    hears_compose(mut r, s)
+}
+
+test "a request is sent once, and once the Mac has taken it never again" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, "  four bars\nof chords ")
+    let sent = words_sent(mut r)
+    let req = pending_req(c)
+    assert sent == [daw.RemoteWords.Compose { req: req.clone(), text: WISH }]
+    assert daw.remote_req_ok(req) && c.draft == ""
+    later(mut c, mut r, 1000)
+    assert words_sent(mut r).is_empty()
+    answers(mut c, mut r, "")
+    later(mut c, mut r, 2000)
+    assert words_sent(mut r).is_empty() && pending_req(c) == req
+}
+
+test "without an answer it is sent again under the same name" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, WISH)
+    let first = words_sent(mut r)
+    later(mut c, mut r, 2900)
+    assert words_sent(mut r).is_empty()
+    later(mut c, mut r, 100)
+    assert words_sent(mut r) == first && first.len() == 1
+    later(mut c, mut r, 3000)
+    assert words_sent(mut r) == first
+}
+
+test "after a lost connection it is sent again at once, and only when the Mac has none of it" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, WISH)
+    let first = words_sent(mut r)
+    r.link_is(daw.WIRE_CLOSED)
+    later(mut c, mut r, 9000)
+    assert words_sent(mut r).is_empty() && c.pending is .Some(_) // nobody to send it to, and not lost
+    r.step()
+    r.link_is(daw.WIRE_READY)
+    later(mut c, mut r, 10)
+    assert words_sent(mut r).is_empty() // not before the Mac has said how it stands
+    hears_compose(mut r, able([]))
+    later(mut c, mut r, 10)
+    assert words_sent(mut r) == first
+    reconnects(mut r, able([said(pending_req(c), "asking")]))
+    later(mut c, mut r, 10)
+    later(mut c, mut r, 60_000)
+    assert words_sent(mut r).is_empty() && c.pending is .Some(_)
+}
+
+test "once it is in the log it is never sent again, also if its answer was lost, and the log says when it is over" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, WISH)
+    let _ = words_sent(mut r)
+    let req = pending_req(c)
+    hears_compose(mut r, able([said(req, "asking")]))
+    later(mut c, mut r, 30_000)
+    assert words_sent(mut r).is_empty() && c.pending is .Some(_)
+    hears_compose(mut r, able([said(req, "done")]))
+    later(mut c, mut r, 10)
+    later(mut c, mut r, 30_000)
+    assert words_sent(mut r).is_empty() && c.pending is .None
+}
+
+test "a request that was taken and is in no log is over, and its words come back" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, WISH)
+    answers(mut c, mut r, "")
+    let _ = words_sent(mut r)
+    reconnects(mut r, able([]))
+    later(mut c, mut r, 1000)
+    assert c.pending is .Some(_)
+    later(mut c, mut r, 3000)
+    assert words_sent(mut r).is_empty() && c.pending is .None && c.draft == WISH && c.note.contains("no longer knows")
+}
+
+test "a refused request gives its reason and its words back, and the same words go out under the same name" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, WISH)
+    let first = words_sent(mut r)
+    answers(mut c, mut r, "busy")
+    assert c.pending is .None && c.draft == WISH && c.note.contains("busy")
+    later(mut c, mut r, 9000)
+    assert words_sent(mut r).is_empty() // only when a finger says so
+    update_compose(mut c, mut r, .Send)
+    assert words_sent(mut r) == first
+    answers(mut c, mut r, "busy")
+    asks_for(mut c, mut r, "something else")
+    assert words_sent(mut r)[0] is .Compose { req, .. } && first[0] is .Compose { req: old, .. } && req != old
+}
+
+test "an answer to an earlier try does not count, as the later one may have been taken" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, WISH)
+    let early = r.last_id
+    later(mut c, mut r, 3000)
+    r.hears(std.bytes.of_str(std.json.encode(daw.RemoteAnswer { id: early, why: "busy", ..daw.RemoteAnswer {} })))
+    c.step(mut r)
+    assert c.pending is .Some(_) && c.draft == ""
+}
+
+test "each refusal becomes words" {
+    for why in ["compose off", "not permitted", "no model", "working", "recording", "busy", "too long", "failed"] {
+        assert words_refusal(why) != words_refusal("malformed") && words_refusal(why) != ""
+    }
+}
+
+test "each thing that is missing has its line, the first one first, and then nothing is sent" {
+    let r = Remote {}
+    assert missing(r) is .Some(m) && m.find && m.text.contains("No Mac found")
+    r.macs = [daw.FoundMac { name: HOST, control: true, pairing: false }]
+    assert missing(r) is .Some(m) && m.find && m.text.contains("not paired")
+    let (c, live) = ready_page()
+    assert missing(live) is .None
+    live.quiet = true
+    assert missing(live) is .Some(m) && m.text.contains("No answer")
+    live.quiet = false
+    hears_compose(mut live, daw.RemoteComposeState {})
+    assert missing(live) is .Some(m) && m.text.contains("Compose is off")
+    hears_compose(mut live, daw.RemoteComposeState { on: true, ..daw.RemoteComposeState {} })
+    assert missing(live) is .Some(m) && m.text.contains("Compose from paired devices")
+    hears_compose(mut live, daw.RemoteComposeState { on: true, allowed: true, ..daw.RemoteComposeState {} })
+    assert missing(live) is .Some(m) && m.text.contains("no AI")
+    asks_for(mut c, mut live, WISH)
+    assert words_sent(mut live).is_empty() && c.draft == WISH && c.note.contains("no AI")
+    live.link_is(daw.WIRE_CLOSED)
+    assert missing(live) is .Some(m) && m.text.contains("Connecting")
+    live.macs.clear()
+    assert missing(live) is .Some(m) && m.text.contains("not to be found")
+    let (_, takes) = ready_page()
+    takes.hears(std.bytes.of_str(std.json.encode(daw.RemoteState { recording: true, compose: able([]), ..daw.RemoteState {} })))
+    assert missing(takes) is .Some(m) && m.text.contains("recording")
+}
+
+test "a question in the log is answered by what is sent next" {
+    let (c, r) = ready_page()
+    let e = daw.RemoteExchange { reply: "Major or minor?", ..said("ph-1-1-1", "question") }
+    hears_compose(mut r, able([e.clone()]))
+    assert c.question(r) == .Some("Major or minor?")
+    asks_for(mut c, mut r, "minor")
+    assert words_sent(mut r).len() == 1 && c.question(r) is .None
+    let (d, q) = ready_page()
+    hears_compose(mut q, able([e.clone()]))
+    update_compose(mut d, mut q, .Fresh)
+    assert words_sent(mut q) == [daw.RemoteWords.Fresh] && d.question(q) is .None
+    hears_compose(mut q, able([e, said("ph-1-1-2", "done")]))
+    assert d.question(q) is .None
+}
+
+test "cancelling stops what the Mac never got, and says so to one that did, over a lost connection too" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, WISH)
+    let req = pending_req(c)
+    let _ = words_sent(mut r)
+    r.link_is(daw.WIRE_CLOSED)
+    update_compose(mut c, mut r, .Cancel)
+    update_compose(mut c, mut r, .Cancel)
+    assert words_sent(mut r).is_empty() && c.pending is .Some(_)
+    r.step()
+    r.link_is(daw.WIRE_READY)
+    hears_compose(mut r, able([]))
+    later(mut c, mut r, 10)
+    assert words_sent(mut r) == [daw.RemoteWords.Cancel { req: req.clone() }]
+    answers(mut c, mut r, "failed")
+    assert c.pending is .None && c.draft == WISH
+    asks_for(mut c, mut r, "again")
+    answers(mut c, mut r, "")
+    let _ = words_sent(mut r)
+    update_compose(mut c, mut r, .Cancel)
+    assert words_sent(mut r).len() == 1
+    answers(mut c, mut r, "")
+    later(mut c, mut r, 9000)
+    assert words_sent(mut r).is_empty() && c.pending is .None && c.draft == ""
+}
+
+test "no other Mac gets a request" {
+    let (c, r) = ready_page()
+    asks_for(mut c, mut r, WISH)
+    let _ = words_sent(mut r)
+    r.goal = "Laptop"
+    later(mut c, mut r, 3000)
+    assert words_sent(mut r).is_empty() && c.pending is .None && c.draft == WISH && c.note.contains(HOST)
+}
+
+test "a version is chosen on the Mac, and a refusal says why" {
+    let (c, r) = ready_page()
+    update_compose(mut c, mut r, .Pick { req: "ph-1-1-1", version: 2 })
+    assert words_sent(mut r) == [daw.RemoteWords.Pick { req: "ph-1-1-1", version: 2 }]
+    answers(mut c, mut r, "failed")
+    assert c.note.contains("changed since") && c.asks.is_empty()
+}
+
+test "holding the button listens until it is let go, and what is heard goes behind what was there" {
+    let (c, r) = ready_page()
+    c.draft = "four bars"
+    update_compose(mut c, mut r, .Hold { kind: .Start })
+    assert c.todo.len() == 1 && c.todo[0] is .Listen { terms } && terms.starts_with("Drums\n") && terms.lines().len() <= 100
+    c.todo.clear()
+    c.hears(.Listening, 0, 0.5, "of mellow")
+    assert c.draft == "four bars of mellow" && c.held
+    c.now += 1500
+    update_compose(mut c, mut r, .Hold { kind: .End })
+    update_compose(mut c, mut r, .Press) // the same finger
+    assert c.todo.len() == 1 && c.todo[0] is .Finish
+    c.hears(.Done, 0, 0.0, "of mellow chords")
+    assert c.draft == "four bars of mellow chords" && !c.talks()
+}
+
+test "a tap listens until the next one" {
+    let (c, r) = ready_page()
+    update_compose(mut c, mut r, .Hold { kind: .Start })
+    c.now += 100
+    update_compose(mut c, mut r, .Hold { kind: .End })
+    c.todo.clear()
+    c.hears(.Listening, 0, 0.0, "chords")
+    c.now += 5000
+    update_compose(mut c, mut r, .Hold { kind: .Start })
+    update_compose(mut c, mut r, .Press)
+    c.now += 50
+    update_compose(mut c, mut r, .Hold { kind: .End })
+    update_compose(mut c, mut r, .Press)
+    assert c.todo.len() == 1 && c.todo[0] is .Finish
+}
+
+test "Send while it listens waits for the last words" {
+    let (c, r) = ready_page()
+    update_compose(mut c, mut r, .Press)
+    c.hears(.Listening, 0, 0.0, "four bars")
+    update_compose(mut c, mut r, .Send)
+    c.settle(mut r)
+    assert words_sent(mut r).is_empty()
+    c.hears(.Done, 0, 0.0, WISH)
+    c.settle(mut r)
+    assert words_sent(mut r) == [daw.RemoteWords.Compose { req: pending_req(c), text: WISH }]
+}
+
+test "when the iPhone cannot listen it says why, and typing still works" {
+    for (why, word) in [(SPEECH_DENIED, "Settings"), (SPEECH_NO_MIC, "microphone"), (SPEECH_NO_MODEL, "never sends sound"), (SPEECH_NO_INPUT, "did not start"), (SPEECH_PERMITTED, "hold the button")] {
+        let (c, r) = ready_page()
+        update_compose(mut c, mut r, .Press)
+        c.hears(.Idle, why, 0.0, "")
+        assert c.deaf.contains(word) && !c.talks()
+        asks_for(mut c, mut r, WISH)
+        assert words_sent(mut r).len() == 1
+    }
+}

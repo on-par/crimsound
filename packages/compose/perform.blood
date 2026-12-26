@@ -1,0 +1,102 @@
+/// Carries a plan out on a session: tempo, tracks, sounds and clips. No service and no UI, so that it can be tested, and
+/// so that anything with a session can do it.
+namespace daw
+
+pub fn same_name(a: str, b: str) -> bool { std.text.lower(a.trim()) == std.text.lower(b.trim()) }
+
+/// Where the first notes went, in ticks.
+@derive(Copy, Eq)
+pub struct Written { track: u64, start: u64 }
+
+/// Parts that name no place begin at `bar`, from 0. Tracks are not taken away here: an app has more to do for that.
+pub fn plan_session(mut s: Session, plan: Plan, bar: u64) -> Option<Written> {
+    if plan.tempo is .Some(bpm) { s.bpm = std.f32.clamp(bpm.to_f32(), BPM_MIN, BPM_MAX) }
+    for t in plan.tempos { let _ = s.set_tempo((std.f64.floor(std.f64.max(t.bar, 1.0)).to_u64() - 1) * BAR_TICKS, std.f32.clamp(t.bpm.to_f32(), BPM_MIN, BPM_MAX)) }
+    let first: Option<Written> = .None
+    for part in plan.parts {
+        let r = try { part.render()? } catch { _ => continue }
+        let track = part.track_in(mut s) ?? continue
+        part.sound(mut s.tracks[track])
+        if part.mode == "keep" { continue }
+        let start = r.start ?? bar * BAR_TICKS
+        if start + r.len > MAX_BARS / 2 * BAR_TICKS { continue }
+        if r.notes.is_empty() && part.mode != "clear" { continue }
+        if part.mode == "add" { add_notes(mut s, track, start, r) } else {
+            clear_between(mut s, track, start, start + r.len)
+            if !r.notes.is_empty() && part.mode != "clear" {
+                let c = MidiClip { track, start, len: r.len, loop_len: r.loop_len, notes: r.notes.clone() }
+                c.tidy()
+                s.midi_clips.push(c)
+            }
+        }
+        if first.is_none() && part.mode != "clear" { first = .Some(Written { track, start }) }
+    }
+    first
+}
+
+/// The MIDI track of the part's name, or a new one. Nothing if there are too many.
+priv fn PlanPart.track_in(p: PlanPart, mut s: Session) -> Option<u64> {
+    for i in 0..s.tracks.len() { if s.tracks[i].is_midi() && same_name(s.tracks[i].name, p.track) { return .Some(i) } }
+    if s.tracks.len() >= MAX_TRACKS { return .None }
+    // Nobody makes a track to empty it.
+    if p.mode == "clear" { return .None }
+    let t = new_track(.Midi, s.next_number(.Midi), s.auxes.len())
+    t.name = p.track.trim()
+    t.synth = preset(instrument_said(p.instrument) ?? if p.drums.is_empty() { instrument_said(p.track) ?? 0 } else { FIRST_KIT })
+    s.tracks.push(t)
+    number_tracks(mut s)
+    .Some(s.tracks.len() - 1)
+}
+
+/// What the part says of the track's sound. A plugin keeps its own.
+priv fn PlanPart.sound(p: PlanPart, mut t: Track) {
+    if t.insert_in(INSTRUMENT_SLOT).is_none() {
+        if instrument_said(p.instrument) is .Some(ix) { if t.synth.preset() != .Some(ix) { t.synth = preset(ix) } }
+        else if !p.drums.is_empty() && t.synth.kit == 0 { t.synth = preset(FIRST_KIT) }
+        if p.cutoff is .Some(hz) { t.synth.cutoff_hz = CUTOFF_HZ.clamp(hz.to_f32()) }
+    }
+    if p.volume is .Some(db) { t.db = std.f32.clamp(db.to_f32(), DB_FLOOR, DB_TOP) }
+    if p.pan is .Some(at) { t.pan = std.f32.clamp(at.to_f32(), -1.0, 1.0) }
+    if p.reverb is .Some(mix) {
+        t.fx.reverb.on = mix > 0.0
+        t.fx.reverb.mix = std.f32.clamp(mix.to_f32(), 0.0, 1.0)
+    }
+}
+
+/// Empties a track between two ticks. Clips that reach over an edge are cut there.
+pub fn clear_between(mut s: Session, track: u64, from: u64, to: u64) {
+    let kept: Vec<MidiClip> = []
+    for old in std.mem.take(mut s.midi_clips) {
+        let c = old.clone()
+        if c.track != track || c.end() <= from || c.start >= to {
+            kept.push(c)
+            continue
+        }
+        if c.end() > to { kept.push(c.split(to)) }
+        if c.start < from {
+            let _ = c.split(from)
+            kept.push(c)
+        }
+    }
+    s.midi_clips = kept
+}
+
+/// Puts notes over what the track plays in the same bars. Both become one clip.
+priv fn add_notes(mut s: Session, track: u64, start: u64, r: Rendered) {
+    let end = start + r.len
+    let c = MidiClip { track, start, len: r.len }
+    for old in s.midi_clips {
+        if old.track != track || old.end() <= start || old.start >= end { continue }
+        for n in old.sounds() {
+            let (from, to) = (std.num.max(n.start, start), std.num.min(n.end, end))
+            if from < to { c.notes.push(Note { start: from - start, len: to - from, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute }) }
+        }
+        for e in old.changes() { if !e.entry && !e.leave && e.c.at >= start && e.c.at < end { c.controls.push(Control { at: e.c.at - start, ..e.c }) } }
+    }
+    let round = if r.loop_len > 0 { r.loop_len } else { r.len }
+    for k in 0..r.len / round { for n in r.notes { c.notes.push(Note { start: n.start + k * round, ..n }) } }
+    sort_controls(mut c.controls)
+    c.tidy()
+    clear_between(mut s, track, start, end)
+    s.midi_clips.push(c)
+}

@@ -1,0 +1,159 @@
+/// The plan: what is to be played, written small enough for a model to write and a person to read. Whatever a provider
+/// answers comes through here, so nothing that is not a sound plan ever touches a session.
+namespace daw
+
+pub const MAX_PARTS: u64 = 32
+/// The longest a part may be, repeats and all, in bars.
+pub const MAX_PART_BARS: u64 = 512
+priv const MAX_PART_NOTES: u64 = 8192
+
+/// From `bar`, counted from 1.
+@derive(std.Json)
+pub struct PlanTempo { bar: f64 = 1.0, bpm: f64 }
+
+/// One drum's line: `x` strikes, `X` strikes harder, `o` softly, and anything else rests. `grid` steps are a bar.
+@derive(std.Json)
+pub struct PlanDrum { hit: str, steps: str, grid: f64 = 16.0 }
+
+/// What one track gets in the bars from `bar`, counted from 1. `mode` is `replace` what is there, `add` to it, `clear` it,
+/// or `keep`, for a change of sound alone. `chords` is played in a `style`; `notes` is `pitch beat length velocity`, with
+/// a `;` between. All of it is `bars` long and then played `repeat` times.
+@derive(std.Json)
+pub struct PlanPart {
+    track: str
+    instrument: str = ""
+    mode: str = "replace"
+    bar: f64 = 0.0
+    bars: f64 = 4.0
+    repeat: f64 = 1.0
+    chords: str = ""
+    style: str = "sustained"
+    octave: Option<f64> = .None
+    velocity: f64 = 92.0
+    swing: f64 = 0.0
+    notes: str = ""
+    drums: Vec<PlanDrum> = []
+    volume: Option<f64> = .None
+    pan: Option<f64> = .None
+    cutoff: Option<f64> = .None
+    reverb: Option<f64> = .None
+}
+
+@derive(std.Json)
+pub struct Plan {
+    /// A sentence for the person.
+    say: str = ""
+    tempo: Option<f64> = .None
+    tempos: Vec<PlanTempo> = []
+    parts: Vec<PlanPart> = []
+    /// Tracks to take away, by name.
+    remove: Vec<str> = []
+}
+
+/// Why a plan cannot be played, in words that the model can use to write a better one.
+pub struct BadPlan { why: str }
+
+/// Finds the plan in an answer, which may have text or a code fence around it.
+pub fn read_plan(answer: str) -> Plan fails { BadPlan } {
+    let from = try { answer.find("{")? } catch { NotFound => fail BadPlan { why: "There is no JSON object in the answer." } }
+    let to = try { std.text.rfind(answer, "}")? } catch { NotFound => fail BadPlan { why: "The JSON object does not end." } }
+    if to < from { fail BadPlan { why: "The JSON object does not end." } }
+    let p = try { std.json.decode<Plan>(answer[from..to + 1])? } catch { bad => fail BadPlan { why: "The JSON is not a plan: ${bad.format()}" } }
+    p.check()?
+    p
+}
+
+/// Whether `x` is a number from `least` to `most`. NaN is not.
+priv fn within_plan(x: f64, least: f64, most: f64) -> bool { x >= least && x <= most }
+
+pub fn Plan.check(p: Plan) fails { BadPlan } {
+    if p.parts.len() > MAX_PARTS { fail BadPlan { why: "There are more than $MAX_PARTS parts." } }
+    let bpm = [t.bpm for t in p.tempos]
+    if p.tempo is .Some(t) { bpm.push(t) }
+    for b in bpm { if !within_plan(b, BPM_MIN.to_f64(), BPM_MAX.to_f64()) { fail BadPlan { why: "A tempo must be from 40 to 240." } } }
+    for t in p.tempos { if !within_plan(t.bar, 1.0, MAX_BARS.to_f64()) { fail BadPlan { why: "The bars of tempos count from 1." } } }
+    if p.tempos.len() > MAX_TEMPOS { fail BadPlan { why: "There are too many tempos." } }
+    for part in p.parts { let _ = part.render()? }
+}
+
+pub fn Plan.is_empty(p: Plan) -> bool { p.tempo.is_none() && p.tempos.is_empty() && p.parts.is_empty() && p.remove.is_empty() }
+
+/// What a part puts on the timeline. `loop_len` is 0 unless it repeats.
+pub struct Rendered { start: Option<u64>, len: u64, loop_len: u64, notes: Vec<Note> }
+
+/// The part as notes, in ticks from its beginning. `start` is empty if the plan does not say where.
+pub fn PlanPart.render(p: PlanPart) -> Rendered fails { BadPlan } {
+    let name = p.track.trim()
+    if name == "" || name.len() > 64 { fail BadPlan { why: "Every part needs the name of a track." } }
+    if p.mode != "replace" && p.mode != "add" && p.mode != "clear" && p.mode != "keep" { fail BadPlan { why: "$name: mode must be replace, add, clear or keep." } }
+    if !within_plan(p.bars, 0.25, 256.0) || !within_plan(p.repeat, 1.0, 256.0) || p.bars * p.repeat > MAX_PART_BARS.to_f64() { fail BadPlan { why: "$name: bars must be from 1 to 256, and with repeat at most $MAX_PART_BARS." } }
+    if !within_plan(p.bar, 0.0, (MAX_BARS - MAX_PART_BARS).to_f64()) { fail BadPlan { why: "$name: bar counts from 1." } }
+    if !within_plan(p.velocity, 1.0, 127.0) { fail BadPlan { why: "$name: velocity must be from 1 to 127." } }
+    if !within_plan(p.swing, 0.0, 1.0) { fail BadPlan { why: "$name: swing must be from 0 to 1." } }
+    let bars = std.f64.ceil(p.bars).to_u64()
+    let one = bars * BAR_TICKS
+    let repeat = std.f64.round(p.repeat).to_u64()
+    let notes: Vec<Note> = []
+    if p.chords.trim() != "" {
+        let chords = try { chords_of(p.chords, bars)? } catch { BadChord { symbol } => fail BadPlan { why: "$name: \"$symbol\" is not a chord symbol." } }
+        play_chords(chords, p.style, p.octave, p.velocity, mut notes)
+    }
+    read_notes(name, p.notes, p.velocity, one, mut notes)?
+    for d in p.drums { d.render(name, one, p.velocity, mut notes)? }
+    if notes.len() > MAX_PART_NOTES { fail BadPlan { why: "$name: there are too many notes." } }
+    if p.swing > 0.0 { swing(mut notes, p.swing) }
+    let start: Option<u64> = if p.bar >= 1.0 { .Some((std.f64.floor(p.bar).to_u64() - 1) * BAR_TICKS) } else { .None }
+    // With one round there is nothing to loop.
+    Rendered { start, len: one * repeat, loop_len: if repeat > 1 { one } else { 0 }, notes }
+}
+
+/// Moves every second sixteenth later, up to the triplet at 1.
+priv fn swing(mut notes: Vec<Note>, by: f64) {
+    let sixteenth = PPQ / 4
+    for n in mut notes {
+        if n.start / sixteenth % 2 == 1 && n.start % sixteenth == 0 {
+            let late = (by * sixteenth.to_f64() / 3.0).to_u64()
+            n.start += late
+            if n.len > late + MIN_TICKS { n.len -= late }
+        }
+    }
+}
+
+priv fn read_number(text: str) -> Option<f64> { try { .Some(std.num.parse_f64(if text.starts_with(".") { "0$text" } else { text.clone() })?) } catch { _ => .None } }
+
+/// Reads `C4 0 1 96; E4 1.5 .5`. A pitch may be several, as in `C4+E4+G4`. What starts after the end is left out.
+priv fn read_notes(name: str, text: str, velocity: f64, one: u64, mut out: Vec<Note>) fails { BadPlan } {
+    for item in text.replace("\n", ";").replace(",", " ").split(";") {
+        let w = words_of(item)
+        if w.is_empty() { continue }
+        if w.len() < 2 || w.len() > 4 { fail BadPlan { why: "$name: \"${item.trim()}\" is not a note. Write pitch, beat, length and velocity." } }
+        let at = read_number(w[1]) ?? -1.0
+        let len = if w.len() > 2 { read_number(w[2]) ?? -1.0 } else { 1.0 }
+        let loud = if w.len() > 3 { read_number(w[3]) ?? -1.0 } else { velocity }
+        if !within_plan(at, 0.0, 1100.0) || !within_plan(len, 0.0, 1100.0) || !within_plan(loud, 0.0, 127.0) { fail BadPlan { why: "$name: \"${item.trim()}\" is not a note. Beats count from 0, and velocity goes to 127." } }
+        let start = std.f64.round(at * PPQ.to_f64()).to_u64()
+        for p in w[0].split("+") {
+            let pitch = pitch_of(p) ?? drum_of(p) ?? fail BadPlan { why: "$name: \"$p\" is not a pitch such as C#4." }
+            if start >= one || loud < 1.0 { continue }
+            let ticks = std.num.clamp(std.f64.round(len * PPQ.to_f64()).to_u64(), MIN_TICKS, std.num.max(one - start, MIN_TICKS))
+            out.push(Note { start, len: ticks, pitch, velocity: loud.to_u32() })
+        }
+    }
+}
+
+priv fn PlanDrum.render(d: PlanDrum, name: str, one: u64, velocity: f64, mut out: Vec<Note>) fails { BadPlan } {
+    let pitch = drum_of(d.hit) ?? fail BadPlan { why: "$name: \"${d.hit}\" is not a drum." }
+    if !within_plan(d.grid, 1.0, 96.0) { fail BadPlan { why: "$name: grid is the number of steps in a bar." } }
+    let steps: Vec<u8> = []
+    for i in 0..d.steps.len() { if d.steps.byte(i) > 32 && d.steps.byte(i) != 124 { steps.push(d.steps.byte(i)) } }
+    if steps.is_empty() || steps.len() > 4096 { fail BadPlan { why: "$name: ${d.hit} has no steps." } }
+    let grid = std.f64.round(d.grid).to_u64()
+    let count = one / BAR_TICKS * grid
+    for i in 0..count {
+        let force = match steps[i % steps.len()] { 120 => velocity, 88 => velocity + 24.0, 111 => velocity * 0.45, _ => 0.0 }
+        if force <= 0.0 { continue }
+        let start = i * BAR_TICKS / grid
+        out.push(Note { start, len: std.num.max(BAR_TICKS / grid / 2, MIN_TICKS), pitch, velocity: std.f64.clamp(force, 1.0, 127.0).to_u32() })
+        if out.len() > MAX_PART_NOTES { return }
+    }
+}

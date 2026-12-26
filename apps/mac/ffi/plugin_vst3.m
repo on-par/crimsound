@@ -361,13 +361,12 @@ static OSStatus vst3_midi(Plugin *base, const DawMidi *e) {
     return q ? noErr : DAW_ERR_LIMIT;
 }
 
-static double beats_at(uint64_t frame, double tempo) { return (double)frame / DAW_SAMPLE_RATE * tempo / 60; }
-
 static void tell_time(Vst3 *p, const PluginTime *now) {
     ProcessContext *c = &p->context;
     uint64_t from = 0, to = 0;
     bool cycling = !now->offline && engine_cycle(&from, &to), recording = now->rolling && !now->offline && engine_recording();
-    double beats = beats_at(now->pos, now->tempo);
+    double beats = now->beat, from_beat = 0, to_beat = 0;
+    if (cycling) tempo_at(from, &from_beat), tempo_at(to, &to_beat);
     c->state = kProjectTimeMusicValid | kBarPositionValid | kTempoValid | kTimeSigValid | kContTimeValid | (now->rolling ? kPlaying : 0)
              | (cycling ? kCycleActive | kCycleValid : 0) | (recording ? kRecording : 0) | (p->base.offline ? 0 : kSystemTimeValid);
     c->sample_rate = DAW_SAMPLE_RATE;
@@ -375,8 +374,8 @@ static void tell_time(Vst3 *p, const PluginTime *now) {
     c->system_time = p->base.offline ? 0 : (int64_t)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
     c->project_beats = beats;
     c->bar_beats = floor(beats / 4) * 4;
-    c->cycle_start_beats = cycling ? beats_at(from, now->tempo) : 0;
-    c->cycle_end_beats = cycling ? beats_at(to, now->tempo) : 0;
+    c->cycle_start_beats = from_beat;
+    c->cycle_end_beats = to_beat;
     c->tempo = now->tempo;
     c->time_sig_num = c->time_sig_den = 4;
 }
@@ -391,7 +390,7 @@ static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *co
     p->io[kOutput][0] = (AudioBusBuffers){p->channels, 0, to};
     move_params(p, now, n);
     tell_time(p, now);
-    for (int32_t i = 0; p->events && i < p->events->count; i++) p->events->events[i].beats = beats_at(now->pos + (now->rolling ? (uint32_t)p->events->events[i].offset : 0), now->tempo);
+    for (int32_t i = 0; p->events && i < p->events->count; i++) p->events->events[i].beats = now->beat + (now->rolling ? (uint32_t)p->events->events[i].offset : 0) * now->tempo / 60 / DAW_SAMPLE_RATE;
     ProcessData data = {
         .process_mode = base->offline ? kOffline : kRealtime,
         .samples = (int32_t)n,

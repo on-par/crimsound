@@ -86,11 +86,12 @@ pub struct BarLine { bar: u64, x: f32 }
 
 /// Every visible bar line, skipping bars that would stand closer than `min_gap` points.
 pub fn bar_lines(s: State, min_gap: f32) -> Vec<BarLine> {
-    let bar_w = (s.bar_frames() / SAMPLE_RATE * s.arrange.pps.to_f64()).to_f32()
+    // As narrow as bars get anywhere, so that the numbers do not change their step at a change of tempo.
+    let bar_w = (beat_at_bpm(s.session.fastest()) * BEATS_PER_BAR.to_f64() / SAMPLE_RATE * s.arrange.pps.to_f64()).to_f32()
     let step: u64 = 1
     while bar_w * step.to_f32() < min_gap { step *= 2 }
     let lines: Vec<BarLine> = []
-    let bar = (s.arrange.view_start.to_f64() / s.bar_frames()).to_u64() / step * step
+    let bar = s.ticks_at(s.arrange.view_start) / BAR_TICKS / step * step
     while s.x_of(s.bar_start(bar)) < s.arrange.lane_w {
         lines.push(BarLine { bar, x: s.x_of(s.bar_start(bar)) })
         bar += step
@@ -110,6 +111,12 @@ priv fn draw_ruler(s: State, mut v: ui.View<Msg>) {
             fill(mut v, l.x, LOOP_H, 1.0, RULER_H - LOOP_H, rgb(0x4b515c))
             write_at(mut v, "${l.bar + 1}", l.x + 4.0, LOOP_H + 3.0, 40.0, 10.0, rgb(MUTED))
         }
+        for m in s.session.tempos {
+            let x = s.x_of(s.frames_of(m.at))
+            if x < -80.0 || x > s.arrange.lane_w { continue }
+            fill(mut v, x, LOOP_H, 1.5, RULER_H - LOOP_H, rgb(AMBER))
+            write_at(mut v, "${std.text.fmt_f32_fixed(m.bpm, 0)} bpm", x + 24.0, LOOP_H + 4.0, 60.0, 9.0, rgb(AMBER))
+        }
         let head = s.x_of(s.playhead)
         for k in 0..5u64 { fill(mut v, head - 4.0 + k.to_f32(), LOOP_H + 1.5 * k.to_f32(), 9.0 - 2.0 * k.to_f32(), 1.5, rgb(CRIMSON)) }
         fill(mut v, head, LOOP_H, 1.5, RULER_H, rgb(CRIMSON))
@@ -125,10 +132,10 @@ priv fn draw_ruler(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn loop_msg(s: State, ev: ui.DragEvent) -> Msg {
-    let a = s.frame_at(std.f32.min(ev.x, ev.start_x) - ev.rect.x).to_f64() / s.bar_frames()
-    let b = s.frame_at(std.f32.max(ev.x, ev.start_x) - ev.rect.x).to_f64() / s.bar_frames()
-    let from = a.to_u64()
-    .Transport(.LoopBars { from, to: std.num.max(std.f64.ceil(b).to_u64(), from + 1) })
+    let a = s.frame_at(std.f32.min(ev.x, ev.start_x) - ev.rect.x)
+    let b = s.frame_at(std.f32.max(ev.x, ev.start_x) - ev.rect.x)
+    let from = (s.session.ticks_exact(a) / BAR_TICKS.to_f64()).to_u64()
+    .Transport(.LoopBars { from, to: std.num.max(std.f64.ceil(s.session.ticks_exact(b) / BAR_TICKS.to_f64()).to_u64(), from + 1) })
 }
 
 /// Where the name being typed is, for the keyboard to go there.
@@ -235,7 +242,7 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
 /// Bar lines, and once they are wide enough apart the lines of the grid between them.
 priv fn draw_grid_lines(s: State, h: f32, mut v: ui.View<Msg>) {
     let grid = s.grid_ticks()
-    let step = (s.arrange.pps.to_f64() * s.beat_frames() / SAMPLE_RATE * grid.to_f64() / PPQ.to_f64()).to_f32()
+    let step = (s.arrange.pps.to_f64() * s.session.beat_frames(s.ticks_at(s.arrange.view_start)) / SAMPLE_RATE * grid.to_f64() / PPQ.to_f64()).to_f32()
     if grid > 1 && grid < BAR_TICKS && step >= 10.0 {
         let k = s.ticks_at(s.arrange.view_start) / grid
         while s.x_of(s.frames_of(k * grid)) < s.arrange.lane_w {

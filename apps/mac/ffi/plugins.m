@@ -226,7 +226,7 @@ void plugins_begin_chunk(void) {
 }
 
 // Audio thread. A bypassed plugin keeps running, so its tails and parameters stay current.
-void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const Autos *autos, float *l, float *r, uint32_t n) {
+void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) {
     const Plan *plan = plan_now();
     for (int s = 0; s < DAW_INSERTS; s++) {
         Slot *slot = &slots[bus][s];
@@ -238,7 +238,7 @@ void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const
             lag += plan->slots[bus][s];
             continue;
         }
-        PluginTime now = time_behind(c, lag, tempo, autos);
+        PluginTime now = time_behind(c, lag, autos);
         float out_l[CHUNK], out_r[CHUNK];
         OSStatus st = p->kind->render(p, &now, (const float *const[2]){l, r}, (float *const[2]){out_l, out_r}, n);
         // The dry signal waits as long as the plugin takes, so the two never comb, whatever is heard.

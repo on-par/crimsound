@@ -22,13 +22,15 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
         return
     }
     // Every panel takes padding, and every bar but the first a gap.
-    let panels: f32 = match s.synth_page { .Presets => 2.0, .Sound => 5.0, .Motion => 4.0 }
+    // Drums have nothing to set but their level.
+    let page = if t.synth.kit != 0 { SynthPage.Presets } else { s.synth_page }
+    let panels: f32 = match page { .Presets => 2.0, .Sound => 5.0, .Motion => 4.0 }
     let columns = PAGE_COLUMNS + 2.0
     let w = std.f32.floor((room - (columns - 1.0) * GAP - 2.0 * panels * PAD) / columns)
     let p = t.synth
-    draw_synth_source(t, s.synth_page, track, w, mut v)
-    match s.synth_page {
-        .Presets => draw_presets(p, track, w, mut v)
+    draw_synth_source(s, page, track, w, mut v)
+    match page {
+        .Presets => draw_presets(p, s.lab(.Kits) || p.kit != 0, track, w, mut v)
         .Sound => {
             draw_first(s, p, track, w, mut v)
             draw_second(s, p, track, w, mut v)
@@ -44,11 +46,16 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
 }
 
 /// The instrument's choice, with the synth's pages beside it.
-priv fn draw_synth_source(t: Track, page: SynthPage, track: u64, w: f32, mut v: ui.View<Msg>) {
-    let name = if t.synth.preset() is .Some(ix) { "Instrument: ${preset_name(ix)}" } else { "Instrument" }
+priv fn draw_synth_source(s: State, page: SynthPage, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let t = s.session.tracks[track]
+    let name = if t.synth.kit != 0 { kit_name(t.synth.kit) } else if t.synth.preset() is .Some(ix) { "Instrument: ${preset_name(ix)}" } else { "Instrument" }
     section(mut v, "source", name, 2.0, w) { mut v =>
         draw_choice_of(t, track, .None, w, mut v)
         column(mut v, "pages", w) { mut v =>
+            if t.synth.kit != 0 {
+                synth_knob(s, track, LEVEL_IX, w, 0.0, 0.0, mut v)
+                return
+            }
             small_chip(mut v, "presets", "Presets", page == .Presets, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Presets }))
             small_chip(mut v, "sound", "Osc + Filter", page == .Sound, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Sound }))
             small_chip(mut v, "motion", "Env + LFO", page == .Motion, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Motion }))
@@ -81,23 +88,25 @@ priv fn draw_unit(x: Insert, badge: str, w: f32, mut v: ui.View<Msg>) {
 }
 
 /// Every factory sound; the one that plays, unchanged, is lit.
-priv fn draw_presets(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
-    section(mut v, "presets", "Presets", PAGE_COLUMNS, w) { mut v => draw_preset_rows(p, track, w, mut v) }
+priv fn draw_presets(p: SynthParams, kits: bool, track: u64, w: f32, mut v: ui.View<Msg>) {
+    section(mut v, "presets", "Presets", PAGE_COLUMNS, w) { mut v => draw_preset_rows(p, kits, track, w, mut v) }
 }
 
-priv fn draw_preset_rows(p: SynthParams, track: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_preset_rows(p: SynthParams, kits: bool, track: u64, w: f32, mut v: ui.View<Msg>) {
     let now = p.preset()
-    let each = std.f32.floor((PAGE_COLUMNS * w + (PAGE_COLUMNS - 1.0) * GAP - 3.0 * GAP) / 4.0)
-    let rows = PRESETS / 4
+    // Three rows either way.
+    let (count, in_row) = if kits { (PRESETS, 5u64) } else { (FIRST_KIT, 4u64) }
+    let each = std.f32.floor((PAGE_COLUMNS * w + (PAGE_COLUMNS - 1.0) * GAP - (in_row - 1).to_f32() * GAP) / in_row.to_f32())
+    let rows = count / in_row
     v.col("rows", ui.Box { gap: 4.0 }) { mut v =>
-        for r in 0..rows { draw_preset_row(r, now, track, each, mut v) }
+        for r in 0..rows { draw_preset_row(r, in_row, now, track, each, mut v) }
     }
 }
 
-priv fn draw_preset_row(r: u64, now: Option<u64>, track: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_preset_row(r: u64, in_row: u64, now: Option<u64>, track: u64, w: f32, mut v: ui.View<Msg>) {
     v.row_ix(r, ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP }) { mut v =>
-        for ix in r * 4..r * 4 + 4 {
-            v.col_ix(ix, fixed(w, ROW_H)) { mut v => small_chip(mut v, "preset", preset_name(ix), now == .Some(ix), GREEN, w, ROW_H, .Synth(.SynthPreset { track, preset: ix })) }
+        for ix in r * in_row..r * in_row + in_row {
+            v.col_ix(ix, fixed(w, ROW_H)) { mut v => small_chip(mut v, "preset", preset_name(ix), now == .Some(ix), if ix >= FIRST_KIT { AMBER } else { GREEN }, w, ROW_H, .Synth(.SynthPreset { track, preset: ix })) }
         }
     }
 }

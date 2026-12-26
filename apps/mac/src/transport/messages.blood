@@ -14,6 +14,9 @@ pub enum TransportMsg {
     Bpm { value: f32 }
     /// A drag on the tempo, and by how many beats per minute it is from where it began.
     DragBpm { begins: bool, by: f32 }
+    /// Puts a change of tempo at the bar line nearest to the playhead, or takes away the one it plays by.
+    AddTempo
+    RemoveTempo
 }
 
 pub fn seek(mut s: State, frame: u64) needs { Audio } {
@@ -21,12 +24,14 @@ pub fn seek(mut s: State, frame: u64) needs { Audio } {
     Audio.seek(std.num.min(frame, s.last_place()))
 }
 
-pub fn set_bpm(mut s: State, value: f32) needs { Audio, std.sys.Stdio } {
+/// Sets the tempo of a mark, or without one that the project begins with.
+priv fn set_bpm(mut s: State, mark: Option<u64>, value: f32) needs { Audio, std.sys.Stdio } {
     if s.engine.recording != 0 {
         s.message = "Stop recording before changing the tempo"
         return
     }
-    s.session.bpm = std.f32.clamp(value, BPM_MIN, BPM_MAX)
+    let bpm = std.f32.clamp(value, BPM_MIN, BPM_MAX)
+    if mark is .Some(i) { if i < s.session.tempos.len() { s.session.tempos[i].bpm = bpm } } else { s.session.bpm = bpm }
     sync_tempo(s)
 }
 
@@ -51,6 +56,8 @@ pub fn TransportMsg.gesture(m: TransportMsg, _s: State) -> Option<Gesture> {
 pub fn TransportMsg.step_name(m: TransportMsg, s: State) -> Option<str> {
     .Some(match m {
         .Bpm { .. } | .DragBpm { .. } => "Tempo"
+        .AddTempo => "Add Tempo Change"
+        .RemoveTempo => "Remove Tempo Change"
         .TogglePlay | .Stop | .Record => if s.engine.recording != 0 { "Record" } else { return .None }
         _ => return .None
     })
@@ -77,10 +84,28 @@ pub fn update_transport(mut s: State, move m: TransportMsg) needs { Audio, std.s
         }
         .Seek { frame } => seek(mut s, frame)
         .LoopBars { from, to } => if recording { s.message = "Stop recording before changing the loop" } else { s.session.loop_from = from; s.session.loop_to = to; s.session.loop_on = true; sync_loop(s) }
-        .Bpm { value } => set_bpm(mut s, value)
+        .Bpm { value } => set_bpm(mut s, s.session.tempo_mark(s.ticks_at(s.engine.position)), value)
         .DragBpm { begins, by } => {
-            if begins { s.dragged_bpm = s.session.bpm }
-            set_bpm(mut s, std.f32.round(s.dragged_bpm + by))
+            if begins { s.dragged_bpm = s.tempo_here(); s.dragged_mark = s.session.tempo_mark(s.ticks_at(s.engine.position)) }
+            set_bpm(mut s, s.dragged_mark, std.f32.round(s.dragged_bpm + by))
+        }
+        .AddTempo => {
+            let at = nearest(s.session.ticks_exact(s.engine.position), BAR_TICKS)
+            if recording { s.message = "Stop recording before changing the tempo" }
+            else if at == 0 { s.message = "The project's own tempo counts from bar 1: put the playhead on a later bar" }
+            else if !s.session.set_tempo(at, s.session.tempo_at(at)) { s.message = "$MAX_TEMPOS tempo changes is the limit" }
+            else {
+                sync_tempo(s)
+                seek(mut s, s.frames_of(at))
+                s.message = "Tempo change at bar ${at / BAR_TICKS + 1}: drag the BPM to set it"
+            }
+        }
+        .RemoveTempo => if s.session.tempo_mark(s.ticks_at(s.engine.position)) is .Some(i) && !recording {
+            let at = s.session.tempos[i].at
+            let bar = at / BAR_TICKS + 1
+            s.session.tempos = [m for m in s.session.tempos if m.at != at]
+            sync_tempo(s)
+            s.message = "Removed the tempo change at bar $bar"
         }
     }
 }

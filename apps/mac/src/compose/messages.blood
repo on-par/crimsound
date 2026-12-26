@@ -1,0 +1,72 @@
+/// Messages about composing by words, and what they do. What a request comes to is itself a message, `Apply`, so that
+/// undo takes it back as one step.
+namespace daw
+
+pub enum ComposeMsg {
+    ToggleCompose
+    /// The bar under the panels, and typing in it.
+    Show { on: bool }
+    Write
+    Type { text: str }
+    EndTyping
+    /// Listens, or stops doing so. By a key, it also stops when that is let go.
+    Talk { by_key: bool }
+    Send
+    Cancel
+    /// Starts a new conversation.
+    Forget
+    /// Puts a plan's parts on the timeline, those without a place at a bar, from 0.
+    Apply { plan: Plan, bar: u64 }
+    /// Its page in the settings.
+    ShowPage { on: bool }
+    OpenPage
+    Choose { provider: str }
+    Model { text: str }
+    Url { text: str }
+    Key { text: str }
+    SaveKey
+    ForgetKey
+    CheckSignIn
+    ToggleSend
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn ComposeMsg.aside(m: ComposeMsg) -> bool { match m { .Apply { .. } => false, _ => true } }
+
+pub fn ComposeMsg.step_name(m: ComposeMsg, _s: State) -> Option<str> { match m { .Apply { .. } => .Some("Compose"), _ => .None } }
+
+pub fn update_compose(mut s: State, move m: ComposeMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .ToggleCompose => {
+            s.settings.compose_on = !s.settings.compose_on
+            s.settings.show_compose = true
+            lay_out(mut s)
+            if s.settings.compose_on { check_sign_in(mut s) }
+        }
+        .Show { on } => { s.settings.show_compose = on; s.compose.typing = false; if !on { cancel_compose(mut s) }; lay_out(mut s) }
+        .Write => { s.settings.show_compose = true; s.compose.typing = true; lay_out(mut s) }
+        .Type { text } => s.compose.text = text
+        .EndTyping => s.compose.typing = false
+        .Talk { by_key } => talk(mut s, by_key)
+        .Send => { let text = s.compose.text.clone(); send_request(mut s, text) }
+        .Cancel => cancel_compose(mut s)
+        .Forget => { s.compose.turns.clear(); s.compose.reply = ""; s.compose.trouble = false; s.message = "Compose starts afresh" }
+        .Apply { plan, bar } => apply_plan(mut s, plan, bar)
+        .ShowPage { on } => { s.compose.page = on; s.compose.key = ""; if on { check_sign_in(mut s) } }
+        .OpenPage => { if !s.show_settings { update_settings(mut s, .ToggleSettings) }; s.compose.page = true; check_sign_in(mut s) }
+        .Choose { provider } => {
+            cancel_compose(mut s)
+            s.settings.compose_provider = provider
+            s.settings.compose_model = ""
+            s.compose.key = ""
+            check_sign_in(mut s)
+        }
+        .Model { text } => s.settings.compose_model = text
+        .Url { text } => s.settings.compose_url = text
+        .Key { text } => s.compose.key = text
+        .SaveKey => { keep_key(mut s, s.compose.key.trim()) }
+        .ForgetKey => keep_key(mut s, "")
+        .CheckSignIn => check_sign_in(mut s)
+        .ToggleSend => s.settings.compose_send = !s.settings.compose_send
+    }
+}

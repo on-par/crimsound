@@ -51,6 +51,7 @@ typedef struct {
 
 // input.m
 Input *input_now(void); // what is open, or NULL. It stays while a take is open.
+AudioDeviceID input_device_chosen(void); // or kAudioObjectUnknown
 uint32_t input_channels_there(void); // of the chosen device, whether it is open or not
 
 // What a track listens to.

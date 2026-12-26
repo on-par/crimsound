@@ -1,0 +1,329 @@
+/// Composing by words: what was said or typed goes to whoever the person has chosen, and comes back as a plan. This is
+/// the part that waits: for speech, for an answer, for whether a program is signed in. How to ask and how to read an
+/// answer is `packages/compose`'s; programs, services, keys and the microphone are the shim's (`ffi/ask.m`, `ffi/speech.m`).
+///
+/// Nothing of it runs, listens or is sent anywhere until the setting is on, and then only when asked to.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum SignIn { Unknown, Checking, Missing, No, Yes }
+
+pub struct Compose {
+    /// The settings panel shows its page.
+    page: bool = false
+    /// What is being typed, or heard, and whether the field has the keyboard.
+    text: str = ""
+    typing: bool = false
+    listening: bool = false
+    level: f32 = 0.0
+    /// What was asked and is not answered yet, with all that was sent, and where it was asked from.
+    asked: str = ""
+    request: str = ""
+    bar: u64 = 0
+    since_ms: u64 = 0
+    /// An answer that was no plan has been sent back once.
+    again: bool = false
+    /// The last answer in a sentence, or what went wrong.
+    reply: str = ""
+    trouble: bool = false
+    turns: Vec<Turn> = []
+    /// The chords written last, for a phrase such as "a bass under that".
+    chords: str = ""
+    sign_in: SignIn = .Unknown
+    has_key: bool = false
+    /// A key that is being typed. It is in no file, and gone once the keychain has it.
+    key: str = ""
+}
+
+priv const ASK_SLOT: u32 = 0
+priv const CHECK_SLOT: u32 = 1
+priv const ASK_SECONDS: f64 = 240.0
+priv const CHECK_SECONDS: f64 = 15.0
+/// The most of an answer that is read.
+priv const MOST_ANSWER: u64 = 4_194_304
+
+pub fn State.composer(s: State) -> Provider { provider_named(s.settings.compose_provider) }
+/// The bar is on screen. A plan that one has to pay for would be checked here, and nowhere else.
+pub fn State.composes(s: State) -> bool { s.lab(.Compose) && s.settings.show_compose }
+pub fn State.asks(s: State) -> bool { s.compose.asked != "" }
+
+/// Texts as the shim takes a list of them.
+priv fn listed(all: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for t in all {
+        for i in 0..t.len() { if t.byte(i) != 0 { out.push(t.byte(i)) } }
+        out.push(0)
+    }
+    out
+}
+
+/// Runs after every message. What has arrived is only acted on with a tick, so never within another message.
+pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !s.settings.compose_on {
+        if s.compose.listening || s.asks() || s.compose.sign_in == .Checking { cancel_compose(mut s); Audio.ask_cancel(CHECK_SLOT); s.compose.sign_in = .Unknown }
+        return
+    }
+    if !ticked { return }
+    if s.compose.listening { hear(mut s) }
+    if s.compose.sign_in == .Checking { read_sign_in(mut s) }
+    // Not while the timeline is held by a drag, a take or an export.
+    if s.asks() && s.drag is .Nothing && s.history.open.is_none() && s.engine.recording == 0 && !s.export.running() && s.ask.is_none() { read_reply(mut s) }
+}
+
+// Speech
+
+/// Words that a recognizer of everyday speech would not expect.
+priv fn terms(s: State) -> str {
+    let all: Vec<str> = ["BPM", "arpeggio", "arpeggiated", "chord progression", "bass line", "hi-hat", "open hat", "snare", "kick", "clap", "four on the floor", "half time", "quantize", "staccato", "legato", "octave", "sharp", "flat", "major seventh", "minor seventh", "suspended", "diminished", "sus four", "add nine", "turnaround", "pre-chorus", "eighth notes", "sixteenth notes", "triplets", "lo-fi", "808"]
+    for r in ["A", "B", "C", "D", "E", "F", "G"] { all.push("$r minor"); all.push("$r major"); all.push("$r flat"); all.push("$r sharp minor") }
+    for i in 0..PRESETS { all.push(preset_name(i)) }
+    for t in s.session.tracks { all.push(t.name.replace("\n", " ")) }
+    std.text.join(all, "\n")
+}
+
+priv fn talk(mut s: State, by_key: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    // While a key is down it repeats.
+    if by_key && Audio.speech_hold() == 0 { return }
+    if s.compose.listening { Audio.speech_stop(); return }
+    if s.engine.recording != 0 { s.message = "Stop recording before talking to Compose"; return }
+    if s.asks() { s.message = "Compose is still working on the last request"; return }
+    // Or it would hear the music.
+    if s.engine.playing != 0 { update_transport(mut s, .TogglePlay) }
+    s.settings.show_compose = true
+    lay_out(mut s)
+    s.compose.typing = false
+    s.compose.text = ""
+    let status = Audio.speech_start(std.bytes.of_str(terms(s)))
+    if status != 0 { say_trouble(mut s, speech_trouble(status)) } else { s.compose.listening = true; s.compose.trouble = false }
+}
+
+priv fn speech_trouble(status: i32) -> str {
+    match status {
+        ERR_MIC_DENIED => "CrimSound may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone."
+        ERR_SPEECH_DENIED => "CrimSound may not recognize speech. Allow it in System Settings > Privacy & Security > Speech Recognition."
+        ERR_SPEECH_MODEL => "This Mac cannot turn speech into text by itself yet. Turn on Dictation in System Settings > Keyboard, which downloads what it needs."
+        ERR_SPEECH_BUNDLE => "Speech only works in the bundled app: make app. You can type here instead."
+        ERR_NO_INPUT => "There is no input to listen to. Choose one in the settings."
+        _ => "Speech recognition did not start (status $status)."
+    }
+}
+
+priv fn hear(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let status: i32 = 0
+    let state = Audio.speech_state(mut status, mut s.compose.level)
+    let room = Vec.filled<u8>(16384, 0)
+    let n = Audio.speech_text(mut room.items.slice_mut(0, 16384))
+    if n > 0 && n <= 16384 { s.compose.text = std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" }
+    if state != SPEECH_DONE && state != SPEECH_IDLE { return }
+    s.compose.listening = false
+    s.compose.level = 0.0
+    Audio.speech_cancel()
+    if status != 0 { say_trouble(mut s, speech_trouble(status)); return }
+    if s.compose.text.trim() == "" { say_trouble(mut s, "I did not hear anything. Hold V while you talk, or tap it and tap it again when you are done."); return }
+    if s.settings.compose_send { let text = s.compose.text.clone(); send_request(mut s, text) } else { s.compose.typing = true }
+}
+
+// Asking
+
+priv fn say_trouble(mut s: State, why: str) { s.compose.reply = why.clone(); s.compose.trouble = true }
+
+pub fn cancel_compose(mut s: State) needs { Audio } {
+    if s.compose.listening { Audio.speech_cancel(); s.compose.listening = false; s.compose.level = 0.0 }
+    if !s.asks() { return }
+    Audio.ask_cancel(ASK_SLOT)
+    // The words come back, to be changed and sent again.
+    s.compose.text = s.compose.asked.clone()
+    s.compose.asked = ""
+    s.compose.request = ""
+    s.compose.reply = "Cancelled."
+    s.compose.trouble = false
+}
+
+/// Where a part goes that names no place: the loop, or else the bar the playhead is in.
+priv fn State.bar_here(s: State) -> u64 { if s.session.loop_on { s.session.loop_from } else { s.ticks_at(s.engine.position) / BAR_TICKS } }
+
+priv fn send_request(mut s: State, text: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let said = text.trim()
+    if said == "" || s.asks() || !s.settings.compose_on { return }
+    if s.engine.recording != 0 { say_trouble(mut s, "Stop recording first."); return }
+    s.compose.typing = false
+    s.compose.trouble = false
+    s.compose.reply = ""
+    // What can be done at once needs no model.
+    if read_act(said) is .Some(act) {
+        s.compose.text = ""
+        do_act(mut s, act)
+        return
+    }
+    let p = s.composer()
+    s.compose.bar = s.bar_here()
+    if p.wire == .Offline {
+        match read_phrase(said, s.compose.chords) {
+            .Make { plan } => { s.compose.text = ""; finish_request(mut s, plan, said, "") }
+            _ => say_trouble(mut s, "I know simple phrases only, such as \"play Am F C G on strings\", \"a house beat for 8 bars\" or \"tempo 96\". Choose a provider in the settings for more.")
+        }
+        return
+    }
+    let here = Here { bar: s.compose.bar, selected: s.session.tracks[s.selected_track].name.clone() }
+    s.compose.request = compose_request(s.session, here, s.compose.turns, said)
+    s.compose.again = false
+    s.compose.asked = said
+    let request = s.compose.request.clone()
+    if start_ask(mut s, p, request) { s.compose.text = "" }
+}
+
+/// False if it could not even be asked. Then the words stay in the field.
+priv fn start_ask(mut s: State, p: Provider, request: str) -> bool needs { Audio } {
+    let model = s.settings.compose_model.clone()
+    if p.is_service() && p.model == "" && model.trim() == "" { s.compose.asked = ""; say_trouble(mut s, "Name a model for ${p.name} in the settings first."); return false }
+    let status = match ask_of(p, model, s.settings.compose_url, compose_rules(), request) {
+        .Run { program, args, env, unset, input } => Audio.ask_run(ASK_SLOT, std.bytes.of_str(program), listed(args), listed(env), listed(unset), std.bytes.of_str(input), ASK_SECONDS)
+        .Post { url, headers, input } => Audio.ask_post(ASK_SLOT, std.bytes.of_str(url), listed(headers), std.bytes.of_str(p.id), std.bytes.of_str(input), ASK_SECONDS)
+        .Nothing => ERR_ASK_START
+    }
+    s.compose.since_ms = s.engine.now_ms
+    if status == 0 { return true }
+    s.compose.asked = ""
+    say_trouble(mut s, ask_trouble(p, status))
+    false
+}
+
+priv fn ask_trouble(p: Provider, status: i32) -> str {
+    match status {
+        ERR_ASK_MISSING => "${p.name} is not installed: there is no program \"${p.program}\"."
+        ERR_ASK_TIME => "${p.name} took too long and was stopped."
+        ERR_ASK_URL => "The address has to begin with https://, or with http://localhost."
+        ERR_ASK_START => "${p.name} could not be reached."
+        _ => "${p.name} could not be asked (status $status)."
+    }
+}
+
+priv fn read_slot(slot: u32, which: u32) -> str needs { Audio } {
+    let none: [u8; 1] = [0]
+    let n = Audio.ask_read(slot, which, mut none[0..0])
+    if n <= 0 || n.to_u64() > MOST_ANSWER { return "" }
+    let len = n.to_u64()
+    let room = Vec.filled<u8>(len, 0)
+    if Audio.ask_read(slot, which, mut room.items.slice_mut(0, len)) != n { return "" }
+    std.text.from_utf8_lossy(room.view_of())
+}
+
+priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let status: i32 = 0
+    if Audio.ask_state(ASK_SLOT, mut status) != ASK_DONE { return }
+    let out = read_slot(ASK_SLOT, 0)
+    let errors = read_slot(ASK_SLOT, 1)
+    Audio.ask_cancel(ASK_SLOT)
+    let p = s.composer()
+    let said = s.compose.asked.clone()
+    let seconds = (s.engine.now_ms - s.compose.since_ms) / 1000
+    let answer = try { answer_of(p, status == 0, out, errors)? } catch {
+        NoAnswer { why } => {
+            log("warn", "compose.answer", "status=$status provider=${p.id} seconds=$seconds no answer")
+            fail_request(mut s, if status == ERR_ASK_TIME { ask_trouble(p, status) } else { why.clone() })
+            // It may be that nobody is signed in any more.
+            if p.is_program() { check_sign_in(mut s) }
+            return
+        }
+    }
+    let plan = try { read_plan(answer)? } catch {
+        BadPlan { why } => {
+            log("warn", "compose.plan", "status=1 provider=${p.id} seconds=$seconds again=${s.compose.again}")
+            if !s.compose.again {
+                s.compose.again = true
+                let request = compose_again(s.compose.request, answer, why)
+                let _ = start_ask(mut s, p, request)
+                return
+            }
+            fail_request(mut s, "${p.name} answered, but not with music I can read. $why")
+            return
+        }
+    }
+    log("info", "compose.plan", "status=0 provider=${p.id} seconds=$seconds parts=${plan.parts.len()}")
+    finish_request(mut s, plan, said, answer)
+}
+
+/// The words come back, to be changed and sent again.
+priv fn fail_request(mut s: State, why: str) {
+    if s.compose.text == "" { s.compose.text = s.compose.asked.clone() }
+    s.compose.asked = ""
+    s.compose.request = ""
+    say_trouble(mut s, why)
+}
+
+priv fn finish_request(mut s: State, plan: Plan, said: str, answer: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.compose.asked = ""
+    s.compose.request = ""
+    s.compose.reply = if plan.say.trim() == "" { "Done." } else { plan.say.trim() }
+    s.compose.trouble = false
+    s.compose.turns.push(Turn { said: said.clone(), plan: answer.clone() })
+    while s.compose.turns.len() > MAX_TURNS { s.compose.turns.drop_front(1) }
+    for p in plan.parts { if p.chords.trim() != "" { s.compose.chords = p.chords.clone() } }
+    if !plan.is_empty() { update(mut s, .Compose(.Apply { plan: plan.clone(), bar: s.compose.bar })) }
+}
+
+// What a phrase does without a model
+
+/// The first track whose name has these words, or the instrument they name.
+priv fn State.track_said(s: State, name: str) -> Option<u64> {
+    let said = std.text.lower(name).trim()
+    if said == "" { return .None }
+    for i in 0..s.session.tracks.len() { if std.text.lower(s.session.tracks[i].name) == said { return .Some(i) } }
+    for i in 0..s.session.tracks.len() { if std.text.lower(s.session.tracks[i].name).contains(said) { return .Some(i) } }
+    .None
+}
+
+priv fn do_act(mut s: State, act: PhraseAct) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let messages: Vec<Msg> = match act {
+        .Play => if s.engine.playing == 0 { [.Transport(.TogglePlay)] } else { [] }
+        .Stop => if s.engine.playing != 0 { [.Transport(.Stop)] } else { [] }
+        .Undo => [.Undo]
+        .Redo => [.Redo]
+        .Metronome { on } => if s.session.metronome != on { [.Transport(.ToggleMetronome)] } else { [] }
+        .LoopOff => if s.session.loop_on { [.Transport(.ToggleLoop)] } else { [] }
+        .LoopBars { from, to } => if to <= MAX_BARS / 2 { [.Transport(.LoopBars { from, to })] } else { [] }
+        .Mute { track, on } => {
+            let .Some(i) = s.track_said(track) else { say_trouble(mut s, "There is no track called \"$track\"."); return }
+            if s.session.tracks[i].mute != on { [.Mixer(.Mute { bus: i })] } else { [] }
+        }
+        .Solo { track, on } => {
+            let .Some(i) = s.track_said(track) else { say_trouble(mut s, "There is no track called \"$track\"."); return }
+            if s.session.tracks[i].solo != on { [.Mixer(.Solo { bus: i })] } else { [] }
+        }
+    }
+    for m in move messages { update(mut s, m) }
+    s.compose.reply = "Done."
+}
+
+// Accounts and keys
+
+/// Finds out whether the provider can be asked. A program is asked itself, which costs nothing.
+pub fn check_sign_in(mut s: State) needs { Audio } {
+    let p = s.composer()
+    Audio.ask_cancel(CHECK_SLOT)
+    s.compose.sign_in = .Unknown
+    s.compose.has_key = p.is_service() && Audio.ask_key_has(std.bytes.of_str(p.id)) != 0
+    if !p.is_program() { return }
+    if Audio.ask_find(std.bytes.of_str(p.program)) == 0 { s.compose.sign_in = .Missing; return }
+    let args = sign_in_check(p)
+    if args.is_empty() { return }
+    let unset = match ask_of(p, "", "", "", "") { .Run { unset, .. } => listed(unset), _ => listed([]) }
+    if Audio.ask_run(CHECK_SLOT, std.bytes.of_str(p.program), listed(args), listed([]), unset, [], CHECK_SECONDS) == 0 { s.compose.sign_in = .Checking }
+}
+
+priv fn read_sign_in(mut s: State) needs { Audio } {
+    let status: i32 = 0
+    if Audio.ask_state(CHECK_SLOT, mut status) != ASK_DONE { return }
+    let out = read_slot(CHECK_SLOT, 0)
+    Audio.ask_cancel(CHECK_SLOT)
+    s.compose.sign_in = if signed_in(s.composer(), status == 0, out) { .Yes } else { .No }
+}
+
+/// Keeps a key in the keychain, or with none deletes the one there is.
+priv fn keep_key(mut s: State, key: str) needs { Audio } {
+    let p = s.composer()
+    s.compose.key = ""
+    let status = Audio.ask_key_set(std.bytes.of_str(p.id), std.bytes.of_str(key))
+    if status != 0 { s.message = "The keychain did not take that (status $status)" }
+    s.compose.has_key = Audio.ask_key_has(std.bytes.of_str(p.id)) != 0
+}

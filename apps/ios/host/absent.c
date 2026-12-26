@@ -4,7 +4,7 @@
 #include "../../../packages/engine/ffi/internal.h"
 
 void plugins_begin_chunk(void) {}
-void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const Autos *autos, float *l, float *r, uint32_t n) { (void)bus, (void)c, (void)lag, (void)tempo, (void)autos, (void)l, (void)r, (void)n; }
+void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) { (void)bus, (void)c, (void)lag, (void)autos, (void)l, (void)r, (void)n; }
 uint32_t plugins_latency(uint32_t bus, uint32_t slot) { (void)bus, (void)slot; return 0; }
 void plugins_reset(bool offline) { (void)offline; }
 double plugins_tail(void) { return 0; }

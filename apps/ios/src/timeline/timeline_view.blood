@@ -82,9 +82,9 @@ priv fn draw_ruler(t: Timeline, p: Player, mut v: ui.View<Msg>) {
             v.on_drag { ev => .Some(.Player(.Locate { at: t.left + (ev.x - ev.rect.x).to_f64() / t.zoom })) }
             draw_loop(t, p.session, mut v)
             let step = bar_step(t, 40.0)
-            let bar = (t.left / t.bar()).to_u64() / step * step
-            while t.x_of(bar.to_f64() * t.bar()) < t.lane_w() {
-                let x = t.x_of(bar.to_f64() * t.bar())
+            let bar = t.bar_at(t.left) / step * step
+            while t.x_of(t.bar_start(bar)) < t.lane_w() {
+                let x = t.x_of(t.bar_start(bar))
                 fill(mut v, x, 0.0, 1.0, RULER_H, rgb(0x4b515c))
                 write_at(mut v, "${bar + 1}", x + 4.0, 4.0, 40.0, 11.0, MUTED)
                 bar += step
@@ -109,9 +109,9 @@ priv fn draw_head(t: daw.TrackFile, i: u64, mut v: ui.View<Msg>) {
 priv fn draw_lane(t: Timeline, files: Files, i: u64, mut v: ui.View<Msg>) {
     v.stack("lane", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(LANE) }) }) { mut v =>
         let step = bar_step(t, 20.0)
-        let bar = (t.left / t.bar()).to_u64() / step * step
-        while t.x_of(bar.to_f64() * t.bar()) < t.lane_w() {
-            fill(mut v, t.x_of(bar.to_f64() * t.bar()), 0.0, 1.0, LANE_H, rgb(BAR_LINE))
+        let bar = t.bar_at(t.left) / step * step
+        while t.x_of(t.bar_start(bar)) < t.lane_w() {
+            fill(mut v, t.x_of(t.bar_start(bar)), 0.0, 1.0, LANE_H, rgb(BAR_LINE))
             bar += step
         }
         fill(mut v, 0.0, LANE_H - 1.0, t.lane_w(), 1.0, rgb(LINE))
@@ -145,18 +145,17 @@ priv fn draw_midi_clip(t: Timeline, c: daw.MidiClipFile, mut v: ui.View<Msg>) {
     let name = "${t.project.tracks[c.track].name}${if c.loop_len > 0 { " (loop)" } else { "" }}"
     if !draw_clip(t, t.seconds(c.start), t.seconds(c.start + c.len), name, track_color(c.track), mut v) { return }
     if c.loop_len > 0 {
-        let round = t.seconds(c.loop_len)
-        if (round * t.zoom).to_f32() < LEAST_ROUND { return }
-        let first = t.seconds(c.start + c.loop_len - c.offset)
-        let at = first + std.f64.max(std.f64.ceil((t.left - first) / round), 0.0) * round
-        while at < t.seconds(c.start + c.len) && t.x_of(at) < t.lane_w() {
-            fill(mut v, t.x_of(at), 4.0, 1.0, LANE_H - 9.0, rgb(LANE))
-            at += round
+        if ((t.seconds(c.start + c.loop_len) - t.seconds(c.start)) * t.zoom).to_f32() < LEAST_ROUND { return }
+        let at = c.start + c.loop_len - c.offset
+        let left = t.ticks(t.left).to_u64()
+        if left > at { at += (left - at) / c.loop_len * c.loop_len }
+        while at < c.start + c.len && t.x_of(t.seconds(at)) < t.lane_w() {
+            fill(mut v, t.x_of(t.seconds(at)), 4.0, 1.0, LANE_H - 9.0, rgb(LANE))
+            at += c.loop_len
         }
     }
-    let per_tick = t.seconds(daw.PPQ) / daw.PPQ.to_f64()
-    let from = (t.left / per_tick).to_u64()
-    let to = ((t.left + t.lane_w().to_f64() / t.zoom) / per_tick).to_u64() + 1
+    let from = t.ticks(t.left).to_u64()
+    let to = t.ticks(t.left + t.lane_w().to_f64() / t.zoom).to_u64() + 1
     for n in heard(c, from, to) {
         let x0 = std.f32.max(t.x_of(t.seconds(n.start)), 0.0)
         let x1 = std.f32.min(t.x_of(t.seconds(n.end)), t.lane_w())

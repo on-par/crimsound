@@ -166,7 +166,12 @@ void daw_audio_diag_reset(void);
 void daw_audio_play(void);
 void daw_audio_stop(void);
 void daw_audio_seek(uint64_t frame);
-void daw_audio_set_tempo(float bpm);
+// Where the tempo changes, in order, the first at frame 0: from `frame` on, `beat` beats into the music, it is `bpm`.
+typedef struct {
+    uint64_t frame;
+    double beat, bpm;
+} DawTempo;
+int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count);
 void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.

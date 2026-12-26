@@ -31,17 +31,3 @@ void monitor_mix(uint32_t track, const Clock *c, float *l, float *r, uint32_t n)
 void app_keep_awake(Awake why, bool on) { (void)why, (void)on; }
 void app_watch_power(void) {}
 bool app_mouse_down(void) { return false; }
-
-#if !TARGET_OS_IPHONE
-// `blood test` runs the app's tests on the Mac, where player.m does not compile. None of them plays anything.
-#include "player.h"
-int32_t output_start(void) { return 0; }
-void output_stop(void) {}
-void output_watch(void) {}
-int32_t output_status(void) { return 0; }
-int32_t crimsound_player_play(void) { return 0; }
-void crimsound_player_set_end(uint64_t frame) { (void)frame; }
-void crimsound_player_poll(DawStatus *out) { daw_audio_poll(out); }
-int64_t crimsound_player_folder(uint8_t *out, size_t cap) { (void)out, (void)cap; return 0; }
-int64_t crimsound_player_export(uint8_t *out, size_t cap) { (void)out, (void)cap; return 0; }
-#endif

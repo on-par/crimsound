@@ -6,7 +6,7 @@ A native macOS multitrack recorder and MIDI sequencer, written in Blood 0.0.22 w
 make setup                           # first time on a Mac: checks the build tools, installs Blood if missing, fetches the packages
 make check                           # the Blood code only
 make test                            # its tests
-make verify                          # everything a change has to pass: check, tests, module uses and a build
+make verify                          # everything a change has to pass: check, tests, module uses, saving on the iPhone and a build
 make compare                         # for a change that should change nothing: compares HEAD with origin/main
 make build                           # and the C code, into build/crimsound
 make run                             # builds and starts it; or make run PROJECT=path/to/project
@@ -27,10 +27,14 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 `apps/ios` is the beginning of a companion app, for iOS 17 or later. It has two pages:
 
-- **Timeline** shows the tracks, clips and notes of the example project in `apps/ios/example`, read only: drag to scroll, pinch to zoom. It plays them too, on the iPhone itself and without a Mac, with the same engine as the Mac app, and goes on in the background and while **Remote** is shown. Tap or drag on the ruler to move the playhead.
+- **Timeline** shows the tracks, clips and notes of a project, and opens, plays and saves it without a Mac: drag to scroll, pinch to zoom. It begins with the example in `apps/ios/example`.
 - **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
 
-Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
+**Play** plays the project without a Mac, with the same engine as the Mac app, and goes on in the background and while **Remote** is shown. Tap or drag on the ruler to move the playhead. Audio that is still being downloaded joins in once it is there. Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
+
+**Open** chooses a project's folder in the Files picker: from iCloud Drive, from **On My iPhone**, or from another provider that lets apps open folders. Google Drive is reported not to. The app opens that folder again next time. It downloads the audio that is heard and marks clips whose audio is missing.
+
+**Mute** is the only edit so far. It is heard at once, and **Save** writes it. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
 
 `make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
 

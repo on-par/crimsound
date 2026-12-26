@@ -8,6 +8,7 @@
 
 // The project the app opens with. In the simulator the environment can name another folder.
 NSURL *player_project(void);
+BOOL player_project_is_named(void);
 
 // From now on `news` is called on the main thread when playback started without the app being asked, as after a call.
 void player_begin(void (^news)(void));

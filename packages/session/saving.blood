@@ -1,0 +1,51 @@
+/// What keeps saving from losing anything: whether a `project.json` may be replaced, a change to its text that
+/// leaves the rest of it as it is, and which audio a project needs. Reading and writing files is up to the app.
+namespace daw
+
+/// Tells contents apart (FNV-1a), never 0, which stands for no file.
+pub fn mark_of(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..bytes.len() { h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211) }
+    std.num.max(h, 1)
+}
+
+/// Whether what is at a project's place may be replaced without asking. `seen` is the mark of what the app read
+/// or wrote there last. Going by contents, this also holds when something else has changed the file since.
+pub fn may_replace(there: Option<Vec<u8>>, seen: u64) -> bool {
+    if there is .Some(old) { mark_of(old.view_of()) == seen } else { true }
+}
+
+/// The text of a project with a track muted or not, and every other byte as it was. So it keeps what this code
+/// does not know or cannot use: how an app edits the project, plugins of another system, fields added by others.
+/// `text` is one that `read_project` accepts and has the track.
+pub fn with_mute(text: str, track: u64, mute: bool) -> str fails { std.Malformed, std.json.Bad, Newer } {
+    let at = std.json.Cursor.new(std.bytes.of_str(text)).field("tracks")?.index(track)?.field("mute")?
+    let from = at.offset()
+    let out = text[0..from].clone()
+    out.push(if mute { "true" } else { "false" })
+    out.push(text[from + at.raw()?.len()..text.len()])
+    // A file made by hand may have a name twice. Then this could be the one that does not count.
+    let want = read_project(text)?
+    want.tracks[track].mute = mute
+    if write_project(read_project(out)?) != write_project(want) { fail std.Malformed { at: from } }
+    out
+}
+
+/// The audio files that are heard, each once: of a clip's takes, those its comp plays.
+pub fn ProjectFile.heard_files(p: ProjectFile) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in p.clips {
+        if c.takes.is_empty() { add_name(mut out, c.file) }
+        for g in c.comp { if g.take >= 0 { add_name(mut out, c.takes[g.take.to_u64()].file) } }
+    }
+    out
+}
+
+/// All audio files the clips name, those of takes that are not heard as well: what a copy of the project needs.
+pub fn ProjectFile.all_files(p: ProjectFile) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in p.clips { for (file, _) in c.files() { add_name(mut out, file) } }
+    out
+}
+
+priv fn add_name(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }

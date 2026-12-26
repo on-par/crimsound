@@ -64,6 +64,9 @@ static void close_device(bool give_back) {
     st = AudioComponentInstanceDispose(unit);
     if (st != noErr) daw_log("warn", "output.dispose", st, "");
     unit = NULL;
+    // Blocks of no length do not reach the clips. What was playing when a call closed this would stay in use, and be
+    // faded out at the next play, when another project may have taken its place. Nothing renders at this moment.
+    clips_reset();
     start_idler();
     DawDiag d;
     daw_audio_diag(&d);
@@ -234,6 +237,8 @@ static NSString *setting(NSString *name) {
 }
 
 static NSString *folder(void) { return setting(@"CRIMSOUND_PROJECT") ?: NSBundle.mainBundle.resourcePath; }
+
+BOOL player_project_is_named(void) { return setting(@"CRIMSOUND_PROJECT") != nil; }
 
 NSURL *player_project(void) { return [NSURL fileURLWithPath:[folder() stringByAppendingPathComponent:@"project.json"]]; }
 

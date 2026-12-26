@@ -265,6 +265,14 @@ int32_t daw_ask_run(uint32_t slot, const uint8_t *name, size_t name_len, const u
     }
 }
 
+int32_t daw_ask_token(uint8_t *out, size_t cap) {
+    static const char letters[] = "abcdefghijklmnopqrstuvwxyz234567";
+    int32_t status = SecRandomCopyBytes(kSecRandomDefault, cap, out);
+    if (status != errSecSuccess) return status;
+    for (size_t i = 0; i < cap; i++) out[i] = (uint8_t)letters[out[i] & 31];
+    return 0;
+}
+
 // Keys
 
 static NSMutableDictionary *key_query(NSString *name) {

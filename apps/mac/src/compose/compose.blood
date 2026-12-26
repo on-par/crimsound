@@ -37,6 +37,8 @@ pub struct Compose {
     /// What groups steps of undo: the last one given out, and that of the request in flight.
     last_work: u64 = 0
     work: u64 = 0
+    /// How the request in flight is going, if its program works with tools.
+    tools: ToolRun = ToolRun {}
     /// The next exchange begins a new conversation.
     fresh: bool = false
     /// What is asked for was said, not typed: then the V key stays free for the answer to a question.
@@ -57,7 +59,8 @@ pub fn State.asks(s: State) -> bool { s.compose.asked != "" }
 /// Runs after every message. What has arrived is only acted on with a tick, so never within another message.
 pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     keep_quiet(mut s, ticked)
-    drop_old_versions(mut s)
+    // Its tools would go on in a song that nobody asked about.
+    if drop_old_versions(mut s) && s.asks() && s.compose.tools.token != "" { drop_request(mut s) }
     if !s.settings.compose_on {
         if s.compose.listening || s.asks() || s.compose.accounts.sign_in == .Checking { cancel_compose(mut s); Audio.ask_cancel(CHECK_SLOT); s.compose.accounts.sign_in = .Unknown }
         return
@@ -87,7 +90,7 @@ priv fn drop_request(mut s: State) needs { Audio } {
     if s.asked_here() { s.compose.text = s.compose.asked.clone() }
     s.compose.asked = ""
     s.compose.request = ""
-    s.compose.reply = "Cancelled."
+    s.compose.reply = if s.compose.tools.step != 0 { "Cancelled. $PART_STAYS" } else { "Cancelled." }
     s.compose.trouble = false
     end_exchange(mut s, .Cancelled, s.history.now_id, "")
 }
@@ -141,11 +144,13 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
         return
     }
     let at = Here { bar: s.compose.bar, selected: s.session.tracks[s.selected_track].name.clone(), clip: s.clip_bars() }
-    s.compose.request = compose_request(s.session, at, s.compose.turns, said)
+    if s.settings.compose_tools && s.lab(.Mcp) { find_helper(mut s) }
+    // With tools it looks at the notes itself.
+    s.compose.request = compose_request(s.session, at, s.compose.turns, said, !s.uses_tools(p))
     s.compose.again = false
     s.compose.asked = said.clone()
     let request = s.compose.request.clone()
-    if !start_ask(mut s, p, compose_rules(), request) { end_exchange(mut s, .Failed, s.history.now_id, "") }
+    if !start_ask(mut s, p, request) { end_exchange(mut s, .Failed, s.history.now_id, "") }
     else if here { s.compose.text = "" }
 }
 
@@ -167,6 +172,11 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
             return
         }
     }
+    if !s.plan_after_all(answer) {
+        log("info", "compose.tools", "status=0 provider=${p.id} seconds=$seconds changed=${s.compose.tools.step != 0}")
+        finish_tools(mut s, said, answer)
+        return
+    }
     let plan = try { read_plan(answer)? } catch {
         BadPlan { why } => {
             log("warn", "compose.plan", "status=1 provider=${p.id} seconds=$seconds again=${s.compose.again}")
@@ -174,7 +184,7 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
                 s.compose.again = true
                 let request = compose_again(s.compose.request, answer, why)
                 set_stage(mut s, .Again)
-                if !start_ask(mut s, p, compose_rules(), request) { end_exchange(mut s, .Failed, s.history.now_id, "") }
+                if !start_ask(mut s, p, request) { end_exchange(mut s, .Failed, s.history.now_id, "") }
                 return
             }
             fail_request(mut s, "${p.name} answered, but not with music I can read. $why")
@@ -191,7 +201,7 @@ priv fn fail_request(mut s: State, why: str) needs { Audio } {
     if s.compose.text == "" && s.asked_here() { s.compose.text = s.compose.asked.clone() }
     s.compose.asked = ""
     s.compose.request = ""
-    say_trouble(mut s, why)
+    say_trouble(mut s, if s.compose.tools.step != 0 { "$why $PART_STAYS" } else { why.clone() })
     end_exchange(mut s, .Failed, s.history.now_id, "")
     speak(mut s, here)
 }

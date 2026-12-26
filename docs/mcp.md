@@ -48,7 +48,15 @@ It speaks revision 2026-07-28 of MCP, which has no handshake, and the older 2025
 | Calls carried out at one tick of the app | 8, and none while you drag something |
 | Notes told at once | 3000 |
 
-What a program says first is `{"v":1,"hello":"crimsound-mcp","work":""}`, and the answer `{"v":1,"ok":true}`. After that each line is an MCP message. `work` is for a program that Compose starts itself: a token that ties its changes to the request. The helper takes it from `CRIMSOUND_MCP_WORK`. No token is known yet, so any but the empty one is refused.
+What a program says first is `{"v":1,"hello":"crimsound-mcp","work":""}`, and the answer `{"v":1,"ok":true}`. After that each line is an MCP message. `work` is empty, or the token of a request, for a program that Compose has started itself. The helper takes it from `CRIMSOUND_MCP_WORK`.
+
+## Programs that Compose starts
+
+With **Let it work step by step** on, Compose gives such a program these tools: see [compose.md](compose.md#step-by-step). Its connection differs from others:
+
+- It is let in only with the token of the request that is in flight. The token is 32 random letters, new each time a program is started. It goes to the program in its environment, not among its arguments, and is never logged. Any other token is refused.
+- Once the request is over, cancelled ones too, the token is worth nothing and the connection is closed, even if the program lives on.
+- All it changes is the request's step of undo, called "Compose". `begin_step` changes nothing about that, and `undo` takes back only what was changed for the request, never a step of the person's.
 
 ## Tools
 

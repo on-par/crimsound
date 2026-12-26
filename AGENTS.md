@@ -8,7 +8,7 @@ A macOS multitrack recorder and MIDI sequencer: a Blood UI over a CoreAudio engi
 make verify    # check, tests, module uses, saving on the iPhone, build
 ```
 
-It must pass. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs `make verify` on every pull request too, but only while the repository is public (`.github/workflows/verify.yml`): a skipped check has checked nothing. If a change should change nothing, as when files move, commit it and run this too:
+It must pass on your Mac before you open a pull request, and again before you push to one: nothing else runs all of it. Say in the pull request that it did. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs only `make verify-portable`, on Linux (`.github/workflows/verify.yml`): the types of all Blood code, the packages' tests and the module uses. It compiles no C or Objective-C, builds no app and runs no app's tests, so a green check does not replace `make verify`. If a change should change nothing, as when files move, commit it and run this too:
 
 ```sh
 make compare              # BASE=origin/main unless you name another commit

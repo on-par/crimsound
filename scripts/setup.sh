@@ -9,17 +9,23 @@ path=($HOME/.blood/bin $path) # as in the Makefile
 
 fail() { echo "setup: $1" >&2; exit 1 }
 
-# /usr/bin has stand-ins for the command line tools even where those are not installed: xcrun tells.
-tools=$(xcode-select -p) || fail "the Xcode Command Line Tools are missing (xcode-select -p: status $?). Run: xcode-select --install"
-for tool in clang vtool otool install_name_tool git; do
-    xcrun --find $tool >/dev/null || fail "$tool is missing from $tools (xcrun --find: status $?). Run: xcode-select --install"
-done
-for tool in codesign plutil sips iconutil curl; do
-    command -v $tool >/dev/null || fail "$tool is missing. It is part of macOS: check that /usr/bin is on your PATH"
-done
-echo "setup: build tools found in $tools"
-[[ -f $LAME/lib/libmp3lame.0.dylib ]] ||
-    echo "setup: note: no $LAME/lib/libmp3lame.0.dylib. Only MP3 export needs it; to add it: brew install lame"
+if [[ $(uname) == Linux ]]; then # only for make verify-portable: the apps need a Mac
+    for tool in clang git curl; do
+        command -v $tool >/dev/null || fail "$tool is missing. Install it with your package manager"
+    done
+else
+    # /usr/bin has stand-ins for the command line tools even where those are not installed: xcrun tells.
+    tools=$(xcode-select -p) || fail "the Xcode Command Line Tools are missing (xcode-select -p: status $?). Run: xcode-select --install"
+    for tool in clang vtool otool install_name_tool git; do
+        xcrun --find $tool >/dev/null || fail "$tool is missing from $tools (xcrun --find: status $?). Run: xcode-select --install"
+    done
+    for tool in codesign plutil sips iconutil curl; do
+        command -v $tool >/dev/null || fail "$tool is missing. It is part of macOS: check that /usr/bin is on your PATH"
+    done
+    echo "setup: build tools found in $tools"
+    [[ -f $LAME/lib/libmp3lame.0.dylib ]] ||
+        echo "setup: note: no $LAME/lib/libmp3lame.0.dylib. Only MP3 export needs it; to add it: brew install lame"
+fi
 
 if ! command -v blood >/dev/null; then
     echo "setup: Blood not found, installing $wanted"
@@ -38,4 +44,4 @@ echo "setup: $version, at $(command -v blood)"
     echo "setup: warning: CrimSound is written for Blood $wanted, but this is $version. Leaving it as it is; the build may fail" >&2
 
 blood pkg fetch || fail "fetching the packages failed (blood pkg fetch: status $?)"
-echo "setup: done. Next: make run, or make app"
+[[ $(uname) == Linux ]] && echo "setup: done. Next: make verify-portable" || echo "setup: done. Next: make run, or make app"

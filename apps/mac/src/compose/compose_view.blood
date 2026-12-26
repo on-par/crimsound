@@ -1,4 +1,4 @@
-/// The bar to compose with: a microphone, the words, and what came of them.
+/// The bar to compose with: a microphone, the words, and what came of them. Over it, on demand, the conversation.
 namespace daw
 
 priv const FIELD_LABEL: str = "What to compose"
@@ -22,8 +22,12 @@ pub fn draw_compose(s: State, mut v: ui.View<Msg>) {
         }
         if s.asks() || c.listening { chip(mut v, "cancel", "Cancel", false, LIT, 60.0, .Compose(.Cancel)) }
         else { chip(mut v, "send", "Compose", c.text.trim() != "", CRIMSON, 72.0, if c.text.trim() == "" { .Compose(.Write) } else { .Compose(.Send) }) }
+        if !s.asks() && !c.fresh && !c.log.is_empty() { draw_versions(s, c.log.len() - 1, mut v) }
+        if c.says { chip(mut v, "quiet", "Quiet", false, LIT, 48.0, .Compose(.Cancel)) }
+        if !c.log.is_empty() { chip(mut v, "log", "Log", c.shows_log, LIT, 36.0, .Compose(.ShowLog { on: !c.shows_log })) }
         if !c.turns.is_empty() && !s.asks() { chip(mut v, "new", "New", false, LIT, 40.0, .Compose(.Forget)) }
         chip(mut v, "with", s.composer().name, false, LIT, 104.0, .Compose(.OpenPage))
+        if s.offered() is .Some(p) { chip(mut v, "offer", "Use ${p.name}", true, AMBER, 116.0, .Compose(.Choose { provider: p.id.clone() })) }
         chip(mut v, "hide", "x", false, LIT, 20.0, .Compose(.Show { on: false }))
     }
 }
@@ -40,6 +44,71 @@ priv fn State.compose_line(s: State) -> (str, u32) {
     if c.text != "" { return (c.text.clone(), TEXT) }
     if c.reply != "" { return (c.reply.clone(), TEXT) }
     ("Say or type what you want to hear: \"four bars of mellow chords in D minor with a slow hip hop beat\"", FAINT)
+}
+
+priv const LOG_LEAST: f32 = 96.0
+priv const LOG_MOST: f32 = 240.0
+priv const QUESTION_H: f32 = 24.0
+/// About how wide a letter is in the log, to know how many lines a text takes.
+priv const LETTER_W: f32 = 6.2
+priv const LOG_LINE_H: f32 = 15.0
+
+/// What stands over the bar: the conversation, or the question that is being answered. With the line under it.
+pub fn State.log_height(s: State) -> f32 {
+    if s.shows_talk() { return std.f32.floor(std.f32.clamp(s.window_h * 0.24, LOG_LEAST, LOG_MOST)) + 1.0 }
+    if s.question().is_some() { QUESTION_H + 1.0 } else { 0.0 }
+}
+
+priv fn State.shows_talk(s: State) -> bool { s.compose.shows_log && !s.compose.log.is_empty() }
+
+pub fn draw_compose_log(s: State, mut v: ui.View<Msg>) {
+    if s.shows_talk() { draw_talk(s, mut v); return }
+    let .Some(i) = s.question() else { return }
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("compose_question", ui.Box { h: .Fixed { pt: QUESTION_H }, gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.text_box("question", "${s.composer().name} asks: ${s.compose.log[i].reply}", .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, AMBER, .Left)))
+        v.text_box("how", if s.compose.typing { "Return answers" } else { "Hold V, or type" }, .Fixed { pt: 100.0 }, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Right)))
+    }
+}
+
+/// Everything that was asked for and what came of it, the latest first.
+priv fn draw_talk(s: State, mut v: ui.View<Msg>) {
+    let list = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), pad: ui.Insets.xy(12.0, 6.0) })
+    v.scroll("compose_log", ui.Box { h: .Fixed { pt: s.log_height() - 1.0 }, gap: 8.0, style: list }) { mut v =>
+        for k in 0..s.compose.log.len() { draw_exchange(s, s.compose.log.len() - 1 - k, mut v) }
+    }
+}
+
+priv fn draw_exchange(s: State, i: u64, mut v: ui.View<Msg>) {
+    let e = s.compose.log[i]
+    let wide = s.window_w - 24.0
+    let who = match e.from { .Bar => "You", .Device => "You, from a device", .Tool => "A tool" }
+    let (answer, color) = match e.stage {
+        .Asking => ("Working on it...", MUTED), .Again => ("Working on it once more...", MUTED), .Done => (e.reply.clone(), GREEN)
+        .Question => ("Asks: ${e.reply}", AMBER), .Failed => (e.reply.clone(), AMBER), .Cancelled => ("Cancelled.", FAINT)
+    }
+    let small = if e.changed == "" { "" } else { "Changed: ${e.changed}" }
+    let heights = [log_lines("$who: ${e.said}", wide), log_lines(answer, wide), if small == "" { 0.0 } else { log_lines(small, wide) }]
+    let chips = !e.options.is_empty()
+    let h = heights[0] + heights[1] + heights[2] + if chips { 22.0 } else { 0.0 } + if e.fresh { 16.0 } else { 0.0 }
+    v.col_ix(i, ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        if e.fresh { caption(mut v, "fresh", "A NEW CONVERSATION"); v.spacer("under", .Fill, .Fixed { pt: 3.0 }) }
+        v.text_box("said", "$who: ${e.said}", .Fill, .Fixed { pt: heights[0] }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        v.text_box("answer", answer, .Fill, .Fixed { pt: heights[1] }, v.style(ink(11.0, ui.FACE_REGULAR, color, .Left)))
+        if small != "" { v.text_box("changed", small, .Fill, .Fixed { pt: heights[2] }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left))) }
+        if chips { v.row("pick", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v => draw_versions(s, i, mut v) } }
+    }
+}
+
+priv fn log_lines(text: str, wide: f32) -> f32 { std.f32.max(std.f32.ceil(text.len().to_f32() * LETTER_W / wide), 1.0) * LOG_LINE_H }
+
+/// A chip for each version that a request offered. The one that is on the timeline is lit.
+priv fn draw_versions(s: State, i: u64, mut v: ui.View<Msg>) {
+    let e = s.compose.log[i]
+    if e.options.is_empty() { return }
+    let there = s.has_version(e)
+    v.text_box("versions", "Versions", .Fixed { pt: 50.0 }, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+    for k in 1..e.options.len() + 1 { chip(mut v, "version$k", "$k", there && e.picked == k, GREEN, 24.0, .Compose(.Pick { req: e.req.clone(), version: k })) }
 }
 
 priv fn draw_level(level: f32, mut v: ui.View<Msg>) {

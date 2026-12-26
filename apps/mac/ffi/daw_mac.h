@@ -136,7 +136,8 @@ int64_t daw_gate_helper(uint8_t *out, size_t cap); // the path of crimsound-mcp 
 // Asking a program or a web service for text (ask.m): one question in each of two slots at a time. Lists are texts that
 // each end in a NUL. The end of a question wakes the UI, and the answer waits until the next one.
 enum { DAW_ASK_IDLE, DAW_ASK_RUNNING, DAW_ASK_DONE };
-int32_t daw_ask_find(const uint8_t *name, size_t len); // 1 if there is a program of that name
+int32_t daw_ask_find(const uint8_t *name, size_t len); // 1 if there is a program of that name, or at that whole path
+int64_t daw_ask_where(const uint8_t *name, size_t len, uint8_t *out, size_t cap); // its whole path's length, 0 if there is none; more than `cap` leaves `out` as it was
 // `env` has NAME=value to add to the app's own environment, `unset` names to take out of it.
 int32_t daw_ask_run(uint32_t slot, const uint8_t *name, size_t name_len, const uint8_t *args, size_t args_len, const uint8_t *env, size_t env_len, const uint8_t *unset, size_t unset_len, const uint8_t *input, size_t input_len, double seconds);
 // In `headers`, each "Name: value", {key} stands for the key called `key` in the keychain.
@@ -157,6 +158,11 @@ void daw_speech_cancel(void); // and forgets them
 int32_t daw_speech_hold(void); // stops when the key that is down now is let go, unless that is at once. 0 if the key only repeats
 int32_t daw_speech_state(int32_t *status, float *level);
 int64_t daw_speech_text(uint8_t *out, size_t cap); // understood so far. The length, as above
+// Reads a text out, in place of the last one. Not during a take, nor while an input or the recognizer listens: it stops
+// by itself when one begins.
+void daw_speech_say(const uint8_t *text, size_t len);
+void daw_speech_hush(void);
+uint32_t daw_speech_saying(void);
 
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".

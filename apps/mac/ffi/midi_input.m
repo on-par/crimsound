@@ -1,5 +1,5 @@
 // Live input: every CoreMIDI source, and the computer keyboard played as a piano.
-#include "internal.h"
+#include "mac.h"
 #import <Cocoa/Cocoa.h>
 #include <CoreAudio/HostTime.h>
 #include <CoreMIDI/CoreMIDI.h>
@@ -122,6 +122,7 @@ void midi_input_start(void) {
 }
 
 void midi_input_stop(void) {
+    daw_midi_type_stop();
     // Takes its port and connections along.
     OSStatus st = client ? MIDIClientDispose(client) : noErr;
     if (st != noErr) daw_log("warn", "midi.stop", st, "");

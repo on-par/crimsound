@@ -27,15 +27,24 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 `apps/ios` is the beginning of a companion app. It shows the tracks, clips and notes of a project: drag to scroll, pinch to zoom. It begins with the example in `apps/ios/example`. It needs iOS 17 or later.
 
+**Play** plays the project without a Mac, with the same engine as the Mac app, and goes on in the background. Tap or drag on the ruler to move the playhead. Audio that is still being downloaded joins in once it is there. Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
+
 **Open** chooses a project's folder in the Files picker: from iCloud Drive, from **On My iPhone**, or from another provider that lets apps open folders. Google Drive is reported not to. The app opens that folder again next time. It downloads the audio that is heard and marks clips whose audio is missing.
 
-**Mute** is the only edit so far, and **Save** writes it. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
+**Mute** is the only edit so far. It is heard at once, and **Save** writes it. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
 
 `make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
 
 ```sh
 xcrun simctl install booted build/ios/Build/Products/Release-iphonesimulator/CrimSound.app
 xcrun simctl launch booted com.onpar.crimsound.companion
+```
+
+In the simulator only, two variables help to compare it with the Mac app: `CRIMSOUND_PROJECT` is a project folder to open instead, and `CRIMSOUND_EXPORT` a WAV file to write its mix to, with the bit depth, tail and level of the project's export settings.
+
+```sh
+SIMCTL_CHILD_CRIMSOUND_PROJECT=/path/to/project SIMCTL_CHILD_CRIMSOUND_EXPORT=/path/to/mix.wav \
+    xcrun simctl launch booted com.onpar.crimsound.companion
 ```
 
 On an iPhone:

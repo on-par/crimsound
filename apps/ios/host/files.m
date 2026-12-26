@@ -1,9 +1,10 @@
 #import "files.h"
+#import "player.h"
 #import "project_folder.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // As in src/files/files.blood, where they are explained.
-enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version };
+enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version, Folder };
 enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved };
 
 static NSString *const Bookmark = @"project.bookmark", *const Name = @"project.name";
@@ -39,6 +40,8 @@ static __weak ProjectFiles *current;
     NSMutableArray *_news;
     /// The folder worked on, and the one that was opened but not accepted yet.
     Place *_place, *_candidate;
+    /// Where the open project was before it was moved. The engine may still read from there.
+    NSMutableArray<Place *> *_before;
     /// The one whose project file is being read for Blood. One at a time, so that Blood never goes by another
     /// answer than the one `write` compares with.
     Place *_looking;
@@ -54,14 +57,16 @@ static __weak ProjectFiles *current;
     _controller = controller;
     _send = send;
     _news = [NSMutableArray array];
+    _before = [NSMutableArray array];
     _work = dispatch_queue_create("crimsound.files", DISPATCH_QUEUE_SERIAL);
     _fetch = dispatch_queue_create("crimsound.audio", DISPATCH_QUEUE_SERIAL);
     current = self;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserver:self selector:@selector(returned) name:UIApplicationWillEnterForegroundNotification object:nil];
     [center addObserver:self selector:@selector(flush) name:UIApplicationDidBecomeActiveNotification object:nil];
-    BOOL known = [NSUserDefaults.standardUserDefaults dataForKey:Bookmark] != nil;
-    [self tell:Started a:known text:[NSData dataWithContentsOfURL:self.draft]];
+    // A project named for a test comes before the last one.
+    BOOL named = player_project_is_named(), known = !named && [NSUserDefaults.standardUserDefaults dataForKey:Bookmark] != nil;
+    [self tell:Started a:known text:named ? nil : [NSData dataWithContentsOfURL:self.draft]];
     return self;
 }
 
@@ -217,6 +222,8 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
 
 - (void)accept {
     if (!_candidate) return;
+    // The engine has let go of the old folder: Blood saw to that in the event that wished for this.
+    [_before removeAllObjects];
     _place = _candidate;
     _looking = nil;
     _candidate = nil;
@@ -227,8 +234,11 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
     if (!bookmark) NSLog(@"CrimSound: this project will not be opened again by itself: %@", error);
     [NSUserDefaults.standardUserDefaults setObject:bookmark forKey:Bookmark];
     [NSUserDefaults.standardUserDefaults setObject:url.lastPathComponent forKey:Name];
+    [self tellFolder];
     [self work:^{ [self findVersion:url]; }];
 }
+
+- (void)tellFolder { [self tell:Folder a:0 text:utf8(_place.url.path)]; }
 
 /// Two devices that save while offline each keep their own: iCloud shows one, and holds on to the other.
 - (void)findVersion:(NSURL *)folder {
@@ -256,7 +266,12 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
 - (void)look {
     if (!_place || ![_place.url checkResourceIsReachableAndReturnError:NULL]) {
         NSURL *url = [self remembered];
-        if (url) _place = [[Place alloc] initWithURL:url];
+        if (url) {
+            BOOL moved = ![url.path isEqual:_place.url.path];
+            if (_place) [_before addObject:_place];
+            _place = [[Place alloc] initWithURL:url];
+            if (moved) [self tellFolder];
+        }
     }
     Place *place = _place;
     if (!place) { [self tell:Gone a:0 text:nil]; return; }
@@ -331,7 +346,7 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
             FolderResult result = folder_fetch(place.url, name, coordinator, NULL);
             dispatch_async(dispatch_get_main_queue(), ^{
                 // Not of a project that was closed since, nor of a round that a newer one has replaced.
-                if (self->_fetching == coordinator) [self tell:Audio a:result == FolderDone ? 0 : result == FolderMissing ? 1 : 2 text:utf8(name)];
+                if (self->_fetching == coordinator) [self tell:Audio a:result == FolderDone ? 0 : result == FolderMissing ? 1 : 2 text:joined(place.url.path, utf8(name))];
             });
         }
     });

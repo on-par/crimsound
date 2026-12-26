@@ -27,7 +27,7 @@ pub const CHANGED: u32 = 7
 pub const FAILED: u32 = 8
 /// `a` is the place of the answer among those of the question.
 pub const ANSWERED: u32 = 9
-/// `a` is a `Sound`, the text the name of the file.
+/// `a` is a `Sound`, the text the path of its project's folder, a zero byte, and the name of the file.
 pub const AUDIO: u32 = 10
 pub const COPIED: u32 = 11
 /// The user closed the picker without choosing.
@@ -37,6 +37,8 @@ pub const RETURNED: u32 = 13
 /// iCloud holds another version of the opened project, from two devices that saved while offline: who saved
 /// it and when, a zero byte, and its text.
 pub const VERSION: u32 = 14
+/// The path of the folder to work on now, or its new one after it was moved.
+pub const FOLDER: u32 = 15
 
 /// What the host is asked for: `what` is one of these. As in host/files.m.
 pub struct Wish { what: u32, a: str = "", b: str = "" }
@@ -105,6 +107,10 @@ pub enum Step {
 priv struct Draft { name: str, seen: u64, text: str }
 
 pub struct Files {
+    /// Whether the host has told how the app starts.
+    started: bool = false
+    /// The path of the project's folder, empty while the host has not told it.
+    folder: str = ""
     /// The folder's name, empty for the example.
     name: str = ""
     /// `project.json` with the changes made here.
@@ -241,6 +247,7 @@ pub fn hear_files(mut a: App, what: u32, n: i32, text: [u8]) {
     let step = a.files.step
     match what {
         STARTED => {
+            a.files.started = true
             a.files.draft = try { .Some(std.json.decode<Draft>(std.text.from_utf8_slice(text)?)?) } catch { _ => .None }
             if n == 1 {
                 a.files.step = .Opening
@@ -292,9 +299,13 @@ pub fn hear_files(mut a: App, what: u32, n: i32, text: [u8]) {
         }
         ANSWERED => if step is .Asking { what } { answered(mut a, what, n) }
         AUDIO => {
-            let file = std.text.from_utf8_lossy(text)
+            let (folder, name) = parts(text)
+            // Of a project that was closed since.
+            if folder != a.files.folder { return }
+            let file = std.text.from_utf8_lossy(name)
             let state = match n { 0 => Sound.Here, 1 => Sound.Missing, _ => Sound.Failed }
             for x in mut a.files.audio { if x.file == file { x.state = state } }
+            a.player.hear(folder, file, state == .Here)
         }
         COPIED => if step is .Copying { go_on } {
             if go_on {
@@ -308,10 +319,17 @@ pub fn hear_files(mut a: App, what: u32, n: i32, text: [u8]) {
         CANCELLED => a.files.step = .Idle
         RETURNED => if step is .Idle && a.files.name != "" {
             get_audio(mut a.files)
+            a.player.retry()
             if !a.files.edited {
                 a.files.step = .Refreshing
                 a.files.wish(LOOK)
             }
+        }
+        FOLDER => {
+            let moved = a.files.folder != ""
+            a.files.folder = std.text.from_utf8_lossy(text)
+            // What was on its way came from the old place.
+            if moved { get_audio(mut a.files) }
         }
         VERSION => if step is .Idle {
             let (by, other) = parts(text)
@@ -405,6 +423,7 @@ priv fn take(mut a: App, name: str, text: str, seen: u64) -> bool {
     let audio = [AudioFile { file: f.clone() } for f in p.heard_files()]
     a.show(p, a.files.name == name)
     a.files.audio = audio
+    a.files.folder = ""
     a.files.name = name.clone()
     a.files.text = text.clone()
     a.files.seen = seen

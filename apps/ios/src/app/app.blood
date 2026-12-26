@@ -3,16 +3,18 @@
 namespace companion
 
 @derive(Copy)
-pub enum Msg { Timeline(TimelineMsg), Files(FilesMsg) }
+pub enum Msg { Timeline(TimelineMsg), Files(FilesMsg), Player(PlayerMsg) }
 
 /// Without a `timeline` the project could not be read, and `refused` says why.
-pub struct App { timeline: Option<Timeline> = .None, refused: str = "", files: Files = Files {} }
+pub struct App { timeline: Option<Timeline> = .None, refused: str = "", files: Files = Files {}, player: Player = Player {} }
 
 /// The host's own kind of event: two fingers, `a` their spread in 1/65536 of what it was at first, `b` the
 /// middle between them in 1/16 of a point, `mods` 1 at first.
 pub const EV_PINCH: u32 = 1024
+/// Another of its own: `host/player.m` went on playing without being asked.
+pub const EV_PLAYER: u32 = 1536
 
-priv struct Running { app: App, surface: ui.ios.Surface<Msg> }
+priv struct Running { app: App, surface: ui.ios.Surface<Msg>, w: f32 = 0.0, h: f32 = 0.0 }
 
 pub fn open_project(text: str) -> App {
     try { App { timeline: .Some(Timeline { project: daw.read_project(text)? }) } } catch {
@@ -22,7 +24,13 @@ pub fn open_project(text: str) -> App {
 }
 
 priv fn draw(a: App, mut v: ui.View<Msg>) {
-    if a.timeline is .Some(t) { draw_timeline(t, a.files, mut v); return }
+    if a.timeline is .Some(t) {
+        v.col("project", ui.Box { h: .Fill }) { mut v =>
+            draw_timeline(t, a.files, a.player, mut v)
+            draw_player(a.player, mut v)
+        }
+        return
+    }
     v.col("refused", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(0x191c22)), pad: ui.Insets.all(24.0) }) }) { mut v =>
         v.text("why", a.refused, v.style(ink(15.0, ui.FACE_REGULAR, 0xe6e8ec)))
     }
@@ -32,6 +40,7 @@ priv fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .Timeline(m) => a.with_timeline { mut t => update_timeline(mut t, m) }
         .Files(m) => update_files(mut a, m)
+        .Player(m) => update_player(mut a.player, m)
     }
     cmds
 }
@@ -44,13 +53,15 @@ priv fn App.with_timeline(mut a: App, change: |mut Timeline| -> ()) {
     a.timeline = .Some(move t)
 }
 
-/// Shows a project. If it is the `same` one, read again, what is on screen stays where it is.
+/// Shows a project, and has the player wait for its audio. If it is the `same` one, read again, what is on screen
+/// stays where it is, and so does the playhead.
 pub fn App.show(mut a: App, move p: daw.ProjectFile, same: bool) {
     a.with_timeline { mut t =>
         let old = std.mem.replace(mut t, Timeline { project: p.clone() })
         if same { t.left = old.left; t.top = old.top; t.zoom = old.zoom }
         t.resize(old.w, old.h)
     }
+    a.player.open_waiting(p, if same { a.player.status.position } else { 0 })
 }
 
 pub fn App.muted(a: App, track: u64) -> Option<bool> {
@@ -58,19 +69,38 @@ pub fn App.muted(a: App, track: u64) -> Option<bool> {
     if track < t.project.tracks.len() { .Some(t.project.tracks[track].mute) } else { .None }
 }
 
-pub fn App.set_muted(mut a: App, track: u64, on: bool) { a.with_timeline { mut t => t.project.tracks[track].mute = on } }
+/// On screen and to the ear.
+pub fn App.set_muted(mut a: App, track: u64, on: bool) {
+    a.with_timeline { mut t => t.project.tracks[track].mute = on }
+    a.player.set_mute(track, on)
+}
+
+/// Plays the project on screen, whose audio is all in `folder`.
+pub fn App.play_from(mut a: App, move folder: str) { if a.timeline is .Some(t) { a.player.open(t.project, move folder) } }
+
+/// The example is loaded only once it is known that no other project is about to take its place.
+pub fn App.example_stays(a: App) -> bool { a.files.started && a.files.name == "" && !(a.files.step is .Opening) && a.player.phase == .Nothing && a.player.trouble == "" }
+
+/// Gives the timeline what the player leaves of the window, and keeps the playhead in view if it was.
+priv fn App.follow_player(mut a: App, w: f32, h: f32, was: f64) {
+    let room = h - a.player.height()
+    let at = a.player.at()
+    a.with_timeline { mut t =>
+        if t.w != w || t.h != room { t.resize(w, room) }
+        if at != was { t.keep_in_view(was, at) }
+    }
+}
 
 /// `project` is what is in the bundled `project.json`: the host reads the file it was given as its snapshot.
 /// It is never written, as the app never asks for `ui.ios.REQ_SNAPSHOT`.
 @export("blood_ios_open")
 pub fn ios_open(project: [u8]) -> u64 {
-    let app = open_project(std.text.from_utf8_lossy(project))
-    std.hot.box_new<Running>(Running { app: move app, surface: ui.ios.Surface.new<Msg>(4096, .Dark) })
+    std.hot.box_new<Running>(Running { app: open_project(std.text.from_utf8_lossy(project)), surface: ui.ios.Surface.new<Msg>(4096, .Dark) })
 }
 
 @export("blood_ios_event")
 pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _reduce_motion: bool, text: [u8]) -> u32 {
-    provide { ui.WindowHost, FileHost } {
+    provide { ui.WindowHost, FileHost, Engine } {
         let r = std.hot.box_take<Running>(handle)
         if kind == EV_PINCH {
             let msg = Msg.Timeline(.Pinch { first: mods == 1, scale: a.to_f64() / 65536.0, x: b.to_f32() / 16.0 })
@@ -79,12 +109,18 @@ pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _
             hear_files(mut r.app, mods, a, text)
             ui.dispatch_with(mut r.surface.window, mut r.app, Msg.Files(.Show), draw, on)
         } else {
-            if kind == ui.engine.EV_RESIZE { r.app.with_timeline { mut t => t.resize(a.to_f32() / 16.0, b.to_f32() / 16.0) } }
+            if kind == ui.engine.EV_RESIZE { r.w = a.to_f32() / 16.0; r.h = b.to_f32() / 16.0 }
             ui.ios.route_with(mut r.surface.window, mut r.app, ui.engine.HostEvent { kind, mods, a, b, t_ns }, draw, on)
         }
+        if r.app.example_stays() { r.app.play_from(first_folder()) }
+        let was = r.app.player.at()
+        let moved = r.app.player.moves()
+        run_player(mut r.app.player, kind == ui.engine.EV_TICK)
+        r.app.follow_player(r.w, r.h, was)
+        if moved || r.app.player.moves() { r.surface.window.invalidate() }
         r.surface.frame_with(r.app, handle, draw)
         send_wishes(mut r.app.files)
-        let wants = r.surface.requests(0, false)
+        let wants = r.surface.requests(0, false) | if r.app.player.moves() { ui.ios.REQ_WANTS_FRAME } else { 0 }
         std.hot.box_put<Running>(handle, move r)
         wants
     }

@@ -1,5 +1,5 @@
 #include "vst3_host.h"
-#include "internal.h"
+#include "mac.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>

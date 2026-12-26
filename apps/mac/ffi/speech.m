@@ -1,7 +1,10 @@
 // Speech to text, on this Mac: what the chosen input hears goes to Apple's recognizer, which is told never to send it
 // anywhere, and what it has understood so far comes back as text. The sound is not kept.
 //
-// All of it is on the main thread but for the tap, which only hands buffers on.
+// All of that is on the main thread but for the tap, which only hands buffers on.
+//
+// Answers are read out too, never into a microphone of ours. That has a queue of its own, so that it falls silent even
+// while the main thread waits for an input to open.
 #include "input.h"
 #include "mac.h"
 #import <AVFoundation/AVFoundation.h>
@@ -21,9 +24,17 @@ static SFSpeechRecognizer *recognizer;
 static SFSpeechAudioBufferRecognitionRequest *request;
 static SFSpeechRecognitionTask *task;
 static _Atomic float level;
+static _Atomic bool hears, saying, sounds; // `sounds` until the voice is sure to be silent
+enum { EAR_MS = 5, BEGINS_MS = 500, FADES_MS = 200 };
+// The queue's: what should be read out, what the voice was given last, and when.
+static NSString *words, *said;
+static AVSpeechSynthesizer *voice;
+static uint64_t since;
+static dispatch_source_t ear;
 
 static void change(int32_t to, int32_t why) {
     state = to;
+    atomic_store(&hears, to == DAW_SPEECH_ASKING || to == DAW_SPEECH_LISTENING || to == DAW_SPEECH_ENDING);
     status = why;
     if (why) daw_log("warn", "speech", why, "speech recognition stopped");
     app_wake_ui();
@@ -117,6 +128,66 @@ static void permitted(uint64_t mine, NSArray<NSString *> *terms) {
     start_listening(terms);
 }
 
+static dispatch_queue_t mouth(void) {
+    static dispatch_queue_t queue;
+    if (!queue) queue = dispatch_queue_create("dev.blood.daw.speech", DISPATCH_QUEUE_SERIAL); // first on the main thread
+    return queue;
+}
+
+// Whether something would hear it: an open input, a take, or the recognizer.
+static bool overheard(void) { return input_now() || engine_take_open() || atomic_load(&hears); }
+
+// Every EAR_MS while there is something to say or to silence. A voice that is told to stop before it has begun begins all
+// the same, so it is told again until it has been silent for long enough.
+static void look_after(void) {
+    if (overheard()) words = nil;
+    atomic_store(&saying, words != nil);
+    bool other = said != words;
+    if (other && voice.speaking) [voice stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    if (voice.speaking || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - since < BEGINS_MS * NSEC_PER_MSEC) return;
+    if (other && words) {
+        voice = [AVSpeechSynthesizer new];
+        AVSpeechUtterance *text = [AVSpeechUtterance speechUtteranceWithString:words];
+        text.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"]; // what the recognizer hears
+        said = words;
+        since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        [voice speakUtterance:text];
+        return;
+    }
+    words = said = nil;
+    dispatch_source_cancel(ear);
+    ear = nil;
+    atomic_store(&saying, false);
+    atomic_store(&sounds, false);
+}
+
+static void want(NSString *text) {
+    words = text;
+    if (text && !ear) {
+        atomic_store(&sounds, true);
+        ear = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mouth());
+        dispatch_source_set_timer(ear, dispatch_time(DISPATCH_TIME_NOW, EAR_MS * NSEC_PER_MSEC), EAR_MS * NSEC_PER_MSEC, NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(ear, ^{ look_after(); });
+        dispatch_resume(ear);
+    }
+    if (ear) look_after();
+}
+
+void daw_speech_say(const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        NSString *next = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        if (!next.length || overheard()) return;
+        atomic_store(&saying, true);
+        dispatch_async(mouth(), ^{ want(next); });
+    }
+}
+
+void daw_speech_hush(void) {
+    if (atomic_load(&saying)) dispatch_sync(mouth(), ^{ want(nil); });
+}
+
+uint32_t daw_speech_saying(void) { return atomic_load(&saying); }
+
 int32_t daw_speech_start(const uint8_t *terms, size_t len) {
     @autoreleasepool {
         if (state == DAW_SPEECH_ASKING || state == DAW_SPEECH_LISTENING || state == DAW_SPEECH_ENDING) return DAW_ERR_BUSY;
@@ -126,8 +197,14 @@ int32_t daw_speech_start(const uint8_t *terms, size_t len) {
         NSString *text = [[NSString alloc] initWithBytes:terms length:len encoding:NSUTF8StringEncoding] ?: @"";
         heard = @"";
         run++;
+        bool late = atomic_load(&sounds);
         change(DAW_SPEECH_ASKING, 0);
-        permitted(run, [text componentsSeparatedByString:@"\n"]);
+        daw_speech_hush();
+        uint64_t mine = run;
+        NSArray<NSString *> *all = [text componentsSeparatedByString:@"\n"];
+        if (!late) permitted(mine, all);
+        // Its last sound is still in the room.
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, FADES_MS * (int64_t)NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ permitted(mine, all); });
         return status;
     }
 }
@@ -156,6 +233,7 @@ void daw_speech_cancel(void) {
         request = nil;
         run++;
         heard = @"";
+        atomic_store(&hears, false);
         state = DAW_SPEECH_IDLE;
         status = 0;
     }

@@ -142,6 +142,11 @@ void daw_speech_cancel(void); // and forgets them
 int32_t daw_speech_hold(void); // stops when the key that is down now is let go, unless that is at once. 0 if the key only repeats
 int32_t daw_speech_state(int32_t *status, float *level);
 int64_t daw_speech_text(uint8_t *out, size_t cap); // understood so far. The length, as above
+// Reads a text out, in place of the last one. Not during a take, nor while an input or the recognizer listens: it stops
+// by itself when one begins.
+void daw_speech_say(const uint8_t *text, size_t len);
+void daw_speech_hush(void);
+uint32_t daw_speech_saying(void);
 
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".

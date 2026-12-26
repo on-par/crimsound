@@ -6,16 +6,36 @@ Words become a plan, and a plan becomes notes. A model never touches the session
 |---|---|
 | `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`), phrases that need no model (`phrase`), and a plan into a `Session` (`perform`) |
 | `apps/mac/ffi/ask.m` | Starts a program or posts to a service, with a time limit. The keys, in the keychain |
-| `apps/mac/ffi/speech.m` | Speech to text, on this Mac only |
+| `apps/mac/ffi/speech.m` | Speech to text, on this Mac only, and answers read out |
 | `apps/mac/src/compose` | The bar, the page in the settings, and waiting for all of these |
 
 ## The way of a request
 
 1. Speech or typing gives text.
-2. `read_act` takes what is certain, such as "play" or "mute the bass". With **No model**, `read_phrase` takes the rest.
+2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". With **No model**, `read_phrase` takes the rest.
 3. Anything else goes to the provider: `compose_rules`, and `compose_request` with the tracks, tempo and notes there are and the last turns.
 4. `read_plan` reads the answer. If it is no plan, the reason is sent back once.
-5. `apply_plan` puts it on the timeline.
+5. `apply_plan` puts it on the timeline, and then `do_acts` does what the plan's `do` says. Both are one step of undo.
+
+What was asked, what came of it and what it changed is in `Compose.log`, the last 24 exchanges, in memory only. **Log** in the bar shows it.
+
+## A question back
+
+An answer with `ask` changes nothing. The exchange becomes `Stage.Question`, the question stands over the bar, and the next request is the answer, because the model gets the last turns with every request. The bar takes the keyboard if the request was typed. If it was said, it does not, so that V stays the key to talk with.
+
+## Versions
+
+A plan with `versions` offers up to three. The first is written, the others are kept with the exchange. `pick_version` takes the last step back and writes another in its place, so there is always one step. It does so only if the song is as that exchange left it, or as it was before it (`State.pick_way`, by the numbers of the undo steps). Whatever the person has changed since is a step of its own and is never taken back: then nothing is written, and the bar says why. Opening another song ends the offer.
+
+A `mute` or `solo` in `do` belongs to the step and comes with every version. `play` and `loop` happen once.
+
+## What a model can have the app do
+
+`do` is a list of short commands, read by `read_order`: play, stop, go to a bar, loop bars, loop off, mute, unmute, solo, unsolo, and the metronome. Anything else makes the whole plan a bad one. There is no word for recording, undo, saving, opening or exporting, and none should be added. They go through `carry_out`, as a remote control's commands do.
+
+## Answers read out
+
+With `Settings.compose_speak` the app reads its answers out, if they were asked for at the Mac. `State.may_speak` says when: never during a recording, while an input is open (an armed audio track opens one), or while Compose listens. `speech.m` checks the same every 5 ms on a queue of its own and stops, so it also falls silent when the main thread is busy opening an input.
 
 ## A plan
 
@@ -27,7 +47,7 @@ Words become a plan, and a plan becomes notes. A model never touches the session
 ]}
 ```
 
-`compose_rules` in `prompt.blood` describes every field to the model, and `plan.blood` holds the limits. A field that is new belongs in both. Chords and styles are there so that a model can be short: the app chooses the notes.
+`compose_rules` in `prompt.blood` describes every field to the model, and `plan.blood` holds the limits. A field that is new belongs in both: a test fails if the rules do not name it. Beside music, a plan may have `"ask": "The verse or the whole song?"`, which stands alone, `"do": ["go to bar 5", "play"]`, and `"versions": [PLAN, PLAN]` in place of music of its own. Chords and styles are there so that a model can be short: the app chooses the notes.
 
 ## Adding a provider
 

@@ -1,0 +1,180 @@
+namespace daw
+
+/// A session with Compose on, in which a request has offered two versions and the first is on the timeline.
+priv fn with_versions() -> State {
+    let s = State.new()
+    s.settings.compose_on = true
+    forget_history(mut s)
+    write_step(mut s, 100.0)
+    let plan = Plan { versions: [Plan { tempo: .Some(80.0) }, Plan { tempo: .Some(90.0) }] }
+    open_exchange(mut s, .Bar, "", "two tempos")
+    let before = s.history.now_id
+    write_step(mut s, 80.0)
+    offer_versions(mut s, plan, [.Play, .Mute { track: "MIDI 1", on: true }])
+    end_exchange(mut s, .Done, before, "tempo 80")
+    s
+}
+
+/// A step of undo without the engine.
+priv fn write_step(mut s: State, bpm: f32) {
+    s.session.bpm = bpm
+    s.history.label = "Compose"
+    commit(mut s)
+}
+
+/// What `choose_version` does to the history and the log, without the engine.
+priv fn choose_dry(mut s: State, version: u64) {
+    if s.pick_way("mac-1", version) == .Replace { unwind(mut s) }
+    s.session.bpm = (s.compose.log[0].options[version - 1].tempo ?? 0.0).to_f32()
+    s.history.label = "Compose"
+    commit(mut s)
+    s.compose.reply = "Version $version."
+    note_version(mut s, 0, version, "tempo")
+}
+
+test "what a request changed is told with its tracks, bars, tempo and mutes" {
+    let plan = read_plan(r#"{"tempo":84,"parts":[{"track":"Keys","bar":1,"bars":4,"chords":"Am"},{"track":"Drums","bar":1,"bars":1,"repeat":4,"drums":[{"hit":"kick","steps":"x..."}]}]}"#)?
+    assert both(plan_changes(plan, 0), act_changes(.Mute { track: "Drums", on: true })) == "Keys bars 1-4, Drums bars 1-4, tempo 84, Drums muted"
+    assert both("", act_changes(.Play)) == "" && both("", "a") == "a"
+    assert act_changes(.Solo { track: "Keys", on: false }) == "Keys no longer solo"
+}
+
+test "versions replace each other and stay one step of undo" {
+    let s = with_versions()
+    let steps = s.history.undo.len()
+    let under = s.history.undo[steps - 1].clone()
+    assert s.compose.log[0].versions == 2 && s.compose.log[0].picked == 1 && s.has_version(s.compose.log[0])
+    assert s.pick_way("mac-1", 1) == .Stays && s.pick_way("mac-1", 2) == .Replace
+    for version in [2u64, 1, 2] {
+        choose_dry(mut s, version)
+        assert s.history.undo.len() == steps && s.history.undo[steps - 1] == under && s.history.undo_names[steps - 1] == "Compose"
+        assert s.compose.log[0].picked == version && s.compose.log[0].step == s.history.now_id && s.pick_way("mac-1", version) == .Stays
+    }
+    assert s.session.bpm == 90.0
+    unwind(mut s)
+    assert s.history.now == under
+}
+
+test "a version is refused once the person has changed anything, and offered again once that is undone" {
+    let s = with_versions()
+    write_step(mut s, 133.0)
+    assert s.pick_way("mac-1", 2) == .Refused { why: .Failed } && s.pick_way("mac-1", 1) == .Refused { why: .Failed }
+    assert !s.has_version(s.compose.log[0])
+    unwind(mut s)
+    assert s.pick_way("mac-1", 2) == .Replace
+    // Undone itself, it can be put back, or the other in its place.
+    unwind(mut s)
+    assert s.pick_way("mac-1", 1) == .Afresh && s.pick_way("mac-1", 2) == .Afresh
+    unwind(mut s)
+    assert s.pick_way("mac-1", 2) == .Refused { why: .Failed }
+}
+
+test "a version is refused while something is held, recorded, asked or exported" {
+    let s = with_versions()
+    s.history.open = .Some(.Tempo)
+    assert s.pick_way("mac-1", 2) == .Refused { why: .Failed }
+    s.history.open = .None
+    s.drag = .Seam { clip: 0, ix: 0 }
+    assert s.pick_way("mac-1", 2) == .Refused { why: .Busy }
+    s.drag = .Nothing
+    s.ask = .Some(.Notice { title: "", text: "" })
+    assert s.pick_way("mac-1", 2) == .Refused { why: .Busy }
+    s.ask = .None
+    s.engine.recording = 1
+    assert s.pick_way("mac-1", 2) == .Refused { why: .Recording }
+    s.engine.recording = 0
+    s.compose.asked = "a bass"
+    assert s.pick_way("mac-1", 2) == .Refused { why: .Working }
+    s.compose.asked = ""
+    for version in [0u64, 3] { assert s.pick_way("mac-1", version) == .Refused { why: .Value } }
+    assert s.pick_way("mac-9", 1) == .Refused { why: .Value } && s.pick_way("", 1) == .Refused { why: .Value }
+    s.settings.compose_on = false
+    assert s.pick_way("mac-1", 2) == .Refused { why: .ComposeOff }
+}
+
+test "versions of one song are not chosen in the next, whatever the numbers of its steps" {
+    let s = with_versions()
+    drop_old_versions(mut s)
+    assert s.pick_way("mac-1", 2) == .Replace
+    let step = s.history.now_id
+    forget_history(mut s)
+    drop_old_versions(mut s)
+    write_step(mut s, 100.0)
+    write_step(mut s, 101.0)
+    assert s.history.now_id == step
+    assert s.pick_way("mac-1", 2) == .Refused { why: .Value } && s.compose.log[0].versions == 0
+}
+
+test "a step of the person's own that ended first is under the versions, not one of them" {
+    let s = with_versions()
+    open_exchange(mut s, .Bar, "", "again")
+    let before = s.history.now_id
+    write_step(mut s, 111.0)
+    let own = s.history.now_id
+    write_step(mut s, 80.0)
+    end_exchange(mut s, .Done, before, "tempo 80")
+    assert s.compose.log[1].base == own
+}
+
+test "the model is told which version was chosen, and mutes come with every one" {
+    let s = with_versions()
+    s.compose.turns.push(Turn { said: "two tempos", plan: "{}", id: "mac-1" })
+    choose_dry(mut s, 2)
+    assert s.compose.turns[0].note == "The person chose version 2."
+    assert s.compose.log[0].mutes == [.Mute { track: "MIDI 1", on: true }]
+}
+
+test "a question waits until something else is asked for or the conversation ends" {
+    let s = State.new()
+    s.settings.compose_on = true
+    open_exchange(mut s, .Bar, "", "make it longer")
+    assert s.question().is_none()
+    s.compose.reply = "The verse or the song?"
+    end_exchange(mut s, .Question, 0, "")
+    assert s.question() == .Some(0) && s.compose.log[0].reply == "The verse or the song?"
+    assert s.takes_answer(true) && !s.takes_answer(false)
+    // V is for talking, not for a letter.
+    s.compose.spoken = true
+    assert !s.takes_answer(true)
+    s.compose.spoken = false
+    s.show_settings = true
+    assert !s.takes_answer(true)
+    forget_conversation(mut s)
+    assert s.question().is_none()
+    open_exchange(mut s, .Bar, "", "the verse")
+    assert s.question().is_none()
+}
+
+test "answers are read out only when wanted, and never when something listens or records" {
+    let s = State.new()
+    s.settings.compose_on = true
+    assert !s.may_speak()
+    s.settings.compose_speak = true
+    assert s.may_speak()
+    s.engine.recording = 1
+    assert !s.may_speak()
+    s.engine.recording = 0
+    s.engine.input_open = 1
+    assert !s.may_speak()
+    s.engine.input_open = 0
+    s.compose.listening = true
+    assert !s.may_speak()
+    s.compose.listening = false
+    s.settings.compose_on = false
+    assert !s.may_speak()
+}
+
+test "what a plan has the app do becomes commands that a device could send, and no recording" {
+    let s = State.new()
+    let uid = s.session.tracks[2].uid
+    let name = s.session.tracks[2].name.clone()
+    for o in ORDERS.replace(" N", " 2").replace(" M", " 4").replace("TRACK", name).split(", ") {
+        let act = read_order(o) ?? fail std.NotFound {}
+        assert match s.way_of(act) { .Command { command } => command != .Record && command != .Undo, .Send { msg } => msg is .Transport(.ToggleMetronome), .Nothing => o == "metronome off", .Cannot { .. } => false }
+    }
+    assert match s.way_of(.Mute { track: "the $name", on: true }) { .Command { command } => command == .Mute { track: uid, on: true }, _ => false }
+    assert match s.way_of(.Mute { track: "Kazoo", on: true }) { .Cannot { why } => why.contains("Kazoo"), _ => false }
+    for act in [PhraseAct.GoTo { bar: MAX_BARS }, .LoopBars { from: 0, to: MAX_BARS }, .Undo, .Redo] { assert s.way_of(act) is .Cannot { .. } }
+}
+
+test "a plan and a device agree on how many versions there may be" { assert MAX_PLAN_VERSIONS == MAX_REMOTE_VERSIONS }

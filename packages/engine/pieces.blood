@@ -6,9 +6,6 @@
 /// play and meet other clips as the one clip they came from; a fade cut in two goes on in both.
 namespace daw
 
-/// What the engine has of a source: its number there, or -1 if the file could not be read, and its picture.
-pub struct Loaded { id: i32, wave: Peaks }
-
 /// The crossfade between two takes of a comp, and around a clip laid inside another: 10 ms.
 pub const COMP_FADE: u64 = 480
 /// What rounds off an edge that cuts into sound: 2 ms.
@@ -322,19 +319,6 @@ pub fn crossings_of(s: Session, track: u64) -> Vec<Crossing> {
     out
 }
 
-/// As `pieces_of`, `crossings_of` and `flat_clips` have it.
-pub fn track_pieces(s: State, track: u64) -> Vec<Piece> { pieces_of(s.session, track) }
-pub fn track_crossings(s: State, track: u64) -> Vec<Crossing> { crossings_of(s.session, track) }
-pub fn State.flattened(s: State, ix: u64) -> Option<Vec<Clip>> { flat_clips(s.session, ix) }
-
-/// Cuts a clip at a frame inside it. The right half goes to the end of the list, whose place is returned.
-pub fn State.cut_clip(mut s: State, ix: u64, at: u64) -> u64 {
-    if s.session.clips[ix].link == 0 { s.session.clips[ix].link = s.session.fresh_link() }
-    let right = s.session.clips[ix].split(at)
-    s.session.clips.push(right)
-    s.session.clips.len() - 1
-}
-
 /// The clips that play what one clip with several takes does, each with one take. They stay linked, so
 /// they meet the clips around them as that one did. Nothing if a cut runs through one of its take
 /// changes, or if it uses scraps of a millisecond or two: such clips could not sound the same.
@@ -398,41 +382,4 @@ pub fn engine_regions(s: Session, ids: Vec<i32>, track: u64) -> (Vec<EngineRegio
         for r in p.ramps { ramps.push(r) }
     }
     (regions, ramps)
-}
-
-/// Passes what a track plays on to the engine.
-pub fn sync_regions(s: State, track: u64) needs { Audio } {
-    let (regions, ramps) = engine_regions(s.session, [x.id for x in s.loaded], track)
-    // The shim logs a failure, and the track then keeps what it had.
-    let _ = Audio.set_regions(track.to_u32(), regions.view_of(), ramps.view_of())
-}
-
-/// Puts one pass of a recording on a track. Over clips that are already there it becomes a take of
-/// theirs, and they become one clip. Returns the clip's place.
-pub fn record_pass(mut s: State, track: u64, source: u64, src: u64, start: u64, frames: u64) -> u64 needs { std.sys.Stdio } {
-    let into: Option<u64> = .None
-    let rest: Vec<u64> = []
-    for i in 0..s.session.clips.len() {
-        let c = s.session.clips[i]
-        if c.track != track || c.start >= start + frames || c.end() <= start { continue }
-        if into is .None { into = .Some(i) } else { rest.push(i) }
-    }
-    let .Some(ix) = into else {
-        s.session.clips.push(Clip.of(track, start, source, src, frames))
-        return s.session.clips.len() - 1
-    }
-    let folder = s.session.clips[ix].clone()
-    folder.unmute()
-    let fits = true
-    for i in rest { fits = fits && folder.absorb(s.session.clips[i]) }
-    fits = fits && folder.add_take(source, src, start, frames, -folder.gain_db)
-    if !fits {
-        log("warn", "take.add", "status=$ERR_LIMIT a clip holds at most $MAX_TAKES takes: this one is laid over it")
-        s.session.clips.push(Clip.of(track, start, source, src, frames))
-        return s.session.clips.len() - 1
-    }
-    s.session.clips[ix] = folder
-    // Those absorbed all come after `ix`, whose place stays the same.
-    s.session.clips = [s.session.clips[i].clone() for i in 0..s.session.clips.len() if !rest.contains(i)]
-    ix
 }

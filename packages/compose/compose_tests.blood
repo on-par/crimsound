@@ -1,0 +1,172 @@
+namespace daw
+
+priv fn why_not(answer: str) -> str { try { let _ = read_plan(answer)?; "" } catch { bad => bad.why.clone() } }
+
+priv fn made(text: str, before: str) -> Plan { match read_phrase(text, before) { .Make { plan } => plan.clone(), _ => Plan {} } }
+
+test "pitches and chords are read by their names" {
+    assert pitch_of("C4") == .Some(60) && pitch_of("Bb3") == .Some(58) && pitch_of("F#5") == .Some(78) && pitch_of("Cb4") == .Some(59) && pitch_of("36") == .Some(36)
+    assert pitch_of("H4").is_none() && pitch_of("C").is_none() && pitch_of("C99").is_none()
+    for p in 0..128u32 { assert pitch_of(pitch_name(p)) == .Some(p) }
+    let c = harmony_of("F#m7b5/E") ?? Harmony { root: 0, tones: [], bass: 0 }
+    assert c.root == 6 && c.bass == 4 && c.tones == [0, 3, 6, 10]
+    assert harmony_of("Bb").is_some() && harmony_of("C6/9").is_some() && harmony_of("Ebmaj7(#11)").is_some() && harmony_of("Cwhat").is_none() && harmony_of("C/H").is_none()
+}
+
+test "bars of chords share their time and go round" {
+    let c = chords_of("Am | F G | % |", 6)?
+    // Bar three holds the G, then it begins again.
+    assert c.len() == 6 && c[0].len == BAR_TICKS && c[1].len == BAR_TICKS / 2 && c[2].at == BAR_TICKS * 3 / 2 && c[2].len == BAR_TICKS * 3 / 2
+    assert c[3].at == 3 * BAR_TICKS && c[3].chord == c[0].chord
+    assert try { let _ = chords_of("Am | Zz", 2)?; "" } catch { BadChord { symbol } => symbol.clone() } == "Zz"
+}
+
+test "a plan is found in an answer and becomes notes" {
+    let p = read_plan(r#"Sure! ```json
+{"say":"Here.","tempo":92,"parts":[
+{"track":"Keys","bar":5,"bars":4,"repeat":2,"chords":"Am9 | Fmaj7 | C/E G | E7","style":"sustained"},
+{"track":"Lead","bar":5,"bars":1,"notes":"E4 0 1.5 96; C4+G4 1.5 .5; A4 4 1"},
+{"track":"Drums","bars":2,"drums":[{"hit":"kick","steps":"x...x...|X...o..."}]}]}
+```"#)?
+    assert p.say == "Here." && p.tempo == .Some(92.0)
+    let keys = p.parts[0].render()?
+    assert keys.start == .Some(4 * BAR_TICKS) && keys.len == 8 * BAR_TICKS && keys.loop_len == 4 * BAR_TICKS && keys.notes.len() == 19
+    for n in keys.notes { assert n.pitch >= 48 && n.pitch <= 84 && n.start + n.len <= 4 * BAR_TICKS }
+    let lead = p.parts[1].render()?
+    // The A begins after the bar has ended.
+    assert lead.notes.len() == 3 && lead.notes[0] == Note { start: 0, len: PPQ * 3 / 2, pitch: 64, velocity: 96 } && lead.notes[2].pitch == 67 && lead.loop_len == 0
+    let drums = p.parts[2].render()?
+    assert drums.start.is_none() && drums.notes.len() == 8 && drums.notes[0].pitch == KICK && drums.notes[2].velocity > drums.notes[0].velocity && drums.notes[3].velocity < drums.notes[0].velocity
+}
+
+test "an answer that is no plan is refused with a reason" {
+    assert why_not("I cannot do that.").contains("no JSON")
+    assert why_not("{\"parts\":[{\"bars\":4}]}").contains("not a plan")
+    assert why_not("{\"parts\":[{\"track\":\"A\",\"chords\":\"Qm\"}]}").contains("Qm")
+    assert why_not("{\"parts\":[{\"track\":\"A\",\"notes\":\"X9 0 1\"}]}").contains("X9")
+    assert why_not("{\"parts\":[{\"track\":\"A\",\"notes\":\"C4 -1 1\"}]}").contains("not a note")
+    assert why_not("{\"parts\":[{\"track\":\"A\",\"bars\":1e300}]}").contains("bars")
+    assert why_not("{\"parts\":[{\"track\":\"A\",\"mode\":\"smash\"}]}").contains("mode")
+    assert why_not("{\"parts\":[{\"track\":\"A\",\"drums\":[{\"hit\":\"gong\",\"steps\":\"x\"}]}]}").contains("gong")
+    assert why_not("{\"tempo\":900}").contains("tempo")
+    assert why_not("{\"say\":\"Nothing to do.\"}") == ""
+}
+
+test "every style keeps its notes in the bars and on the keyboard" {
+    for style in ["sustained", "pulse", "quarters", "offbeat", "stabs", "strum", "arp-up", "arp-down", "arp-updown", "arp-fast", "bass-root", "bass-eighths", "bass-octaves", "bass-walk", "nonsense"] {
+        for octave in [0.0f64, 4.0, 8.0] {
+            let r = PlanPart { track: "A", bars: 4.0, chords: "Am7 F | G7b9 | C/E G Am B7 | Fmaj13", style: style.clone(), octave: .Some(octave) }.render()?
+            assert !r.notes.is_empty()
+            for n in r.notes { assert n.start + n.len <= 4 * BAR_TICKS && n.pitch < 128 && n.velocity > 0 && n.velocity < 128 && n.len > 0 }
+        }
+    }
+}
+
+test "simple phrases need no model" {
+    assert read_act("Play") == .Some(.Play) && read_act("stop.") == .Some(.Stop) && read_act("Undo that") == .Some(.Undo)
+    assert read_act("loop bars 3 to 6") == .Some(.LoopBars { from: 2, to: 6 }) && read_act("turn the metronome off") == .Some(.Metronome { on: false })
+    assert read_act("mute the bass") == .Some(.Mute { track: "bass", on: true })
+    // These are for a composer.
+    assert read_act("play some jazz in F").is_none() && read_act("make that darker").is_none()
+    assert made("set the tempo to one twenty", "").tempo == .Some(120.0) && made("90 bpm", "").tempo == .Some(90.0)
+    let later = made("tempo 140 at bar 9", "")
+    assert later.tempos.len() == 1 && later.tempos[0].bar == 9.0 && later.tempos[0].bpm == 140.0
+}
+
+test "phrases name chords, keys, beats and basses" {
+    let a = made("Play Am F C G on strings for 8 bars", "")
+    assert a.parts.len() == 1 && a.parts[0].chords == "Am | F | C | G" && a.parts[0].instrument == "Strings" && a.parts[0].bars == 8.0
+    assert made("a minor, F major, c sharp minor seven on piano", "").parts[0].chords == "Am | F | C#m7"
+    assert made("a sad progression in C minor", "").parts[0].chords == "Cm | G# | D# | A#"
+    let b = made("a bass line under that, walking", "Am | F")
+    assert b.parts.len() == 1 && b.parts[0].chords == "Am | F" && b.parts[0].style == "bass-walk"
+    let d = made("four bars of a house beat at bar 5", "")
+    assert d.parts.len() == 1 && d.parts[0].instrument == "Analog Kit" && d.parts[0].repeat == 4.0 && d.parts[0].bar == 5.0
+    for t in ["", "make it feel like rain", "what", "add"] { assert made(t, "").is_empty() }
+    for p in [a, b, d] { p.check()? }
+}
+
+test "instruments are found by what people call them" {
+    assert instrument_of("Grand Piano") == .Some(6) && instrument_of("Synth Bass") == .Some(1) && instrument_of("808 Drums") == .Some(13) && instrument_of("Warm Pad") == .Some(4)
+    assert instrument_of("Studio Kit") == .Some(FIRST_KIT) && instrument_of("").is_none() && instrument_of("Bob").is_none()
+    for i in 0..PRESETS { assert instrument_of(preset_name(i)) == .Some(i) }
+}
+
+test "a request says what the project has" {
+    let s = Session.new()
+    s.midi_clips.push(MidiClip { track: 2, start: BAR_TICKS, len: 2 * BAR_TICKS, loop_len: BAR_TICKS, notes: [Note { start: 480, len: 960, pitch: 60, velocity: 90 }] })
+    assert s.set_tempo(4 * BAR_TICKS, 90.0)
+    let text = compose_request(s, Here { bar: 2, selected: "MIDI 1" }, [Turn { said: "chords please", plan: "{}" }], "darker")
+    assert text.contains("90 from bar 5") && text.contains("Here is bar 3") && text.contains("C4 0.5 1 90") && text.contains("chords please") && text.ends_with("darker")
+    // Only the round itself, not its repeats.
+    assert !text.contains("C4 4.5")
+}
+
+test "each provider is asked in its own way, and none is told a key" {
+    for p in providers() {
+        assert provider_named(p.id).id == p.id
+        match ask_of(p, "", "http://localhost:1/v1", "RULES", "REQUEST") {
+            .Run { program, input, .. } => assert p.is_program() && program == p.program && input.contains("REQUEST")
+            .Post { url, headers, input } => assert p.is_service() && url.starts_with("http") && headers[1].contains("{key}") && input.contains("REQUEST") && input.contains("RULES")
+            .Nothing => assert p.wire == .Offline
+        }
+    }
+    assert provider_named("gone").id == "claude-code"
+}
+
+priv fn said_by(id: str, ok: bool, out: str, errors: str) -> str { try { answer_of(provider_named(id), ok, out, errors)? } catch { NoAnswer { why } => "! $why" } }
+
+test "each provider's answer is read, and its trouble told" {
+    assert said_by("claude-code", true, r#"{"type":"result","is_error":false,"result":"hi","usage":{"x":1}}"#, "") == "hi"
+    assert said_by("claude-code", false, r#"{"is_error":true,"result":"Not logged in"}"#, "") == "! Claude Code: Not logged in"
+    let codex = "{\"type\":\"thread.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"hm\"}}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"1\",\"type\":\"agent_message\",\"text\":\"hi\"}}\n{\"type\":\"turn.completed\"}"
+    assert said_by("codex", true, codex, "") == "hi"
+    assert said_by("opencode", true, "{\"type\":\"step_start\",\"part\":{\"id\":\"a\"}}\n{\"type\":\"text\",\"part\":{\"text\":\"hi\"}}", "") == "hi"
+    assert said_by("copilot", true, "hi\n", "") == "hi"
+    assert said_by("openrouter", true, r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#, "") == "hi"
+    assert said_by("openai", false, r#"{"error":{"message":"No such model","type":"x"}}"#, "") == "! OpenAI key: No such model"
+    assert said_by("anthropic", true, r#"{"content":[{"type":"text","text":"hi"}]}"#, "") == "hi"
+    assert said_by("copilot", false, "", "usage\nError: not signed in\n") == "! GitHub Copilot: Error: not signed in"
+}
+
+test "a plan makes tracks and clips, and a second one changes only its bars" {
+    let s = Session.new()
+    let had = s.tracks.len()
+    let first = plan_session(mut s, read_plan(r#"{"tempo":90,"tempos":[{"bar":5,"bpm":120}],"parts":[
+        {"track":"Keys","bars":4,"repeat":2,"chords":"Am | F | C | G","instrument":"Warm Pad","volume":-6,"reverb":0.4},
+        {"track":"Beat","bars":1,"repeat":8,"drums":[{"hit":"kick","steps":"x...x...x...x..."}]}]}"#)?, 2)
+    assert first == .Some(Written { track: had, start: 2 * BAR_TICKS })
+    assert s.bpm == 90.0 && s.tempo_at(4 * BAR_TICKS) == 120.0 && s.tracks.len() == had + 2
+    assert s.tracks[had].synth == preset(4) && s.tracks[had].db == -6.0 && s.tracks[had].fx.reverb.on && s.tracks[had + 1].synth.kit == 1
+    assert s.midi_clips.len() == 2 && s.midi_clips[0].len == 8 * BAR_TICKS && s.midi_clips[0].loop_len == 4 * BAR_TICKS && s.midi_clips[0].sounds().len() == 24
+    // Bars 5 and 6, in the middle of the clip.
+    let _ = plan_session(mut s, read_plan(r#"{"parts":[{"track":"keys","bar":5,"bars":2,"notes":"E4 0 8"}]}"#)?, 0)
+    assert s.tracks.len() == had + 2 && s.tracks[had].synth == preset(4)
+    let clips = [c.clone() for c in s.midi_clips if c.track == had]
+    assert clips.len() == 3
+    let sounds: Vec<u64> = []
+    for c in clips { for n in c.sounds() { sounds.push(n.start / BAR_TICKS) } }
+    sounds.sort()
+    assert [b for b in sounds if b == 4].len() == 1 && [b for b in sounds if b == 5].is_empty() && [b for b in sounds if b == 3].len() == 3 && [b for b in sounds if b == 6].len() == 3
+    // On top of what is there, and then nothing at all.
+    let _ = plan_session(mut s, read_plan(r#"{"parts":[{"track":"Beat","mode":"add","bar":3,"bars":2,"repeat":2,"drums":[{"hit":"snare","steps":"....x..."}]}]}"#)?, 0)
+    let beat: u64 = 0
+    for c in s.midi_clips { if c.track == had + 1 { beat += c.sounds().len() } }
+    assert beat == 8 * 4 + 4 * 2
+    let _ = plan_session(mut s, read_plan(r#"{"parts":[{"track":"Beat","mode":"clear","bar":1,"bars":32},{"track":"Nobody","mode":"clear"}]}"#)?, 0)
+    assert [c.track for c in s.midi_clips if c.track == had + 1].is_empty() && s.tracks.len() == had + 2
+    // What it has made can be saved.
+    assert session_of(read_project(write_project(project_of(s)))?).midi_clips.len() == s.midi_clips.len()
+}
+
+test "the example in docs/compose.md is a sound plan" {
+    let p = read_plan(r#"{"say": "Dusty chords over a lazy beat.", "tempo": 84, "tempos": [{"bar": 9, "bpm": 100}], "parts": [
+  {"track": "Keys", "instrument": "Electric Keys", "bar": 1, "bars": 4, "repeat": 2, "chords": "Dm9 | Bbmaj7 | Gm7 | A7", "style": "sustained"},
+  {"track": "Lead", "bar": 5, "bars": 1, "notes": "D5 0 1.5 90; F5 1.5 .5 84; A4+C5 2 2 96"},
+  {"track": "Drums", "instrument": "Studio Kit", "bars": 1, "repeat": 8, "swing": 0.3, "drums": [{"hit": "kick", "steps": "X.....x...x....."}]}
+]}"#)?
+    assert p.parts.len() == 3 && p.parts[2].repeat == 8.0
+    assert made("play Am F C G on strings", "").parts.len() == 1
+    assert made("a house beat for 8 bars", "").parts.len() == 1
+    assert made("tempo 96", "").tempo == .Some(96.0)
+}

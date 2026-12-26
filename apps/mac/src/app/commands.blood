@@ -10,7 +10,7 @@ pub enum Act {
     New, Open, Save, SaveAs, Revert, Import, Export
     Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Delete, SelectAll, Quantize, MuteNotes
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
-    Play, Stop, Record, Rewind, Cycle, Click, CountIn, Typing, Panic
+    Play, Stop, Record, Rewind, Cycle, Click, CountIn, AddTempo, RemoveTempo, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
     Pointer, Scissors, Fade, Pencil
     NudgeLeft, NudgeRight, NudgeUp, NudgeDown, BarLeft, BarRight, OctaveUp, OctaveDown
@@ -20,7 +20,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 66] = [
+pub const COMMANDS: [Command; 70] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -61,8 +61,12 @@ pub const COMMANDS: [Command; 66] = [
     Command { act: .Cycle, id: "loop", title: "Loop", menu: "Transport", key: "c", rule: true }
     Command { act: .Click, id: "metronome", title: "Metronome", menu: "Transport", key: "k" }
     Command { act: .CountIn, id: "count-in", title: "Count-In", menu: "Transport" }
+    Command { act: .AddTempo, id: "add-tempo", title: "Add Tempo Change at Playhead", menu: "Transport", rule: true }
+    Command { act: .RemoveTempo, id: "remove-tempo", title: "Remove Tempo Change", menu: "Transport" }
     Command { act: .Typing, id: "typing", title: "Musical Typing", menu: "Transport", key: "cmd+k", rule: true }
     Command { act: .Panic, id: "panic", title: "Silence All Notes", menu: "Transport", key: "cmd+." }
+    Command { act: .Compose, id: "compose", title: "Compose by Words", menu: "Transport", key: "cmd+j", rule: true }
+    Command { act: .Talk, id: "talk", title: "Talk to Compose, While Held", menu: "Transport", key: "v" }
     Command { act: .Inspector, id: "inspector", title: "Inspector", menu: "View", key: "i" }
     Command { act: .Rack, id: "rack", title: "FX Rack", menu: "View", key: "e" }
     Command { act: .Mixer, id: "mixer", title: "Mixer", menu: "View", key: "x" }
@@ -233,7 +237,10 @@ pub fn State.can(s: State, act: Act) -> bool {
         .TrackUp => !recording && s.selected_track > 0
         .TrackDown => !recording && s.selected_track + 1 < s.session.tracks.len()
         .AddAudio | .AddMidi | .DuplicateTrack => !recording && s.session.tracks.len() < MAX_TRACKS
-        .Arm | .Cycle => !recording
+        .Arm | .Cycle | .AddTempo => !recording
+        .Compose => s.settings.compose_on
+        .Talk => s.settings.compose_on && !recording
+        .RemoveTempo => !recording && s.session.tempo_mark(s.ticks_at(s.engine.position)).is_some()
         _ => true
     }
 }
@@ -260,7 +267,8 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Mute => .Mixer(.Mute { bus: track }), .Solo => .Mixer(.Solo { bus: track }), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track }), .Takes => .Tracks(.ToggleTakes { track })
-        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
+        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
+        .Compose => .Compose(.Write), .Talk => .Compose(.Talk { by_key: true })
         .Inspector => .Panels(.ToggleInspector), .Rack => .Panels(.ToggleRack), .Mixer => .Panels(.ToggleMixer), .Roll => .Roll(.Toggle), .Diagnostics => .Panels(.ToggleHud), .ResetPanes => .Panels(.ResetPanes)
         .ZoomIn => .Arrange(.Zoom { factor: 1.25 }), .ZoomOut => .Arrange(.Zoom { factor: 0.8 }), .ZoomFit => .Arrange(.ZoomFit)
         .Taller => .Roll(.Zoom { x: 1.0, y: 1.2, at_x: 0.0, at_y: 0.0 }), .Lower => .Roll(.Zoom { x: 1.0, y: 1.0 / 1.2, at_x: 0.0, at_y: 0.0 }), .RollFit => .Roll(.Fit)
@@ -273,7 +281,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
 }
 
 /// The keys that work now. While musical typing is on, its letters play and lose their commands; all
-/// others stay. A track's name being typed takes every key.
+/// others stay. A track's name or a request being typed takes every key.
 pub fn shortcuts(s: State, mut v: ui.View<Msg>) {
     if s.rename.is_some() {
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Tracks(.EndRename { keep: true }))
@@ -281,6 +289,11 @@ pub fn shortcuts(s: State, mut v: ui.View<Msg>) {
         return
     }
     if s.in_dialog() { return }
+    if s.compose.typing && s.composes() {
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Compose(.Send))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Compose(.EndTyping))
+        return
+    }
     if s.typing {
         for i in 0..TYPED.len() { bind(mut v, Chord { key: .Char { ch: TYPED.byte(i).to_u32() }, mods: ui.Mods {} }, .Midi(.TypeKey { ix: i })) }
         bind(mut v, Chord { key: .Char { ch: 'z' }, mods: ui.Mods {} }, .Midi(.Octave { by: -1 }))
@@ -346,7 +359,7 @@ priv fn State.menu_title(s: State, i: u64) -> str {
 /// The menu bar as `app_set_menus` takes it.
 pub fn menu_spec(s: State) -> str {
     let out = ""
-    let field = s.rename.is_some()
+    let field = s.rename.is_some() || s.compose.typing && s.composes()
     for menu in ["App", "File", "Edit", "Track", "Transport", "View", "Help"] {
         out.push("M\t$menu\n")
         let first = true

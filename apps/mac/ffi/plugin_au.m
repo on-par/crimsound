@@ -18,8 +18,8 @@ typedef struct {
     uint32_t channels; // it gives: 2, or 1, which is heard on both sides
     // What the host callbacks tell. A unit may ask on any thread, so each is an atomic of its own.
     struct {
-        _Atomic uint64_t pos, cycle_from, cycle_to;
-        _Atomic double tempo;
+        _Atomic uint64_t pos;
+        _Atomic double tempo, beat, cycle_from, cycle_to; // the last three in beats
         _Atomic bool rolling, changed, cycling, recording;
     } host;
     uint64_t next_pos;
@@ -91,16 +91,14 @@ static OSStatus feed(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
 #define TOLD(x) atomic_load_explicit(&((AuPlugin *)ctx)->host.x, memory_order_relaxed)
 #define BEATS_PER_BAR 4
 
-static double beats_at(double frame, double tempo) { return frame / DAW_SAMPLE_RATE * tempo / 60; }
-
 static OSStatus beat_and_tempo(void *ctx, Float64 *beat, Float64 *tempo) {
-    if (beat) *beat = beats_at((double)TOLD(pos), TOLD(tempo));
+    if (beat) *beat = TOLD(beat);
     if (tempo) *tempo = TOLD(tempo);
     return noErr;
 }
 
 static OSStatus musical_time(void *ctx, UInt32 *to_next_beat, Float32 *beats, UInt32 *unit, Float64 *downbeat) {
-    double tempo = TOLD(tempo), beat = beats_at((double)TOLD(pos), tempo);
+    double tempo = TOLD(tempo), beat = TOLD(beat);
     if (to_next_beat) *to_next_beat = (UInt32)llround((ceil(beat) - beat) * 60 / tempo * DAW_SAMPLE_RATE);
     if (beats) *beats = BEATS_PER_BAR;
     if (unit) *unit = 4;
@@ -109,13 +107,12 @@ static OSStatus musical_time(void *ctx, UInt32 *to_next_beat, Float32 *beats, UI
 }
 
 static OSStatus transport_state(void *ctx, Boolean *playing, Boolean *changed, Float64 *sample, Boolean *cycling, Float64 *from, Float64 *to) {
-    double tempo = TOLD(tempo);
     if (playing) *playing = TOLD(rolling);
     if (changed) *changed = TOLD(changed);
     if (sample) *sample = (double)TOLD(pos);
     if (cycling) *cycling = TOLD(cycling);
-    if (from) *from = beats_at((double)TOLD(cycle_from), tempo);
-    if (to) *to = beats_at((double)TOLD(cycle_to), tempo);
+    if (from) *from = TOLD(cycle_from);
+    if (to) *to = TOLD(cycle_to);
     return noErr;
 }
 
@@ -132,11 +129,14 @@ static void tell_time(AuPlugin *au, const PluginTime *now, uint32_t n) {
 #define TELL(x, value) atomic_store_explicit(&au->host.x, value, memory_order_relaxed)
     TELL(pos, now->pos);
     TELL(tempo, now->tempo);
+    TELL(beat, now->beat);
+    double from_beat = 0, to_beat = 0;
+    if (cycling) tempo_at(from, &from_beat), tempo_at(to, &to_beat);
     TELL(rolling, now->rolling);
     TELL(recording, now->rolling && !now->offline && engine_recording());
     TELL(cycling, cycling);
-    TELL(cycle_from, cycling ? from : 0);
-    TELL(cycle_to, cycling ? to : 0);
+    TELL(cycle_from, from_beat);
+    TELL(cycle_to, to_beat);
     TELL(changed, changed);
 #undef TELL
     au->was_rolling = now->rolling;
@@ -491,7 +491,7 @@ static OSStatus set_up(AuPlugin *au) {
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &most, sizeof most);
     if (st == noErr && fed) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &input, sizeof input);
     if (st != noErr) return st;
-    atomic_store(&au->host.tempo, engine_tempo()); // it may ask before the first block
+    atomic_store(&au->host.tempo, tempo_at(engine_position(), NULL)); // it may ask before the first block
     HostCallbackInfo host = {.hostUserData = au, .beatAndTempoProc = beat_and_tempo, .musicalTimeLocationProc = musical_time,
                              .transportStateProc = transport_state, .transportStateProc2 = transport_state_2};
     OSStatus told = AudioUnitSetProperty(unit, kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global, 0, &host, sizeof host);

@@ -237,6 +237,8 @@ static AudioDeviceID chosen_device(void) {
     return device;
 }
 
+AudioDeviceID input_device_chosen(void) { return chosen_device(); }
+
 // The same as an index into `found`, or `found_count`.
 static uint32_t chosen_index(void) {
     AudioDeviceID device = chosen_device();

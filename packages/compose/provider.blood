@@ -1,0 +1,194 @@
+/// The providers: who can be asked, how, and how to read what they say. To add one, add a row to `providers`; if it
+/// speaks a language of its own, a `Wire` with its arm in `ask_of` and `answer_of`.
+namespace daw
+
+/// How a provider is spoken to. The first four are programs the person has installed and signed in to themselves: the
+/// app starts them and never sees the account. The last two are web services that take a key.
+@derive(Copy, Eq)
+pub enum Wire { Offline, ClaudeCode, Codex, OpenCode, Copilot, ChatApi, MessagesApi }
+
+pub struct Provider {
+    /// What settings remember it by.
+    id: str
+    name: str
+    wire: Wire
+    /// Of a program: its name, and what to type in a terminal to sign in.
+    program: str = ""
+    sign_in: str = ""
+    /// Of a service: where to post to. The person may give their own for a provider without one.
+    url: str = ""
+    /// Used while the person names no model. Empty is the program's own choice, or for a service that one must be named.
+    model: str = ""
+    /// What pays for it.
+    account: str
+}
+
+pub fn providers() -> Vec<Provider> {
+    [
+        Provider { id: "claude-code", name: "Claude Code", wire: .ClaudeCode, program: "claude", sign_in: "claude", model: "sonnet", account: "Your Claude plan, through the Claude Code you signed in to" }
+        Provider { id: "codex", name: "Codex", wire: .Codex, program: "codex", sign_in: "codex login", account: "Your ChatGPT plan, through the Codex you signed in to" }
+        Provider { id: "opencode", name: "OpenCode", wire: .OpenCode, program: "opencode", sign_in: "opencode auth login", account: "OpenCode Go, or whatever your OpenCode is signed in to" }
+        Provider { id: "copilot", name: "GitHub Copilot", wire: .Copilot, program: "copilot", sign_in: "copilot login", account: "Your Copilot plan, through the Copilot CLI you signed in to" }
+        Provider { id: "openrouter", name: "OpenRouter", wire: .ChatApi, url: "https://openrouter.ai/api/v1/chat/completions", model: "openrouter/auto", account: "Your OpenRouter key" }
+        Provider { id: "openai", name: "OpenAI key", wire: .ChatApi, url: "https://api.openai.com/v1/chat/completions", account: "Your OpenAI key" }
+        Provider { id: "anthropic", name: "Anthropic key", wire: .MessagesApi, url: "https://api.anthropic.com/v1/messages", model: "claude-sonnet-5-6", account: "Your Anthropic key" }
+        Provider { id: "custom", name: "Other", wire: .ChatApi, account: "Anything that speaks OpenAI's chat format, such as Ollama or LM Studio on this Mac" }
+        Provider { id: "offline", name: "No model", wire: .Offline, account: "Simple phrases only. Nothing leaves this Mac" }
+    ]
+}
+
+/// The one of an id, or the first.
+pub fn provider_named(id: str) -> Provider {
+    let all = providers()
+    for p in all { if p.id == id { return p.clone() } }
+    all[0].clone()
+}
+
+pub fn Provider.is_program(p: Provider) -> bool { p.program != "" }
+pub fn Provider.is_service(p: Provider) -> bool { p.wire == .ChatApi || p.wire == .MessagesApi }
+
+/// What to do to ask: start a program with `input`, or post `input`. `{key}` in the headers stands for the key, which
+/// only the code that sends it ever has.
+pub enum AskCall {
+    Run { program: str, args: Vec<str>, env: Vec<str>, unset: Vec<str>, input: str }
+    Post { url: str, headers: Vec<str>, input: str }
+    Nothing
+}
+
+@derive(std.Json)
+priv struct ChatMessage { role: str, content: str }
+@derive(std.Json)
+priv struct ChatBody { model: str, messages: Vec<ChatMessage> }
+@derive(std.Json)
+priv struct MessagesBody { model: str, max_tokens: u64, system: str, messages: Vec<ChatMessage> }
+
+/// Programs get nothing to work with but the text: no tools, no files, none of the person's own instructions.
+pub fn ask_of(p: Provider, model: str, url: str, rules: str, request: str) -> AskCall {
+    let model = if model.trim() != "" { model.trim() } else { p.model.clone() }
+    let both = "$rules\n\n$request"
+    match p.wire {
+        .Offline => .Nothing
+        .ClaudeCode => .Run {
+            program: p.program.clone()
+            args: ["-p", "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands", "--output-format", "json", "--model", model, "--system-prompt", rules.clone()]
+            env: []
+            // With a key in the environment it would charge that instead of the plan, and it will not start inside itself.
+            unset: ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"], input: request.clone()
+        }
+        .Codex => {
+            let args: Vec<str> = ["exec", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only", "-c", "approval_policy=\"never\"", "--json"]
+            if model != "" { args.push("-m"); args.push(model) }
+            args.push("-")
+            .Run { program: p.program.clone(), args, env: [], unset: ["OPENAI_API_KEY", "CODEX_API_KEY"], input: both }
+        }
+        .OpenCode => {
+            let args: Vec<str> = ["run", "--standalone", "--format", "json"]
+            if model != "" { args.push("--model"); args.push(model) }
+            .Run { program: p.program.clone(), args, env: ["OPENCODE_CONFIG_CONTENT={\"permission\":{\"*\":\"deny\"}}"], unset: [], input: both }
+        }
+        .Copilot => {
+            let args: Vec<str> = ["-s", "--available-tools=", "--no-custom-instructions", "--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"]
+            if model != "" { args.push("--model"); args.push(model) }
+            .Run { program: p.program.clone(), args, env: [], unset: [], input: both }
+        }
+        .ChatApi => .Post {
+            url: if p.url != "" { p.url.clone() } else { url.trim() }
+            headers: ["Content-Type: application/json", "Authorization: Bearer {key}"]
+            input: std.json.encode(ChatBody { model, messages: [ChatMessage { role: "system", content: rules.clone() }, ChatMessage { role: "user", content: request.clone() }] })
+        }
+        .MessagesApi => .Post {
+            url: p.url.clone(), headers: ["Content-Type: application/json", "x-api-key: {key}", "anthropic-version: 2023-06-01"]
+            input: std.json.encode(MessagesBody { model, max_tokens: 16000, system: rules.clone(), messages: [ChatMessage { role: "user", content: request.clone() }] })
+        }
+    }
+}
+
+/// Why a provider gave no answer, in words for the person.
+pub struct NoAnswer { why: str }
+
+@derive(std.Json)
+priv struct ClaudeReply { result: str = "", is_error: bool = false }
+@derive(std.Json)
+priv struct CodexItem { r#type: str = "", text: str = "" }
+@derive(std.Json)
+priv struct CodexLine { r#type: str = "", item: Option<CodexItem> = .None, message: str = "" }
+@derive(std.Json)
+priv struct OpenCodePart { text: str = "" }
+@derive(std.Json)
+priv struct OpenCodeLine { r#type: str = "", part: Option<OpenCodePart> = .None }
+@derive(std.Json)
+priv struct ApiError { message: str = "" }
+@derive(std.Json)
+priv struct ChatSaid { content: Option<str> = .None }
+@derive(std.Json)
+priv struct ChatChoice { message: ChatSaid }
+@derive(std.Json)
+priv struct ChatReply { choices: Vec<ChatChoice> = [], error: Option<ApiError> = .None }
+@derive(std.Json)
+priv struct MessagesPart { r#type: str = "", text: str = "" }
+@derive(std.Json)
+priv struct MessagesReply { content: Vec<MessagesPart> = [], error: Option<ApiError> = .None }
+
+priv fn decoded<T: std.Json>(text: str) -> Option<T> { try { .Some(std.json.decode<T>(text)?) } catch { _ => .None } }
+
+/// The text of an answer. `ok` is whether the program ended well or the service said so, `errors` what a program
+/// wrote about itself.
+pub fn answer_of(p: Provider, ok: bool, out: str, errors: str) -> str fails { NoAnswer } {
+    let text = "".clone()
+    let trouble = "".clone()
+    match p.wire {
+        .Offline => {}
+        .ClaudeCode => if decoded<ClaudeReply>(out.trim()) is .Some(r) {
+            if r.is_error { trouble = r.result.clone() } else { text = r.result.clone() }
+        }
+        .Codex => for line in out.lines() {
+            let l = try { std.json.decode<CodexLine>(line)? } catch { _ => continue }
+            // The last message counts: those before it say what it is doing.
+            if l.item is .Some(i) && l.r#type == "item.completed" && i.r#type == "agent_message" { text = i.text.clone() }
+            if l.message != "" { trouble = l.message.clone() }
+        }
+        .OpenCode => for line in out.lines() {
+            let l = try { std.json.decode<OpenCodeLine>(line)? } catch { _ => continue }
+            if l.part is .Some(part) && l.r#type == "text" { text.push(part.text) }
+        }
+        .Copilot => { text = out.trim() }
+        .ChatApi => if decoded<ChatReply>(out) is .Some(r) {
+            if r.error is .Some(e) { trouble = e.message.clone() } else if !r.choices.is_empty() { if r.choices[0].message.content is .Some(said) { text = said.clone() } }
+        }
+        .MessagesApi => if decoded<MessagesReply>(out) is .Some(r) {
+            if r.error is .Some(e) { trouble = e.message.clone() }
+            for part in r.content { if part.r#type == "text" { text.push(part.text) } }
+        }
+    }
+    if text.trim() != "" && trouble == "" && (ok || p.wire != .Copilot) { return text.clone() }
+    if trouble == "" { trouble = last_line(errors) }
+    if trouble == "" && !ok { trouble = last_line(out) }
+    if trouble == "" { trouble = "It gave no answer.".clone() }
+    fail NoAnswer { why: "${p.name}: $trouble" }
+}
+
+/// The last line that says something, cut short.
+priv fn last_line(text: str) -> str {
+    let last = ""
+    for l in text.lines() { if l.trim() != "" { last = l.trim() } }
+    last[0..last.floor_char_boundary(240)].clone()
+}
+
+/// How to find out whether a program is signed in: what to run, or nothing if it cannot say.
+pub fn sign_in_check(p: Provider) -> Vec<str> {
+    match p.wire { .ClaudeCode => ["auth", "status"], .Codex => ["login", "status"], .OpenCode => ["auth", "list"], _ => [] }
+}
+
+@derive(std.Json)
+priv struct ClaudeStatus { loggedIn: bool = false }
+
+/// What came of it. Nothing of the account is kept but that there is one.
+pub fn signed_in(p: Provider, ok: bool, out: str) -> bool {
+    match p.wire {
+        .ClaudeCode => try { std.json.decode<ClaudeStatus>(out.trim())?.loggedIn } catch { _ => false }
+        // "Not logged in" ends badly.
+        .Codex => ok
+        .OpenCode => ok && !out.contains("0 credentials")
+        _ => ok
+    }
+}

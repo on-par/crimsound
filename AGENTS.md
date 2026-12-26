@@ -28,10 +28,11 @@ A module is a folder. One stream of work should stay inside one or two of them.
 
 | Folder | What is in it | C code that goes with it, in `apps/mac/ffi` |
 |---|---|---|
-| `packages/dsp` | Effects, synth, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
+| `packages/dsp` | Effects, synth, drum kits, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
 | `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. No service, no C, no UI | |
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
-| `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `output.c`, `delays.c`, `master.c`, `resample.c` |
+| `packages/compose` | From words to music: what a model is told, how each provider is asked and answers, the plan that comes back, and putting it into a `Session`. No service, no keys, no C, no UI | |
+| `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `output.c`, `delays.c`, `master.c`, `resample.c`, `tempo.c` |
 | `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
@@ -47,11 +48,12 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/export` | Export and its presets | `bounce.m`, `sink.c` |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project | |
+| `apps/mac/src/compose` | Compose by words: its bar and page in the settings, asking, speech, applying a plan | `ask.m`, `speech.m` |
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
 | `apps/ios/src/app` | The iPhone app's state, and the functions UIKit calls | in `apps/ios/host`: `main.m`, `metal.m` |
 | `apps/ios/src/timeline` | Its timeline: tracks, clips, notes, scrolling and zoom | |
 
-`*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out.
+`*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out, and [docs/compose.md](docs/compose.md) what composing by words sends, and how to add a provider.
 
 ## Adding to a feature
 

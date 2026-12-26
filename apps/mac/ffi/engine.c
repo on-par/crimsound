@@ -11,7 +11,6 @@
 #include <unistd.h>
 
 static _Atomic bool playing, metronome, recording, count_in, interrupted;
-static _Atomic float tempo = 120.0f;
 static _Atomic uint64_t position, epoch, roll_host, roll_frame;
 static _Atomic uint64_t cycle_start, cycle_end; // the loop as it was when the take began
 static _Atomic uint64_t repeats_from, repeats_to; // what the last block repeated, for plugins
@@ -93,21 +92,6 @@ static void write_notes(void) {
         if (!lost) continue;
         diag_add(DIAG_NOTES, lost);
         daw_log("warn", "notes.write", (int32_t)lost, "this many lines from an audio thread were lost");
-    }
-}
-
-// A click is a pure function of the playhead, so seeking and looping need no extra state.
-void engine_add_click(uint64_t pos, float gain, float *l, float *r, uint32_t frames) {
-    double per_beat = DAW_SAMPLE_RATE * 60.0 / atomic_load_explicit(&tempo, memory_order_relaxed);
-    for (uint32_t i = 0; i < frames; i++) {
-        double at = (double)(pos + i);
-        double beat = floor(at / per_beat);
-        float t = (float)((at - beat * per_beat) / DAW_SAMPLE_RATE);
-        if (t > 0.04f) continue;
-        float hz = fmod(beat, 4.0) == 0.0 ? 1760.0f : 1175.0f;
-        float v = gain * 0.35f * sinf(2.0f * (float)M_PI * hz * t) * expf(-t * 110.0f);
-        l[i] += v;
-        r[i] += v;
     }
 }
 
@@ -281,7 +265,6 @@ void engine_render_offline(Clock *c, const Taps *taps, float *l, float *r, uint3
     __builtin_arm_wsr64("fpcr", fpcr);
 }
 
-double engine_tempo(void) { return atomic_load_explicit(&tempo, memory_order_relaxed); }
 uint64_t engine_epoch(void) { return atomic_load(&epoch); }
 
 uint64_t engine_position(void) { return atomic_load(&position); }
@@ -329,7 +312,8 @@ bool engine_take_clock(uint64_t *frame, uint64_t *host) {
 
 uint64_t engine_take_length(void) { return engine_roll_host_time() != 0 ? atomic_load(&take_rolled) : 0; }
 
-static double engine_beat(void) { return DAW_SAMPLE_RATE * 60.0 / engine_tempo(); }
+// The length of a beat at a place.
+static double engine_beat(uint64_t pos) { return DAW_SAMPLE_RATE * 60.0 / tempo_at(pos, NULL); }
 
 static void stay_awake(void) { app_keep_awake(AWAKE_TRANSPORT, atomic_load(&playing) || atomic_load(&recording)); }
 
@@ -338,7 +322,7 @@ void engine_begin_take(bool cycle) {
     // A take that starts beyond the loop never reaches its end, so it runs on in one piece.
     engine_ahead(&pos, &(uint64_t){0}, &(uint64_t){0});
     cycle = cycle && atomic_load(&loop_on) && to > from && pos < to;
-    uint64_t bar = atomic_load(&count_in) && !atomic_load(&playing) ? (uint64_t)llround(4 * engine_beat()) : 0;
+    uint64_t bar = atomic_load(&count_in) && !atomic_load(&playing) ? (uint64_t)llround(4 * engine_beat(pos)) : 0;
     clips_prepare(pos);
     atomic_store(&cycle_start, cycle ? from : 0);
     atomic_store(&cycle_end, cycle ? to : 0);
@@ -393,6 +377,7 @@ void daw_audio_shutdown(void) {
     plugins_free();
     midi_free();
     autos_free();
+    tempo_free();
     clips_free();
     buses_free();
     delays_free();
@@ -408,6 +393,7 @@ void daw_audio_poll(DawStatus *out) {
     write_notes();
     clips_poll();
     autos_poll();
+    tempo_poll();
     buses_report_faults();
     plugins_poll();
     plan_poll();
@@ -434,7 +420,7 @@ void daw_audio_poll(DawStatus *out) {
         .latency = plan_now()->total,
         .block = atomic_load(&block_frames),
         .load = atomic_exchange(&load, 0.0f),
-        .count_in = (uint32_t)ceil((double)left / engine_beat()),
+        .count_in = (uint32_t)ceil((double)left / engine_beat(atomic_load(&roll_frame))),
         .interrupted = atomic_exchange(&interrupted, false),
         .input_status = input_status(),
         .take_status = record_status(),
@@ -461,7 +447,6 @@ void daw_audio_seek(uint64_t frame) {
     atomic_store(&seek_to, (int64_t)frame);
 }
 
-void daw_audio_set_tempo(float bpm) { atomic_store(&tempo, fmaxf(20, fminf(400, bpm))); }
 void daw_audio_set_metronome(uint32_t on) { atomic_store(&metronome, on != 0); }
 void daw_audio_set_count_in(uint32_t on) { atomic_store(&count_in, on != 0); }
 

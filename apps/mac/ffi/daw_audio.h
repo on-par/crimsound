@@ -34,6 +34,13 @@ enum {
     DAW_ERR_NO_INPUT = -20030,   // the chosen input device is not connected, or there is none
     DAW_ERR_NO_CHANNEL = -20031, // a track listens to a channel that the device does not have
     DAW_ERR_INPUT_LOST = -20032, // the device went away or fell silent
+    DAW_ERR_ASK_MISSING = -20040, // the program is not installed
+    DAW_ERR_ASK_START = -20041,   // it could not be started or reached, or was ended
+    DAW_ERR_ASK_TIME = -20042,    // no answer in time, or far too much of one
+    DAW_ERR_ASK_URL = -20043,     // not an https address, or http on this Mac
+    DAW_ERR_SPEECH_DENIED = -20050, // speech recognition is not allowed
+    DAW_ERR_SPEECH_MODEL = -20051,  // this Mac cannot recognize speech by itself, or not now
+    DAW_ERR_SPEECH_BUNDLE = -20052, // only the bundled app may ask to
 
     DAW_PLUGIN_LOADING = 1,
 };
@@ -172,7 +179,12 @@ void daw_audio_diag_reset(void);
 void daw_audio_play(void);
 void daw_audio_stop(void);
 void daw_audio_seek(uint64_t frame);
-void daw_audio_set_tempo(float bpm);
+// Where the tempo changes, in order, the first at frame 0: from `frame` on, `beat` beats into the music, it is `bpm`.
+typedef struct {
+    uint64_t frame;
+    double beat, bpm;
+} DawTempo;
+int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count);
 void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
@@ -325,6 +337,31 @@ void daw_remote_forget(const uint8_t *id, size_t id_len);
 // The next message, from connection `link`, or 0. `pairing` tells that it came from a device that is not paired yet.
 int64_t daw_remote_next(uint32_t *link, uint32_t *pairing, uint8_t *out, size_t cap);
 void daw_remote_send(uint32_t link, uint32_t kind, const uint8_t *text, size_t text_len);
+
+// Asking a program or a web service for text (ask.m): one question in each of two slots at a time. Lists are texts that
+// each end in a NUL. The end of a question wakes the UI, and the answer waits until the next one.
+enum { DAW_ASK_IDLE, DAW_ASK_RUNNING, DAW_ASK_DONE };
+int32_t daw_ask_find(const uint8_t *name, size_t len); // 1 if there is a program of that name
+// `env` has NAME=value to add to the app's own environment, `unset` names to take out of it.
+int32_t daw_ask_run(uint32_t slot, const uint8_t *name, size_t name_len, const uint8_t *args, size_t args_len, const uint8_t *env, size_t env_len, const uint8_t *unset, size_t unset_len, const uint8_t *input, size_t input_len, double seconds);
+// In `headers`, each "Name: value", {key} stands for the key called `key` in the keychain.
+int32_t daw_ask_post(uint32_t slot, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, const uint8_t *key, size_t key_len, const uint8_t *input, size_t input_len, double seconds);
+// DAW_ASK_*. `status` of one that is done is what the program ended with, the service's HTTP status unless it is 2xx, or a DAW_ERR_*.
+int32_t daw_ask_state(uint32_t slot, int32_t *status);
+// The answer, or with `which` 1 what went wrong. Its length, even if that is more than `cap`; then `out` stays as it was.
+int64_t daw_ask_read(uint32_t slot, uint32_t which, uint8_t *out, size_t cap);
+void daw_ask_cancel(uint32_t slot);
+int32_t daw_ask_key_set(const uint8_t *name, size_t name_len, const uint8_t *key, size_t key_len); // an empty key deletes it
+int32_t daw_ask_key_has(const uint8_t *name, size_t name_len);
+
+// Speech to text on this Mac (speech.m). `terms` are words to expect, one to a line.
+enum { DAW_SPEECH_IDLE, DAW_SPEECH_ASKING, DAW_SPEECH_LISTENING, DAW_SPEECH_ENDING, DAW_SPEECH_DONE };
+int32_t daw_speech_start(const uint8_t *terms, size_t len);
+void daw_speech_stop(void);   // the last words are still understood, then it is done
+void daw_speech_cancel(void); // and forgets them
+int32_t daw_speech_hold(void); // stops when the key that is down now is let go, unless that is at once. 0 if the key only repeats
+int32_t daw_speech_state(int32_t *status, float *level);
+int64_t daw_speech_text(uint8_t *out, size_t cap); // understood so far. The length, as above
 
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".

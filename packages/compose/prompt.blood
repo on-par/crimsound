@@ -1,0 +1,121 @@
+/// What a model is told: the rules of a plan once, and with every request what the project is now.
+namespace daw
+
+/// The most that is said of the notes there are, in bytes, so that a long song does not fill a model's memory.
+priv const NOTES_ROOM: u64 = 24_000
+priv const TRACK_ROOM: u64 = 5_000
+/// How many turns are remembered.
+pub const MAX_TURNS: u64 = 6
+/// The longest request.
+pub const MAX_ASK: u64 = 4_000
+priv const PLAN_ROOM: u64 = 6_000
+
+/// One request and the plan that came of it, as it was answered.
+pub struct Turn { said: str, plan: str }
+
+pub fn compose_rules() -> str {
+    let presets: Vec<str> = [preset_name(i) for i in 0..PRESETS]
+    let rules = r#"You are the composer inside CrimSound, a music sequencer. The person says what they want to hear, often by voice, so expect words that were misheard. You answer with a plan, which the app turns into MIDI notes on its tracks. You have no other tools.
+
+Answer with ONE JSON object and nothing else: no text around it, no code fence.
+{"say": "one short friendly sentence on what you did", "tempo": 92, "tempos": [{"bar": 9, "bpm": 120}], "remove": ["track name"], "parts": [PART, ...]}
+Leave out what does not apply. "tempo" is that of the beginning, "tempos" are changes later on. "remove" deletes whole tracks: only when asked to.
+
+A PART is what ONE track gets:
+{"track": "Piano", "instrument": "Electric Keys", "mode": "replace", "bar": 1, "bars": 4, "repeat": 2, "chords": "Am9 | Fmaj7 | C/E G | E7", "style": "arp-up"}
+- "track": the name of a track there is, to change it, or a new name, which makes a new MIDI track. For new music make tracks with telling names, such as Keys or Bass, and leave an empty "MIDI 1" alone. Audio tracks cannot be written to.
+- "instrument": one of: {presets}. The last three are drum kits. Give one to a new track. Leave it out to keep the sound of an old one.
+- "mode": "replace" writes over the bars, "add" puts notes on top of what is there, "clear" empties the bars, "keep" touches no notes (for volume, pan, cutoff, reverb or instrument alone).
+- "bar": where it begins, from 1. "bars": how long one round is, a whole number. "repeat": how often that round plays. Music is always in 4/4.
+- "chords": bars with | between; chords in one bar share it evenly; % repeats. Symbols such as C, Am7, Fmaj9, Bb/D, G7sus4, F#m7b5, E7b9. The app chooses good voicings and voice leading.
+- "style" of the chords: {styles}. The bass styles play one low line from the same chords.
+- "octave": of the chords, where 4 is around middle C, and 2 is usual for a bass.
+- "notes": your own notes, as "pitch beat length velocity" with ; between: "E4 0 1.5 96; G4 1.5 .5 88; A4+C5 2 2 100". Beats count from 0 at the start of the part, so bar 2 begins at beat 4. Middle C is C4. Use it for melodies, riffs, counter lines and anything the styles cannot do.
+- "drums": [{"hit": "kick", "steps": "x...x...x...x..."}]. x strikes, X accents, o is soft, . rests. 16 steps are a bar ("grid" changes that: 12 for triplets, 32 for rolls); the steps go round until the part is full. Hits: kick, snare, clap, rim, closed hat, open hat, low tom, mid tom, high tom, crash, ride, tambourine, cowbell, shaker, conga, clave.
+- "velocity" 1 to 127, "swing" 0 to 1 for sixteenths.
+- "volume" in dB (0 is full, -6 is softer), "pan" -1 to 1, "cutoff" in Hz from 40 to 18000 (lower is darker), "reverb" 0 to 1.
+
+How to work:
+- Do what was asked, at the size it was asked for. If no length was given, write 4 or 8 bars. If one instrument was asked for, write that one. If a song or a section was asked for, write the parts it needs, usually drums, bass, chords and a melody, and give each section its own bars.
+- Make it music: a melody that breathes, repeats and changes a motif, and fits the chords; a bass that locks with the kick; velocities that are not all the same; a fill at the end of a section.
+- Everything must agree on key, chords and tempo with what is already in the project unless a change was asked for.
+- For a change such as "make that darker", find what "that" is in the conversation and the project, and write again only the parts that change, at the same bars.
+- Put a part where the person says. If they do not say, use the bar given as "here", or after what exists if they ask to continue.
+- To tell a person that something cannot be done, answer with "say" alone."#
+    rules.replace("{presets}", std.text.join(presets, ", ")).replace("{styles}", STYLES)
+}
+
+/// Where a request is made from.
+pub struct Here { bar: u64, selected: str = "" }
+
+/// A line for one clip, and its notes while there is room.
+priv fn describe_clip(c: MidiClip, mut out: str, limit: u64) {
+    let from = c.start / BAR_TICKS + 1
+    let to = (c.end() + BAR_TICKS - 1) / BAR_TICKS
+    out.push("  bars $from-$to")
+    if c.loop_len > 0 { out.push(", a round of ${fmt_beats(c.loop_len)} beats repeated") }
+    out.push(", notes from beat 0 at bar $from: ")
+    let base = (from - 1) * BAR_TICKS
+    let end = c.start + if c.loop_len > 0 { std.num.min(c.loop_len, c.len) } else { c.len }
+    let first = true
+    for s in c.sounds() {
+        if s.start >= end || s.mute { continue }
+        if out.len() > limit {
+            out.push("; and more")
+            break
+        }
+        if !first { out.push("; ") }
+        first = false
+        out.push("${pitch_name(s.pitch)} ${fmt_beats(s.start - base)} ${fmt_beats(s.end - s.start)} ${s.velocity}")
+    }
+    if first { out.push("none") }
+    out.push("\n")
+}
+
+priv fn fmt_bpm(bpm: f32) -> str { std.text.fmt_f32_fixed(bpm, 0) }
+
+/// Ticks in beats, no longer than need be.
+priv fn fmt_beats(ticks: u64) -> str {
+    let text = std.text.fmt_f64_fixed(ticks.to_f64() / PPQ.to_f64(), 3)
+    while text.ends_with("0") { text = text[0..text.len() - 1].clone() }
+    if text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    text
+}
+
+/// The request with all a model needs to know, which is sent to the provider as it is.
+pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str) -> str {
+    let out = "PROJECT\nTempo ${fmt_bpm(s.bpm)} at bar 1"
+    for m in s.tempos { out.push(", ${fmt_bpm(m.bpm)} from bar ${m.at / BAR_TICKS + 1}") }
+    out.push(". Here is bar ${here.bar + 1}.")
+    if s.loop_on { out.push(" Bars ${s.loop_from + 1}-${s.loop_to} loop.") }
+    if here.selected != "" { out.push(" The selected track is \"${here.selected}\".") }
+    out.push("\nTracks:\n")
+    for i in 0..s.tracks.len() {
+        let t = s.tracks[i]
+        out.push("- \"${t.name}\"")
+        if !t.is_midi() {
+            out.push(", audio\n")
+            continue
+        }
+        let sound = if t.insert_in(INSTRUMENT_SLOT).is_some() { "a plugin" } else if t.synth.kit != 0 { kit_name(t.synth.kit) } else if t.synth.preset() is .Some(ix) { preset_name(ix) } else { "a sound of its own" }
+        out.push(", $sound, ${std.text.fmt_f32_fixed(t.db, 1)} dB${if t.mute { ", muted" } else { "" }}\n")
+        let limit = std.num.min(out.len() + TRACK_ROOM, NOTES_ROOM)
+        for c in s.midi_clips { if c.track == i { describe_clip(c, mut out, limit) } }
+    }
+    if !turns.is_empty() {
+        out.push("\nCONVERSATION SO FAR\n")
+        for i in 0..turns.len() {
+            let t = turns[i]
+            // Only the last plan is worth its length. The notes above have the others.
+            let cut = t.plan.floor_char_boundary(if i + 1 == turns.len() { PLAN_ROOM } else { 400 })
+            out.push("Person: ${t.said}\nYou: ${t.plan[0..cut]}\n")
+        }
+    }
+    out.push("\nREQUEST\n${said[0..said.floor_char_boundary(MAX_ASK)]}")
+    out
+}
+
+/// Sent after an answer that was no plan.
+pub fn compose_again(request: str, answer: str, why: str) -> str {
+    "$request\n\nYour last answer could not be used: $why\nIt began: ${answer[0..answer.floor_char_boundary(1500)]}\nAnswer again with the whole plan as one JSON object."
+}

@@ -1,0 +1,181 @@
+/// Notes, chords and instruments by their names.
+namespace daw
+
+/// How far above C a letter is.
+priv fn letter(b: u8) -> Option<i32> {
+    match b { 67 | 99 => .Some(0), 68 | 100 => .Some(2), 69 | 101 => .Some(4), 70 | 102 => .Some(5), 71 | 103 => .Some(7), 65 | 97 => .Some(9), 66 | 98 => .Some(11), _ => .None }
+}
+
+/// The pitch class a name begins with, such as `Bb`, and how many bytes it takes.
+priv fn root_of(name: str) -> Option<(i32, u64)> {
+    if name.is_empty() { return .None }
+    let pc = letter(name.byte(0)) ?? return .None
+    let at: u64 = 1
+    while at < name.len() && at < 3 && (name.byte(at) == 35 || name.byte(at) == 98) {
+        pc += if name.byte(at) == 35 { 1 } else { -1 }
+        at += 1
+    }
+    .Some(((pc + 24) % 12, at))
+}
+
+/// Accidentals as they are typed and as they are printed.
+priv fn plain(name: str) -> str { name.trim().replace("♭", "b").replace("♯", "#").replace("Δ", "maj7").replace("°", "dim").replace("ø", "m7b5").replace("(", "").replace(")", "") }
+
+priv fn key_number(text: str) -> Option<u32> {
+    let n = try { std.text.parse_u64(text)? } catch { _ => return .None }
+    if n < 128 { .Some(n.to_u32()) } else { .None }
+}
+
+/// The MIDI number of a name such as `C#4`, where C4 is 60, or of a number.
+pub fn pitch_of(name: str) -> Option<u32> {
+    let text = plain(name)
+    if key_number(text) is .Some(n) { return .Some(n) }
+    let (_, at) = root_of(text) ?? return .None
+    let octave = try { std.text.parse_i64(text[at..text.len()].clone())? } catch { _ => return .None }
+    // Not from the pitch class, or Cb4 and B#3 would be an octave off.
+    let base = letter(text.byte(0)) ?? return .None
+    let bend: i32 = 0
+    for i in 1..at { bend += if text.byte(i) == 35 { 1 } else { -1 } }
+    let pitch = (std.num.clamp(octave, -2, 10).to_i32() + 1) * 12 + base + bend
+    if pitch < 0 || pitch > 127 { .None } else { .Some(pitch.to_u32()) }
+}
+
+pub fn pitch_name(pitch: u32) -> str {
+    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    "${names[(pitch % 12).to_u64()]}${pitch.to_i32() / 12 - 1}"
+}
+
+/// A chord: pitch classes above C, the first of them its root, and what the bass plays.
+@derive(Eq)
+pub struct Harmony { root: i32, tones: Vec<i32>, bass: i32 }
+
+/// The intervals of a chord's ending.
+priv fn tones_of(ending: str) -> Option<Vec<i32>> {
+    let t: Vec<i32> = match ending {
+        "" | "maj" | "M" | "major" => [0, 4, 7]
+        "m" | "min" | "-" | "mi" | "minor" => [0, 3, 7]
+        "5" => [0, 7]
+        "6" | "maj6" | "M6" => [0, 4, 7, 9]
+        "m6" | "min6" | "-6" => [0, 3, 7, 9]
+        "69" => [0, 4, 9, 14]
+        "7" | "dom7" => [0, 4, 7, 10]
+        "maj7" | "M7" | "ma7" | "major7" => [0, 4, 7, 11]
+        "m7" | "min7" | "-7" | "mi7" | "minor7" => [0, 3, 7, 10]
+        "mMaj7" | "mM7" | "minmaj7" | "mmaj7" => [0, 3, 7, 11]
+        "m7b5" | "min7b5" | "-7b5" => [0, 3, 6, 10]
+        "dim" | "o" => [0, 3, 6]
+        "dim7" | "o7" => [0, 3, 6, 9]
+        "aug" | "+" => [0, 4, 8]
+        "7#5" | "aug7" | "+7" => [0, 4, 8, 10]
+        "7b5" => [0, 4, 6, 10]
+        "maj7#11" | "M7#11" => [0, 4, 11, 18]
+        "sus2" => [0, 2, 7]
+        "sus4" | "sus" => [0, 5, 7]
+        "7sus4" | "7sus" => [0, 5, 7, 10]
+        "9sus4" | "9sus" => [0, 5, 10, 14]
+        "add9" | "add2" | "2" => [0, 4, 7, 14]
+        "madd9" | "minadd9" | "madd2" => [0, 3, 7, 14]
+        "add11" | "add4" => [0, 4, 7, 17]
+        "9" => [0, 4, 10, 14]
+        "maj9" | "M9" => [0, 4, 11, 14]
+        "m9" | "min9" | "-9" => [0, 3, 10, 14]
+        "11" => [0, 7, 10, 14, 17]
+        "m11" | "min11" => [0, 3, 10, 14, 17]
+        "13" => [0, 4, 10, 14, 21]
+        "maj13" | "M13" => [0, 4, 11, 14, 21]
+        "m13" | "min13" => [0, 3, 10, 14, 21]
+        "7b9" => [0, 4, 10, 13]
+        "7#9" => [0, 4, 10, 15]
+        "7#11" => [0, 4, 10, 18]
+        "7b13" => [0, 4, 10, 20]
+        "7alt" | "alt" => [0, 4, 10, 13, 20]
+        _ => return .None
+    }
+    .Some(t)
+}
+
+/// A chord symbol such as `F#m7b5/E`.
+pub fn harmony_of(symbol: str) -> Option<Harmony> {
+    let text = plain(symbol).replace("6/9", "69")
+    let (root, at) = root_of(text) ?? return .None
+    let ending = text[at..text.len()].clone()
+    let bass = root
+    let cut = try { ending.find("/")? } catch { NotFound => ending.len() }
+    if cut < ending.len() {
+        let (low, used) = root_of(ending[cut + 1..ending.len()].clone()) ?? return .None
+        if used != ending.len() - cut - 1 { return .None }
+        bass = low
+        ending = ending[0..cut].clone()
+    }
+    .Some(Harmony { root, tones: tones_of(ending) ?? return .None, bass })
+}
+
+/// A chord and where it sounds, in ticks from the beginning.
+pub struct ChordAt { at: u64, len: u64, chord: Harmony }
+
+/// Reads bars such as `Am7 | F G | C`: chords in a bar share it evenly, `%` repeats the one before, and an empty bar
+/// holds it. Goes round until `bars` are full. The first text that is no chord comes back instead.
+pub fn chords_of(text: str, bars: u64) -> Vec<ChordAt> fails { BadChord } {
+    let written: Vec<Vec<str>> = []
+    let body = text.trim()
+    if body.starts_with("|") { body = body[1..body.len()].clone() }
+    if body.ends_with("|") { body = body[0..body.len() - 1].clone() }
+    for bar in body.replace(",", " ").replace("–", " ").split("|") {
+        let words: Vec<str> = [w.clone() for w in words_of(bar) if w != "-"]
+        written.push(move words)
+    }
+    let out: Vec<ChordAt> = []
+    if written.is_empty() || bars == 0 { return out }
+    for b in 0..bars {
+        let bar = written[b % written.len()].clone()
+        if bar.is_empty() { bar.push("%") }
+        let each = BAR_TICKS / bar.len()
+        for i in 0..bar.len() {
+            let at = b * BAR_TICKS + i * each
+            let len = if i + 1 == bar.len() { BAR_TICKS - i * each } else { each }
+            if bar[i] == "%" || bar[i] == "/" {
+                if !out.is_empty() { out[out.len() - 1].len += len }
+                continue
+            }
+            if bar[i] == "NC" || bar[i] == "N.C." { continue }
+            let .Some(chord) = harmony_of(bar[i]) else { fail BadChord { symbol: bar[i].clone() } }
+            out.push(ChordAt { at, len, chord })
+        }
+    }
+    out
+}
+
+pub struct BadChord { symbol: str }
+
+/// The words of a line, without what is empty.
+pub fn words_of(line: str) -> Vec<str> { [w.trim() for w in line.replace("\n", " ").replace("\t", " ").split(" ") if w.trim() != ""] }
+
+/// The preset that plays an instrument of this name, or nothing for a name that says nothing.
+pub fn instrument_of(name: str) -> Option<u64> {
+    let said = std.text.lower(name)
+    if said.trim() == "" { return .None }
+    for i in 0..PRESETS { if std.text.lower(preset_name(i)) == said.trim() { return .Some(i) } }
+    // The first that is found counts, so `bass drum` is drums and `synth bass` a bass.
+    let known: Vec<(str, u64)> = [
+        ("808", 13), ("analog kit", 13), ("electronic drum", 13), ("trap drum", 13), ("hard kit", 14), ("rock drum", 14), ("metal drum", 14)
+        ("drum", 12), ("kit", 12), ("percussion", 12), ("beat", 12)
+        ("acid", 2), ("303", 2), ("bass", 1), ("piano", 6), ("keys", 6), ("rhodes", 6), ("organ", 9), ("string", 8), ("violin", 8), ("cello", 8), ("orchestra", 8)
+        ("brass", 7), ("horn", 7), ("trumpet", 7), ("sax", 7), ("pluck", 5), ("bell", 5), ("guitar", 5), ("harp", 5), ("marimba", 5), ("glass", 5)
+        ("gate", 10), ("breath", 11), ("wind", 11), ("flute", 11), ("choir", 4), ("pad", 4), ("lead", 3), ("melody", 3), ("solo", 3), ("arp", 5), ("chord", 6)
+    ]
+    for k in known { if said.contains(k.0) { return .Some(k.1) } }
+    .None
+}
+
+/// The drum's key for a name such as `closed hat`, or a number.
+pub fn drum_of(name: str) -> Option<u32> {
+    let said = std.text.lower(name).trim().replace("_", " ").replace("-", " ")
+    if key_number(said) is .Some(n) { return .Some(n) }
+    let known: Vec<(str, u32)> = [
+        ("open", OPEN_HAT), ("hat", CLOSED_HAT), ("hh", CLOSED_HAT), ("kick", KICK), ("bass drum", KICK), ("bd", KICK), ("rim", RIM), ("side", RIM), ("snare", SNARE), ("sd", SNARE)
+        ("clap", CLAP), ("low tom", LOW_TOM), ("floor", LOW_TOM), ("mid tom", MID_TOM), ("high tom", HIGH_TOM), ("hi tom", HIGH_TOM), ("tom", MID_TOM), ("crash", CRASH), ("cymbal", CRASH)
+        ("ride", RIDE), ("tamb", TAMBOURINE), ("cowbell", COWBELL), ("bell", COWBELL), ("shaker", SHAKER), ("maraca", SHAKER), ("clave", 75), ("wood", 76), ("conga", CONGA), ("bongo", 60)
+    ]
+    for k in known { if said.contains(k.0) { return .Some(k.1) } }
+    .None
+}

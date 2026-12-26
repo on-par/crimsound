@@ -1,0 +1,252 @@
+/// What can be done without a model: a request in words that are looked for one by one. It knows the transport, tempo,
+/// loop, new tracks, mute and solo, chords by name or as one of a few progressions, bass lines under them, and beats.
+namespace daw
+
+@derive(Eq)
+pub enum PhraseAct {
+    Play
+    Stop
+    Undo
+    Redo
+    Metronome { on: bool }
+    LoopOff
+    /// Whole bars from 0, the end exclusive.
+    LoopBars { from: u64, to: u64 }
+    Mute { track: str, on: bool }
+    Solo { track: str, on: bool }
+}
+
+pub enum Phrase { Act { act: PhraseAct }, Make { plan: Plan }, Unknown }
+
+/// The words in small letters without punctuation, and as they were said, with accidentals and slashes.
+priv struct Words { low: Vec<str>, said: Vec<str> }
+
+priv fn Words.of(text: str) -> Words {
+    let w = Words { low: [], said: [] }
+    for word in words_of(text.replace(",", " ").replace("|", " ").replace("–", " to ").replace("?", " ").replace("!", " ").replace(". ", " ").replace("-bar", " bar")) {
+        let said = word.clone()
+        while said.ends_with(".") { said = said[0..said.len() - 1].clone() }
+        if said == "" { continue }
+        w.low.push(std.text.lower(said))
+        w.said.push(said)
+    }
+    w
+}
+
+priv fn among(list: [str], word: str) -> bool {
+    for a in list { if a == word { return true } }
+    false
+}
+
+priv fn Words.has(w: Words, any: [str]) -> bool {
+    for a in any { if w.low.contains(a) { return true } }
+    false
+}
+
+priv fn Words.after(w: Words, any: [str]) -> Option<u64> {
+    for i in 0..w.low.len() { if among(any, w.low[i]) { return .Some(i + 1) } }
+    .None
+}
+
+/// A number in digits or in words, at a place, and the place after it.
+priv fn Words.number(w: Words, at: u64) -> Option<(u64, u64)> {
+    if at >= w.low.len() { return .None }
+    if try { std.text.parse_u64(w.low[at])? } catch { _ => 1_000_000 } < 1_000_000 { return .Some((try { std.text.parse_u64(w.low[at])? } catch { _ => 0 }, at + 1)) }
+    let sum: u64 = 0
+    let i = at
+    while i < w.low.len() {
+        let n = spoken(w.low[i])
+        if n == 0 { break }
+        // "One twenty" is a tempo, "twenty four" a sum, "one hundred" a product.
+        if n == 100 { sum = std.num.max(sum, 1) * 100 }
+        else if sum > 0 && sum < 10 && n >= 10 { sum = sum * 100 + n }
+        else { sum += n }
+        i += 1
+    }
+    if i == at { .None } else { .Some((sum, i)) }
+}
+
+priv fn spoken(word: str) -> u64 {
+    match word {
+        "one" | "first" => 1, "two" | "second" => 2, "three" => 3, "four" => 4, "five" => 5, "six" => 6, "seven" => 7, "eight" => 8, "nine" => 9, "ten" => 10
+        "eleven" => 11, "twelve" => 12, "sixteen" => 16, "twenty" => 20, "thirty" => 30, "forty" => 40, "fifty" => 50, "sixty" => 60, "seventy" => 70
+        "eighty" => 80, "ninety" => 90, "hundred" => 100, _ => 0
+    }
+}
+
+/// `bars 5 to 8`, `for 8 bars` or `at bar 5`: the first bar, from 1 or 0 if none was named, and how many.
+priv struct Span { bar: u64 = 0, bars: u64 = 0 }
+
+priv fn Words.span(w: Words) -> Span {
+    let out = Span {}
+    for i in 0..w.low.len() {
+        if w.low[i] != "bar" && w.low[i] != "bars" && w.low[i] != "measure" && w.low[i] != "measures" { continue }
+        if w.number(i + 1) is .Some(first) {
+            out.bar = first.0
+            if first.1 < w.low.len() && (w.low[first.1] == "to" || w.low[first.1] == "through") && w.number(first.1 + 1) is .Some(last) && last.0 >= first.0 { out.bars = last.0 - first.0 + 1 }
+        } else if i > 0 && w.number(i - 1) is .Some(count) { out.bars = count.0 }
+    }
+    out
+}
+
+/// A pitch class said as a letter with what follows it: `c sharp`, `Bb`.
+priv fn Words.key_at(w: Words, at: u64) -> Option<(str, u64)> {
+    if at >= w.low.len() { return .None }
+    let said = w.said[at]
+    let whole = said.len() == 1 || said.len() == 2 && (said.ends_with("#") || said.ends_with("b"))
+    if !whole || harmony_of(std.text.upper(said[0..1].clone())) is .None { return .None }
+    let name = std.text.upper(said[0..1].clone())
+    name.push(said[1..said.len()])
+    if at + 1 < w.low.len() && (w.low[at + 1] == "sharp" || w.low[at + 1] == "flat") {
+        name.push(if w.low[at + 1] == "sharp" { "#" } else { "b" })
+        return .Some((name, at + 2))
+    }
+    .Some((name, at + 1))
+}
+
+/// The chords that are named, in order: `Am7`, or `a minor seven`.
+priv fn Words.chords(w: Words) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < w.said.len() {
+        if w.key_at(i) is .Some(key) {
+            let name = key.0
+            let at = key.1
+            let quality = if at < w.low.len() { w.low[at].clone() } else { "" }
+            let minor = quality == "minor" || quality == "min"
+            let major = quality == "major" || quality == "maj"
+            if minor { name.push("m") }
+            if minor || major { at += 1 }
+            let more = if at < w.low.len() { w.low[at].clone() } else { "" }
+            if more == "seven" || more == "seventh" || more == "7" {
+                name.push(if major { "maj7" } else { "7" })
+                at += 1
+            }
+            // A small letter alone is a word, and so is the A that a sentence begins with.
+            let alone = at == i + 1
+            if !alone || (w.said[i] == std.text.upper(w.said[i][0..1].clone()) || w.said[i].len() == 2 && w.said[i].byte(0) < 97) && !(w.said[i] == "A" && i == 0) {
+                out.push(name)
+                i = at
+                continue
+            }
+        } else if w.said[i].len() > 1 && w.said[i].byte(0) >= 65 && w.said[i].byte(0) <= 71 && harmony_of(w.said[i]).is_some() { out.push(w.said[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+/// Chords of a key by their steps, such as 1 5 6 4.
+priv fn progression(key: str, minor: bool, steps: [u64]) -> str {
+    let root = harmony_of(key) ?? Harmony { root: 0, tones: [], bass: 0 }
+    let up = if minor { [0i32, 2, 3, 5, 7, 8, 10] } else { [0i32, 2, 4, 5, 7, 9, 11] }
+    let kinds = if minor { ["m", "dim", "", "m", "m", "", ""] } else { ["", "m", "m", "", "", "m", "dim"] }
+    let names: Vec<str> = []
+    for s in steps {
+        let i = (s - 1) % 7
+        let name = pitch_name((root.root + up[i]).to_u32() + 12)
+        names.push("${name[0..name.len() - 1]}${kinds[i]}")
+    }
+    std.text.join(names, " | ")
+}
+
+priv fn beat(hit: str, steps: str) -> PlanDrum { PlanDrum { hit: hit.clone(), steps: steps.clone() } }
+
+/// A beat of one or two bars by the name of its music.
+priv fn beat_of(w: Words) -> (str, Vec<PlanDrum>, f64) {
+    if w.has(["house", "techno", "disco", "dance", "edm"]) { return ("Analog Kit", [beat("kick", "x...x...x...x..."), beat("clap", "....x.......x..."), beat("closed hat", "x...x...x...x..."), beat("open hat", "..x...x...x...x.")], 0.0) }
+    if w.has(["trap"]) { return ("Analog Kit", [beat("kick", "x.....x...x....."), beat("clap", "........x......."), beat("closed hat", "x.x.x.xxx.x.xxx.")], 0.0) }
+    if w.has(["hop", "hiphop", "hip-hop", "boom", "lofi", "lo-fi"]) { return ("Studio Kit", [beat("kick", "x......x..x....."), beat("snare", "....x.......x..."), beat("closed hat", "x.o.x.o.x.o.x.o.")], 0.5) }
+    if w.has(["jazz", "swing"]) { return ("Studio Kit", [beat("ride", "x...x..ox...x..o"), beat("pedal hat", "....x.......x..."), beat("kick", "o.......o.......")], 1.0) }
+    if w.has(["metal", "punk"]) { return ("Hard Kit", [beat("kick", "x.xxx.xxx.xxx.xx"), beat("snare", "....X.......X..."), beat("crash", "x..............."), beat("ride", "x...x...x...x...")], 0.0) }
+    if w.has(["rock"]) { return ("Hard Kit", [beat("kick", "x.......x.x....."), beat("snare", "....X.......X..."), beat("closed hat", "x.x.x.x.x.x.x.x.")], 0.0) }
+    ("Studio Kit", [beat("kick", "x.......x......."), beat("snare", "....x.......x..."), beat("closed hat", "x.x.x.x.x.x.x.x.")], 0.0)
+}
+
+/// The rest of the words from a place, without `the` and `track`.
+priv fn Words.name_from(w: Words, at: u64) -> str {
+    let out: Vec<str> = []
+    for i in at..w.said.len() { if !among(["the", "track", "a", "an", "my", "please"], w.low[i]) { out.push(w.said[i].clone()) } }
+    std.text.join(out, " ")
+}
+
+/// Only what is certain to mean what it says, so that it never keeps a request from a model.
+pub fn read_act(text: str) -> Option<PhraseAct> {
+    let w = Words.of(text)
+    let n = w.low.len()
+    if n == 0 || n > 8 { return .None }
+    let first = w.low[0]
+    if n <= 2 {
+        if first == "play" && (n == 1 || w.low[1] == "it" || w.low[1] == "back") || first == "playback" { return .Some(.Play) }
+        if first == "stop" || first == "pause" { return .Some(.Stop) }
+        if first == "undo" { return .Some(.Undo) }
+        if first == "redo" { return .Some(.Redo) }
+    }
+    if n <= 4 && (w.has(["metronome", "click"])) && w.has(["on", "off"]) { return .Some(.Metronome { on: w.has(["on"]) }) }
+    if first == "loop" || w.has(["loop"]) && n <= 4 {
+        if w.has(["off"]) { return .Some(.LoopOff) }
+        let s = w.span()
+        if first == "loop" && s.bar > 0 { return .Some(.LoopBars { from: s.bar - 1, to: s.bar - 1 + std.num.max(s.bars, 1) }) }
+    }
+    if n <= 5 && n >= 2 {
+        let name = w.name_from(1)
+        if first == "mute" { return .Some(.Mute { track: name, on: true }) }
+        if first == "unmute" { return .Some(.Mute { track: name, on: false }) }
+        if first == "solo" { return .Some(.Solo { track: name, on: true }) }
+        if first == "unsolo" { return .Some(.Solo { track: name, on: false }) }
+    }
+    .None
+}
+
+/// `before` is what the chords were last, so that a bass can follow them.
+pub fn read_phrase(text: str, before: str) -> Phrase {
+    if read_act(text) is .Some(act) { return .Act { act } }
+    let w = Words.of(text)
+    let span = w.span()
+    let plan = Plan {}
+    let number: Option<u64> = if w.after(["tempo", "bpm"]) is .Some(at) {
+        let from = if at < w.low.len() && (w.low[at] == "to" || w.low[at] == "of") { at + 1 } else { at }
+        if w.number(from) is .Some(n) { .Some(n.0) } else if at >= 2 && w.number(at - 2) is .Some(n) { .Some(n.0) } else { .None }
+    } else { .None }
+    if number is .Some(n) && n >= 40 && n <= 240 {
+        if span.bar > 1 { plan.tempos.push(PlanTempo { bar: span.bar.to_f64(), bpm: n.to_f64() }) } else { plan.tempo = .Some(n.to_f64()) }
+        plan.say = "$n beats a minute."
+    }
+    let bar = span.bar.to_f64()
+    let instrument: Option<u64> = if w.after(["on", "with", "using"]) is .Some(at) { instrument_of(w.name_from(at)) } else { .None }
+    let chords = std.text.join(w.chords(), " | ")
+    let in_key = w.after(["in"])
+    if in_key is .Some(at) && w.key_at(at) is .Some(key) {
+        let minor = key.1 < w.low.len() && (w.low[key.1] == "minor" || w.low[key.1] == "min") || w.has(["sad", "dark"])
+        let steps: Vec<u64> = if w.has(["blues"]) { [1, 1, 1, 1, 4, 4, 1, 1, 5, 4, 1, 5] } else if w.has(["jazz"]) { [2, 5, 1, 1] } else if minor { [1, 6, 3, 7] } else { [1, 5, 6, 4] }
+        chords = progression(key.0, minor, steps)
+    }
+    let drums = w.has(["drum", "drums", "beat", "groove", "percussion"])
+    let bass = w.has(["bass", "bassline"])
+    if drums {
+        let (kit, lines, swing) = beat_of(w)
+        plan.parts.push(PlanPart { track: "Drums", instrument: kit.clone(), bar, bars: 1.0, repeat: std.num.clamp(span.bars, 1, 256).to_f64(), drums: lines, swing })
+        if span.bars == 0 { plan.parts[plan.parts.len() - 1].repeat = 4.0 }
+        plan.say = "A beat on the ${kit}."
+    }
+    let line = if chords != "" { chords.clone() } else { before.clone() }
+    let count = std.num.max(line.split("|").len(), 1)
+    let bars = (if span.bars > 0 { std.num.min(span.bars, 256) } else { count }).to_f64()
+    if bass && line != "" {
+        let style = if w.has(["walking", "walk"]) { "bass-walk" } else if w.has(["octave", "octaves"]) { "bass-octaves" } else if w.has(["long", "simple", "root", "roots"]) { "bass-root" } else { "bass-eighths" }
+        plan.parts.push(PlanPart { track: "Bass", instrument: "Round Bass", bar, bars, chords: line.clone(), style })
+        plan.say = "A bass under $line."
+    }
+    if chords != "" && !bass && (!drums || w.has(["chord", "chords", "progression"])) {
+        let ix = instrument ?? instrument_of(text) ?? 6
+        let style = if w.has(["arpeggio", "arpeggiated", "arpeggios", "arp"]) { "arp-up" } else if w.has(["strum", "strummed"]) { "strum" } else if w.has(["stabs"]) { "stabs" } else if w.has(["pulsing", "eighths", "pulse"]) { "pulse" } else { "sustained" }
+        plan.parts.push(PlanPart { track: preset_name(ix), instrument: preset_name(ix), bar, bars, chords: chords.clone(), style })
+        plan.say = "$chords on ${preset_name(ix)}."
+    }
+    if plan.is_empty() && (w.has(["add", "new", "create", "make"])) && w.has(["track"]) {
+        let ix = instrument_of(text) ?? 0
+        let called = if w.after(["called", "named"]) is .Some(at) { w.name_from(at) } else { preset_name(ix) }
+        plan.parts.push(PlanPart { track: called.clone(), instrument: preset_name(ix), mode: "keep" })
+        plan.say = "A new track, ${called}."
+    }
+    if plan.is_empty() { .Unknown } else { .Make { plan } }
+}

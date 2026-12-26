@@ -1,0 +1,224 @@
+/// The drum kits: what the built-in instrument plays while its `kit` is not 0. Every sound is made here,
+/// from sines that fall in pitch, filtered noise and the ring of detuned squares, so there are no samples
+/// to load. The keys are those of General MIDI's drum map.
+///
+/// The rules of `synth_render` hold here too: no heap, no locks, no services, nothing out of bounds.
+namespace daw
+
+/// 0 is the synth itself.
+pub const KITS: u32 = 4
+pub const DRUMS: u64 = 24
+
+pub const KICK: u32 = 36
+pub const RIM: u32 = 37
+pub const SNARE: u32 = 38
+pub const CLAP: u32 = 39
+pub const LOW_TOM: u32 = 45
+pub const MID_TOM: u32 = 47
+pub const HIGH_TOM: u32 = 50
+pub const CLOSED_HAT: u32 = 42
+pub const OPEN_HAT: u32 = 46
+pub const CRASH: u32 = 49
+pub const RIDE: u32 = 51
+pub const TAMBOURINE: u32 = 54
+pub const COWBELL: u32 = 56
+pub const CONGA: u32 = 63
+pub const SHAKER: u32 = 70
+
+pub fn kit_name(kit: u32) -> str { match kit { 0 => "Synth", 1 => "Studio Kit", 2 => "Analog Kit", _ => "Hard Kit" } }
+
+/// What a key plays, short enough for the piano roll's keys.
+pub fn drum_name(pitch: u32) -> str {
+    match pitch {
+        35 | 36 => "Kick", 37 => "Rim", 38 | 40 => "Snare", 39 => "Clap"
+        41 | 43 | 45 => "Low Tom", 47 | 48 => "Mid Tom", 50 => "Hi Tom"
+        42 | 44 => "Hat", 46 => "Open Hat", 49 | 52 | 55 | 57 => "Crash", 51 | 53 | 59 => "Ride"
+        54 => "Tamb", 56 => "Cowbell", 69 | 70 | 82 => "Shaker", 75 | 76 | 77 => "Claves"
+        _ => "Conga"
+    }
+}
+
+/// How a drum is struck. Times are how long a part takes to fall by 60 dB. `tone` falls from `high` to
+/// `low` Hz within `drop` ms, with an overtone `over` times as high. `noise` and `metal` go through one
+/// filter at `hz`, a band-pass if `band`, else a high-pass. `claps` are extra bursts 11 ms apart.
+@derive(Copy)
+priv struct Strike {
+    tone: f32 = 0.0, high: f32 = 100.0, low: f32 = 100.0, drop: f32 = 50.0, tone_ms: f32 = 200.0
+    over: f32 = 0.0, ratio: f32 = 1.6
+    noise: f32 = 0.0, metal: f32 = 0.0, noise_ms: f32 = 100.0, hz: f32 = 5000.0, band: bool = false, claps: u32 = 0
+    drive: f32 = 1.0, pan: f32 = 0.0
+}
+
+/// One drum while it sounds. The falls are what a level keeps per frame; `cut` is that of a drum on its
+/// way out. The shim allocates it zeroed, and `on` is 0 then.
+@repr(C) @derive(Copy)
+pub struct DrumVoice {
+    on: u32 = 0
+    pitch: u32 = 0
+    order: u64 = 0
+    age: u32 = 0
+    claps: u32 = 0
+    band: u32 = 0
+    seed: u32 = 0
+    phase: f32 = 0.0
+    phase2: f32 = 0.0
+    low: f32 = 0.0
+    above: f32 = 0.0
+    drop: f32 = 0.0
+    ratio: f32 = 0.0
+    tone: f32 = 0.0
+    over: f32 = 0.0
+    tone_fall: f32 = 0.0
+    noise: f32 = 0.0
+    metal: f32 = 0.0
+    air: f32 = 0.0
+    noise_fall: f32 = 0.0
+    g: f32 = 0.0
+    a: f32 = 0.0
+    b: f32 = 0.0
+    drive: f32 = 0.0
+    level: f32 = 0.0
+    cut: f32 = 0.0
+    left: f32 = 0.0
+    right: f32 = 0.0
+    ring: [f32; 6] = [0.0; 6]
+}
+
+/// Studio first; the others say what they change.
+priv fn strike(kit: u32, pitch: u32) -> Strike {
+    let analog = kit == 2
+    let hard = kit == 3
+    match pitch {
+        35 | 36 => if analog { Strike { tone: 1.0, high: 140.0, low: 46.0, drop: 45.0, tone_ms: 900.0, noise: 0.05, noise_ms: 12.0, hz: 2000.0 } }
+            else if hard { Strike { tone: 1.0, high: 420.0, low: 52.0, drop: 60.0, tone_ms: 380.0, noise: 0.35, noise_ms: 14.0, hz: 2500.0, drive: 3.0 } }
+            else { Strike { tone: 1.0, high: 190.0, low: 55.0, drop: 55.0, tone_ms: 330.0, over: 0.12, ratio: 1.8, noise: 0.22, noise_ms: 16.0, hz: 3000.0, drive: 1.4 } }
+        37 => Strike { tone: 0.5, high: 900.0, low: 780.0, drop: 10.0, tone_ms: 45.0, over: 0.4, ratio: 2.1, noise: 0.35, noise_ms: 25.0, hz: 3500.0, band: true, pan: -0.15 }
+        38 | 40 => if analog { Strike { tone: 0.55, high: 260.0, low: 180.0, drop: 30.0, tone_ms: 160.0, over: 0.3, ratio: 1.85, noise: 0.55, noise_ms: 260.0, hz: 1800.0 } }
+            else if hard { Strike { tone: 0.8, high: 330.0, low: 190.0, drop: 35.0, tone_ms: 210.0, over: 0.3, ratio: 1.7, noise: 0.9, noise_ms: 330.0, hz: 1300.0, drive: 2.6 } }
+            else { Strike { tone: 0.6, high: 270.0, low: 200.0, drop: 25.0, tone_ms: 170.0, over: 0.35, ratio: 1.62, noise: 0.75, noise_ms: 230.0, hz: 1500.0, drive: 1.3 } }
+        39 => Strike { noise: if hard { 2.6 } else { 2.0 }, noise_ms: if analog { 320.0 } else { 220.0 }, hz: 1250.0, band: true, claps: 3, drive: if hard { 2.0 } else { 1.0 }, pan: 0.1 }
+        42 | 44 => Strike { noise: if analog { 0.1 } else { 0.38 }, metal: if analog { 0.5 } else { 0.22 }, noise_ms: if pitch == 44 { 45.0 } else { 70.0 }, hz: 7500.0, drive: if hard { 1.8 } else { 1.0 }, pan: 0.25 }
+        46 => Strike { noise: if analog { 0.1 } else { 0.34 }, metal: if analog { 0.5 } else { 0.24 }, noise_ms: 620.0, hz: 7000.0, drive: if hard { 1.8 } else { 1.0 }, pan: 0.25 }
+        49 | 52 | 55 | 57 => Strike { noise: 0.42, metal: 0.24, noise_ms: if pitch == 55 { 900.0 } else { 2400.0 }, hz: if pitch == 57 { 4200.0 } else { 4800.0 }, drive: if hard { 1.5 } else { 1.0 }, pan: if pitch == 57 { 0.45 } else { -0.4 } }
+        51 | 53 | 59 => Strike { tone: 0.07, high: 3150.0, low: 3150.0, tone_ms: 700.0, over: 0.6, ratio: 1.47, noise: 0.08, metal: if pitch == 53 { 0.5 } else { 0.26 }, noise_ms: 1500.0, hz: 6000.0, pan: 0.4 }
+        54 => Strike { noise: 0.3, metal: 0.35, noise_ms: 190.0, hz: 8500.0, pan: -0.3 }
+        56 => Strike { tone: 0.35, high: 562.0, low: 562.0, tone_ms: 320.0, over: 0.8, ratio: 1.504, noise: 0.1, noise_ms: 20.0, hz: 2600.0, band: true, drive: 2.5, pan: 0.2 }
+        69 | 70 | 82 => Strike { noise: 0.45, noise_ms: 75.0, hz: 6200.0, pan: -0.35 }
+        75 | 76 | 77 => Strike { tone: 0.6, high: 2480.0, low: 2480.0, tone_ms: 55.0, pan: -0.2 }
+        41 | 43 | 45 | 47 | 48 | 50 => tom(pitch, analog, hard)
+        _ => {
+            // The rest are hand drums, higher up the keyboard and in tune with it.
+            let hz = std.f32.clamp(440.0 * std.f32.exp2((pitch.to_f32() - 72.0) / 12.0), 60.0, 1500.0)
+            Strike { tone: 0.8, high: hz * 1.15, low: hz, drop: 18.0, tone_ms: 240.0, over: 0.2, ratio: 2.3, noise: 0.12, noise_ms: 12.0, hz: 2500.0, band: true, pan: 0.15 }
+        }
+    }
+}
+
+priv fn tom(pitch: u32, analog: bool, hard: bool) -> Strike {
+    // From 82 Hz at the floor tom's key, a little less than a whole tone apart.
+    let hz = 82.0 * std.f32.exp2((pitch.to_f32() - 41.0) / 8.0)
+    Strike {
+        tone: 0.9, high: hz * if hard { 2.2 } else { 1.6 }, low: hz, drop: 70.0, tone_ms: if analog { 650.0 } else { 430.0 }
+        over: 0.15, ratio: 1.55, noise: if analog { 0.0 } else { 0.18 }, noise_ms: 40.0, hz: 1800.0, band: true, drive: if hard { 2.2 } else { 1.2 }
+        pan: (pitch.to_f32() - 45.5) / -9.0
+    }
+}
+
+/// What is kept per frame by a level that falls by 60 dB in `ms`.
+priv fn fall_of(ms: f32) -> f32 { std.f32.exp(-6.9078 / (std.f32.max(ms, 1.0) * 0.001 * SAMPLE_RATE.to_f32())) }
+
+/// Lets a drum go within 5 ms.
+pub fn DrumVoice.stop(mut d: DrumVoice) { if d.on != 0 { d.cut = 0.98 } }
+
+/// Strikes the drum of a key. The same drum struck before makes room, and a closed hat closes an open one.
+pub fn hit(mut drums: [DrumVoice], kit: u32, pitch: u32, velocity: u8, order: u64) {
+    let hat = pitch == 42 || pitch == 44 || pitch == 46
+    let at: u64 = 0
+    let first: u64 = std.u64.MAX
+    for i in 0..drums.len() {
+        let d = drums[i]
+        if d.on != 0 && (d.pitch == pitch || hat && (d.pitch == 42 || d.pitch == 44 || d.pitch == 46)) { drums[i].stop() }
+        let since = if d.on == 0 { 0 } else { d.order }
+        if since < first {
+            first = since
+            at = i
+        }
+    }
+    let s = strike(kit, pitch)
+    let force = velocity.to_f32() / 127.0
+    // Harder strikes are brighter as well as louder.
+    let hz = std.f32.clamp(s.hz * (0.8 + 0.25 * force), 40.0, 16000.0)
+    let turn = std.f32.PI * 0.25 * (1.0 + std.f32.clamp(s.pan, -1.0, 1.0) * 0.6)
+    drums[at] = DrumVoice {
+        on: 1, pitch, order, claps: s.claps, band: if s.band { 1 } else { 0 }, seed: scatter((order & 0xffff_ffff).to_u32())
+        low: s.low / SAMPLE_RATE.to_f32(), above: (s.high - s.low) / SAMPLE_RATE.to_f32(), drop: fall_of(s.drop * 2.0), ratio: s.ratio
+        tone: s.tone, over: s.over, tone_fall: fall_of(s.tone_ms), noise: s.noise * (0.6 + 0.4 * force), metal: s.metal, air: 1.0, noise_fall: fall_of(s.noise_ms)
+        g: std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32()), drive: s.drive, level: force * (0.35 + 0.65 * force), cut: 1.0
+        left: std.f32.cos(turn) * 1.414, right: std.f32.sin(turn) * 1.414
+    }
+}
+
+/// The squares of a cymbal, in cycles per frame: those of an old drum machine, an octave and more up.
+priv const RING: [f32; 6] = [0.011, 0.0158, 0.0197, 0.0276, 0.0289, 0.0432]
+
+/// Adds frames `from..to` of every sounding drum, `level` times as loud.
+pub fn run_drums(mut drums: [DrumVoice], level: f32, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
+    for i in 0..drums.len() {
+        if drums[i].on != 0 { drums[i].run(level, from, to, mut l, mut r) }
+    }
+}
+
+priv fn DrumVoice.run(mut d: DrumVoice, level: f32, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
+    let damping: f32 = if d.band != 0 { 0.7 } else { 1.2 }
+    let a1 = 1.0 / (1.0 + d.g * (d.g + damping))
+    // What keeps soft and hard strikes as loud as each other after the drive.
+    let makeup = 1.0 / std.f32.sqrt(std.f32.max(d.drive, 1.0))
+    for i in from..to {
+        let x: f32 = 0.0
+        if d.tone > 0.0001 {
+            let dt = std.f32.min(d.low + d.above, 0.2)
+            d.above = d.above * d.drop
+            x += d.tone * (sine(d.phase) + d.over * sine(d.phase2))
+            d.phase = step_phase(d.phase, dt)
+            d.phase2 = step_phase(d.phase2, std.f32.min(dt * d.ratio, 0.45))
+            d.tone = d.tone * d.tone_fall
+        }
+        if d.air > 0.0002 {
+            d.seed = (d.seed.to_u64() * 1664525 + 1013904223 & 0xffff_ffff).to_u32()
+            let z = bipolar(d.seed) * d.noise
+            if d.metal > 0.0 {
+                let sum: f32 = 0.0
+                for k in 0..6u64 {
+                    sum += if d.ring[k] < 0.5 { 1.0 } else { -1.0 }
+                    d.ring[k] = step_phase(d.ring[k], RING[k])
+                }
+                z += sum * d.metal
+            }
+            let v3 = z - d.b
+            let v1 = a1 * d.a + d.g * a1 * v3
+            let v2 = d.b + d.g * a1 * d.a + d.g * d.g * a1 * v3
+            d.a = 2.0 * v1 - d.a
+            d.b = 2.0 * v2 - d.b
+            x += d.air * (if d.band != 0 { v1 } else { z - damping * v1 - v2 })
+            d.air = d.air * d.noise_fall
+            if d.claps > 0 {
+                // Each hand falls faster than the clap as a whole.
+                d.air = d.air * 0.994
+                if d.age % 528 == 527 {
+                    d.claps -= 1
+                    d.air = 1.0
+                }
+            }
+        }
+        d.age = d.age + 1
+        d.level = d.level * d.cut
+        let y = x * d.drive
+        let loud = y / (1.0 + y.abs() * 0.35 * (d.drive - 1.0)) * makeup * d.level * level
+        l[i] += loud * d.left
+        r[i] += loud * d.right
+        if d.tone <= 0.0001 && d.air <= 0.0002 || d.level < 0.0001 {
+            d.on = 0
+            return
+        }
+    }
+}

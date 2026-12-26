@@ -80,6 +80,7 @@ Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a
 | Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
 | Cmd+K | Musical typing on or off |
+| Cmd+J, V | With Compose on: type a request; talk while V is held |
 | Cmd+. | Panic: silence every note and controller |
 | Cmd+, | Settings |
 
@@ -204,7 +205,29 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
-CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from, and three drum kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+
+**Studio Kit**, **Analog Kit** and **Hard Kit** turn the instrument into a drum kit with the keys of General MIDI: 36 is the kick, 38 the snare, 42 and 46 the hi-hat. The piano roll writes the drums' names on its keys. The sounds are computed, not samples, and have a level but no other settings yet.
+
+## Tempo changes
+
+**Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
+
+A project now has version 8, which an older CrimSound refuses to open.
+
+## Compose (experimental)
+
+Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker" or "add a bass under it". It is off until you turn it on under **Settings > Experimental: compose by talking or typing**. **Set Up...** there chooses who composes:
+
+- a program that you have installed and signed in to, which uses your own plan: **Claude Code**, **Codex**, **OpenCode** or **GitHub Copilot**. The page says whether you are signed in, where the program can tell.
+- a service with your own key: **OpenRouter**, **OpenAI**, **Anthropic**, or any address that speaks OpenAI's chat format, such as Ollama on this Mac. Keys are kept in your login keychain.
+- **No model**: simple phrases only, such as "play Am F C G on strings", "a house beat for 8 bars" or "tempo 96".
+
+"Play", "stop", "undo", "loop bars 3 to 6", "mute the bass" and the like are done at once, whoever composes.
+
+Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
+
+Whoever composes is sent your words, the last few requests, and the track names, tempo and MIDI notes of the project. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 
 Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
 

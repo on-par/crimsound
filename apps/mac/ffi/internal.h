@@ -28,7 +28,7 @@ void diag_end_render(uint64_t ns, float load);
 void *alloc_touched(size_t bytes);
 
 // packages/dsp/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
-float daw_dsp_strip(void *state, const void *params, float *space, size_t space_len,
+float daw_dsp_strip(void *state, const void *params, float tempo, float *space, size_t space_len,
                     float *l, size_t l_len, float *r, size_t r_len);
 
 // One MIDI message, `offset` frames into the chunk being rendered.
@@ -100,17 +100,20 @@ static inline float lane_height(const Autos *a, const DawLane *lane, uint64_t at
 void autos_poll(void);
 void autos_free(void);
 
+double tempo_at(uint64_t frame, double *beat); // below
+
 // A place on the timeline as plugins and automation see it.
 typedef struct {
     uint64_t pos;
     bool rolling, offline;
-    double tempo;
+    double tempo, beat; // beats per minute there, and how many beats into the music it is
     const Autos *autos; // of the plugin's bus, or NULL
 } PluginTime;
 // The time of audio that is `lag` frames late.
-static inline PluginTime time_behind(const Clock *c, uint32_t lag, double tempo, const Autos *autos) {
+static inline PluginTime time_behind(const Clock *c, uint32_t lag, const Autos *autos) {
     Clock then = clock_behind(c, lag);
-    return (PluginTime){then.pos, then.rolling, c->offline, tempo, autos};
+    double beat, tempo = tempo_at(then.pos, &beat);
+    return (PluginTime){then.pos, then.rolling, c->offline, tempo, beat, autos};
 }
 
 // buses.c: strips, sends and meters
@@ -187,7 +190,7 @@ void app_watch_power(void); // tells output.c when the computer goes to sleep an
 void plugins_begin_chunk(void); // audio thread, before each chunk
 // Runs a bus's inserts in place on audio that is `lag` frames late. Real-time safe as far as the
 // plugins are.
-void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, double tempo, const Autos *autos, float *l, float *r, uint32_t n);
+void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n);
 uint32_t plugins_latency(uint32_t bus, uint32_t slot);
 // Both while nothing renders: puts every plugin back to silence, and says for what it renders next.
 void plugins_reset(bool offline);
@@ -229,7 +232,10 @@ uint32_t midi_input_sources(void);
 
 // engine.c
 #define CHUNK 512
-double engine_tempo(void);
+// tempo.c: the tempo at a frame, and the beat it is on. Real-time safe.
+double tempo_at(uint64_t frame, double *beat);
+void tempo_poll(void); // frees maps the renderer has let go of
+void tempo_free(void); // once nothing renders any more
 void engine_add_click(uint64_t pos, float gain, float *l, float *r, uint32_t frames);
 void engine_render(float *stereo, uint32_t frames, uint64_t host_time);
 // Takes the graph from the device, which plays silence until it gets it back. False if it is stuck.

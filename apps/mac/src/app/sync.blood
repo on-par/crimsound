@@ -8,7 +8,7 @@ pub fn sync_strip(t: Track, bus: u64) needs { Audio } {
 }
 
 pub fn sync_send(s: State, track: u64, aux: u64) needs { Audio } {
-    let send = s.tracks[track].sends[aux]
+    let send = s.session.tracks[track].sends[aux]
     Audio.set_send(track.to_u32(), aux.to_u32(), gain_of(send.db), flag(send.pre))
 }
 
@@ -32,12 +32,12 @@ pub fn sync_track(t: Track, track: u64, bpm: f32) needs { Audio, std.sys.Stdio }
     if status != 0 { log("warn", "instrument.sync", "status=$status track=$track has no instrument") }
 }
 
-pub fn sync_loop(s: State) needs { Audio } { Audio.set_loop(flag(s.loop_on), s.bar_start(s.loop_from), s.bar_start(s.loop_to)) }
+pub fn sync_loop(s: State) needs { Audio } { Audio.set_loop(flag(s.session.loop_on), s.bar_start(s.session.loop_from), s.bar_start(s.session.loop_to)) }
 
 pub fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
-    Audio.set_tempo(s.bpm)
+    Audio.set_tempo(s.session.bpm)
     // Delays that follow it get their new times.
-    for bus in s.buses() { if s.strip(bus).fx.synced() { Audio.set_fx(bus.to_u32(), s.strip(bus).fx.at_tempo(s.bpm)) } }
+    for bus in s.buses() { if s.strip(bus).fx.synced() { Audio.set_fx(bus.to_u32(), s.strip(bus).fx.at_tempo(s.session.bpm)) } }
     sync_loop(s)
     sync_all_notes(s)
     // Clips keep their place in time, automation its place in the music.
@@ -46,22 +46,22 @@ pub fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
 
 /// All of a bus but what plays on it. Its automation follows with the tempo, unless there is none.
 pub fn sync_whole_strip(s: State, unused: Track, bus: u64) needs { Audio, std.sys.Stdio } {
-    let used = if bus < AUX_BUS { bus < s.tracks.len() } else { bus == MASTER_BUS || bus - AUX_BUS < s.auxes.len() }
+    let used = if bus < AUX_BUS { bus < s.session.tracks.len() } else { bus == MASTER_BUS || bus - AUX_BUS < s.session.auxes.len() }
     if !used { let _ = Audio.set_autos(bus.to_u32(), [], []) }
     if bus >= AUX_BUS {
-        if used { sync_bus(s.strip(bus), bus, s.bpm) } else { sync_bus(unused, bus, s.bpm) }
+        if used { sync_bus(s.strip(bus), bus, s.session.bpm) } else { sync_bus(unused, bus, s.session.bpm) }
         return
     }
-    sync_track(if used { s.tracks[bus] } else { unused }, bus, s.bpm)
+    sync_track(if used { s.session.tracks[bus] } else { unused }, bus, s.session.bpm)
     for a in 0..MAX_AUXES {
-        if used && a < s.auxes.len() { sync_send(s, bus, a) } else { Audio.set_send(bus.to_u32(), a.to_u32(), 0.0, 0) }
+        if used && a < s.session.auxes.len() { sync_send(s, bus, a) } else { Audio.set_send(bus.to_u32(), a.to_u32(), 0.0, 0) }
     }
 }
 
 /// The audio and the notes of a track, also of one that is not there any more.
 pub fn sync_track_clips(s: State, track: u64) needs { Audio, std.sys.Stdio } {
-    let used = track < s.tracks.len()
-    if used && s.tracks[track].is_midi() { sync_notes(s, track) } else { let _ = Audio.midi_set_notes(track.to_u32(), [], []) }
+    let used = track < s.session.tracks.len()
+    if used && s.session.tracks[track].is_midi() { sync_notes(s, track) } else { let _ = Audio.midi_set_notes(track.to_u32(), [], []) }
     if used { sync_regions(s, track) } else { let _ = Audio.set_regions(track.to_u32(), [], []) }
 }
 
@@ -75,8 +75,8 @@ pub fn sync_changes(s: State, was: Parts) needs { Audio, std.sys.Stdio } {
         if now.strips[bus] != "" { sync_autos(s, bus) }
     }
     for i in 0..now.clips.len() { if now.clips[i] != was.clips[i] || (now.strips[i] == "") != (was.strips[i] == "") { sync_track_clips(s, i) } }
-    if s.limiter != was.limiter { Audio.set_limiter(s.limiter) }
-    if s.bpm != was.bpm { sync_tempo(s) }
+    if s.session.limiter != was.limiter { Audio.set_limiter(s.session.limiter) }
+    if s.session.bpm != was.bpm { sync_tempo(s) }
     sync_live(s)
     // Its result is shown by `read_inputs`, if the input is needed.
     let _ = sync_inputs(s)
@@ -90,10 +90,10 @@ pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
         sync_track_clips(s, i)
     }
     for a in 0..MAX_AUXES { sync_whole_strip(s, unused, AUX_BUS + a) }
-    sync_bus(s.master, MASTER_BUS, s.bpm)
-    Audio.set_limiter(s.limiter)
-    Audio.set_metronome(flag(s.metronome))
-    Audio.set_count_in(flag(s.count_in))
+    sync_bus(s.session.master, MASTER_BUS, s.session.bpm)
+    Audio.set_limiter(s.session.limiter)
+    Audio.set_metronome(flag(s.session.metronome))
+    Audio.set_count_in(flag(s.session.count_in))
     sync_tempo(s)
     sync_live(s)
     // Its status shows up in the next tick.

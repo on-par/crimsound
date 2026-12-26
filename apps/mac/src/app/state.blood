@@ -1,21 +1,15 @@
-/// The session: tracks, returns, clips, transport settings and what the engine last reported.
+/// The app's state: the session, how it is shown and edited, and what the engine last reported.
 namespace daw
 
+/// `session` is what a project saves of the music. The rest is the app's, though a project also keeps some
+/// of how it edits: `export`, `snap`, `roll`, `record_offset_ms` and `loop_merge`.
 pub struct State {
-    tracks: Vec<Track>
-    auxes: Vec<Track>
-    master: Track
-    sources: Vec<Source> = []
-    /// What the engine has of each of the sources, in the same order.
+    session: Session
+    /// What the engine has of each of the session's sources, in the same order.
     loaded: Vec<Loaded> = []
     /// By bus number.
     meters: Vec<StripMeter> = new_meters()
-    clips: Vec<Clip> = []
-    midi_clips: Vec<MidiClip> = []
-    limiter: LimiterParams = LimiterParams {}
     readout: MasterReadout = MasterReadout {}
-    /// Whether the loudness meter starts afresh whenever playback does.
-    loudness_auto: bool = false
     export: Export = Export {}
     /// The bus in the inspector and the rack, and which panels are open. The piano roll takes the
     /// mixer's place.
@@ -36,8 +30,6 @@ pub struct State {
     tool: ArrangeTool = .Pointer
     snap: Snap = .Adaptive
     rename: Option<Rename> = .None
-    /// For the next track.
-    next_uid: u64 = 1
     /// For a MIDI track's rack: its effects instead of its instrument.
     show_fx: bool = false
     synth_page: SynthPage = .Sound
@@ -71,14 +63,6 @@ pub struct State {
     /// Musical typing, and the MIDI octave its A key plays in.
     typing: bool = false
     octave: u32 = 5
-    bpm: f32 = 120.0
-    metronome: bool = false
-    /// A bar of clicks before a take.
-    count_in: bool = false
-    loop_on: bool = false
-    /// Loop region in whole bars, end exclusive.
-    loop_from: u64 = 0
-    loop_to: u64 = 4
     /// Left edge of the arrange view in frames, its zoom in points per second, and its width.
     view_start: u64 = 0
     pps: f32 = 48.0
@@ -169,29 +153,12 @@ pub struct Pace {
     longest_ms: u64 = 0
 }
 
-pub fn State.new() -> State {
-    let tracks: Vec<Track> = []
-    let auxes = default_auxes()
-    for i in 1..=2u64 { tracks.push(new_track(.Audio, i, auxes.len())) }
-    tracks.push(new_track(.Midi, 1, auxes.len()))
-    let s = State { tracks, auxes, master: Track { name: "Master" }, message: "Ready" }
-    number_tracks(mut s)
-    s
-}
+pub fn State.new() -> State { State { session: Session.new(), message: "Ready" } }
 
-/// The number for the next new track of a kind.
-pub fn State.next_number(s: State, kind: TrackKind) -> u64 {
-    let n: u64 = 1
-    for t in s.tracks { if t.kind == kind { n += 1 } }
-    n
-}
-
-pub fn State.strip(s: State, bus: u64) -> view Track from { s } {
-    if bus == MASTER_BUS { s.master } else if bus >= AUX_BUS { s.auxes[bus - AUX_BUS] } else { s.tracks[bus] }
-}
+pub fn State.strip(s: State, bus: u64) -> view Track from { s } { s.session.strip(bus) }
 
 pub fn change_strip(mut s: State, bus: u64, change: (mut Track) -> ()) {
-    if bus == MASTER_BUS { change(mut s.master) } else if bus >= AUX_BUS { change(mut s.auxes[bus - AUX_BUS]) } else { change(mut s.tracks[bus]) }
+    if bus == MASTER_BUS { change(mut s.session.master) } else if bus >= AUX_BUS { change(mut s.session.auxes[bus - AUX_BUS]) } else { change(mut s.session.tracks[bus]) }
 }
 
 /// A bus's place in the colour cycle, apart from the master.
@@ -199,7 +166,7 @@ pub fn bus_color(bus: u64) -> u32 {
     if bus == MASTER_BUS { TEXT } else if bus >= AUX_BUS { aux_color(bus - AUX_BUS) } else { track_color(bus) }
 }
 
-pub fn State.beat_frames(s: State) -> f64 { SAMPLE_RATE * 60.0 / s.bpm.to_f64() }
+pub fn State.beat_frames(s: State) -> f64 { s.session.beat_frames() }
 
 pub fn State.bar_frames(s: State) -> f64 { s.beat_frames() * BEATS_PER_BAR.to_f64() }
 
@@ -208,8 +175,8 @@ pub fn State.bar_start(s: State, bar: u64) -> u64 { std.f64.round(s.bar_frames()
 /// What the scrubber spans: at least 32 bars, and always past the last clip and the playhead.
 pub fn State.song_frames(s: State) -> u64 {
     let end = std.num.max(s.bar_start(32), s.engine.position)
-    for c in s.clips { end = std.num.max(end, c.end()) }
-    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
+    for c in s.session.clips { end = std.num.max(end, c.end()) }
+    for c in s.session.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
     end
 }
 
@@ -231,14 +198,7 @@ pub fn State.animates(s: State) -> bool {
     false
 }
 
-/// The numbers of every bus in use.
-pub fn State.buses(s: State) -> Vec<u64> {
-    let all: Vec<u64> = []
-    for i in 0..s.tracks.len() { all.push(i) }
-    for a in 0..s.auxes.len() { all.push(AUX_BUS + a) }
-    all.push(MASTER_BUS)
-    all
-}
+pub fn State.buses(s: State) -> Vec<u64> { s.session.buses() }
 
 /// Meters run from -48 to 0 dB.
 pub fn meter_ratio(db: f32) -> f32 { std.f32.clamp((db + 48.0) / 48.0, 0.0, 1.0) }

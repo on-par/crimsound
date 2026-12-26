@@ -27,9 +27,9 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | Folder | What is in it | C code that goes with it, in `apps/mac/ffi` |
 |---|---|---|
 | `packages/dsp` | Effects, synth, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
-| `packages/session` | A project without an app: reading, checking and writing `project.json`, its limits, and the settings it stores by name or number. No service, no C, no UI | |
+| `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. No service, no C, no UI | |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `output.c`, `delays.c`, `master.c`, `resample.c` |
-| `apps/mac/src/app` | `state` (the session), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
+| `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
 | `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing | `clips.c`, `stream.c` |
@@ -58,7 +58,7 @@ A message goes into the feature's `messages.blood` and nowhere else:
 
 Views send it as `.Roll(.Zoom { ... })`.
 
-State goes into the feature's own struct, as `Roll` and `Export` do, not as another loose field of `State`.
+State goes into the feature's own struct, as `Roll` and `Export` do, not as another loose field of `State`. What a project saves of the music goes into `Session` in `packages/session`, which is `State.session`. What the engine knows of a source is in `State.loaded`, by its place in `Session.sources`, and a strip's meter in `State.meters`, by its bus number: whatever adds a source or moves tracks sees to both.
 
 A new feature is a new folder with a `messages.blood`, one line per `match` in `apps/mac/src/app/msg.blood` and `apps/mac/src/app/update.blood`, and a row in the table above.
 
@@ -69,7 +69,7 @@ Tests go beside the code as `*_tests.blood`.
 - Give each stream its own git worktree. The store (`.blood/`), `build/` and `projects/` are inside it, so builds do not disturb each other. Settings and recovery files in `~/Library/Application Support/CrimSound` are shared, so run one app at a time.
 - These files are shared by every feature. Make small additions, do not reorder or reformat, and merge changes to them early:
   - `apps/mac/src/app/state.blood`, `msg.blood`, `update.blood`, `commands.blood`
-  - `packages/session/project_file.blood`, the saved format, and `apps/mac/src/project/project.blood`, which fills it and reads it into the session
+  - `packages/session/project_file.blood`, the saved format, `session.blood`, what the app holds of it, and `session_file.blood`, which turns one into the other. `apps/mac/src/project/project.blood` adds what only the app has
   - `apps/mac/src/engine/audio.blood` with `apps/mac/ffi/daw_audio.h` and `internal.h`. A struct or function in both must change in both
   - `apps/mac/package.blood`: C files are one to a line, sorted
 - A change to one of those that is more than an addition is a stream of its own. Land it first.

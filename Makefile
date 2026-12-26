@@ -7,7 +7,7 @@ need_blood = command -v blood >/dev/null || { echo "Blood not found: run make se
 # What `make compare` compares with.
 BASE ?= origin/main
 
-.PHONY: setup check test modules verify compare build run bundle app clean
+.PHONY: setup check test modules test-ios-files verify verify-portable compare build remote-client run bundle app ios ios-device clean
 
 setup:
 	./scripts/setup.sh
@@ -21,9 +21,17 @@ test:
 modules:
 	@$(need_blood) && ./scripts/check-modules.sh
 
+# Cuts the iPhone app's saving off at every step, here on the Mac: it needs no iOS SDK.
+test-ios-files:
+	@./apps/ios/scripts/test-files.sh
+
 # What must pass before a change is done. One after another: they share the store in .blood.
 verify:
-	@$(need_blood) && blood check && blood test && ./scripts/check-modules.sh && blood build daw.main -o build/crimsound
+	@$(need_blood) && blood check && blood test && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client
+
+# The part of verify that needs no Mac: what GitHub runs, on Linux, for every pull request.
+verify-portable:
+	@$(need_blood) && blood check && blood test packages/* && ./scripts/check-modules.sh
 
 # For a change that should change nothing, such as moving files: builds and starts BASE and HEAD, and compares.
 compare:
@@ -31,6 +39,10 @@ compare:
 
 build:
 	@$(need_blood) && blood build daw.main -o build/crimsound
+
+# A remote control for the terminal, to test the app's: see docs/remote.md.
+remote-client:
+	@$(need_blood) && blood build remote_client.main -o build/remote-client
 
 run: build
 	./build/crimsound $(if $(PROJECT),"$(PROJECT)")
@@ -40,6 +52,17 @@ bundle:
 
 app: bundle
 	open build/CrimSound.app
+
+xcode_ios = $(need_blood) && xcodebuild -quiet -project apps/ios/CrimSound.xcodeproj -scheme CrimSound -configuration Release -derivedDataPath build/ios
+
+# The iPhone app, for the simulator: build/ios/Build/Products/Release-iphonesimulator/CrimSound.app. These two need Xcode with
+# the iOS SDK, so `make verify` leaves them out.
+ios:
+	@$(xcode_ios) -destination 'generic/platform=iOS Simulator' build
+
+# That it builds for an iPhone too. It is not signed: to put it on yours, use Xcode, as the README says.
+ios-device:
+	@$(xcode_ios) -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 
 clean:
 	rm -rf build

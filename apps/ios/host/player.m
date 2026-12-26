@@ -1,0 +1,254 @@
+// Drives `engine_render` on iPhone: RemoteIO while there is something to hear, otherwise a thread that renders blocks
+// of no length, so that the engine takes over what it is told and lets go of what it no longer needs.
+//
+// The audio session is active only while RemoteIO runs. Opening a project therefore does not stop another app's music;
+// pressing play does. All of this is on the main thread, but for the two that render, of which only one runs at a time.
+#import "player.h"
+#include "../../../packages/engine/ffi/internal.h"
+#include "../../../packages/engine/ffi/host_time.h"
+#import <AVFAudio/AVFAudio.h>
+#include <pthread.h>
+#include <unistd.h>
+
+#define TAIL_MS 4000    // the device stays open after a stop for what rings on
+#define SILENT_MS 3000  // without a callback, and the device counts as lost
+#define UNWATCHED_MS 250 // the UI has not polled for this long, as in the background
+
+static AudioUnit unit;
+static pthread_t idler;
+static _Atomic bool idling, greeted;
+static _Atomic uint64_t calls;
+static uint64_t seen_calls, seen_ms, quiet_ms, polled_ms, last_frame;
+static bool resumes, started; // `resumes`: an interruption stopped what was playing
+static dispatch_source_t watch;
+static void (^on_news)(void);
+
+static uint64_t now_ms(void) { return AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()) / 1000000; }
+
+static OSStatus on_render(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *io) {
+    (void)ctx, (void)flags, (void)bus;
+    atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed);
+    if (!atomic_exchange(&greeted, true)) buses_greet();
+    engine_render(io->mBuffers[0].mData, frames, ts->mFlags & kAudioTimeStampHostTimeValid ? ts->mHostTime : AudioGetCurrentHostTime());
+    return noErr;
+}
+
+static void *idle(void *ctx) {
+    (void)ctx;
+    buses_greet();
+    while (atomic_load(&idling)) {
+        engine_render(NULL, 0, AudioGetCurrentHostTime());
+        usleep(10000);
+    }
+    return NULL;
+}
+
+static void start_idler(void) {
+    if (atomic_exchange(&idling, true)) return;
+    int err = pthread_create(&idler, NULL, idle, NULL);
+    if (!err) return;
+    atomic_store(&idling, false);
+    daw_log("error", "player.idle", err, "the engine will not take changes until it plays");
+}
+
+static void stop_idler(void) {
+    if (atomic_exchange(&idling, false)) pthread_join(idler, NULL);
+}
+
+static void close_device(bool give_back) {
+    if (!unit) return;
+    if (watch) dispatch_source_cancel(watch);
+    watch = nil;
+    OSStatus st = AudioOutputUnitStop(unit);
+    if (st != noErr) daw_log("warn", "output.stop", st, "");
+    st = AudioComponentInstanceDispose(unit);
+    if (st != noErr) daw_log("warn", "output.dispose", st, "");
+    unit = NULL;
+    // Blocks of no length do not reach the clips. What was playing when a call closed this would stay in use, and be
+    // faded out at the next play, when another project may have taken its place. Nothing renders at this moment.
+    clips_reset();
+    start_idler();
+    DawDiag d;
+    daw_audio_diag(&d);
+    char line[160];
+    snprintf(line, sizeof line, "after %llu blocks: the longest took %.2f ms, %u underruns, %u allocations", d.callbacks, d.longest_ms, d.underruns, d.allocations);
+    daw_log("info", "output.close", 0, line);
+    NSError *error = nil;
+    if (give_back && ![AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&error])
+        daw_log("warn", "session.release", (int32_t)error.code, "");
+}
+
+static OSStatus set_up(void) {
+    AudioComponentDescription want = {kAudioUnitType_Output, kAudioUnitSubType_RemoteIO, kAudioUnitManufacturer_Apple, 0, 0};
+    AudioComponent comp = AudioComponentFindNext(NULL, &want);
+    if (!comp) return kAudioUnitErr_FailedInitialization;
+    OSStatus st = AudioComponentInstanceNew(comp, &unit);
+    if (st != noErr) {
+        unit = NULL;
+        return st;
+    }
+    // RemoteIO converts to whatever rate the route has, and goes on when that changes.
+    AudioStreamBasicDescription fmt = {DAW_SAMPLE_RATE, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked, 8, 1, 8, 2, 32, 0};
+    AURenderCallbackStruct cb = {on_render, NULL};
+    UInt32 most = 4096; // what a locked iPhone asks for at once
+    st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
+    if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &most, sizeof most);
+    if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
+    if (st == noErr) st = AudioUnitInitialize(unit);
+    return st;
+}
+
+static void poll_in_background(void) {
+    if (now_ms() - polled_ms < UNWATCHED_MS) return;
+    DawStatus unseen;
+    crimsound_player_poll(&unseen);
+}
+
+static int32_t open_device(void) {
+    if (unit) return 0;
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    NSError *error = nil;
+    if (![session setCategory:AVAudioSessionCategoryPlayback error:&error] || ![session setActive:YES error:&error]) {
+        daw_log("warn", "session.activate", (int32_t)error.code, "");
+        return (int32_t)error.code;
+    }
+    // Only a wish.
+    [session setPreferredSampleRate:DAW_SAMPLE_RATE error:NULL];
+    OSStatus st = set_up();
+    if (st == noErr) {
+        stop_idler();
+        atomic_store(&greeted, false);
+        st = AudioOutputUnitStart(unit);
+    }
+    if (st != noErr) {
+        daw_log("error", "output.start", st, "");
+        if (unit) close_device(true);
+        start_idler();
+        return st;
+    }
+    seen_ms = quiet_ms = polled_ms = now_ms();
+    seen_calls = atomic_load(&calls);
+    // Nothing else polls while the app is in the background.
+    watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(watch, DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(watch, ^{ poll_in_background(); });
+    dispatch_resume(watch);
+    char line[120];
+    snprintf(line, sizeof line, "48000 Hz stereo, on a route at %.0f Hz with %.1f ms at a time", session.sampleRate, session.IOBufferDuration * 1000);
+    daw_log("info", "output.start", 0, line);
+    return 0;
+}
+
+static void listen(NSNotificationName name, void (^then)(NSDictionary *info)) {
+    [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { then(note.userInfo); }];
+}
+
+static void hear_from_system(void) {
+    listen(AVAudioSessionInterruptionNotification, ^(NSDictionary *info) {
+        if ([info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan) {
+            resumes = engine_rolling();
+            daw_log("info", "session.interrupted", resumes, "");
+            daw_audio_stop();
+            close_device(false); // the system has already taken the session
+            return;
+        }
+        bool wanted = [info[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue] & AVAudioSessionInterruptionOptionShouldResume;
+        daw_log("info", "session.interruption_over", wanted, "");
+        if (wanted && resumes && crimsound_player_play() == 0 && on_news) on_news();
+        resumes = false;
+    });
+    listen(AVAudioSessionRouteChangeNotification, ^(NSDictionary *info) {
+        // Headphones were unplugged or went out of reach: it must not go on aloud. Any other change plays on.
+        if ([info[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue] != AVAudioSessionRouteChangeReasonOldDeviceUnavailable) return;
+        daw_log("info", "session.route_gone", engine_rolling(), "");
+        daw_audio_stop();
+    });
+    // The system's audio server crashed, so the unit is dead. The next play makes a new one.
+    void (^lost)(NSDictionary *) = ^(NSDictionary *info) {
+        (void)info;
+        daw_log("warn", "session.services_lost", 0, "");
+        resumes = false;
+        daw_audio_stop();
+        close_device(false);
+    };
+    listen(AVAudioSessionMediaServicesWereLostNotification, lost);
+    listen(AVAudioSessionMediaServicesWereResetNotification, lost);
+}
+
+int32_t output_start(void) {
+    if (!started) hear_from_system();
+    started = true;
+    start_idler();
+    return 0;
+}
+
+void output_stop(void) {
+    close_device(true);
+    stop_idler();
+}
+
+int32_t output_status(void) { return 0; }
+
+void output_watch(void) {
+    if (!unit) return;
+    uint64_t now = now_ms(), count = atomic_load(&calls);
+    if (count != seen_calls) {
+        seen_calls = count;
+        seen_ms = now;
+    } else if (now - seen_ms > SILENT_MS) {
+        daw_log("warn", "output.watch", 0, "the device stopped asking for audio");
+        daw_audio_stop();
+        close_device(true);
+        return;
+    }
+    if (engine_rolling()) quiet_ms = now;
+    if (now - quiet_ms > TAIL_MS) close_device(true);
+}
+
+int32_t crimsound_player_play(void) {
+    int32_t st = open_device();
+    if (st == 0) daw_audio_play();
+    return st;
+}
+
+// It stops there and goes back to the beginning, also in the background.
+void crimsound_player_set_end(uint64_t frame) { last_frame = frame; }
+
+void crimsound_player_poll(DawStatus *out) {
+    polled_ms = now_ms();
+    daw_audio_poll(out);
+    if (!out->playing || last_frame == 0 || out->position < last_frame) return;
+    daw_audio_stop();
+    daw_audio_seek(0);
+    out->playing = 0;
+    out->position = 0;
+}
+
+void player_begin(void (^news)(void)) { on_news = [news copy]; }
+
+// The two below are for trying things out in the simulator. A build for an iPhone does not look at the environment.
+static NSString *setting(NSString *name) {
+#if TARGET_OS_SIMULATOR
+    return NSProcessInfo.processInfo.environment[name];
+#else
+    (void)name;
+    return nil;
+#endif
+}
+
+static NSString *folder(void) { return setting(@"CRIMSOUND_PROJECT") ?: NSBundle.mainBundle.resourcePath; }
+
+BOOL player_project_is_named(void) { return setting(@"CRIMSOUND_PROJECT") != nil; }
+
+NSURL *player_project(void) { return [NSURL fileURLWithPath:[folder() stringByAppendingPathComponent:@"project.json"]]; }
+
+static int64_t copy_path(NSString *path, uint8_t *out, size_t cap) {
+    const char *text = path.fileSystemRepresentation;
+    size_t n = path.length ? strlen(text) : 0;
+    if (n > cap) return -1;
+    if (n) memcpy(out, text, n);
+    return (int64_t)n;
+}
+
+int64_t crimsound_player_folder(uint8_t *out, size_t cap) { return copy_path(folder(), out, cap); }
+int64_t crimsound_player_export(uint8_t *out, size_t cap) { return copy_path(setting(@"CRIMSOUND_EXPORT"), out, cap); }

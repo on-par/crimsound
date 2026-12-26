@@ -1,141 +1,23 @@
-/// Projects on disk, `project.json` beside an `audio/` folder of WAV takes, to and from the session.
-/// `packages/session` has the format itself.
+/// Projects on disk, `project.json` beside an `audio/` folder of WAV takes, to and from the app's state, with
+/// their audio and plugins. `packages/session` has the format, and turns it into a `Session` and back.
 namespace daw
-
-priv fn note_files(notes: Vec<Note>) -> Vec<NoteFile> { [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in notes] }
-
-priv fn notes_of(files: Vec<NoteFile>) -> Vec<Note> { [Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in files] }
-
-priv fn control_files(controls: Vec<Control>) -> Vec<ControlFile> { [ControlFile { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in controls] }
-
-priv fn controls_of(files: Vec<ControlFile>) -> Vec<Control> {
-    let out = [Control { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in files]
-    sort_controls(mut out)
-    out
-}
-
-priv fn insert_files(inserts: Vec<Insert>) -> Vec<InsertFile> {
-    [InsertFile { slot: x.slot, id: x.id.clone(), name: x.name.clone(), bypass: x.bypass, state: x.state.clone() } for x in inserts]
-}
-
-/// The inserts of a strip, not running yet.
-priv fn inserts_of(files: Vec<InsertFile>) -> Vec<Insert> {
-    [Insert { slot: x.slot, id: x.id.clone(), name: x.name.clone(), bypass: x.bypass, state: x.state.clone() } for x in files]
-}
 
 /// Creates the audio folder and returns the first take name used neither on disk nor in the session.
 pub fn next_take(s: State) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${s.project.dir}/audio")?
     let n: u64 = 1
-    while s.source_named("take-$n.wav").is_some() || std.sys.Fs.exists(s.audio_path("take-$n.wav"))? { n += 1 }
+    while s.session.source_named("take-$n.wav").is_some() || std.sys.Fs.exists(s.audio_path("take-$n.wav"))? { n += 1 }
     "take-$n.wav"
 }
 
-pub fn State.source_named(s: State, file: str) -> Option<u64> {
-    for i in 0..s.sources.len() { if s.sources[i].file == file { return .Some(i) } }
-    .None
-}
-
-priv fn auto_files(autos: Vec<AutoLane>) -> Vec<AutoFile> {
-    let out: Vec<AutoFile> = []
-    for a in autos {
-        let points = [PointFile { at: p.at, value: p.value, curve: p.curve } for p in a.points]
-        out.push(AutoFile { kind: a.target.kind, slot: a.target.slot, param: a.target.param, name: a.name.clone(), hand: a.hand, points })
-    }
-    out
-}
-
-priv fn lanes_of(files: Vec<AutoFile>) -> Vec<AutoLane> {
-    let out: Vec<AutoLane> = []
-    for a in files {
-        let points = [AutoPoint { at: p.at, value: p.value, curve: p.curve } for p in a.points]
-        out.push(AutoLane { target: Target { kind: a.kind, slot: a.slot, param: a.param }, name: a.name.clone(), hand: std.f32.clamp(a.hand, 0.0, 1.0), points })
-    }
-    out
-}
-
-priv fn clip_file(s: State, c: Clip) -> ClipFile {
-    let takes = [TakeFile { file: s.sources[t.source].file.clone(), src: t.src, frames: t.frames, at: t.at, gain_db: t.gain_db } for t in c.takes]
-    let comp = [SegFile { from: g.from, take: if g.take == SILENCE { -1 } else { g.take.to_i64() } } for g in c.comp]
-    ClipFile {
-        track: c.track, file: takes[0].file.clone(), start: c.start, frames: c.frames, offset: c.offset, gain_db: c.gain_db
-        fade_in: c.fade_in, fade_out: c.fade_out, in_curve: c.in_curve, out_curve: c.out_curve, cross_curve: c.cross_curve
-        in_skip: c.in_skip, out_skip: c.out_skip, link: c.link, takes, comp
-    }
-}
-
-priv fn track_file(t: Track) -> TrackFile {
-    let sends: Vec<SendFile> = []
-    for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
-    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: insert_files(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: auto_files(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor) }
-}
-
-/// The strip for a stored one, with exactly `auxes` sends whatever the file held.
-priv fn strip_of(t: TrackFile, auxes: u64) -> Track {
-    let sends = Vec.filled<Send>(auxes, Send {})
-    for a in 0..std.num.min(auxes, t.sends.len()) {
-        sends[a] = Send { db: std.f32.clamp(t.sends[a].db, DB_FLOOR, DB_TOP), pre: t.sends[a].pre }
-    }
-    let out = Track {
-        name: t.name.clone()
-        uid: t.uid
-        kind: if t.kind == "midi" { TrackKind.Midi } else { TrackKind.Audio }
-        synth: t.synth.clamped()
-        db: std.f32.clamp(t.db, DB_FLOOR, DB_TOP)
-        pan: std.f32.clamp(t.pan, -1.0, 1.0)
-        mute: t.mute
-        solo: t.solo
-        fx: t.fx.clamped()
-        sends
-        inserts: inserts_of(t.inserts)
-        autos: lanes_of(t.autos)
-        auto_mode: mode_named(t.auto_mode) ?? .Read
-        show_auto: t.show_auto
-        show_takes: t.show_takes
-        midi_from: t.midi_from.clone()
-        midi_channel: t.midi_channel
-        input: t.input
-        stereo: t.stereo
-        monitor: monitor_named(t.monitor) ?? .Off
-    }
-    if t.rack < RACK_FORM { out.renew_rack() }
-    out
-}
-
 priv fn project_file(s: State) -> ProjectFile {
-    let midi_clips: Vec<MidiClipFile> = []
-    for c in s.midi_clips {
-        let takes = [MidiTakeFile { notes: note_files(t.notes), controls: control_files(t.controls) } for t in c.takes]
-        midi_clips.push(MidiClipFile { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: note_files(c.notes), controls: control_files(c.controls), takes, take: c.take })
-    }
-    ProjectFile {
-        version: PROJECT_VERSION
-        bpm: s.bpm
-        metronome: s.metronome
-        count_in: s.count_in
-        loop_on: s.loop_on
-        loop_from: s.loop_from
-        loop_to: s.loop_to
-        master_db: s.master.db
-        master_fx: s.master.fx
-        master_inserts: insert_files(s.master.inserts)
-        master_rack: RACK_FORM
-        loudness_auto: s.loudness_auto
-        master_pan: s.master.pan
-        master_autos: auto_files(s.master.autos)
-        master_auto_mode: mode_key(s.master.auto_mode)
-        master_show_auto: s.master.show_auto
-        limiter: s.limiter
-        export: s.export.settings.clone()
-        snap: snap_text(s.snap)
-        auxes: [track_file(t) for t in s.auxes]
-        tracks: [track_file(t) for t in s.tracks]
-        clips: [clip_file(s, c) for c in s.clips]
-        midi_clips
-        record_offset_ms: s.record_offset_ms
-        loop_merge: s.loop_merge
-        roll: RollFile { grid: s.roll.snap, strength: s.roll.strength, swing: s.roll.swing, root: s.roll.root, scale: s.roll.scale }
-    }
+    let p = project_of(s.session)
+    p.export = s.export.settings.clone()
+    p.snap = snap_text(s.arrange.snap)
+    p.record_offset_ms = s.record.offset_ms
+    p.loop_merge = s.record.loop_merge
+    p.roll = RollFile { grid: s.roll.snap, strength: s.roll.strength, swing: s.roll.swing, root: s.roll.root, scale: s.roll.scale }
+    p
 }
 
 /// The session as undo keeps it: a project without what undoing leaves alone.
@@ -156,14 +38,14 @@ pub fn session_text(s: State) -> str {
         t.show_auto = false
         t.show_takes = false
     }
-    for i in 0..p.tracks.len() { name_states(mut p.tracks[i].inserts, s.tracks[i].inserts) }
-    for i in 0..p.auxes.len() { name_states(mut p.auxes[i].inserts, s.auxes[i].inserts) }
-    name_states(mut p.master_inserts, s.master.inserts)
+    for i in 0..p.tracks.len() { name_states(mut p.tracks[i].inserts, s.session.tracks[i].inserts) }
+    for i in 0..p.auxes.len() { name_states(mut p.auxes[i].inserts, s.session.auxes[i].inserts) }
+    name_states(mut p.master_inserts, s.session.master.inserts)
     std.json.encode(p)
 }
 
 /// Puts marks in the place of plugins' states.
-priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in 0..files.len() { files[i].state = inserts[i].mark() } }
+priv fn name_states(mut files: Vec<InsertFile>, inserts: Vec<Insert>) { for i in 0..files.len() { files[i].state = insert_mark(inserts[i]) } }
 
 /// Whether the session could be opened again. Nothing is known to lead beyond the limits, but a file that
 /// cannot be read must never take the place of one that can.
@@ -173,9 +55,9 @@ pub fn State.storable(s: State) -> bool { project_file(s).valid() }
 pub fn project_text(s: State) -> str {
     let p = project_file(s)
     // A pass that is still being recorded is saved as far as it has come, and goes on.
-    for i in 0..s.tracks.len() { save_passes(mut p.tracks[i].autos, s.tracks[i].autos) }
-    for i in 0..s.auxes.len() { save_passes(mut p.auxes[i].autos, s.auxes[i].autos) }
-    save_passes(mut p.master_autos, s.master.autos)
+    for i in 0..s.session.tracks.len() { save_passes(mut p.tracks[i].autos, s.session.tracks[i].autos) }
+    for i in 0..s.session.auxes.len() { save_passes(mut p.auxes[i].autos, s.session.auxes[i].autos) }
+    save_passes(mut p.master_autos, s.session.master.autos)
     write_project(p)
 }
 
@@ -202,7 +84,7 @@ pub fn parts_of(s: State) -> Parts {
     let p = project_file(s)
     for c in p.clips { clips[c.track].push(std.json.encode(c)) }
     for c in p.midi_clips { clips[c.track].push(std.json.encode(c)) }
-    Parts { strips, clips, bpm: s.bpm, limiter: s.limiter }
+    Parts { strips, clips, bpm: s.session.bpm, limiter: s.session.limiter }
 }
 
 /// Replaces the session with the project `text` describes, which is kept at `place`, and returns how many
@@ -222,21 +104,18 @@ priv fn take_project(mut s: State, p: ProjectFile, move place: Project) -> u64 n
     cancel_arrivals(mut s)
     s.carry = .None
     Audio.sources_clear()
-    s.sources.clear()
+    s.session.sources.clear()
+    s.loaded.clear()
+    s.meters = new_meters()
     s.selected_track = 0
     select_clip(mut s, .None)
-    s.board = Board {}
-    s.metronome = p.metronome
-    s.count_in = p.count_in
-    s.loop_on = p.loop_on
-    s.loop_from = p.loop_from
-    s.loop_to = std.num.max(p.loop_to, p.loop_from + 1)
+    s.arrange.board = Board {}
+    s.session.take_transport(p)
     take_strips(mut s, p)
     s.focus = 0
     s.first_strip = 0
     s.export.settings = p.export.clamped()
-    s.loudness_auto = p.loudness_auto
-    s.snap = snap_named(p.snap)
+    s.arrange.snap = snap_named(p.snap)
     s.roll = Roll { snap: p.roll.grid, strength: p.roll.strength, swing: p.roll.swing, root: p.roll.root, scale: p.roll.scale, last_len: 0, menu: .Closed, ..s.roll }
     for bus in s.buses() {
         for ix in 0..s.strip(bus).inserts.len() {
@@ -253,64 +132,62 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } f
     let p = std.json.decode<ProjectFile>(text)?
     let seats: Vec<Seat> = []
     cancel_arrivals(mut s)
-    let old = std.mem.take(mut s.tracks)
+    let old = std.mem.take(mut s.session.tracks)
     let picked_uid = old[s.selected_track].uid
     let focus_uid = if s.focus < AUX_BUS { old[s.focus].uid } else { 0 }
-    let returns = std.mem.take(mut s.auxes)
-    let master = std.mem.replace(mut s.master, Track { name: "Master" })
+    let returns = std.mem.take(mut s.session.auxes)
+    let master = std.mem.replace(mut s.session.master, Track { name: "Master" })
     take_strips(mut s, p)
-    let moved = old.len() != s.tracks.len()
-    for i in 0..std.num.min(old.len(), s.tracks.len()) { moved = moved || old[i].uid != s.tracks[i].uid }
+    let moved = old.len() != s.session.tracks.len()
+    for i in 0..std.num.min(old.len(), s.session.tracks.len()) { moved = moved || old[i].uid != s.session.tracks[i].uid }
     let before = align(mut s, mut old)
-    for i in 0..s.tracks.len() {
-        if s.tracks[i].uid == picked_uid { s.selected_track = i }
-        if s.tracks[i].uid == focus_uid { s.focus = i }
+    for i in 0..s.session.tracks.len() {
+        if s.session.tracks[i].uid == picked_uid { s.selected_track = i }
+        if s.session.tracks[i].uid == focus_uid { s.focus = i }
     }
-    for i in 0..s.tracks.len() {
-        s.tracks[i].arm = before[i].arm
-        s.tracks[i].keep_levels(before[i])
-        s.tracks[i].show_auto = before[i].show_auto
-        s.tracks[i].show_takes = before[i].show_takes
+    for i in 0..s.session.tracks.len() {
+        s.session.tracks[i].arm = before[i].arm
+        s.session.tracks[i].show_auto = before[i].show_auto
+        s.session.tracks[i].show_takes = before[i].show_takes
     }
     // Where the plugins are by now, which `align` may have moved.
     for i in 0..before.len() { take_seats(mut seats, before[i], i) }
-    for i in 0..s.auxes.len() {
-        s.auxes[i].keep_levels(returns[i])
-        s.auxes[i].show_auto = returns[i].show_auto
+    for i in 0..s.session.auxes.len() {
+        s.session.auxes[i].show_auto = returns[i].show_auto
         take_seats(mut seats, returns[i], AUX_BUS + i)
     }
-    s.master.keep_levels(master)
-    s.master.show_auto = master.show_auto
+    s.session.master.show_auto = master.show_auto
     take_seats(mut seats, master, MASTER_BUS)
     let _ = take_clips(mut s, p)
     // Before plugins are started, which takes a while: until then the others would play their old tracks.
     if moved { sync_engine(s) }
     moved = reseat(mut s, seats) || moved
 
-    s.selected_track = std.num.min(s.selected_track, s.tracks.len() - 1)
-    if s.focus < AUX_BUS && s.focus >= s.tracks.len() { s.focus = s.selected_track }
-    s.first_strip = std.num.min(s.first_strip, s.tracks.len() - 1)
-    let kept = match s.selected {
-        .Some(.Audio { ix }) => ix < s.clips.len()
-        .Some(.Midi { ix }) => ix < s.midi_clips.len()
+    s.selected_track = std.num.min(s.selected_track, s.session.tracks.len() - 1)
+    if s.focus < AUX_BUS && s.focus >= s.session.tracks.len() { s.focus = s.selected_track }
+    s.first_strip = std.num.min(s.first_strip, s.session.tracks.len() - 1)
+    let kept = match s.arrange.selected {
+        .Some(.Audio { ix }) => ix < s.session.clips.len()
+        .Some(.Midi { ix }) => ix < s.session.midi_clips.len()
         .None => true
     }
-    if !kept { s.selected = .None }
-    s.also = [c for c in s.picked() if s.selected != .Some(c)]
+    if !kept { s.arrange.selected = .None }
+    s.arrange.also = [c for c in s.picked() if s.arrange.selected != .Some(c)]
     clamp_lanes(mut s)
     moved
 }
 
 /// The tracks of `old` in the places that the session's with the same number have, with nothing where
-/// there is none. If any has moved or gone, running plugins are handed over.
+/// there is none. Their meters go along. If any has moved or gone, running plugins are handed over.
 priv fn align(mut s: State, mut old: Vec<Track>) -> Vec<Track> needs { Audio } {
-    let now = [t.uid for t in s.tracks]
+    let now = [t.uid for t in s.session.tracks]
     let from = Vec.filled<u64>(now.len(), std.u64.MAX)
     let moves = now.len() < old.len()
     for i in 0..now.len() {
         for k in 0..old.len() { if old[k].uid == now[i] { from[i] = k } }
         if from[i] != i && (from[i] != std.u64.MAX || i < old.len()) { moves = true }
     }
+    move_meters(mut s, from)
     if !moves {
         while old.len() < now.len() { old.push(Track { name: "" }) }
         return std.mem.take(mut old)
@@ -327,95 +204,57 @@ priv fn align(mut s: State, mut old: Vec<Track>) -> Vec<Track> needs { Audio } {
     out
 }
 
-priv fn Track.keep_levels(mut t: Track, was: Track) {
-    t.meter = was.meter
-    t.hold_l = was.hold_l
-    t.hold_r = was.hold_r
-    t.held_l = was.held_l
-    t.held_r = was.held_r
-    t.clipped = was.clipped
-}
-
 /// The strips of a project, whose plugins are not running yet, and its tempo.
 priv fn take_strips(mut s: State, p: ProjectFile) {
     s.picker = .None
     s.targets = .None
     s.menu = .None
     s.drag = .Nothing
-    s.base = .None
-    s.held.clear()
-    s.rename = .None
+    s.arrange.base = .None
+    s.arrange.held.clear()
+    s.arrange.rename = .None
     s.touch = .None
     s.touch2 = .None
     s.curve = .None
     s.point = .None
     s.hover = .None
-    s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
-    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), pan: std.f32.clamp(p.master_pan, -1.0, 1.0), fx: p.master_fx.clamped(), inserts: inserts_of(p.master_inserts), autos: lanes_of(p.master_autos), auto_mode: mode_named(p.master_auto_mode) ?? .Read, show_auto: p.master_show_auto }
-    if p.master_rack < RACK_FORM { s.master.renew_rack() }
-    s.limiter = p.limiter.clamped()
-    s.record_offset_ms = std.f32.clamp(p.record_offset_ms, -OFFSET_MOST, OFFSET_MOST)
-    s.loop_merge = p.loop_merge
+    s.session.take_strips(p)
+    s.record.offset_ms = std.f32.clamp(p.record_offset_ms, -OFFSET_MOST, OFFSET_MOST)
+    s.record.loop_merge = p.loop_merge
     if p.input_device != "" && !s.settings.input_set {
         s.settings.input_device = p.input_device.clone()
         s.settings.input_set = true
         // Has `read_inputs` look at it.
-        s.input_setup = 0
+        s.record.input_setup = 0
     }
-    s.auxes = if p.auxes.is_empty() { default_auxes() } else { [strip_of(t, 0) for t in p.auxes] }
-    s.tracks = [strip_of(t, s.auxes.len()) for t in p.tracks]
-    number_tracks(mut s)
 }
 
 /// The clips of a project, for whose audio a source is loaded unless there is one. Returns how many
 /// lack theirs.
 priv fn take_clips(mut s: State, p: ProjectFile) -> u64 needs { Audio } {
-    s.clips.clear()
-    s.midi_clips.clear()
+    s.session.clips.clear()
+    s.session.midi_clips.clear()
     let missing: u64 = 0
     for c in p.clips {
         let heard = true
-        let takes: Vec<Take> = []
-        for t in c.takes {
-            let source = source_of(mut s, t.file, t.src + t.frames)
-            heard = heard && s.sources[source].id >= 0
-            let most = s.sources[source].frames
-            let src = std.num.min(t.src, most)
-            takes.push(Take { source, src, frames: std.num.min(t.frames, most - src), at: t.at, gain_db: std.f32.clamp(t.gain_db, -120.0, 120.0) })
-        }
-        let comp = [Seg { from: g.from, take: if g.take < 0 { SILENCE } else { g.take.to_u64() } } for g in c.comp]
-        let frames = c.frames
-        if takes.is_empty() {
-            let source = source_of(mut s, c.file, c.frames)
-            heard = s.sources[source].id >= 0
-            let most = s.sources[source].frames
-            // Before version 4 a clip was always as long as its file.
-            frames = if p.version >= 4 { std.num.min(c.frames, most) } else { most }
-            takes.push(Take { source, frames: most })
-            comp.push(Seg { from: 0, take: 0 })
+        let from: Vec<u64> = []
+        for (file, frames) in c.files() {
+            let source = source_of(mut s, file, frames)
+            heard = heard && s.loaded[source].id >= 0
+            from.push(source)
         }
         if !heard { missing += 1 }
-        let clip = Clip {
-            track: c.track, start: c.start, frames, offset: c.offset, gain_db: std.f32.clamp(c.gain_db, CLIP_DB_MIN, CLIP_DB_MAX)
-            fade_in: c.fade_in, fade_out: c.fade_out, in_curve: c.in_curve, out_curve: c.out_curve, cross_curve: c.cross_curve
-            in_skip: c.in_skip, out_skip: c.out_skip, link: c.link, takes, comp
-        }
-        clip.fit_fades(true, true)
-        s.clips.push(clip)
+        s.session.clips.push(clip_of(c, p.version, s.session.sources, from))
     }
-    for c in p.midi_clips {
-        let takes = [MidiTake { notes: notes_of(t.notes), controls: controls_of(t.controls) } for t in c.takes]
-        s.midi_clips.push(MidiClip { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: notes_of(c.notes), controls: controls_of(c.controls), takes, take: c.take })
-        s.midi_clips[s.midi_clips.len() - 1].tidy()
-    }
+    for c in p.midi_clips { s.session.midi_clips.push(midi_clip_of(c)) }
     missing
 }
 
 /// The source for a file, loaded if it is new. One that cannot be read counts as `frames` long, so
 /// its clips keep their place and saving again never drops them.
 priv fn source_of(mut s: State, file: str, frames: u64) -> u64 needs { Audio } {
-    if s.source_named(file) is .Some(ix) {
-        if s.sources[ix].id < 0 { s.sources[ix].frames = std.num.max(s.sources[ix].frames, frames) }
+    if s.session.source_named(file) is .Some(ix) {
+        if s.loaded[ix].id < 0 { s.session.sources[ix].frames = std.num.max(s.session.sources[ix].frames, frames) }
         return ix
     }
     let got = EngineClip { frames }
@@ -432,6 +271,7 @@ pub fn add_source(mut s: State, move file: str, got: EngineClip) -> u64 needs { 
         wave.all = Vec.filled<f32>(n * wave.channels, 0.0)
         let _ = Audio.source_peaks(got.id, mut wave.all.items.slice_mut(0, n * wave.channels))
     }
-    s.sources.push(Source { file, frames: got.frames, id: got.id, wave })
-    s.sources.len() - 1
+    s.session.sources.push(Source { file, frames: got.frames })
+    s.loaded.push(Loaded { id: got.id, wave })
+    s.session.sources.len() - 1
 }

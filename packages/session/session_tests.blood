@@ -1,0 +1,52 @@
+namespace daw
+
+/// `p` with what `s` holds, and what a session leaves to the app as `p` had it.
+priv fn renewed(p: ProjectFile, s: Session) -> ProjectFile {
+    let q = project_of(s)
+    q.export = p.export.clone()
+    q.snap = p.snap.clone()
+    q.record_offset_ms = p.record_offset_ms
+    q.loop_merge = p.loop_merge
+    q.roll = p.roll
+    q
+}
+
+test "a session holds all of a project's music" {
+    let p = read_project(saved())?
+    let s = session_of(p)
+    assert s.tracks.len() == 3 && s.auxes.len() == 2 && s.sources.len() == 2
+    assert write_project(renewed(p, s)) == saved()
+}
+
+test "a session can be changed and written without the app" {
+    let p = read_project(saved())?
+    let s = session_of(p)
+    s.tracks[0].db = -6.0
+    s.midi_clips[0].notes.push(Note { start: 960, len: 480, pitch: 67, velocity: 90 })
+    s.midi_clips[0].tidy()
+    let link = s.fresh_link()
+    let right = s.clips[0].split(s.clips[0].start + 48000)
+    right.link = link
+    s.clips.push(right)
+    let again = session_of(read_project(write_project(renewed(p, s)))?)
+    assert again.tracks[0].db == -6.0
+    assert again.midi_clips[0].notes.len() == s.midi_clips[0].notes.len() && again.midi_clips[0].notes[2].pitch == 67
+    assert again.clips.len() == s.clips.len() && again.clips[s.clips.len() - 1].start == 48000
+    assert again.next_uid == s.next_uid
+}
+
+test "a project of the first version becomes a session of today" {
+    let s = session_of(read_project(small(1, AUDIO_CLIP))?)
+    assert s.auxes.len() == 2 && s.tracks[0].sends.len() == 2 && s.tracks[1].is_midi()
+    assert s.tracks[0].uid == 1 && s.tracks[1].uid == 2 && s.next_uid == 3
+    // Its clip had no takes yet, and gets one that is all of its file.
+    assert s.clips[0].frames == 48000 && s.clips[0].takes.len() == 1 && s.sources[s.clips[0].takes[0].source].file == "take-1.wav"
+    assert project_of(s).valid()
+}
+
+test "a new session can be saved" {
+    let s = Session.new()
+    assert s.buses() == [0, 1, 2, AUX_BUS, AUX_BUS + 1, MASTER_BUS]
+    assert project_of(s).valid()
+    assert s.ticks_at(s.frames_of(BAR_TICKS)) == BAR_TICKS
+}

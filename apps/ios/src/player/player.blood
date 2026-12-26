@@ -1,0 +1,289 @@
+/// Plays the open project: loads its audio, tells the engine what it is, and follows the transport.
+///
+/// `Player.open` replaces the project, and `Player.open_waiting` one whose audio comes file by file, as told by
+/// `Player.hear`. It can be played before all of it is there, and what comes later joins in.
+/// Messages only note what was asked for, as `update_player` has no engine. `run_player` does it, after every event.
+namespace companion
+
+/// It plays on for this long after the last clip, for what rings on.
+priv const TAIL: u64 = 96_000
+/// A meter below this shows nothing.
+priv const REST: f32 = 0.001
+
+@derive(Copy)
+pub enum PlayerMsg {
+    PlayOrStop
+    ToStart
+    Loop
+    /// To a time on the timeline, in seconds.
+    Locate { at: f64 }
+}
+
+/// How far a file is on its way into the engine.
+@derive(Copy, Eq)
+pub enum Reading {
+    /// The host has yet to say whether it is here.
+    Awaited
+    /// It is not here now. It may still come.
+    Away
+    /// It is in the folder and is read next.
+    Here
+    Read
+    /// It is here, but the engine could not read it.
+    Unreadable
+}
+
+pub struct Player {
+    /// With every plugin's slot, settings and saved state, though none runs here.
+    session: daw.Session = daw.Session { tracks: [], auxes: [], master: daw.Track { name: "Master" } }
+    /// Its clips are fitted to the files as those are read. The project's folder, with `audio/` in it.
+    clips: Vec<daw.ClipFile> = []
+    version: u64 = daw.PROJECT_VERSION
+    folder: str = ""
+    export: daw.ExportSettings = daw.ExportSettings {}
+    /// The engine's number of each source of the session, below 0 until it has been read.
+    ids: Vec<i32> = []
+    reading: Vec<Reading> = []
+    phase: Phase = .Nothing
+    status: daw.EngineStatus = daw.EngineStatus {}
+    /// The master's peaks, falling smoothly.
+    left: f32 = 0.0
+    right: f32 = 0.0
+    /// The plugins that would be heard on the Mac.
+    absent: Vec<str> = []
+    /// Why there is no sound, or an empty text.
+    trouble: str = ""
+    wishes: Vec<PlayerMsg> = []
+    /// Tracks whose mute the engine has not been told of.
+    muted: Vec<u64> = []
+    started: bool = false
+    /// Whether the engine has let go of the project before.
+    cleared: bool = false
+    exported: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Nothing, Loading, Ready }
+
+/// The project in `folder` is what there is to play from now on.
+pub fn Player.open(mut p: Player, project: daw.ProjectFile, move folder: str) {
+    let started = p.started
+    let session = daw.session_of(project)
+    let absent = absent_plugins(session)
+    let n = session.sources.len()
+    p = Player { session: move session, clips: [copy_clip(c) for c in project.clips], ids: Vec.filled<i32>(n, -1), reading: Vec.filled<Reading>(n, .Here), version: project.version, folder: move folder, export: project.export.clamped(), absent: move absent, phase: .Loading, started }
+}
+
+/// The same, but `hear` tells which of its files are here. The playhead begins at frame `at`.
+pub fn Player.open_waiting(mut p: Player, project: daw.ProjectFile, at: u64) {
+    p.open(project, "")
+    p.status.position = at
+    let heard = project.heard_files()
+    // Takes that are not heard are not fetched either.
+    for i in 0..p.reading.len() { p.reading[i] = if heard.contains(p.session.sources[i].file) { .Awaited } else { .Away } }
+}
+
+/// Whether a file is in the project's `folder` now.
+pub fn Player.hear(mut p: Player, folder: str, file: str, here: bool) {
+    let .Some(i) = p.session.source_named(file) else { return }
+    // What the engine has it keeps, also if the file is gone since.
+    if p.reading[i] == .Read { return }
+    p.folder = folder.clone()
+    p.reading[i] = if here { .Here } else { .Away }
+}
+
+/// Files that could not be read are tried once more.
+pub fn Player.retry(mut p: Player) { for x in mut p.reading { if x == .Unreadable { x = .Here } } }
+
+pub fn Player.set_mute(mut p: Player, track: u64, on: bool) {
+    if track >= p.session.tracks.len() { return }
+    p.session.tracks[track].mute = on
+    p.muted.push(track)
+}
+
+pub fn Player.count(p: Player, state: Reading) -> u64 {
+    let n: u64 = 0
+    for x in p.reading { if x == state { n += 1 } }
+    n
+}
+
+priv fn copy_clip(c: daw.ClipFile) -> daw.ClipFile { c.clone() }
+
+/// The names of the plugins that are missed: those that are not bypassed, each once.
+pub fn absent_plugins(s: daw.Session) -> Vec<str> {
+    let names: Vec<str> = []
+    for bus in s.buses() {
+        for x in s.strip(bus).inserts {
+            let name = if x.name == "" { "An unnamed plugin" } else { x.name.clone() }
+            if !x.bypass && !names.contains(name) { names.push(move name) }
+        }
+    }
+    names
+}
+
+/// What the app says about them, or an empty text.
+pub fn absent_notice(names: Vec<str>) -> str {
+    let n = names.len()
+    if n == 0 { return "" }
+    let all = names[0].clone()
+    for i in 1..std.num.min(n, 3) { all.push(if i + 1 == n { " and ${names[i]}" } else { ", ${names[i]}" }) }
+    if n > 3 { all.push(" and ${n - 3} more") }
+    if n == 1 { "$all does not run on iPhone, so the mix sounds different here. Its settings stay in the project." } else { "$all do not run on iPhone, so the mix sounds different here. Their settings stay in the project." }
+}
+
+/// Where the last clip ends, and a little more, or where the loop does.
+pub fn end_frame(s: daw.Session) -> u64 {
+    let end = daw.last_frame(s) + TAIL
+    if s.loop_on { std.num.max(end, bar_frame(s, s.loop_to) + 1) } else { end }
+}
+
+pub fn Player.playing(p: Player) -> bool { p.status.playing != 0 }
+
+/// Whether the next frame may look different from this one.
+pub fn Player.moves(p: Player) -> bool { p.phase == .Loading || (p.phase == .Ready && p.count(.Here) > 0) || p.playing() || p.left > 0.0 || p.right > 0.0 }
+
+/// Where the playhead is, in seconds.
+pub fn Player.at(p: Player) -> f64 { frames_s(p.status.position) }
+
+pub fn update_player(mut p: Player, msg: PlayerMsg) { if p.phase == .Ready { p.wishes.push(msg) } }
+
+/// After every event. `frame` is for those that come with each frame of the display.
+pub fn run_player(mut p: Player, frame: bool) needs { Engine } {
+    if p.phase == .Loading {
+        // At once, as the app gives the folder back when this event is over.
+        if !p.cleared && !p.clear() { return }
+        // A file at a time, so that the screen shows how far it is.
+        if frame { p.load_more() }
+        return
+    }
+    if p.phase == .Nothing { return }
+    if frame { p.load_late() }
+    p.export_if_asked()
+    for i in std.mem.take(mut p.muted) { sync_bus(p.session.tracks[i], i, p.session.bpm) }
+    for w in std.mem.take(mut p.wishes) { p.carry_out(w) }
+    let was = p.status.now_ms
+    Engine.poll(mut p.status)
+    let peaks = daw.Levels {}
+    Engine.take_levels(daw.MASTER_BUS.to_u32(), mut peaks)
+    let keep = std.f32.pow(0.86, std.num.min(p.status.now_ms.saturating_sub(was), 10_000).to_f32() / 33.0)
+    p.left = falling(p.left * keep, peaks.peak_l)
+    p.right = falling(p.right * keep, peaks.peak_r)
+}
+
+priv fn falling(old: f32, now: f32) -> f32 {
+    let peak = std.f32.max(old, now)
+    if peak < REST { 0.0 } else { peak }
+}
+
+priv fn Player.carry_out(mut p: Player, wish: PlayerMsg) needs { Engine } {
+    match wish {
+        .PlayOrStop => {
+            p.trouble = ""
+            if p.playing() { Engine.stop() } else if Engine.play() != 0 { p.trouble = "There is no sound now. Another app or a call may be using it." }
+        }
+        .ToStart => Engine.seek(0)
+        .Locate { at } => Engine.seek((std.f64.max(at, 0.0) * daw.SAMPLE_RATE).to_u64())
+        .Loop => {
+            p.session.loop_on = !p.session.loop_on
+            sync_loop(p.session)
+            Engine.set_end(end_frame(p.session))
+        }
+    }
+}
+
+/// Makes the engine let go of the project before. False if there is no engine.
+priv fn Player.clear(mut p: Player) -> bool needs { Engine } {
+    if !p.started {
+        let status = Engine.init(daw.engine_sizes())
+        if status != 0 {
+            p.phase = .Nothing
+            p.trouble = "The audio engine did not start (status $status)."
+            return false
+        }
+        p.started = true
+    }
+    Engine.stop()
+    Engine.sources_clear()
+    Engine.seek(p.status.position)
+    p.cleared = true
+    true
+}
+
+priv fn Player.next(p: Player) -> Option<u64> {
+    for i in 0..p.reading.len() { if p.reading[i] == .Here { return .Some(i) } }
+    .None
+}
+
+priv fn Player.read(mut p: Player, i: u64) needs { Engine } {
+    let got = daw.EngineClip {}
+    // The engine logs a failure, and `id` stays negative.
+    let _ = Engine.source_load(std.bytes.of_str("${p.folder}/audio/${p.session.sources[i].file}"), mut got)
+    p.ids[i] = got.id
+    p.reading[i] = if got.id >= 0 { .Read } else { .Unreadable }
+    if got.id >= 0 { p.session.sources[i].frames = got.frames }
+}
+
+/// Reads the next file, or after the last one that is here hands everything to the engine.
+priv fn Player.load_more(mut p: Player) needs { Engine } {
+    if p.next() is .Some(i) { p.read(i); return }
+    p.fit_clips()
+    p.trouble = unreadable_files(p.count(.Unreadable))
+    p.muted.clear()
+    sync_engine(p.session, p.ids)
+    Engine.set_end(end_frame(p.session))
+    p.phase = .Ready
+}
+
+/// Reads a file that came after the rest. Its clips join in, also while the others play.
+priv fn Player.load_late(mut p: Player) needs { Engine } {
+    let .Some(i) = p.next() else { return }
+    p.read(i)
+    p.trouble = unreadable_files(p.count(.Unreadable))
+    if p.reading[i] != .Read { return }
+    p.fit_clips()
+    for t in 0..p.session.tracks.len() { if p.session.plays(t, i) { sync_regions(p.session, p.ids, t) } }
+    Engine.set_end(end_frame(p.session))
+}
+
+/// Whether a clip of a track has a take from a source.
+priv fn daw.Session.plays(s: daw.Session, track: u64, source: u64) -> bool {
+    for c in s.clips { if c.track == track { for t in c.takes { if t.source == source { return true } } } }
+    false
+}
+
+/// What a file that is shorter than its clips say leaves of them, as when the Mac app opens the project.
+priv fn Player.fit_clips(mut p: Player) {
+    p.session.clips.clear()
+    for c in p.clips {
+        let from = [p.session.source_named(file) ?? 0 for (file, _frames) in c.files()]
+        p.session.clips.push(daw.clip_of(c, p.version, p.session.sources, from))
+    }
+}
+
+pub fn unreadable_files(n: u64) -> str {
+    match n { 0 => "", 1 => "One audio file could not be read, so its clips are silent.", _ => "$n audio files could not be read, so their clips are silent." }
+}
+
+/// Writes the mix as the Mac app would once no more files are on their way, if `host/player.m` has a path for it, which it does only in a simulator.
+priv fn Player.export_if_asked(mut p: Player) needs { Engine } {
+    if p.exported || p.count(.Awaited) + p.count(.Here) > 0 { return }
+    p.exported = true
+    let path = host_text { mut out => Engine.export_path(mut out) }
+    if path == "" { return }
+    let x = p.export
+    Engine.bounce_clear()
+    if Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str(path)) != 0 { return }
+    let _ = Engine.bounce_start(daw.BounceSpec {
+        from: 0, to: daw.last_frame(p.session), format: daw.WAV, bits: x.bits, dither: if x.dither && x.bits == 16 { 1 } else { 0 }
+        tail: x.tail, tail_seconds: x.tail_seconds, normalize: x.normalize, target_db: x.target_db, gap_seconds: daw.echo_gap(p.session)
+    })
+}
+
+/// The folder of the project the app opens with.
+pub fn first_folder() -> str needs { Engine } { host_text { mut out => Engine.project_folder(mut out) } }
+
+priv fn host_text(read: |mut [u8]| -> i64) -> str {
+    let bytes = Vec.filled<u8>(1024, 0)
+    let n = read(mut bytes.items.slice_mut(0, 1024))
+    if n > 0 { std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "" } else { "" }
+}

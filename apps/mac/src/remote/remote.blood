@@ -1,0 +1,149 @@
+/// The remote control's service: turned on and off with the setting, its devices and its pairing code, and what goes
+/// back and forth. The encryption, the keys and the connections are the shim's (`ffi/remote.m`), the messages
+/// themselves `packages/remote`'s, and what they mean here is in `remote_session.blood`.
+namespace daw
+
+pub struct PairedDevice { id: str, name: str }
+
+pub struct Remote {
+    /// The service was started. Whether it should be is in the settings.
+    on: bool = false
+    /// The settings panel shows the devices.
+    page: bool = false
+    status: RemoteStatus = RemoteStatus {}
+    devices: Vec<PairedDevice> = []
+    /// Shown until a device has used it, or it is no longer valid. It is written nowhere else.
+    code: str = ""
+    /// The code was asked for, and the service has not said yet that it is valid.
+    code_new: bool = false
+    /// `status.joined` as it was when everything was sent last.
+    told: u32 = 0
+    /// What the devices were sent last, and when.
+    state_text: str = ""
+    meters_text: str = ""
+    state_ms: u64 = 0
+    meters_ms: u64 = 0
+}
+
+/// While something moves the state goes out at most this often, and the meters.
+priv const STATE_MS: u64 = 40
+priv const METERS_MS: u64 = 60
+/// As many commands as can wait in the shim: no device can hold up the window for longer.
+priv const MOST_COMMANDS: u64 = 128
+
+/// Runs after every message. Commands are only taken with a tick, so that none is carried out within another.
+pub fn serve_remote(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.settings.remote_on != s.remote.on {
+        s.remote = Remote { on: s.settings.remote_on, page: s.remote.page }
+        if s.remote.on { Audio.remote_start(MAX_REMOTE_COMMAND.to_u32()) } else { Audio.remote_stop() }
+    }
+    if !s.remote.on { return }
+    read_remote_status(mut s)
+    if ticked { take_commands(mut s) }
+    tell_devices(mut s)
+}
+
+priv fn read_remote_status(mut s: State) needs { Audio } {
+    let was = s.remote.status
+    let now = RemoteStatus {}
+    Audio.remote_status(mut now)
+    s.remote.status = now
+    if now.changes != was.changes {
+        s.remote.devices.clear()
+        for i in 0..now.devices {
+            let id = device_text(i, 0)
+            if id != "" { s.remote.devices.push(PairedDevice { id, name: device_text(i, 1) }) }
+        }
+    }
+    // A code counts only while somebody can see it.
+    if s.remote.code == "" {
+        if now.pairing != 0 { Audio.remote_pair_cancel() }
+        return
+    }
+    if now.pairing != 0 { s.remote.code_new = false } else if !s.remote.code_new || now.status != 0 { s.remote.code = "" }
+    if !s.show_settings || !s.remote.page { cancel_pairing(mut s) }
+}
+
+priv fn device_text(ix: u32, field: u32) -> str needs { Audio } {
+    let room = Vec.filled<u8>(256, 0)
+    let n = Audio.remote_device(ix, field, mut room.items.slice_mut(0, 256))
+    if n <= 0 { "" } else { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" }
+}
+
+pub fn pair_device(mut s: State) needs { Audio } {
+    if !s.remote.on { return }
+    let room = Vec.filled<u8>(PAIRING_CODE_LEN, 0)
+    let status = Audio.remote_pair(std.bytes.of_str(PAIRING_LETTERS), mut room.items.slice_mut(0, PAIRING_CODE_LEN))
+    if status != 0 { s.message = "No pairing code could be made (status $status)"; return }
+    s.remote.code = std.text.from_utf8_slice(room.view_of()) ?? ""
+    s.remote.code_new = true
+}
+
+pub fn cancel_pairing(mut s: State) needs { Audio } {
+    s.remote.code = ""
+    Audio.remote_pair_cancel()
+}
+
+priv fn take_commands(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let room = Vec.filled<u8>(MAX_REMOTE_COMMAND, 0)
+    for _ in 0..MOST_COMMANDS {
+        let link: u32 = 0
+        let pairing: u32 = 0
+        let n = Audio.remote_next(mut link, mut pairing, mut room.items.slice_mut(0, MAX_REMOTE_COMMAND))
+        if n <= 0 { return }
+        let text = room.slice(0, n.to_u64())
+        if pairing != 0 { admit_device(link, text) } else { reply_to(link, obey(mut s, text)) }
+    }
+}
+
+/// Lets a device in that knew the code. The shim keeps its key, and only then sends the reply.
+priv fn admit_device(link: u32, text: Vec<u8>) needs { Audio } {
+    try {
+        let ask = read_pair_request(text.view_of())?
+        let reply = std.json.encode(RemotePaired { id: ask.id, ..RemotePaired {} })
+        Audio.remote_admit(link, std.bytes.of_str(ask.name), std.bytes.of_str(reply))
+    } catch { RemoteRefused { id, why } => reply_to(link, RemoteAnswer { id, why: why.format(), ..RemoteAnswer {} }) }
+}
+
+priv fn reply_to(link: u32, a: RemoteAnswer) needs { Audio } { Audio.remote_send(link, SEND_ANSWER, std.bytes.of_str(std.json.encode(a))) }
+
+/// Carries out one command, or says why not.
+priv fn obey(mut s: State, text: Vec<u8>) -> RemoteAnswer needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let id: u64 = 0
+    try {
+        let r = read_remote_command(text.view_of())?
+        id = r.id
+        let was = s.engine.recording != 0
+        for m in move s.messages_for(r.command)? { update(mut s, m) }
+        if r.command == .Record && !was && s.engine.recording == 0 { fail RemoteRefusal.Failed }
+        RemoteAnswer { id, ..RemoteAnswer {} }
+    } catch {
+        RemoteRefused { id, why } => RemoteAnswer { id, why: why.format(), ..RemoteAnswer {} }
+        why => RemoteAnswer { id, why: why.format(), ..RemoteAnswer {} }
+    }
+}
+
+/// Sends what has changed. Whoever has just come gets everything, and so do the others once more.
+priv fn tell_devices(mut s: State) needs { Audio } {
+    let now = s.remote.status
+    if now.clients == 0 { s.remote.state_text = ""; s.remote.meters_text = ""; return }
+    if now.joined != s.remote.told { s.remote.told = now.joined; s.remote.state_text = ""; s.remote.meters_text = "" }
+    // There is always another tick soon while something moves, and only then may this wait for it.
+    let at = s.engine.now_ms
+    if s.remote.state_text == "" || at >= s.remote.state_ms + STATE_MS || !s.animates() {
+        let text = std.json.encode(remote_state(s))
+        if text != s.remote.state_text {
+            Audio.remote_send(REMOTE_ALL, SEND_STATE, std.bytes.of_str(text))
+            s.remote.state_text = text
+            s.remote.state_ms = at
+        }
+    }
+    if s.remote.meters_text == "" || at >= s.remote.meters_ms + METERS_MS || !s.animates() {
+        let text = std.json.encode(remote_meters(s))
+        if text != s.remote.meters_text {
+            Audio.remote_send(REMOTE_ALL, SEND_METERS, std.bytes.of_str(text))
+            s.remote.meters_text = text
+            s.remote.meters_ms = at
+        }
+    }
+}

@@ -1,0 +1,143 @@
+namespace daw
+
+priv fn command_in(text: str) -> RemoteCommand fails { RemoteRefused } { read_remote_command(std.bytes.of_str(text))?.command }
+
+/// Why a message is refused, or nothing if it is not.
+priv fn refusal(text: str) -> Option<RemoteRefusal> {
+    try { let _ = command_in(text)?; .None } catch { RemoteRefused { why, .. } => .Some(why) }
+}
+
+/// Why news are refused, or nothing if they are not.
+priv fn news_refusal(text: str) -> Option<RemoteRefusal> {
+    try { let _ = read_remote_news(std.bytes.of_str(text))?; .None } catch { why => .Some(why) }
+}
+
+test "every command is read as it was written" {
+    let all: Vec<RemoteCommand> = [
+        .Play, .Stop, .Record, .Undo, .Release, .Locate { frame: 48000 }, .Loop { on: false }, .LoopBars { on: true, from: 2, to: 6 }, .Tempo { bpm: 97.5 }
+        .Arm { track: 3, on: true }, .Mute { track: 3, on: false }, .Solo { track: 64, on: true }, .Fader { track: 0, db: -60.0 }, .Fader { track: 1, db: 6.0 }, .Pan { track: 2, pan: -1.0 }
+    ]
+    for i in 0..all.len() {
+        let r = read_remote_command(std.bytes.of_str(write_remote_command(i + 1, all[i])))?
+        assert r.id == i + 1
+        assert r.command == all[i]
+    }
+}
+
+test "a command of a newer version is refused whatever else is in it, and says which it was" {
+    let text = r#"{"v":2,"id":9,"cmd":{"play":true},"track":"first"}"#
+    let got = try { let _ = read_remote_command(std.bytes.of_str(text))?; Option<RemoteRefused>.None } catch { r => .Some(r) }
+    assert got == .Some(RemoteRefused { id: 9, why: .Version })
+    assert refusal(r#"{"v":18446744073709551615,"cmd":"play"}"#) == .Some(.Version)
+}
+
+test "a command without a version is refused" {
+    assert refusal(r#"{"cmd":"play"}"#) == .Some(.Version)
+    assert refusal(r#"{"v":0,"cmd":"play"}"#) == .Some(.Version)
+}
+
+test "what is not on the list is refused" {
+    for cmd in ["", "Play", "play ", "open", "save", "export", "quit", "delete", "import", "do", "pair", "TogglePlay"] {
+        assert refusal("{\"v\":1,\"cmd\":\"$cmd\"}") == .Some(.Unknown)
+    }
+}
+
+test "what is no message is refused" {
+    let deep = ""
+    for _ in 0..900 { deep.push("[") }
+    let cases: Vec<str> = [
+        "", " ", "null", "[]", "1", "\"play\"", "{", "}", "{\"v\":1", "{\"v\":1}", "{\"v\":1,\"cmd\":null}", "{\"v\":1,\"cmd\":[\"play\"]}", "{\"v\":-1,\"cmd\":\"play\"}", "{\"v\":1.5,\"cmd\":\"play\"}"
+        "{\"v\":1,\"cmd\":\"play\"}{\"v\":1,\"cmd\":\"stop\"}", "{\"v\":1,\"cmd\":\"play\"} x", "GET / HTTP/1.1\r\n\r\n", deep.clone(), "{\"v\":1,\"cmd\":\"play\",\"more\":$deep"
+    ]
+    for text in cases { assert refusal(text) == .Some(.Malformed) }
+    // Not UTF-8, and a zero in the middle.
+    let (not_utf8, zero): (Vec<u8>, Vec<u8>) = ([0x22, 0xff, 0xfe, 0x22], [0x7b, 0x00, 0x7d])
+    for bad in [not_utf8, zero] { assert try { let _ = read_remote_command(bad.view_of())?; false } catch { RemoteRefused { why, .. } => why == .Malformed } }
+}
+
+test "a missing field or one of the wrong type is refused" {
+    let cases = [
+        r#""cmd":"mute","track":1"#, r#""cmd":"mute","on":true"#, r#""cmd":"mute","track":"1","on":true"#, r#""cmd":"mute","track":-1,"on":true"#, r#""cmd":"mute","track":1,"on":1"#
+        r#""cmd":"mute","track":1,"on":null"#, r#""cmd":"locate""#, r#""cmd":"locate","frame":-1"#, r#""cmd":"locate","frame":1.5"#, r#""cmd":"locate","frame":99999999999999999999999"#
+        r#""cmd":"loop""#, r#""cmd":"loop","on":true,"from":1"#, r#""cmd":"tempo""#, r#""cmd":"tempo","bpm":"fast""#, r#""cmd":"fader","track":1"#, r#""cmd":"pan","pan":0"#
+    ]
+    for text in cases { assert refusal("{\"v\":1,$text}") == .Some(.Malformed) }
+}
+
+test "numbers out of range are refused" {
+    let cases = [
+        r#""cmd":"locate","frame":4147200001"#, r#""cmd":"loop","on":true,"from":4,"to":4"#, r#""cmd":"loop","on":true,"from":5,"to":4"#, r#""cmd":"loop","on":true,"from":0,"to":100001"#
+        r#""cmd":"tempo","bpm":0"#, r#""cmd":"tempo","bpm":-120"#, r#""cmd":"tempo","bpm":1001"#, r#""cmd":"fader","track":1,"db":6.01"#, r#""cmd":"fader","track":1,"db":-61"#
+        r#""cmd":"pan","track":1,"pan":1.01"#, r#""cmd":"pan","track":1,"pan":-2"#
+    ]
+    for text in cases { assert refusal("{\"v\":1,$text}") == .Some(.Value) }
+    // More than an f32 holds: refused either way, never infinity.
+    for x in ["1e39", "-1e39", "1e999"] { assert refusal("{\"v\":1,\"cmd\":\"fader\",\"track\":1,\"db\":$x}").is_some() }
+}
+
+test "a message that is too long is refused unread" {
+    let text = r#"{"v":1,"cmd":"play"}"#
+    while text.len() < MAX_REMOTE_COMMAND { text.push(" ") }
+    assert command_in(text)? == .Play
+    text.push(" ")
+    assert refusal(text) == .Some(.TooLong)
+}
+
+test "a field that is not known yet does no harm" {
+    assert command_in(r#"{"v":1,"cmd":"play","later":{"a":[1,2]}}"#)? == .Play
+}
+
+test "a pairing code is read as people type it" {
+    let code: Option<str> = .Some("0123456789ABCDEF")
+    assert pairing_code("0123456789ABCDEF") == code
+    assert pairing_code("0123 4567 89ab cdef") == code
+    assert pairing_code(" oi23-4567-89AB-CDEF ") == code
+    assert pairing_code("0l23456789abcdef") == code
+    assert code_groups("0123456789ABCDEF") == "0123 4567 89AB CDEF"
+    assert pairing_code(code_groups("ZYXWVTSRQPNMKJHG")) == .Some("ZYXWVTSRQPNMKJHG")
+    for wrong in ["", "0123", "0123456789ABCDEF0", "U123456789ABCDEF", "0123456789ABCDE!", "0123456789ABCDEé"] { assert pairing_code(wrong) == .None }
+    assert PAIRING_LETTERS.len() == 32
+}
+
+test "a request to pair gives a name that can be shown" {
+    let ask = read_pair_request(std.bytes.of_str(write_pair_request(4, "Kim's \"phone\"")))?
+    assert ask == PairRequest { id: 4, name: "Kim's \"phone\"" }
+    assert device_name("a\nb\u{202e}c\u{0}d") == "abcd"
+    assert device_name(" \n ") == "Unnamed device"
+    let long = ""
+    for _ in 0..100 { long.push("ü") }
+    assert device_name(long).len() == MAX_DEVICE_NAME * 2
+}
+
+test "nothing but a request to pair is one" {
+    for text in ["", "{}", r#"{"v":1,"cmd":"play"}"#, r#"{"v":1,"cmd":"play","name":"x"}"#, r#"{"v":1,"cmd":"pair"}"#, r#"{"v":2,"cmd":"pair","name":"x"}"#] {
+        assert try { let _ = read_pair_request(std.bytes.of_str(text))?; false } catch { RemoteRefused { .. } => true }
+    }
+    assert refusal(write_pair_request(1, "x")) == .Some(.Unknown)
+}
+
+test "the state is read as it was written" {
+    let s = RemoteState { project: "Demo \"1\"", playing: true, loop_to: 4, undo: "Volume", tracks: [RemoteTrack { id: 7, name: "Bass", kind: "midi", db: -3.5, pan: 0.25, mute: true, solo: false, arm: true }], ..RemoteState {} }
+    assert read_remote_news(std.bytes.of_str(std.json.encode(s)))? is .State(got) && got == s
+    let m = RemoteMeters { position: 96000, meters: [RemoteMeter { id: 7, l: 0.5, r: 0.25 }], ..RemoteMeters {} }
+    assert read_remote_news(std.bytes.of_str(std.json.encode(m)))? is .Meters(got) && got == m
+    assert read_remote_news(std.bytes.of_str(std.json.encode(RemoteAnswer { id: 3, why: "track", ..RemoteAnswer {} })))? is .Answer(a) && a.id == 3 && a.why == "track"
+    assert read_remote_news(std.bytes.of_str(std.json.encode(RemotePaired { id: 1, ..RemotePaired {} })))? is .Paired { id: 1 }
+}
+
+test "news of a newer version, an unknown kind or no kind are told apart" {
+    assert news_refusal(r#"{"v":2,"news":"state"}"#) == .Some(.Version)
+    assert news_refusal(r#"{"v":1,"news":"lyrics"}"#) == .Some(.Unknown)
+    assert news_refusal(r#"{"v":1,"news":"state","tracks":7}"#) == .Some(.Malformed)
+    assert news_refusal("[") == .Some(.Malformed)
+}
+
+test "the largest session fits into one message" {
+    // Nothing that is left of a name takes more than the four bytes of these.
+    let wide = ""
+    for _ in 0..MAX_REMOTE_NAME * 2 { wide.push("😀") }
+    let name = clean_line(wide, MAX_REMOTE_NAME)
+    let s = RemoteState { project: name.clone(), undo: name.clone(), ..RemoteState {} }
+    for i in 0..MAX_TRACKS { s.tracks.push(RemoteTrack { id: MAX_FRAMES + i, name: name.clone(), kind: "audio", db: -59.999, pan: -0.999, mute: false, solo: false, arm: false }) }
+    assert std.json.encode(s).len() < MAX_REMOTE_NEWS
+}

@@ -1,0 +1,233 @@
+namespace companion
+
+/// What a session does not hold, a plugin iOS lacks, and a field this code does not know.
+priv const BEYOND: str = r#""record_offset_ms":3.5,"loop_merge":true,"snap":"1/8","export":{"bits":16},"roll":{"grid":480},"master_inserts":[{"slot":0,"id":"aufx-mac0-Test","name":"Mac only","state":"AAEC"}],"later":{"mute":false}"#
+
+pub fn text_of(name: str, version: u64 = 7) -> str {
+    let out = r#"{"bpm":120,"metronome":false,"loop_on":false,"loop_from":0,"loop_to":4,"master_db":0,"tracks":[{"name":""#
+    out.push(name)
+    out.push(r#"","db":0,"pan":0,"mute":false,"solo":false}],"clips":[{"track":0,"file":"a.wav","start":0,"frames":9},{"track":0,"file":"b.wav","start":9,"frames":9}],"#)
+    out.push(BEYOND)
+    out.push(",\"version\":$version}")
+    out
+}
+
+pub fn hear(mut a: App, what: u32, n: i32 = 0, text: str = "") { hear_files(mut a, what, n, std.bytes.of_str(text)) }
+
+/// What the app has asked the host for since the last time, by number.
+pub fn asked(mut a: App) -> Vec<u32> { [w.what for w in std.mem.take(mut a.files.wishes)] }
+
+/// An app with the project Song open.
+pub fn opened_song() -> App {
+    let a = open_project(text_of("Example"))
+    hear(mut a, OPENED, 0, "Song\0${text_of("Voice")}")
+    hear(mut a, FOLDER, 0, "/songs/Song")
+    a
+}
+
+/// Song with its track muted, and Save pressed.
+pub fn saving() -> App {
+    let a = opened_song()
+    update_files(mut a, .Mute { track: 0 })
+    update_files(mut a, .Save)
+    let _ = asked(mut a)
+    a
+}
+
+test "a folder is opened, remembered, and only its audio is asked for" {
+    let a = opened_song()
+    assert a.files.name == "Song" && !a.files.edited && a.muted(0) == .Some(false)
+    assert a.files.wishes[2].a == "a.wav\0b.wav"
+    assert asked(mut a) == [DRAFT, ACCEPT, GET_AUDIO]
+    hear(mut a, AUDIO, 0, "/songs/Song\0a.wav")
+    assert a.files.status() == "Getting audio, 1 of 2"
+    hear(mut a, AUDIO, 1, "/songs/Song\0b.wav")
+    assert a.files.status() == "1 of 2 audio files missing" && a.files.lacks("b.wav") && !a.files.lacks("a.wav")
+}
+
+test "a damaged or newer project is refused, and the one before stays" {
+    for text in ["{", text_of("X", 8), text_of("X").replace("\"track\":0", "\"track\":5")] {
+        let a = opened_song()
+        let _ = asked(mut a)
+        hear(mut a, OPENED, 0, "Other\0$text")
+        assert a.files.name == "Song" && a.files.text == text_of("Voice")
+        assert a.files.wishes[0].a.starts_with("Other was not opened")
+        assert asked(mut a) == [ASK]
+    }
+}
+
+test "saving a muted track writes the same text with one word changed" {
+    let a = saving()
+    hear(mut a, THERE, 1, text_of("Voice"))
+    assert a.files.wishes[0].a == KEPT_OWN
+    assert a.files.wishes[0].b == text_of("Voice").replace("\"mute\":false,\"solo\"", "\"mute\":true,\"solo\"")
+    assert asked(mut a) == [WRITE]
+    hear(mut a, WRITTEN)
+    assert !a.files.edited && asked(mut a) == [DRAFT]
+    // The next one compares with what was written.
+    update_files(mut a, .Mute { track: 0 })
+    let written = text_of("Voice").replace("\"mute\":false,\"solo\"", "\"mute\":true,\"solo\"")
+    update_files(mut a, .Save)
+    hear(mut a, THERE, 1, written)
+    assert asked(mut a) == [DRAFT, LOOK, WRITE]
+}
+
+test "muting and muting back leaves nothing to save" {
+    let a = opened_song()
+    update_files(mut a, .Mute { track: 0 })
+    assert a.files.edited
+    update_files(mut a, .Mute { track: 0 })
+    assert !a.files.edited && a.files.text == text_of("Voice")
+}
+
+test "a change made while the last one is written is still to be saved" {
+    let a = saving()
+    hear(mut a, THERE, 1, text_of("Voice"))
+    update_files(mut a, .Mute { track: 0 })
+    hear(mut a, WRITTEN)
+    assert a.files.edited && a.muted(0) == .Some(false)
+}
+
+test "a file that has changed is not replaced without asking" {
+    let a = saving()
+    hear(mut a, THERE, 1, text_of("Mac"))
+    assert asked(mut a) == [ASK]
+    // Cancel, the last answer, changes nothing.
+    hear(mut a, ANSWERED, 2)
+    assert a.files.edited && asked(mut a) == []
+    update_files(mut a, .Save)
+    hear(mut a, THERE, 1, text_of("Mac"))
+    let _ = asked(mut a)
+    // Replace keeps the other one under another name than the app's own last version.
+    hear(mut a, ANSWERED, 1)
+    assert a.files.wishes[0].a == KEPT_OTHER
+    assert asked(mut a) == [WRITE]
+    // It has changed once more since the user was asked: ask again.
+    hear(mut a, CHANGED)
+    hear(mut a, THERE, 1, text_of("Third"))
+    assert asked(mut a) == [LOOK, ASK]
+}
+
+test "keeping both makes a project of its own with all audio and goes on there" {
+    let a = saving()
+    let mine = a.files.text.clone()
+    hear(mut a, THERE, 1, text_of("Mac"))
+    let _ = asked(mut a)
+    hear(mut a, ANSWERED, 0)
+    assert a.files.wishes[0].a == "Song iPhone\0a.wav\0b.wav" && a.files.wishes[0].b == mine
+    // Until it is there, the change is still kept, also if the user gives up.
+    hear(mut a, CANCELLED)
+    assert a.files.edited && asked(mut a) == [COPY]
+    update_files(mut a, .Save)
+    hear(mut a, THERE, 1, text_of("Mac"))
+    hear(mut a, ANSWERED, 0)
+    hear(mut a, COPIED)
+    assert asked(mut a) == [LOOK, ASK, COPY, OPEN_COPY]
+    hear(mut a, OPENED, 0, "Song iPhone\0$mine")
+    assert a.files.name == "Song iPhone" && !a.files.edited && a.muted(0) == .Some(true)
+}
+
+test "a damaged or newer file is never written over" {
+    for text in ["", "{\"version\":7", text_of("Mac", 8)] {
+        let a = saving()
+        hear(mut a, THERE, 1, text)
+        assert !a.files.wishes[0].a.contains("Replace")
+        for answer in [1i32, 2] { hear(mut a, ANSWERED, answer) }
+        assert asked(mut a) == [ASK]
+    }
+}
+
+test "a failed save keeps the change, and says so" {
+    let a = saving()
+    hear(mut a, THERE, 1, text_of("Voice"))
+    hear(mut a, FAILED, 0, "The disk is full.")
+    assert a.files.edited && a.files.step is .Idle
+    assert a.files.wishes[1].a.contains("The disk is full.")
+    let b = saving()
+    hear(mut b, GONE)
+    assert b.files.edited && b.files.wishes[0].a.contains("not there any more")
+}
+
+test "opening another project asks about changes first, and saves them before" {
+    let a = opened_song()
+    update_files(mut a, .Mute { track: 0 })
+    let _ = asked(mut a)
+    update_files(mut a, .Open)
+    assert asked(mut a) == [ASK]
+    hear(mut a, ANSWERED, 2)
+    assert asked(mut a) == [] && a.files.edited
+    update_files(mut a, .Open)
+    hear(mut a, ANSWERED, 0)
+    hear(mut a, THERE, 1, text_of("Voice"))
+    hear(mut a, WRITTEN)
+    assert asked(mut a) == [ASK, LOOK, WRITE, DRAFT, PICK]
+    // Nothing can be changed that the other project would then replace.
+    update_files(mut a, .Mute { track: 0 })
+    assert !a.files.edited && asked(mut a) == []
+}
+
+test "a change made while saving before another project is saved too" {
+    let a = opened_song()
+    update_files(mut a, .Mute { track: 0 })
+    let _ = asked(mut a)
+    update_files(mut a, .Open)
+    hear(mut a, ANSWERED, 0)
+    hear(mut a, THERE, 1, text_of("Voice"))
+    let first = a.files.text.clone()
+    update_files(mut a, .Mute { track: 0 })
+    hear(mut a, WRITTEN)
+    hear(mut a, THERE, 1, first)
+    assert a.files.writing == text_of("Voice")
+    hear(mut a, WRITTEN)
+    assert !a.files.edited && asked(mut a) == [ASK, LOOK, WRITE, DRAFT, DRAFT, LOOK, WRITE, DRAFT, PICK]
+}
+
+test "changes the app was ended with come back, and still know the file they were made to" {
+    let a = opened_song()
+    let _ = asked(mut a)
+    update_files(mut a, .Mute { track: 0 })
+    let draft = a.files.wishes[0].b.clone()
+    // The project was saved on the Mac meanwhile.
+    let b = open_project(text_of("Example"))
+    hear(mut b, STARTED, 1, draft)
+    hear(mut b, OPENED, 0, "Song\0${text_of("Mac")}")
+    assert b.files.edited && b.muted(0) == .Some(true) && asked(mut b) == [LAST, ACCEPT, GET_AUDIO]
+    update_files(mut b, .Save)
+    hear(mut b, THERE, 1, text_of("Mac"))
+    assert asked(mut b) == [LOOK, ASK]
+    // Its folder was renamed.
+    let e = open_project(text_of("Example"))
+    hear(mut e, STARTED, 1, draft)
+    hear(mut e, OPENED, 0, "New name\0${text_of("Voice")}")
+    assert e.files.name == "New name" && e.files.edited
+    // Its folder cannot be reached.
+    let c = open_project(text_of("Example"))
+    hear(mut c, STARTED, 1, draft)
+    hear(mut c, NOT_OPENED, 0, "Song\0Gone.")
+    assert c.files.name == "Song" && c.files.edited && c.files.status() == "2 of 2 audio files missing"
+    // The user does not wait for it to be downloaded.
+    let d = open_project(text_of("Example"))
+    hear(mut d, STARTED, 1, draft)
+    update_files(mut d, .Open)
+    assert d.files.edited && asked(mut d) == [LAST, ASK]
+}
+
+test "a project that was changed elsewhere is shown anew when the app comes back" {
+    let a = opened_song()
+    let _ = asked(mut a)
+    hear(mut a, RETURNED)
+    hear(mut a, THERE, 1, text_of("Mac"))
+    let .Some(t) = a.timeline else { return }
+    assert t.project.tracks[0].name == "Mac" && !a.files.edited
+}
+
+test "the other version of two offline ones becomes a project of its own" {
+    let a = opened_song()
+    let _ = asked(mut a)
+    hear(mut a, VERSION, 0, "Mac, today\0${text_of("Mac")}")
+    hear(mut a, ANSWERED, 0)
+    assert a.files.wishes[1].a == "Song 2\0a.wav\0b.wav" && a.files.wishes[1].b == text_of("Mac")
+    // Only then does iCloud let go of it.
+    hear(mut a, COPIED)
+    assert asked(mut a) == [ASK, COPY, RESOLVED] && a.files.name == "Song"
+}

@@ -60,18 +60,18 @@ pub const FADE_GRIP: f32 = 14.0
 pub const NEW_VELOCITY: u32 = 100
 
 /// The clip the piano roll shows.
-pub fn State.roll_clip(s: State) -> Option<u64> { if s.selected is .Some(.Midi { ix }) { .Some(ix) } else { .None } }
+pub fn State.roll_clip(s: State) -> Option<u64> { if s.arrange.selected is .Some(.Midi { ix }) { .Some(ix) } else { .None } }
 
-priv fn sync_clip(s: State, ix: u64) needs { Audio, std.sys.Stdio } { sync_notes(s, s.midi_clips[ix].track) }
+priv fn sync_clip(s: State, ix: u64) needs { Audio, std.sys.Stdio } { sync_notes(s, s.session.midi_clips[ix].track) }
 
 /// Stops the note being auditioned, and starts another on the track the piano roll edits.
 pub fn audition(mut s: State, pitch: Option<u32>) needs { Audio } {
-    let track = if s.roll_clip() is .Some(ix) { s.midi_clips[ix].track } else { s.selected_track }
+    let track = if s.roll_clip() is .Some(ix) { s.session.midi_clips[ix].track } else { s.selected_track }
     let next: Option<Audition> = if pitch is .Some(p) { .Some(Audition { track, pitch: p }) } else { .None }
     if next == s.audition { return }
     if s.audition is .Some(old) { Audio.midi_send(old.track.to_u32(), 0x80, old.pitch, 0) }
     s.audition = .None
-    if next is .Some(new) && s.tracks[track].is_midi() {
+    if next is .Some(new) && s.session.tracks[track].is_midi() {
         Audio.midi_send(new.track.to_u32(), 0x90, new.pitch, NEW_VELOCITY)
         s.audition = next
     }
@@ -95,28 +95,28 @@ priv fn take_event(mut s: State, e: TakeEvent) {
     let pitch = e.a.to_u32()
     let gone = e.status == SOURCE_GONE
     if gone || kind == 0x80 || kind == 0x90 {
-        for k in mut s.take_notes { if k.end == 0 && k.source == source && (gone || (k.pitch == pitch && k.channel == channel)) { k.end = std.num.max(e.frame, k.start + 1) } }
+        for k in mut s.record.take_notes { if k.end == 0 && k.source == source && (gone || (k.pitch == pitch && k.channel == channel)) { k.end = std.num.max(e.frame, k.start + 1) } }
     }
     if gone {
         let latest: Vec<Control> = []
-        for t in s.take_controls { if t.source == source { keep_latest(mut latest, t.c) } }
-        for c in latest { if c.let_go() is .Some(r) { s.take_controls.push(TakeControl { c: Control { at: e.frame, ..r }, source }) } }
+        for t in s.record.take_controls { if t.source == source { keep_latest(mut latest, t.c) } }
+        for c in latest { if c.let_go() is .Some(r) { s.record.take_controls.push(TakeControl { c: Control { at: e.frame, ..r }, source }) } }
     } else if kind == 0x90 && e.b > 0 {
-        s.take_notes.push(TakeNote { start: e.frame, pitch, velocity: e.b.to_u32(), channel, source })
+        s.record.take_notes.push(TakeNote { start: e.frame, pitch, velocity: e.b.to_u32(), channel, source })
     } else if kind == CONTROL_CHANGE || kind == PRESSURE || kind == PITCH_BEND {
-        s.take_controls.push(TakeControl { c: Control { at: e.frame, status: kind, channel, a: pitch, b: e.b.to_u32() }, source })
+        s.record.take_controls.push(TakeControl { c: Control { at: e.frame, status: kind, channel, a: pitch, b: e.b.to_u32() }, source })
     }
 }
 
 pub const OFFSET_MOST: f32 = 100.0
 
 /// `at` on the timeline, earlier by the record offset.
-priv fn State.earlier(s: State, at: u64) -> u64 { std.num.max(at.to_i64() - (s.record_offset_ms * 48.0).round().to_i64(), 0).to_u64() }
+priv fn State.earlier(s: State, at: u64) -> u64 { std.num.max(at.to_i64() - (s.record.offset_ms * 48.0).round().to_i64(), 0).to_u64() }
 
 /// Where a recording that arrived at `start` goes, and how much of its beginning has no place there,
 /// because it would come before the timeline or before the loop `from` to `to` it was made in.
 pub fn State.placed(s: State, start: u64, from: u64, to: u64) -> (u64, u64) {
-    let place = (start.to_i64() - (s.record_offset_ms * 48.0).round().to_i64())
+    let place = (start.to_i64() - (s.record.offset_ms * 48.0).round().to_i64())
     let first = if to > from && start >= from && start < to { from.to_i64() } else { 0 }
     let skip = std.num.max(first - place, 0)
     ((place + skip).to_u64(), skip.to_u64())
@@ -145,7 +145,7 @@ priv fn State.pass_tick(s: State, p: Pass, frame: u64) -> u64 { s.ticks_at(p.pla
 /// there, and pedals that were down before it are down from its start.
 priv fn State.played_in(s: State, p: Pass) -> MidiTake {
     let t = MidiTake {}
-    for n in s.take_notes {
+    for n in s.record.take_notes {
         let start = std.num.max(s.earlier(n.start), if n.start >= p.lo && p.place == p.lo { p.lo } else { 0 })
         if start < p.lo || start >= p.hi { continue }
         let end = std.num.min(if n.end == 0 { p.hi } else { s.earlier(n.end) }, p.hi)
@@ -154,7 +154,7 @@ priv fn State.played_in(s: State, p: Pass) -> MidiTake {
     }
     let latest: Vec<Control> = []
     let begun = false
-    for e in s.take_controls {
+    for e in s.record.take_controls {
         let at = s.earlier(e.c.at)
         if at >= p.hi { continue }
         if at >= p.lo && !begun {
@@ -177,7 +177,7 @@ pub fn State.live_notes(s: State) -> Vec<Sound> {
     let all = passes_of(span, e.cycle_from, e.cycle_to)
     let p = all[all.len() - 1]
     let out: Vec<Sound> = []
-    for n in s.take_notes {
+    for n in s.record.take_notes {
         let end = std.num.min(if n.end == 0 { p.hi } else { n.end }, p.hi)
         if n.start >= p.lo && end > n.start { out.push(Sound { start: p.place + n.start - p.lo, end: p.place + end - p.lo, pitch: n.pitch, velocity: n.velocity }) }
     }
@@ -218,14 +218,14 @@ pub fn finish_midi_take(mut s: State, track: u64, span: EngineClip) needs { Audi
         let t = s.played_in(p)
         // What was only held on from an earlier pass is nothing new.
         let new = !t.notes.is_empty()
-        for e in s.take_controls { new = new || (s.earlier(e.c.at) >= p.lo && s.earlier(e.c.at) < p.hi) }
+        for e in s.record.take_controls { new = new || (s.earlier(e.c.at) >= p.lo && s.earlier(e.c.at) < p.hi) }
         if new {
             passes.push(p)
             played.push(t)
         }
     }
-    s.take_notes.clear()
-    s.take_controls.clear()
+    s.record.take_notes.clear()
+    s.record.take_controls.clear()
     if played.is_empty() {
         s.message = "Nothing was played"
         return
@@ -239,20 +239,20 @@ pub fn finish_midi_take(mut s: State, track: u64, span: EngineClip) needs { Audi
         for e in t.controls { last = std.num.max(last, e.at) }
     }
     let into: Option<u64> = .None
-    for i in 0..s.midi_clips.len() {
-        let c = s.midi_clips[i]
+    for i in 0..s.session.midi_clips.len() {
+        let c = s.session.midi_clips[i]
         if c.track == track && c.loop_len == 0 && from >= c.start && from < c.end() { into = .Some(i) }
     }
     if into is .None {
         let start = from / BAR_TICKS * BAR_TICKS
-        s.midi_clips.push(MidiClip { track, start, len: BAR_TICKS })
+        s.session.midi_clips.push(MidiClip { track, start, len: BAR_TICKS })
     }
-    let ix = into ?? s.midi_clips.len() - 1
-    let c = s.midi_clips[ix].clone()
+    let ix = into ?? s.session.midi_clips.len() - 1
+    let c = s.session.midi_clips[ix].clone()
     if last > c.end() { c.len = up_to(last, BAR_TICKS) - c.start }
     c.select_only(.None)
     s.message = "Recorded $count note(s)"
-    if cycles && !s.loop_merge {
+    if cycles && !s.record.loop_merge {
         // Each take keeps what the clip had outside the stretch it was recorded over.
         let base = MidiClip { takes: [], take: 0, ..c.clone() }
         let added: u64 = 0
@@ -268,7 +268,7 @@ pub fn finish_midi_take(mut s: State, track: u64, span: EngineClip) needs { Audi
             s.message = "A clip holds at most $MAX_TAKES takes: ${played.len() - added} passes were left out"
         }
     } else { for t in played { c.merge(t) } }
-    s.midi_clips[ix] = c
+    s.session.midi_clips[ix] = c
     select_clip(mut s, .None)
     select_clip(mut s, .Some(.Midi { ix }))
     sync_clip(s, ix)
@@ -287,16 +287,16 @@ pub fn choose_midi_take(mut s: State, take: u64) needs { Audio, std.sys.Stdio } 
         s.message = "Select a MIDI clip to choose its take"
         return
     }
-    if s.midi_clips[ix].take_count() < 2 {
+    if s.session.midi_clips[ix].take_count() < 2 {
         s.message = "This clip has one take: record over a loop for more"
         return
     }
     s.drag = .Nothing
     audition(mut s, .None)
-    s.midi_clips[ix].choose_take(take)
-    s.midi_clips[ix].select_only(.None)
+    s.session.midi_clips[ix].choose_take(take)
+    s.session.midi_clips[ix].select_only(.None)
     sync_clip(s, ix)
-    s.message = "Take ${s.midi_clips[ix].take + 1} of ${s.midi_clips[ix].take_count()}"
+    s.message = "Take ${s.session.midi_clips[ix].take + 1} of ${s.session.midi_clips[ix].take_count()}"
 }
 
 /// Learns the names of the connected MIDI sources after one has come or gone.
@@ -344,6 +344,6 @@ pub fn toggle_typing(mut s: State) needs { Audio } {
     }
     let live = s.armed_midi().is_some()
     if live { s.message = "Musical typing on: A to ' play, Z and X change octave" }
-    else if s.engine.recording == 0 && s.tracks[s.selected_track].is_midi() { arm_track(mut s, s.selected_track, true) }
+    else if s.engine.recording == 0 && s.session.tracks[s.selected_track].is_midi() { arm_track(mut s, s.selected_track, true) }
     else { s.message = "Musical typing on: arm a MIDI track to hear it" }
 }

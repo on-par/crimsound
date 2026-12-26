@@ -6,12 +6,15 @@ A native macOS multitrack recorder and MIDI sequencer, written in Blood 0.0.22 w
 make setup                           # first time on a Mac: checks the build tools, installs Blood if missing, fetches the packages
 make check                           # the Blood code only
 make test                            # its tests
-make verify                          # everything a change has to pass: check, tests, module uses and a build
+make verify                          # everything a change has to pass: check, tests, module uses, saving on the iPhone and a build
+make verify-portable                 # the part of it that needs no Mac, which GitHub runs on Linux for every pull request
 make compare                         # for a change that should change nothing: compares HEAD with origin/main
 make build                           # and the C code, into build/crimsound
 make run                             # builds and starts it; or make run PROJECT=path/to/project
 make bundle                          # builds build/CrimSound.app
 make app                             # builds and opens the app
+make ios                             # builds the iPhone app for the simulator; needs Xcode
+make ios-device                      # checks that it builds for an iPhone, unsigned
 make clean                           # removes build/
 ```
 
@@ -20,6 +23,38 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 `make` looks for Blood in `~/.blood/bin` first, then on your `PATH`. To do without `make`: `blood build daw.main -o build/crimsound`, then `./build/crimsound path/to/project`.
 
 `apps/mac/scripts/bundle.sh` compiles the program and puts it into an app with its icon, signed ad hoc for this Mac (macOS 15 or later). If Homebrew has LAME (`brew install lame`), it goes into the app with its licences, so that MP3 export no longer needs Homebrew. Homebrew's build of LAME may ask for a newer macOS than the app does.
+
+## The iPhone app
+
+`apps/ios` is the beginning of a companion app. It shows the tracks, clips and notes of a project: drag to scroll, pinch to zoom. It begins with the example in `apps/ios/example`. It needs iOS 17 or later.
+
+**Play** plays the project without a Mac, with the same engine as the Mac app, and goes on in the background. Tap or drag on the ruler to move the playhead. Audio that is still being downloaded joins in once it is there. Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
+
+**Open** chooses a project's folder in the Files picker: from iCloud Drive, from **On My iPhone**, or from another provider that lets apps open folders. Google Drive is reported not to. The app opens that folder again next time. It downloads the audio that is heard and marks clips whose audio is missing.
+
+**Mute** is the only edit so far. It is heard at once, and **Save** writes it. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
+
+`make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
+
+```sh
+xcrun simctl install booted build/ios/Build/Products/Release-iphonesimulator/CrimSound.app
+xcrun simctl launch booted com.onpar.crimsound.companion
+```
+
+In the simulator only, two variables help to compare it with the Mac app: `CRIMSOUND_PROJECT` is a project folder to open instead, and `CRIMSOUND_EXPORT` a WAV file to write its mix to, with the bit depth, tail and level of the project's export settings.
+
+```sh
+SIMCTL_CHILD_CRIMSOUND_PROJECT=/path/to/project SIMCTL_CHILD_CRIMSOUND_EXPORT=/path/to/mix.wav \
+    xcrun simctl launch booted com.onpar.crimsound.companion
+```
+
+On an iPhone:
+
+1. Turn on **Settings > Privacy & Security > Developer Mode** on the iPhone, and connect it to the Mac.
+2. Run `make setup` once, then `open apps/ios/CrimSound.xcodeproj`.
+3. Under **Signing & Capabilities** of the target **CrimSound**, choose your team. If the bundle identifier is taken, change it. Do not commit either change.
+4. Choose the iPhone as the destination and press **Run**.
+5. With a free Apple account, the iPhone asks you to trust the developer first, under **Settings > General > VPN & Device Management**.
 
 ## Projects
 
@@ -186,6 +221,14 @@ The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSou
 CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 
 Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
+
+## Remote control
+
+**Settings > Let paired devices control CrimSound** is off until you turn it on. Then **Devices... > Pair a Device** shows a code for two minutes, which you type on the device. From then on that device can play, stop, record, move the playhead, set the loop and the tempo, arm, mute and solo tracks, move faders and pans, and undo, and it sees the tracks and their meters. It cannot open, save or read files. The connection is encrypted, and a device that is not paired gets nothing. **Forget** ends a device's access at once.
+
+The keys of paired devices are in your login keychain. After you replace CrimSound with another build, macOS may ask whether it may use them.
+
+There is no phone app yet. `make remote-client` builds a client for the terminal: see [docs/remote.md](docs/remote.md).
 
 ## The code
 

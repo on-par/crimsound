@@ -5,25 +5,6 @@
 /// points in frames; a lane whose control is being held is left out, and then the control decides.
 namespace daw
 
-/// `name` is for show. `hand` is where a plugin's control stands, which nothing else knows.
-pub struct AutoLane {
-    target: Target
-    name: str
-    points: Vec<AutoPoint> = []
-    hand: f32 = 0.0
-    /// The places of the selected points, ascending. Kept here so that they stay with the lane.
-    chosen: Vec<u64> = []
-    /// The control is in charge, not the points.
-    held: bool = false
-    /// Being recorded, into `pass`, from `pass_from` on; `pass_last` is how far it has come.
-    writing: bool = false
-    pass_from: u64 = 0
-    pass_last: u64 = 0
-    pass: Vec<AutoPoint> = []
-    /// Where the control stood before the pass.
-    before: f32 = 0.0
-}
-
 @derive(Copy, Eq)
 pub struct Touch { bus: u64, target: Target }
 
@@ -32,8 +13,6 @@ pub struct Touch { bus: u64, target: Target }
 pub struct PointRef { track: u64, lane: u64, ix: u64 }
 
 priv const MAX_POINTS: u64 = 50_000
-/// How far recorded points may stray from the line that replaces them.
-priv const THIN: f32 = 0.003
 /// After a touch the lane takes over again over 200 ms.
 priv const RETURN_FRAMES: u64 = 9600
 /// A control moved by keys, or by a plugin that never says so, counts as let go after this long.
@@ -41,123 +20,12 @@ priv const LET_GO_MS: u64 = 500
 /// `Write` chosen during playback waits this long, for clicks that only pass it on the way to `Off`.
 priv const WRITE_WAIT_MS: u64 = 700
 
-/// Puts a point on the lane at `at` without changing its shape, and returns the point's place.
-priv fn cut_points(mut points: Vec<AutoPoint>, at: u64) -> u64 {
-    let i: u64 = 0
-    while i < points.len() && points[i].at < at { i += 1 }
-    if i < points.len() && points[i].at == at { return i }
-    let value = auto_at(points.view_of(), at, 0)
-    let curve: f32 = 0.0
-    if i > 0 && i < points.len() {
-        // Part of an exponential is one too, bent in proportion to its length.
-        let a = points[i - 1]
-        let part = ((at - a.at).to_f64() / (points[i].at - a.at).to_f64()).to_f32()
-        curve = a.curve * (1.0 - part)
-        points[i - 1].curve = a.curve * part
-    }
-    insert_point(mut points, i, AutoPoint { at, value, curve })
-    i
-}
-
-priv fn insert_point(mut points: Vec<AutoPoint>, i: u64, p: AutoPoint) {
-    let out = Vec.with_capacity<AutoPoint>(points.len() + 1)
-    for k in 0..i { out.push(points[k]) }
-    out.push(p)
-    for k in i..points.len() { out.push(points[k]) }
-    points = out
-}
-
-/// Drops recorded points that a line between their neighbours replaces well enough.
-priv fn thinned(points: Vec<AutoPoint>) -> Vec<AutoPoint> {
-    let out: Vec<AutoPoint> = []
-    let from: u64 = 0
-    while from < points.len() {
-        out.push(points[from])
-        let to = from + 1
-        while to + 1 < points.len() && to - from < 256 && straight(points, from, to + 1) { to += 1 }
-        from = to
-    }
-    out
-}
-
-priv fn straight(points: Vec<AutoPoint>, from: u64, to: u64) -> bool {
-    let a = points[from]
-    let b = points[to]
-    if b.at == a.at { return false }
-    for i in from + 1..to {
-        let t = ((points[i].at - a.at).to_f64() / (b.at - a.at).to_f64()).to_f32()
-        if (a.value + (b.value - a.value) * t - points[i].value).abs() > THIN { return false }
-    }
-    true
-}
-
-/// `stands` is where the control has been so far.
-priv fn AutoLane.begin_pass(mut l: AutoLane, at: u64, stands: f32) {
-    l.writing = true
-    l.held = true
-    l.pass.clear()
-    l.pass_from = at
-    l.pass_last = at
-    l.before = stands
-}
-
-/// Notes where the control stands at `at`.
-priv fn AutoLane.put(mut l: AutoLane, at: u64, value: f32) {
-    let now = std.num.max(at, l.pass_last)
-    let n = l.pass.len()
-    // A level that has been held ends here with a step, not with a slope from where it began.
-    let held = n > 1 && l.pass[n - 1].value != value && l.pass[n - 2].value == l.pass[n - 1].value
-    if n > 0 && l.pass[n - 1].at == now && !held { l.pass[n - 1].value = value }
-    else if n > 1 && l.pass[n - 1].value == value && l.pass[n - 2].value == value { l.pass[n - 1].at = now }
-    else { l.pass.push(AutoPoint { at: now, value }) }
-    l.pass_last = now
-}
-
-/// Replaces what the lane had with what the pass recorded.
-priv fn AutoLane.end_pass(mut l: AutoLane, glide: u64) {
-    l.points = l.with_pass(glide)
-    l.writing = false
-    l.held = false
-    l.pass.clear()
-    l.chosen.clear()
-}
-
-/// The lane's points as they are if the pass ends here. Outside of what it recorded nothing changes:
-/// over `glide` ticks after it, 0 for none, the lane returns to its old course, and a lane without
-/// points to where its control stood.
-pub fn AutoLane.with_pass(l: AutoLane, glide: u64) -> Vec<AutoPoint> {
-    let pass = thinned(l.pass)
-    let points = l.points.clone()
-    if pass.is_empty() { return points }
-    let from = pass[0].at
-    let last = pass[pass.len() - 1].at
-    if points.is_empty() { points.push(AutoPoint { at: from, value: l.before }) }
-    let _ = cut_points(mut points, from)
-    let _ = cut_points(mut points, last + glide)
-    let out: Vec<AutoPoint> = []
-    for p in points { if p.at < from { out.push(p) } }
-    let entry = auto_at(points.view_of(), from, 1)
-    if entry != pass[0].value { out.push(AutoPoint { at: from, value: entry }) }
-    out.append_copy(pass)
-    // Of points that share the end only the last counts from there on.
-    let after = [p for p in points if p.at >= last + glide]
-    while after.len() > 1 && after[1].at == last + glide { after.drop_front(1) }
-    if glide == 0 && !after.is_empty() && after[0].value == pass[pass.len() - 1].value { out[out.len() - 1].curve = after[0].curve; after.drop_front(1) }
-    out.append_copy(after)
-    out
-}
-
 priv fn Track.writes(t: Track) -> bool {
     for l in t.autos { if l.writing { return true } }
     false
 }
 
-priv fn State.has_bus(s: State, bus: u64) -> bool { bus < s.tracks.len() || (bus >= AUX_BUS && bus < AUX_BUS + s.auxes.len()) || bus == MASTER_BUS }
-
-pub fn Track.lane_of(t: Track, target: Target) -> Option<u64> {
-    for i in 0..t.autos.len() { if t.autos[i].target == target { return .Some(i) } }
-    .None
-}
+priv fn State.has_bus(s: State, bus: u64) -> bool { bus < s.session.tracks.len() || (bus >= AUX_BUS && bus < AUX_BUS + s.session.auxes.len()) || bus == MASTER_BUS }
 
 /// Where a control stands: on its lane while that is followed, else where it was put.
 pub fn State.shown(s: State, bus: u64, target: Target) -> f32 {
@@ -180,14 +48,7 @@ pub fn State.control_name(s: State, bus: u64, target: Target) -> str {
 
 /// Passes the lanes a bus should follow on to the engine.
 pub fn sync_autos(s: State, track: u64) needs { Audio } {
-    let lanes: Vec<EngineLane> = []
-    let points: Vec<AutoPoint> = []
-    let t = s.strip(track)
-    for l in t.autos {
-        if t.auto_mode == .Off || l.held || l.points.is_empty() { continue }
-        lanes.push(EngineLane { kind: l.target.kind, slot: l.target.slot, param: l.target.param, first: points.len().to_u32(), count: l.points.len().to_u32() })
-        for p in l.points { points.push(AutoPoint { at: s.frames_of(p.at), ..p }) }
-    }
+    let (lanes, points) = engine_lanes(s.session, track)
     // The shim logs a failure, and the bus then keeps what it had.
     let _ = Audio.set_autos(track.to_u32(), lanes.view_of(), points.view_of())
 }
@@ -450,9 +311,9 @@ pub fn tick_autos(mut s: State, was: EngineStatus) needs { Audio } {
         return
     }
     if at < last {
-        let from = s.ticks_at(s.bar_start(s.loop_from))
-        let to = s.ticks_at(s.bar_start(s.loop_to))
-        let looped = s.loop_on && last <= to && at >= from
+        let from = s.ticks_at(s.bar_start(s.session.loop_from))
+        let to = s.ticks_at(s.bar_start(s.session.loop_to))
+        let looped = s.session.loop_on && last <= to && at >= from
         restart_passes(mut s, if looped { to } else { last }, if looped { from } else { at })
     }
     // Further than it can have played: the playhead was moved.

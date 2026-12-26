@@ -42,51 +42,10 @@ pub fn file_name(name: str, otherwise: str) -> str {
     if text == "" { otherwise.clone() } else { text }
 }
 
-/// Where the last clip ends or the last breakpoint lies, whichever is later. 0 without clips.
-priv fn State.last_frame(s: State) -> u64 {
-    if s.clips.is_empty() && s.midi_clips.is_empty() { return 0 }
-    let end: u64 = 0
-    for bus in s.buses() { for l in s.strip(bus).autos { if !l.points.is_empty() { end = std.num.max(end, s.frames_of(l.points[l.points.len() - 1].at)) } } }
-    for c in s.clips { end = std.num.max(end, c.end()) }
-    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
-    end
-}
-
 priv fn State.has_clips(s: State, track: u64) -> bool {
-    for c in s.clips { if c.track == track { return true } }
-    for c in s.midi_clips { if c.track == track { return true } }
+    for c in s.session.clips { if c.track == track { return true } }
+    for c in s.session.midi_clips { if c.track == track { return true } }
     false
-}
-
-/// The longest silence a rack can leave between a sound and its next echo, in seconds, wherever its
-/// lanes take it.
-priv fn rack_gap(fx: FxParams, bpm: f32, lanes: Vec<AutoLane>) -> f32 {
-    let gap: f32 = 0.0
-    if fx.delay.on {
-        let now = fx.at_tempo(bpm)
-        let left = if fx.echo.sync_l != 0 { now.left_ms } else { longest(fx.delay.time_ms, TIME_IX, lanes) }
-        let right = if !fx.echo.split { left } else if fx.echo.sync_r != 0 { now.right_ms } else { longest(fx.echo.right_ms, RIGHT_IX, lanes) }
-        gap = std.f32.max(left, right)
-    }
-    if fx.reverb.on { gap = gap + longest(fx.room.pre_ms, PRE_IX, lanes) }
-    gap / 1000.0
-}
-
-/// The most a setting comes to, by hand or from its lane.
-priv fn longest(set: f32, param: u32, lanes: Vec<AutoLane>) -> f32 {
-    let most = set
-    for l in lanes { if l.target == Target.fx(param) { for p in l.points { most = std.f32.max(most, fx_range(param).at(p.value)) } } }
-    most
-}
-
-/// The longest silence that may still be followed by an echo: a track's echo can go on through a
-/// return's delay, and that through the master's.
-priv fn State.echo_gap(s: State) -> f32 {
-    let track: f32 = 0.0
-    for t in s.tracks { track = std.f32.max(track, rack_gap(t.fx, s.bpm, t.autos)) }
-    let aux: f32 = 0.0
-    for a in s.auxes { aux = std.f32.max(aux, rack_gap(a.fx, s.bpm, a.autos)) }
-    track + aux + rack_gap(s.master.fx, s.bpm, s.master.autos)
 }
 
 /// The buses worth a file of their own: tracks with clips, and the returns they feed, as far as mute
@@ -94,16 +53,16 @@ priv fn State.echo_gap(s: State) -> f32 {
 /// tracks still feed it but are not heard themselves, so they get no file.
 priv fn State.stem_buses(s: State) -> Vec<u64> {
     let solo = false
-    for t in s.tracks { solo = solo || t.solo }
-    let open = [i for i in 0..s.tracks.len() if !s.tracks[i].mute && (!solo || s.tracks[i].solo) && s.has_clips(i)]
+    for t in s.session.tracks { solo = solo || t.solo }
+    let open = [i for i in 0..s.session.tracks.len() if !s.session.tracks[i].mute && (!solo || s.session.tracks[i].solo) && s.has_clips(i)]
     let aux_solo = false
-    for a in s.auxes { aux_solo = aux_solo || a.solo }
-    let found = [i for i in open if !aux_solo || s.tracks[i].solo]
-    for a in 0..s.auxes.len() {
-        if s.auxes[a].mute || (aux_solo && !s.auxes[a].solo) { continue }
+    for a in s.session.auxes { aux_solo = aux_solo || a.solo }
+    let found = [i for i in open if !aux_solo || s.session.tracks[i].solo]
+    for a in 0..s.session.auxes.len() {
+        if s.session.auxes[a].mute || (aux_solo && !s.session.auxes[a].solo) { continue }
         let fed = false
         for k in open {
-            let t = s.tracks[k]
+            let t = s.session.tracks[k]
             fed = fed || t.sends[a].db > DB_FLOOR || t.lane_of(Target { kind: SEND, param: a.to_u32() }).is_some()
         }
         if fed { found.push(AUX_BUS + a) }
@@ -155,7 +114,7 @@ pub fn open_export(mut s: State) needs { Audio } {
 priv fn State.export_problem(s: State, to: u64) -> str {
     if s.engine.recording != 0 { return "Stop recording first" }
     if !s.export.settings.mix && !s.export.settings.stems { return "Choose the full mix, stems or both" }
-    if s.last_frame() == 0 { return "There are no clips to export yet" }
+    if last_frame(s.session) == 0 { return "There are no clips to export yet" }
     if s.export.settings.stems && !s.export.settings.mix && s.stem_buses().is_empty() { return "No track with clips can be heard" }
     if to == 0 { return "The loop is empty" }
     ""
@@ -181,7 +140,7 @@ priv fn await_plugins(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 
 pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let p = s.export.settings.clamped()
-    let (from, to) = if p.loop_only { (s.bar_start(s.loop_from), s.bar_start(s.loop_to)) } else { (0u64, s.last_frame()) }
+    let (from, to) = if p.loop_only { (s.bar_start(s.session.loop_from), s.bar_start(s.session.loop_to)) } else { (0u64, last_frame(s.session)) }
     s.export.note = s.export_problem(to)
     if s.export.note != "" {
         log("warn", "export.start", "status=2 ${s.export.note}")
@@ -219,7 +178,7 @@ pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if files.len() > 0 { s.export.file = files[0].1.clone() }
     let _ = Audio.bounce_start(BounceSpec {
         from, to, format: p.format, bits: p.bits, kbps: p.kbps, dither: if p.dither && p.bits == 16 { 1 } else { 0 }
-        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db, gap_seconds: s.echo_gap(), live_plugins: if p.offline_plugins { 0 } else { 1 }
+        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db, gap_seconds: echo_gap(s.session), live_plugins: if p.offline_plugins { 0 } else { 1 }
     })
     log("info", "export.start", "files=${files.len()} from=$from to=$to ${s.export.file}")
     s.export.status = BounceStatus { state: BOUNCE_RUNNING }

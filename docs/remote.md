@@ -1,0 +1,63 @@
+# Remote control
+
+A device on the local network can control CrimSound once it is paired. This is off until the user turns it on. The parts:
+
+| Where | What |
+|---|---|
+| `packages/remote` | The messages, checked. Pure, and for both ends |
+| `apps/mac/ffi/remote.m` | Bonjour, TLS, keys, connections. Knows nothing of what the messages say |
+| `apps/mac/src/remote` | The settings page and the service. `remote_session.blood` alone turns commands into ordinary messages and the session into state |
+| `apps/remote-client` | A client for the terminal |
+
+## Who gets in
+
+Everything is encrypted and authenticated by TLS 1.2 from Network.framework, with a pre-shared key and a fresh key exchange (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`): a recording of the traffic stays unreadable even if a key gets out later. There is no cryptography of our own. Without a key the handshake fails, so no message is read or sent. Network.framework also offers suites without the fresh key exchange and cannot be told not to: whoever agrees on one of those is disconnected before the first message, and a device should do the same. Only devices on the local link can connect. Sessions are never resumed, or a forgotten device could come back.
+
+**Pairing** has a Bonjour service and a port of its own, `_crimsound-pair._tcp`, which exist only while a code is on the screen: for two minutes, five connections or one device, whichever ends first. Closing the settings ends it too. The code is the key, with the identity `crimsound-pairing`. It is 80 random bits, in 16 letters, so that it cannot be found by trying even for someone who gets between the two. Case, spaces and dashes do not matter; O counts as 0, I and L as 1.
+
+1. The device sends `{"v":1,"id":1,"cmd":"pair","name":"Kim's phone"}`.
+2. The Mac puts a key for it into the keychain, answers `{"v":1,"news":"paired","id":1}` and hangs up.
+3. The key itself is never sent. Both ends derive it from their connection with TLS's exporter (RFC 5705, `sec_protocol_metadata_create_secret`), without a context: 32 bytes for `EXPORTER-crimsound-remote-key`. The device's identity is 16 bytes for `EXPORTER-crimsound-remote-id`, written as 32 lower-case hex digits. Derive them as soon as the connection is ready, and keep them when the answer has come.
+
+**Control** is `_crimsound._tcp`. There the key and identity from pairing count. With no paired device there is no such service. Network.framework does not tell a server which of its keys was used, so forgetting one device disconnects all of them; the others can connect again at once.
+
+What this does not cover: the identity is a random number, but it is sent in the clear and stays the same. Anyone on the network can see that a Mac offers the service, and under which name, and can use up a code's five connections, so that a new one is needed. A paired device is trusted: it can start a recording, which may open the microphone.
+
+## Messages
+
+Each is its length in four bytes, the highest first, and then one JSON object in UTF-8. At most 1024 bytes go to the Mac and 65536 to the device; whoever announces more is disconnected. `v` is the version, 1. Fields that are not known are ignored. A higher version is refused, whatever else is in the message.
+
+**To the Mac.** `id` is the sender's number for it, and comes back with the answer. Tracks go by the `id` in the state.
+
+| `cmd` | Fields | |
+|---|---|---|
+| `play`, `stop`, `undo` | | |
+| `record` | | Starts a take, or ends the one that runs |
+| `locate` | `frame` | At 48 kHz |
+| `loop` | `on`, and `from` and `to` or neither | Whole bars from 0, `to` exclusive |
+| `tempo` | `bpm` | 40 to 240 |
+| `arm`, `mute`, `solo` | `track`, `on` | |
+| `fader` | `track`, or 0 for the master, `db` | -60, which is silence, to 6 |
+| `pan` | `track`, `pan` | -1 to 1 |
+| `release` | | The fader or pan was let go |
+
+There is nothing else: no files, no projects, no plugins. The Mac's own rules hold, as if someone had clicked there.
+
+**From the Mac**, told apart by `news`:
+
+- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`.
+- `meters`: `position`, and `meters` with `id` (0 for the master), `l` and `r`, about 15 times a second while they move. A device that is slow gets fewer, never old ones.
+- `answer`: `id`, and `why`, which is empty if the command was carried out, or `malformed`, `too long`, `version`, `unknown command`, `value`, `track`, `recording` (not during one), `busy` (the Mac asks something, or exports) or `failed`.
+
+## Trying it
+
+```sh
+make remote-client
+build/remote-client pair "0123 4567 89AB CDEF" "Terminal"
+build/remote-client run "play; slide 1 0 -20 2; wait 1; undo; stop"
+build/remote-client watch 30
+build/remote-client knock     # what has to be refused
+build/remote-client forget
+```
+
+`CRIMSOUND_REMOTE_LOCAL=1` in the app's environment keeps the service to this Mac and gives it a neutral name. `REMOTE_CLIENT=2` makes the client another device.

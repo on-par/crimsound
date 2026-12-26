@@ -1,0 +1,113 @@
+namespace daw
+
+/// Everything on that a request from a device needs.
+priv fn open_door() -> State {
+    let s = State.new()
+    s.settings.compose_on = true
+    s.settings.remote_on = true
+    s.settings.remote_compose = true
+    s
+}
+
+test "a request is refused for the first reason there is, in order" {
+    let s = open_door()
+    s.compose.accounts.sign_in = .No
+    s.compose.asked = "chords"
+    s.ask = .Some(.Notice { title: "", text: "" })
+    s.engine.recording = 1
+    s.settings.remote_compose = false
+    s.settings.compose_on = false
+    assert s.takes_request(.Device) == .Some(.ComposeOff)
+    s.settings.compose_on = true
+    assert s.takes_request(.Device) == .Some(.NotPermitted)
+    assert s.takes_request(.Bar) == .Some(.Recording)
+    s.settings.remote_compose = true
+    assert s.takes_request(.Device) == .Some(.Recording)
+    s.engine.recording = 0
+    assert s.takes_request(.Device) == .Some(.Busy)
+    s.ask = .None
+    assert s.takes_request(.Device) == .Some(.Working)
+    s.compose.asked = ""
+    assert s.takes_request(.Device) == .Some(.NoModel)
+    s.compose.accounts.sign_in = .Missing
+    assert s.takes_request(.Device) == .Some(.NoModel)
+    let fine: Vec<SignIn> = [.Unknown, .Checking, .Yes]
+    for a in fine { s.compose.accounts.sign_in = a; assert s.takes_request(.Device) == .None }
+}
+
+test "a device is refused with any of the three switches off" {
+    let s = open_door()
+    assert s.takes_request(.Device) == .None
+    s.settings.compose_on = false
+    assert s.takes_request(.Device) == .Some(.ComposeOff)
+    s.settings.compose_on = true
+    s.settings.remote_on = false
+    assert s.takes_request(.Device) == .Some(.NotPermitted)
+    assert s.takes_request(.Bar) == .None && s.takes_request(.Tool) == .None
+    s.settings.remote_on = true
+    s.settings.remote_compose = false
+    assert s.takes_request(.Device) == .Some(.NotPermitted)
+}
+
+test "a request is known from when it is made, whatever comes of it and after a new conversation" {
+    let s = open_door()
+    assert !s.knows_request("phone-0001") && !s.knows_request("")
+    open_exchange(mut s, .Device, "phone-0001", "chords")
+    assert s.knows_request("phone-0001") && s.compose.req == "phone-0001" && !s.asked_here()
+    s.compose.reply = "It did not answer"
+    end_exchange(mut s, .Failed, s.history.now_id, "nothing")
+    forget_conversation(mut s)
+    assert s.knows_request("phone-0001") && !s.knows_request("")
+    let e = s.compose.log[0].clone()
+    assert e.stage == .Failed && e.reply == "It did not answer" && e.changed == "" && e.step == 0 && !e.fresh
+    assert s.compose.req == ""
+}
+
+test "the bar's requests get names of their own, and one after Forget begins a conversation" {
+    let s = open_door()
+    open_exchange(mut s, .Device, "mac-1", "chords")
+    open_exchange(mut s, .Bar, "", "a bass")
+    assert s.compose.req == "mac-2" && s.asked_here()
+    s.compose.turns.push(Turn { said: "a", plan: "b" })
+    forget_conversation(mut s)
+    assert s.compose.turns.is_empty()
+    open_exchange(mut s, .Bar, "", "drums")
+    open_exchange(mut s, .Bar, "", "more")
+    assert [e.fresh for e in s.compose.log] == [false, false, true, false]
+}
+
+test "the log keeps the last exchanges and no more" {
+    let s = open_door()
+    for i in 0..MAX_LOG + 3 { open_exchange(mut s, .Bar, "", "$i") }
+    assert s.compose.log.len() == MAX_LOG
+    assert s.compose.log[0].said == "3" && s.exchange_now() == .Some(MAX_LOG - 1)
+}
+
+test "an exchange that made a step says which and what changed" {
+    let s = open_door()
+    forget_history(mut s)
+    open_exchange(mut s, .Bar, "", "faster")
+    s.session.bpm = 140.0
+    commit(mut s)
+    s.compose.reply = "Done."
+    end_exchange(mut s, .Done, 0, "tempo 140")
+    assert s.compose.log[0].stage == .Done && s.compose.log[0].step == s.history.now_id && s.compose.log[0].changed == "tempo 140"
+}
+
+test "what a plan changes is told by tracks and bars, not by notes" {
+    let plan = read_plan(r#"{"tempo":84,"tempos":[{"bar":9,"bpm":120}],"remove":["Old"],"parts":[{"track":"Keys","bar":1,"bars":2,"repeat":2,"chords":"Am | F"},{"track":"Bass","bars":4,"notes":"C2 0 1"},{"track":"Pad","mode":"keep","volume":-6}]}"#)?
+    assert plan_changes(plan, 4) == "Keys bars 1-4, Bass bars 5-8, Pad sound, tempo 84, tempo 120 from bar 9, Old removed"
+    assert plan_changes(Plan {}, 0) == ""
+}
+
+test "every work has a number of its own, and none is 0" {
+    let s = State.new()
+    assert s.new_work() == 1 && s.new_work() == 2
+}
+
+test "a device may send as much as a model is sent" { assert MAX_REMOTE_WORDS == MAX_ASK }
+
+test "a recognizer hears of the words of music" {
+    let terms = speech_terms()
+    for word in ["BPM", "A minor", preset_name(0)] { assert terms.contains(word) }
+}

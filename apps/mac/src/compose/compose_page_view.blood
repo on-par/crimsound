@@ -1,0 +1,78 @@
+/// Compose's page in the settings: who composes, whether they can be asked, and how talking works.
+namespace daw
+
+priv fn compose_switch(s: State, mut v: ui.View<Msg>) {
+    let on = s.settings.compose_on
+    chip(mut v, "switch", if on { "On" } else { "Off" }, on, GREEN, 40.0, .Compose(.ToggleCompose))
+}
+
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, color: u32) { v.text_box(key, text, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, color, .Left))) }
+
+/// What takes the place of the other settings.
+pub fn draw_compose_page(s: State, mut v: ui.View<Msg>) {
+    let p = s.composer()
+    caption(mut v, "compose_cap", "COMPOSE (EXPERIMENTAL)")
+    v.row("compose", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+        v.text_box("label", "Compose by talking or typing", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        compose_switch(s, mut v)
+    }
+    caption(mut v, "who_cap", "WHO COMPOSES")
+    let all = providers()
+    for r in 0..(all.len() + 2) / 3 {
+        v.row("who$r", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+            for i in r * 3..std.num.min(r * 3 + 3, all.len()) {
+                v.col_ix(i, fixed(150.0, 22.0)) { mut v => small_chip(mut v, "pick", all[i].name, all[i].id == p.id, GREEN, 150.0, 22.0, .Compose(.Choose { provider: all[i].id.clone() })) }
+            }
+        }
+    }
+    line(mut v, "account", p.account, MUTED)
+    draw_account(s, p, mut v)
+    if p.wire != .Offline {
+        let hint = if p.model != "" { "Model (${p.model} if empty)" } else if p.is_program() { "Model (its own choice if empty)" } else { "Model (needed)" }
+        draw_entry("model", hint, s.settings.compose_model, mut v) { text => Msg.Compose(.Model { text: text.clone() }) }
+    }
+    caption(mut v, "talk_cap", "TALKING")
+    v.row("send", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+        v.text_box("label", "Compose as soon as I stop talking", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        chip(mut v, "switch", if s.settings.compose_send { "On" } else { "Off" }, s.settings.compose_send, GREEN, 40.0, .Compose(.ToggleSend))
+    }
+    line(mut v, "how", "Hold V and talk, or tap it to begin and again to end. Speech becomes text on this Mac.", MUTED)
+    line(mut v, "sent", if p.wire == .Offline { "Nothing is sent anywhere." } else { "${p.name} is sent your words, the track names, tempo and MIDI notes. Never audio." }, MUTED)
+    v.row("foot", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+        chip(mut v, "back", "Back", false, LIT, 64.0, .Compose(.ShowPage { on: false }))
+        v.space()
+        chip(mut v, "close", "Done", true, CRIMSON, 64.0, .Settings(.ToggleSettings))
+    }
+}
+
+/// Whether the provider can be asked, and what to do if not.
+priv fn draw_account(s: State, p: Provider, mut v: ui.View<Msg>) {
+    if p.is_program() {
+        let (text, color) = match s.compose.accounts.sign_in {
+            .Yes => ("Ready: you are signed in to ${p.name}.", GREEN)
+            .No => ("Not signed in. Run \"${p.sign_in}\" in Terminal, then check again.", AMBER)
+            .Missing => ("Not installed: there is no program \"${p.program}\" on this Mac.", AMBER)
+            .Checking => ("Checking...", MUTED)
+            .Unknown => ("Installed. It does not say whether you are signed in: \"${p.sign_in}\" does that.", MUTED)
+        }
+        v.row("account_row", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+            line(mut v, "state", text, color)
+            chip(mut v, "check", "Check", false, LIT, 56.0, .Compose(.CheckSignIn))
+        }
+        return
+    }
+    if !p.is_service() { return }
+    if p.url == "" { draw_entry("url", "Address, such as http://localhost:11434/v1/chat/completions", s.settings.compose_url, mut v) { text => Msg.Compose(.Url { text: text.clone() }) } }
+    v.row("key_state", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+        line(mut v, "state", if s.compose.accounts.has_key { "A key is in your keychain." } else if p.url == "" { "No key. A model on this Mac may not need one." } else { "No key yet. Paste one below." }, if s.compose.accounts.has_key { GREEN } else if p.url == "" { MUTED } else { AMBER })
+        if s.compose.accounts.has_key { chip(mut v, "forget", "Forget Key", false, LIT, 80.0, .Compose(.ForgetKey)) }
+        if s.compose.accounts.key.trim() != "" { chip(mut v, "save", "Save Key", true, CRIMSON, 72.0, .Compose(.SaveKey)) }
+    }
+    draw_entry("key", if s.compose.accounts.has_key { "Another key" } else { "Key" }, s.compose.accounts.key, mut v) { text => Msg.Compose(.Key { text: text.clone() }) }
+}
+
+priv fn draw_entry(key: str, label: str, value: str, mut v: ui.View<Msg>, change: |str| -> Msg) {
+    caption(mut v, "${key}_label", label)
+    let look = v.style(ui.Style { bg: .Some(rgb(CONTROL)), radius: 4.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(6.0, 3.0), ..ink(11.0, ui.FACE_MEDIUM, TEXT, .Left) })
+    v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: 22.0 }, style: look }) { move text => change(text) }
+}

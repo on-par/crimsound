@@ -1,0 +1,121 @@
+namespace daw
+
+/// A change of the tempo as a step called "Tempo", which `work` then claims.
+priv fn work_step(mut s: State, work: u64, bpm: f32, name: str) {
+    let before = s.history.now_id
+    s.session.bpm = bpm
+    s.history.label = "Tempo"
+    commit(mut s)
+    fold_step(mut s, work, before, name)
+}
+
+/// What `step` does to the history when it undoes, without the engine.
+priv fn unwind(mut s: State) {
+    let text = last_of(mut s.history.undo) ?? ""
+    let name = last_of(mut s.history.undo_names) ?? ""
+    let id = last_of(mut s.history.undo_ids) ?? 0
+    s.history.redo.push(std.mem.replace(mut s.history.now, text))
+    s.history.redo_names.push(name)
+    s.history.redo_ids.push(s.history.now_id)
+    s.history.now_id = id
+}
+
+priv fn with_history() -> State {
+    let s = State.new()
+    forget_history(mut s)
+    s
+}
+
+test "two steps of one work are one, which goes back to before the first" {
+    let s = with_history()
+    let first = s.history.now.clone()
+    work_step(mut s, 1, 90.0, "AI Edit")
+    work_step(mut s, 1, 95.0, "AI Edit")
+    work_step(mut s, 1, 100.0, "AI Edit")
+    assert s.history.undo.len() == 1 && s.history.undo_names.len() == 1 && s.history.undo_ids.len() == 1
+    assert s.history.undo[0] == first && s.history.undo_names[0] == "AI Edit" && s.history.undo_ids[0] == 0
+    assert s.history.now == session_text(s) && s.edited()
+}
+
+test "a work without a name keeps that of its first step" {
+    let s = with_history()
+    work_step(mut s, 1, 90.0, "")
+    work_step(mut s, 1, 95.0, "")
+    assert s.history.undo_names == ["Tempo"]
+}
+
+test "steps of different works, and of nobody, stay apart" {
+    let s = with_history()
+    work_step(mut s, 1, 90.0, "A")
+    work_step(mut s, 2, 95.0, "B")
+    work_step(mut s, 0, 100.0, "C")
+    work_step(mut s, 0, 105.0, "C")
+    assert s.history.undo.len() == 4
+    assert s.history.undo_names == ["A", "B", "Tempo", "Tempo"]
+}
+
+test "a work does not join across a step by someone else" {
+    let s = with_history()
+    work_step(mut s, 1, 90.0, "AI Edit")
+    s.session.bpm = 95.0
+    s.history.label = "Mine"
+    commit(mut s)
+    work_step(mut s, 1, 100.0, "AI Edit")
+    assert s.history.undo_names == ["AI Edit", "Mine", "AI Edit"]
+    work_step(mut s, 1, 105.0, "AI Edit")
+    assert s.history.undo_names == ["AI Edit", "Mine", "AI Edit"]
+}
+
+test "a step of the person's that a change ended first is not joined with it" {
+    let s = with_history()
+    work_step(mut s, 1, 90.0, "AI Edit")
+    let before = s.history.now_id
+    s.session.bpm = 95.0
+    s.history.label = "Mine"
+    commit(mut s)
+    s.session.bpm = 100.0
+    commit(mut s)
+    fold_step(mut s, 1, before, "AI Edit")
+    assert s.history.undo_names == ["AI Edit", "Mine", "AI Edit"]
+}
+
+test "a work does not join after an undo, and an undo is no step of its own" {
+    let s = with_history()
+    work_step(mut s, 2, 85.0, "Mine")
+    work_step(mut s, 1, 90.0, "AI Edit")
+    let before = s.history.now_id
+    unwind(mut s)
+    fold_step(mut s, 1, before, "AI Edit")
+    assert s.history.undo_names == ["Mine"]
+    work_step(mut s, 1, 95.0, "AI Edit")
+    assert s.history.undo_names == ["Mine", "AI Edit"] && s.history.redo.is_empty()
+}
+
+test "a change that changes nothing makes no step to join" {
+    let s = with_history()
+    work_step(mut s, 1, 90.0, "AI Edit")
+    let before = s.history.now_id
+    commit(mut s)
+    fold_step(mut s, 1, before, "Other")
+    assert s.history.undo_names == ["AI Edit"]
+}
+
+test "joining forgets the plugin states of the step between, and only those" {
+    let s = with_history()
+    s.session.tracks[0].inserts.push(Insert { slot: 0, id: "x", name: "X" })
+    let states: [str; 3] = ["first", "between", "last"]
+    for i in 0..3 {
+        s.history.states.push(states[i].clone())
+        s.session.tracks[0].inserts[0].uid = 1
+        s.session.tracks[0].inserts[0].key = s.history.states.len()
+        work_step(mut s, if i == 0 { 2 } else { 1 }, 90.0 + i.to_f32(), "")
+    }
+    assert s.history.undo.len() == 2
+    assert s.history.states == ["first", "", "last"]
+    // One that lasts from the step before into the one between is still needed.
+    work_step(mut s, 3, 100.0, "")
+    s.history.states.push("new")
+    s.session.tracks[0].inserts[0].key = s.history.states.len()
+    work_step(mut s, 3, 101.0, "")
+    assert s.history.states == ["first", "", "last", "new"]
+}

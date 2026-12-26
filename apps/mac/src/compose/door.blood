@@ -1,0 +1,98 @@
+/// The one way into a session for whatever is not the person's own hand: words at the bar or from a device, a remote
+/// control's commands, and tools. What may not be done now is refused here, with a reason; what is done goes through
+/// the messages a click would send, so undo and the rules of a recording hold for all of them.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum From { Bar, Device, Tool }
+
+/// What something other than the person's own hand wants of the session.
+pub enum Wish {
+    /// Transport and mixer: the remote control's commands and rules.
+    Control { command: RemoteCommand }
+    /// Notes, tracks, sounds, tempo: a plan, checked as Compose checks it. `bar` from 0, or where Compose would put it.
+    Write { plan: Plan, bar: Option<u64> }
+}
+
+/// Why nothing may change the session now, or nothing.
+pub fn State.shut(s: State) -> Option<RemoteRefusal> {
+    if s.engine.recording != 0 { return .Some(.Recording) }
+    if s.ask.is_some() || s.export.running() { return .Some(.Busy) }
+    .None
+}
+
+/// Why a request in words would not be taken now, or nothing.
+pub fn State.takes_request(s: State, from: From) -> Option<RemoteRefusal> {
+    if !s.lab(.Compose) { return .Some(.ComposeOff) }
+    if from == .Device && !s.lab(.RemoteCompose) { return .Some(.NotPermitted) }
+    if s.shut() is .Some(why) { return .Some(why) }
+    if s.asks() { return .Some(.Working) }
+    if s.compose.accounts.sign_in == .Missing || s.compose.accounts.sign_in == .No { return .Some(.NoModel) }
+    .None
+}
+
+/// Whether this request is known already: asked, answered, failed or cancelled.
+pub fn State.knows_request(s: State, req: str) -> bool {
+    if req == "" { return false }
+    for e in s.compose.log { if e.req == req { return true } }
+    false
+}
+
+/// A request in words. With a `req` that is known it does nothing and returns `.None`, so a request sent twice runs once.
+/// `.None` means taken, not done: what comes of it, a failure too, is in the log.
+pub fn request_compose(mut s: State, from: From, req: str, text: str) -> Option<RemoteRefusal> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.knows_request(req) { return .None }
+    let said = text.trim()
+    if said == "" { return .Some(.Malformed) }
+    if from == .Bar && s.asks() { return .Some(.Working) }
+    if s.takes_request(from) is .Some(why) {
+        if from == .Bar && why == .Recording { say_trouble(mut s, "Stop recording first.") }
+        // At the bar a phrase needs no model, the last look at an account may be out of date, and what was said during
+        // an export is answered after it. The person is told there what went wrong.
+        if from != .Bar || (why != .NoModel && why != .Busy) { return .Some(why) }
+    }
+    run_request(mut s, from, req, said)
+    .None
+}
+
+/// Whether that request was in flight, and no longer is.
+pub fn cancel_request(mut s: State, req: str) -> bool needs { Audio } {
+    if req == "" || s.compose.req != req || !s.asks() { return false }
+    drop_request(mut s)
+    true
+}
+
+/// The model forgets what was said, and the next exchange begins a new conversation. The log stays.
+pub fn forget_conversation(mut s: State) {
+    s.compose.turns.clear()
+    s.compose.reply = ""
+    s.compose.trouble = false
+    s.compose.fresh = true
+}
+
+/// Chooses one of the versions a request offered, from 1. There are none yet.
+pub fn pick_version(mut _s: State, _req: str, _version: u64) -> Option<RemoteRefusal> needs { Audio, std.sys.Fs, std.sys.Stdio } { .Some(.Failed) }
+
+/// A change. `work` groups steps of undo, see `fold_step`; 0 groups nothing. `name` is what undo calls the step, or ""
+/// for its own name.
+pub fn carry_out(mut s: State, work: u64, name: str, wish: Wish) -> Option<RemoteRefusal> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let before = s.history.now_id
+    match wish {
+        .Control { command } => {
+            let messages = try { s.messages_for(command)? } catch { why => return .Some(why) }
+            for m in move messages { update(mut s, m) }
+        }
+        .Write { plan, bar } => {
+            if s.shut() is .Some(why) { return .Some(why) }
+            update(mut s, .Compose(.Apply { plan: plan.clone(), bar: bar ?? s.bar_here() }))
+        }
+    }
+    fold_step(mut s, work, before, name)
+    .None
+}
+
+/// A number for `carry_out` that nobody else has.
+pub fn State.new_work(mut s: State) -> u64 {
+    s.compose.last_work += 1
+    s.compose.last_work
+}

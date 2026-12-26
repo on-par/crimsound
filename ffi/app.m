@@ -10,6 +10,7 @@ void daw_app_setup(void) {
     @autoreleasepool {
         NSProcessInfo.processInfo.processName = @"CrimSound"; // menus are built from it
         app_take_files();
+        app_take_title_bar();
         if ([NSBundle.mainBundle pathForResource:@"CrimSound" ofType:@"icns"]) {
             daw_log("info", "app.icon", 0, "the bundle's");
             return;

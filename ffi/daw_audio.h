@@ -279,6 +279,9 @@ uint32_t daw_app_frame(DawFrame *out);
 void daw_app_set_frame(const DawFrame *frame);
 // The pointer's shape, in the UI package's numbers: 0 the arrow, 3 and 4 the ones for sizing.
 void daw_app_cursor(uint64_t window, uint32_t kind);
+// The empty title bar was pressed: moves the window with the pointer or, the second time, does what
+// the Mac's settings say of a double click there.
+void daw_app_title_bar(uint32_t twice);
 // Wakes the UI for every frame of the display until it is switched off. 0 if this macOS cannot.
 uint32_t daw_app_animate(uint32_t on);
 

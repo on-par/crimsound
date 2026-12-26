@@ -6,6 +6,11 @@ pub const MAX_PARTS: u64 = 32
 /// The longest a part may be, repeats and all, in bars.
 pub const MAX_PART_BARS: u64 = 512
 priv const MAX_PART_NOTES: u64 = 8192
+/// How many plans may be offered to choose from, and how much a plan may have the app do.
+pub const MAX_PLAN_VERSIONS: u64 = 3
+priv const MAX_ORDERS: u64 = 8
+/// The longest question back, in bytes.
+priv const MAX_QUESTION: u64 = 500
 
 /// From `bar`, counted from 1.
 @derive(std.Json)
@@ -43,11 +48,17 @@ pub struct PlanPart {
 pub struct Plan {
     /// A sentence for the person.
     say: str = ""
+    /// A question back, if the request can mean two things. Then there is nothing else.
+    ask: str = ""
     tempo: Option<f64> = .None
     tempos: Vec<PlanTempo> = []
     parts: Vec<PlanPart> = []
     /// Tracks to take away, by name.
     remove: Vec<str> = []
+    /// What the app does once the music is there, each in words that `read_order` knows.
+    r#do: Vec<str> = []
+    /// Whole plans to choose from, in place of music of its own.
+    versions: Vec<Plan> = []
 }
 
 /// Why a plan cannot be played, in words that the model can use to write a better one.
@@ -67,6 +78,23 @@ pub fn read_plan(answer: str) -> Plan fails { BadPlan } {
 priv fn within_plan(x: f64, least: f64, most: f64) -> bool { x >= least && x <= most }
 
 pub fn Plan.check(p: Plan) fails { BadPlan } {
+    if p.is_question() {
+        if !p.is_empty() || !p.r#do.is_empty() { fail BadPlan { why: "An answer with \"ask\" has nothing else in it: ask, or do it." } }
+        if p.ask.len() > MAX_QUESTION { fail BadPlan { why: "\"ask\" must be one short question." } }
+        return
+    }
+    if p.r#do.len() > MAX_ORDERS { fail BadPlan { why: "\"do\" has more than $MAX_ORDERS entries." } }
+    for o in p.r#do { if read_order(o).is_none() { fail BadPlan { why: "\"do\" cannot be \"${o[0..o.floor_char_boundary(80)]}\". It knows only: $ORDERS." } } }
+    if !p.versions.is_empty() {
+        if p.has_music() { fail BadPlan { why: "Beside \"versions\" there is only \"say\" and \"do\": music, tempo and removal belong into each version." } }
+        if p.versions.len() > MAX_PLAN_VERSIONS { fail BadPlan { why: "There are more than $MAX_PLAN_VERSIONS versions." } }
+        for one in p.versions {
+            if one.is_question() || !one.r#do.is_empty() || !one.versions.is_empty() { fail BadPlan { why: "A version has no \"ask\", \"do\" or \"versions\" of its own." } }
+            if !one.has_music() { fail BadPlan { why: "A version has nothing in it." } }
+            one.check()?
+        }
+        return
+    }
     if p.parts.len() > MAX_PARTS { fail BadPlan { why: "There are more than $MAX_PARTS parts." } }
     let bpm = [t.bpm for t in p.tempos]
     if p.tempo is .Some(t) { bpm.push(t) }
@@ -76,7 +104,12 @@ pub fn Plan.check(p: Plan) fails { BadPlan } {
     for part in p.parts { let _ = part.render()? }
 }
 
-pub fn Plan.is_empty(p: Plan) -> bool { p.tempo.is_none() && p.tempos.is_empty() && p.parts.is_empty() && p.remove.is_empty() }
+/// Whether it changes nothing in the song, though it may ask something or have the app do something.
+pub fn Plan.is_empty(p: Plan) -> bool { !p.has_music() && p.versions.is_empty() }
+
+priv fn Plan.has_music(p: Plan) -> bool { p.tempo.is_some() || !p.tempos.is_empty() || !p.parts.is_empty() || !p.remove.is_empty() }
+
+pub fn Plan.is_question(p: Plan) -> bool { p.ask.trim() != "" }
 
 /// What a part puts on the timeline. `loop_len` is 0 unless it repeats.
 pub struct Rendered { start: Option<u64>, len: u64, loop_len: u64, notes: Vec<Note> }

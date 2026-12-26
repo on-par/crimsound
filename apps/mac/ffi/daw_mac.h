@@ -12,6 +12,9 @@ enum {
     DAW_ERR_SPEECH_DENIED = -20050, // speech recognition is not allowed
     DAW_ERR_SPEECH_MODEL = -20051,  // this Mac cannot recognize speech by itself, or not now
     DAW_ERR_SPEECH_BUNDLE = -20052, // only the bundled app may ask to
+    DAW_ERR_GATE_FOLDER = -20060, // the MCP socket's folder is not the user's own, or something else is in its place
+    DAW_ERR_GATE_PATH = -20061,   // a socket's path has at most 103 bytes
+    DAW_ERR_GATE_TAKEN = -20062,  // another CrimSound has it
 };
 
 // A parameter moved in a plugin's own editor.
@@ -117,10 +120,24 @@ void daw_remote_forget(const uint8_t *id, size_t id_len);
 int64_t daw_remote_next(uint32_t *link, uint32_t *pairing, uint8_t *out, size_t cap);
 void daw_remote_send(uint32_t link, uint32_t kind, const uint8_t *text, size_t text_len);
 
+// The MCP server's socket (gate.m), for programs of the same user on this Mac. Nothing is there until daw_gate_start.
+// Messages are lines, of at most 262144 bytes. What arrives wakes the UI and waits for daw_gate_next.
+enum { DAW_GATE_OFF, DAW_GATE_ON };
+// Makes the socket's folder if need be. Fails with a DAW_ERR_GATE_* or errno.
+int32_t daw_gate_start(const uint8_t *path, size_t path_len);
+void daw_gate_stop(void); // closes every connection and removes the socket
+int32_t daw_gate_state(uint32_t *clients); // DAW_GATE_*, and how many have said something
+// The next line's length, or 0. `first` tells that it is its connection's first. -1 once a connection has ended.
+int64_t daw_gate_next(uint32_t *link, uint32_t *first, uint8_t *out, size_t cap);
+void daw_gate_send(uint32_t link, const uint8_t *text, size_t text_len);
+void daw_gate_close(uint32_t link); // once what was sent has gone out
+int64_t daw_gate_helper(uint8_t *out, size_t cap); // the path of crimsound-mcp beside this program, there or not, or 0
+
 // Asking a program or a web service for text (ask.m): one question in each of two slots at a time. Lists are texts that
 // each end in a NUL. The end of a question wakes the UI, and the answer waits until the next one.
 enum { DAW_ASK_IDLE, DAW_ASK_RUNNING, DAW_ASK_DONE };
-int32_t daw_ask_find(const uint8_t *name, size_t len); // 1 if there is a program of that name
+int32_t daw_ask_find(const uint8_t *name, size_t len); // 1 if there is a program of that name, or at that whole path
+int64_t daw_ask_where(const uint8_t *name, size_t len, uint8_t *out, size_t cap); // its whole path's length, 0 if there is none; more than `cap` leaves `out` as it was
 // `env` has NAME=value to add to the app's own environment, `unset` names to take out of it.
 int32_t daw_ask_run(uint32_t slot, const uint8_t *name, size_t name_len, const uint8_t *args, size_t args_len, const uint8_t *env, size_t env_len, const uint8_t *unset, size_t unset_len, const uint8_t *input, size_t input_len, double seconds);
 // In `headers`, each "Name: value", {key} stands for the key called `key` in the keychain.
@@ -130,6 +147,7 @@ int32_t daw_ask_state(uint32_t slot, int32_t *status);
 // The answer, or with `which` 1 what went wrong. Its length, even if that is more than `cap`; then `out` stays as it was.
 int64_t daw_ask_read(uint32_t slot, uint32_t which, uint8_t *out, size_t cap);
 void daw_ask_cancel(uint32_t slot);
+int32_t daw_ask_token(uint8_t *out, size_t cap); // fills it with random letters and digits: 0, or why it could not
 int32_t daw_ask_key_set(const uint8_t *name, size_t name_len, const uint8_t *key, size_t key_len); // an empty key deletes it
 int32_t daw_ask_key_has(const uint8_t *name, size_t name_len);
 
@@ -141,6 +159,11 @@ void daw_speech_cancel(void); // and forgets them
 int32_t daw_speech_hold(void); // stops when the key that is down now is let go, unless that is at once. 0 if the key only repeats
 int32_t daw_speech_state(int32_t *status, float *level);
 int64_t daw_speech_text(uint8_t *out, size_t cap); // understood so far. The length, as above
+// Reads a text out, in place of the last one. Not during a take, nor while an input or the recognizer listens: it stops
+// by itself when one begins.
+void daw_speech_say(const uint8_t *text, size_t len);
+void daw_speech_hush(void);
+uint32_t daw_speech_saying(void);
 
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".

@@ -116,13 +116,93 @@ test "nothing but a request to pair is one" {
     assert refusal(write_pair_request(1, "x")) == .Some(.Unknown)
 }
 
+priv fn words_in(text: str) -> Option<RemoteWordsRequest> fails { RemoteRefused } { read_remote_words(std.bytes.of_str(text))? }
+
+/// Why a request in words is refused, or nothing if it is not.
+priv fn words_refusal(text: str) -> Option<RemoteRefusal> {
+    try { let _ = words_in(text)?; .None } catch { RemoteRefused { why, .. } => .Some(why) }
+}
+
+priv fn compose_line(req: str, text: str) -> str { write_remote_words(1, .Compose { req: req.clone(), text: text.clone() }) }
+
+priv fn times(one: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(one) }
+    out
+}
+
+test "every request in words is read as it was written" {
+    let all: Vec<RemoteWords> = [
+        .Compose { req: "phone-0001", text: "a \"bass\" under that \\ für 4 bars" }, .Cancel { req: "phone-0001" }, .Fresh, .Pick { req: "phone-0001", version: 1 }, .Pick { req: "phone-0001", version: 3 }
+    ]
+    for i in 0..all.len() {
+        let text = write_remote_words(i + 1, all[i])
+        let .Some(r) = words_in(text)? else { assert false; return }
+        assert r.id == i + 1 && r.words == all[i]
+        // The other reader knows nothing of them.
+        assert refusal(text) == .Some(.Unknown)
+    }
+}
+
+test "a command is left to the reader of commands" {
+    let all: Vec<RemoteCommand> = [.Play, .Undo, .Mute { track: 3, on: true }]
+    for c in all {
+        let text = write_remote_command(5, c)
+        assert words_in(text)?.is_none()
+        assert read_remote_command(std.bytes.of_str(text))? == RemoteRequest { id: 5, command: c }
+    }
+    // Fields that a command does not know do it no harm here either.
+    assert words_in(r#"{"v":1,"cmd":"play","text":5,"req":[]}"#)?.is_none()
+}
+
+test "a request goes by a name of 8 to 32 small letters, digits and dashes" {
+    for good in ["12345678", "phone-0001", times("a", 32)] { assert remote_req_ok(good) && words_refusal(compose_line(good, "chords")) == .None }
+    for bad in ["", "1234567", times("a", 33), "phone 0001", "Phone-0001", "phone_0001", "phoné-0001"] {
+        assert !remote_req_ok(bad) && words_refusal(compose_line(bad, "chords")) == .Some(.Malformed)
+        assert words_refusal(write_remote_words(1, .Cancel { req: bad.clone() })) == .Some(.Malformed)
+        assert words_refusal(write_remote_words(1, .Pick { req: bad.clone(), version: 1 })) == .Some(.Malformed)
+    }
+}
+
+test "the text of a request has a limit and no control characters" {
+    assert words_refusal(compose_line("phone-0001", times("\"", MAX_REMOTE_WORDS))) == .None
+    assert words_refusal(compose_line("phone-0001", times("a", MAX_REMOTE_WORDS + 1))) == .Some(.TooLong)
+    assert words_refusal(compose_line("phone-0001", times("a", MAX_REMOTE_COMMAND))) == .Some(.TooLong)
+    assert words_in(compose_line("phone-0001", " a bass\nunder\u{202e} that\u{0} "))? is .Some(r) && r.words == .Compose { req: "phone-0001", text: "a bass under that" }
+    for empty in ["", " \n ", "\u{0}"] { assert words_refusal(compose_line("phone-0001", empty)) == .Some(.Malformed) }
+}
+
+test "requests in words with something missing or out of range are refused, and say which they were" {
+    for text in [r#""cmd":"compose""#, r#""cmd":"compose","req":"phone-0001""#, r#""cmd":"compose","text":"chords""#, r#""cmd":"compose","req":7,"text":"chords""#, r#""cmd":"compose_cancel""#, r#""cmd":"compose_pick","req":"phone-0001""#, r#""cmd":["compose"]"#] {
+        assert words_refusal("{\"v\":1,$text}") == .Some(.Malformed)
+    }
+    for version in ["0", "4"] { assert words_refusal("{\"v\":1,\"cmd\":\"compose_pick\",\"req\":\"phone-0001\",\"version\":$version}") == .Some(.Value) }
+    let got = try { let _ = words_in(r#"{"v":2,"id":9,"cmd":"compose"}"#)?; Option<RemoteRefused>.None } catch { r => .Some(r) }
+    assert got == .Some(RemoteRefused { id: 9, why: .Version })
+}
+
+test "the new refusals have words of their own" {
+    assert RemoteRefusal.ComposeOff.format() == "compose off" && RemoteRefusal.NotPermitted.format() == "not permitted"
+    assert RemoteRefusal.NoModel.format() == "no model" && RemoteRefusal.Working.format() == "working"
+}
+
+test "a state from before there was Compose is read, with Compose off" {
+    assert read_remote_news(std.bytes.of_str(r#"{"v":1,"news":"state","project":"Demo"}"#))? is .State(s) && s.project == "Demo" && s.compose == RemoteComposeState {}
+}
+
 test "the state is read as it was written" {
-    let s = RemoteState { project: "Demo \"1\"", playing: true, loop_to: 4, undo: "Volume", tracks: [RemoteTrack { id: 7, name: "Bass", kind: "midi", db: -3.5, pan: 0.25, mute: true, solo: false, arm: true }], ..RemoteState {} }
+    let s = RemoteState { project: "Demo \"1\"", playing: true, loop_to: 4, undo: "Volume", compose: RemoteComposeState { on: true, who: "Claude Code", busy: "phone-0001", log: [RemoteExchange { req: "phone-0001", said: "chords", stage: "asking", ..RemoteExchange {} }], ..RemoteComposeState {} }, tracks: [RemoteTrack { id: 7, name: "Bass", kind: "midi", db: -3.5, pan: 0.25, mute: true, solo: false, arm: true }], ..RemoteState {} }
     assert read_remote_news(std.bytes.of_str(std.json.encode(s)))? is .State(got) && got == s
     let m = RemoteMeters { position: 96000, meters: [RemoteMeter { id: 7, l: 0.5, r: 0.25 }], ..RemoteMeters {} }
     assert read_remote_news(std.bytes.of_str(std.json.encode(m)))? is .Meters(got) && got == m
     assert read_remote_news(std.bytes.of_str(std.json.encode(RemoteAnswer { id: 3, why: "track", ..RemoteAnswer {} })))? is .Answer(a) && a.id == 3 && a.why == "track"
     assert read_remote_news(std.bytes.of_str(std.json.encode(RemotePaired { id: 1, ..RemotePaired {} })))? is .Paired { id: 1 }
+}
+
+test "a device is told these things of Compose and no others" {
+    // A field that is added has to be harmless for whoever holds a paired device: see docs/remote.md.
+    assert std.json.encode(RemoteExchange {}) == r#"{"req":"","said":"","stage":"","reply":"","changed":"","versions":0,"picked":0,"fresh":false}"#
+    assert std.json.encode(RemoteComposeState {}) == r#"{"on":false,"allowed":false,"ready":false,"who":"","busy":"","log":[]}"#
 }
 
 test "news of a newer version, an unknown kind or no kind are told apart" {
@@ -132,12 +212,16 @@ test "news of a newer version, an unknown kind or no kind are told apart" {
     assert news_refusal("[") == .Some(.Malformed)
 }
 
-test "the largest session fits into one message" {
+test "the largest session with a full log fits into one message" {
     // Nothing that is left of a name takes more than the four bytes of these.
     let wide = ""
     for _ in 0..MAX_REMOTE_NAME * 2 { wide.push("😀") }
     let name = clean_line(wide, MAX_REMOTE_NAME)
     let s = RemoteState { project: name.clone(), undo: name.clone(), ..RemoteState {} }
     for i in 0..MAX_TRACKS { s.tracks.push(RemoteTrack { id: MAX_FRAMES + i, name: name.clone(), kind: "audio", db: -59.999, pan: -0.999, mute: false, solo: false, arm: false }) }
+    s.compose = RemoteComposeState { who: name.clone(), busy: times("a", 32), ..RemoteComposeState {} }
+    let long = times("😀", MAX_REMOTE_SAID)
+    let changed = times("😀", MAX_REMOTE_CHANGED)
+    for _ in 0..MAX_REMOTE_LOG { s.compose.log.push(RemoteExchange { req: times("a", 32), said: long.clone(), stage: "cancelled", reply: long.clone(), changed: changed.clone(), versions: 3, picked: 3, fresh: false }) }
     assert std.json.encode(s).len() < MAX_REMOTE_NEWS
 }

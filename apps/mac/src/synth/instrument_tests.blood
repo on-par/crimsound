@@ -1,0 +1,56 @@
+namespace daw
+
+priv fn draw_first_instrument(s: State, mut v: ui.View<Msg>) { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_instrument(s, 0, 100.0, 100.0, mut v) } }
+
+/// What the page of the first track's instrument says, for whoever has it read out.
+priv fn instrument_pieces(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_first_instrument)
+    w.node_count()
+}
+
+test "a kit has a page for its drums, and the synth's own pages are not lost to it" {
+    let kit = SynthParams { kit: 1 }
+    assert page_for(kit, .Drums) == .Drums && page_for(kit, .Sound) == .Presets && page_for(kit, .Presets) == .Presets
+    let synth = SynthParams {}
+    assert page_for(synth, .Drums) == .Presets && page_for(synth, .Sound) == .Sound && page_for(synth, .Motion) == .Motion
+}
+
+test "the page of the drums has two bars for each" {
+    let s = State.new()
+    s.session.tracks[0].kind = .Midi
+    s.synth_page = .Drums
+    let presets = instrument_pieces(s)
+    s.session.tracks[0].synth.kit = 1
+    // A name and two bars, each a group with its button.
+    assert instrument_pieces(s) > presets && instrument_pieces(s) >= DRUM_KINDS.to_u64() * 5
+}
+
+test "a drum's bar comes back to exactly nothing, and moves by a key's step from everywhere" {
+    let p = SynthParams { kit: 1 }
+    for tuning in [false, true] {
+        for drum in 0..DRUM_KINDS {
+            let r = synth_range(drum_word(drum, tuning))
+            assert with_drum(p, drum, tuning, 1.0).get(drum_word(drum, tuning)) == r.max
+            assert with_drum(with_drum(p, drum, tuning, 0.0), drum, tuning, r.ratio(0.0)) == p
+            let at = 0.0f32
+            for _ in 0..60 {
+                let q = with_drum(p, drum, tuning, at)
+                let next = with_drum(p, drum, tuning, std.f32.min(at + 0.02, 1.0))
+                assert next.get(drum_word(drum, tuning)) > q.get(drum_word(drum, tuning)) || at == 1.0
+                at = r.ratio(next.get(drum_word(drum, tuning)))
+            }
+            assert at == 1.0
+        }
+    }
+}
+
+test "dragging a drum's bar is one step of undo, apart from another bar's" {
+    let s = State.new()
+    let p = s.session.tracks[0].synth
+    let level = SynthMsg.Synth { track: 0, synth: with_drum(p, 2, false, 0.1) }
+    let tuning = SynthMsg.Synth { track: 0, synth: with_drum(p, 2, true, 0.1) }
+    assert level.gesture(s) == .Some(.Synth { track: 0, param: drum_word(2, false) })
+    assert tuning.gesture(s) == .Some(.Synth { track: 0, param: drum_word(2, true) })
+}

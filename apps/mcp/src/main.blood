@@ -1,0 +1,93 @@
+/// The helper: reads MCP from its input, answers what it can, and passes calls of tools on to CrimSound.
+namespace crimsound_mcp
+
+pub extern service Pipe {
+    /// The path of the app's socket, or below 0.
+    fn place(mut out: [u8]) -> i64 = "cmp_place"
+    fn open(path: [u8]) -> i32 = "cmp_open"
+    fn close() = "cmp_close"
+    /// Sends a line and gives the length of the one that answers it, or one of these below.
+    fn ask(line: [u8], ms: u32, mut out: [u8]) -> i64 = "cmp_ask"
+}
+
+priv const UNSENT: i64 = -1
+priv const LATE: i64 = -3
+
+/// The app answers between two frames, but not while a clip or a fader is dragged.
+priv const ANSWER_MS: u32 = 30_000
+priv const HELLO_MS: u32 = 5_000
+
+priv const NOT_THERE: str = "CrimSound is not running, or its MCP server is off: Settings > Labs"
+
+/// The connection is made with the first call, and kept.
+priv struct App { path: str, work: str, open: bool = false, room: Vec<u8> }
+
+/// Nothing, or why there is no connection.
+priv fn connect(mut a: App) -> Option<str> needs { Pipe } {
+    a.open = false
+    if a.path == "" || Pipe.open(std.bytes.of_str(a.path)) != 0 { return .Some(NOT_THERE.clone()) }
+    let hello = std.json.encode(daw.McpHello { work: a.work.clone(), ..daw.McpHello {} })
+    let n = Pipe.ask(std.bytes.of_str(hello), HELLO_MS, mut a.room.items.slice_mut(0, daw.MAX_MCP_REPLY))
+    if n < 0 { Pipe.close(); return .Some(if n == LATE { "CrimSound does not answer." } else { "CrimSound did not let this connection in. It takes at most 8 at a time." }) }
+    let said = try { std.json.decode_bytes<daw.McpWelcome>(a.room.view_of()[0..n.to_u64()])? } catch { std.json.Bad { .. } => daw.McpWelcome {} }
+    if !said.ok { Pipe.close(); return .Some(if said.why == "" { "CrimSound did not let this connection in." } else { said.why.clone() }) }
+    a.open = true
+    .None
+}
+
+/// The app's answer to a call, or one that says why there is none.
+priv fn pass_on(mut a: App, r: daw.McpRequest, line: [u8]) -> str needs { Pipe } {
+    // A line is sent a second time only if the app has certainly not read the first.
+    for _ in 0..2u64 {
+        if !a.open { if connect(mut a) is .Some(why) { return daw.mcp_text(r, why, true) } }
+        let n = Pipe.ask(line, ANSWER_MS, mut a.room.items.slice_mut(0, daw.MAX_MCP_REPLY))
+        if n > 0 { return std.text.from_utf8_slice(a.room.view_of()[0..n.to_u64()]) ?? daw.mcp_text(r, "CrimSound's answer cannot be read.", true) }
+        a.open = false
+        if n == UNSENT { continue }
+        return daw.mcp_text(r, if n == LATE { "CrimSound did not answer in time. It may be in the middle of something. Look at the project before you try again." } else { "CrimSound closed the connection before it answered. Look at the project before you try again." }, true)
+    }
+    daw.mcp_text(r, NOT_THERE, true)
+}
+
+/// What to print for a line, or "" for nothing.
+priv fn answer(mut a: App, line: daw.McpLine) -> str needs { Pipe } {
+    match line {
+        .TooLong => daw.mcp_error(daw.mcp_too_long())
+        .Text { bytes } => {
+            try {
+                let .Some(r) = daw.read_mcp(bytes)? else { return "" }
+                daw.mcp_answer(r) ?? pass_on(mut a, r, bytes)
+            } catch { bad => daw.mcp_error(bad) }
+        }
+    }
+}
+
+/// False if nobody reads any more.
+priv fn print_line(text: str) -> bool needs { std.sys.Stdio } {
+    if text == "" { return true }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Pipe } {
+        let room = Vec.filled<u8>(1024, 0)
+        let n = Pipe.place(mut room.items.slice_mut(0, 1024))
+        let usual = if n > 0 { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" } else { "" }
+        // The first is for tests, the second Compose sets for a program it has started itself.
+        let a = App { path: std.os.env("CRIMSOUND_MCP_SOCKET") ?? usual, work: std.os.env("CRIMSOUND_MCP_WORK") ?? "", room: Vec.filled<u8>(daw.MAX_MCP_REPLY, 0) }
+        let lines = daw.McpLines {}
+        let piece = std.bytes.Bytes.new()
+        loop {
+            piece.clear()
+            let n = try { std.sys.Stdio.read_in(mut piece)? } catch { std.sys.IoError { .. } => 0 }
+            // What has no end by then still counts.
+            if n == 0 { piece.push_byte(10) }
+            lines.push(piece.view_of())
+            while lines.next() is .Some(line) { if !print_line(answer(mut a, line)) { return 1 } }
+            if n == 0 { break }
+        }
+        Pipe.close()
+        0
+    }
+}

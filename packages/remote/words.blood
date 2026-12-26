@@ -1,0 +1,72 @@
+/// Requests in words, which the Mac's Compose answers. They are apart from `RemoteCommand`, which has no text in it.
+/// What comes of one is in the state, `RemoteState.compose`; the answer only says whether it was taken.
+namespace daw
+
+/// The longest request, in bytes.
+pub const MAX_REMOTE_WORDS: u64 = 4000
+/// The most versions a request can offer.
+pub const MAX_REMOTE_VERSIONS: u64 = 3
+
+/// `req` is the device's own name for a request, never used twice: a request that arrives again is not run again.
+@derive(Eq)
+pub enum RemoteWords { Compose { req: str, text: str }, Cancel { req: str }, Fresh, Pick { req: str, version: u64 } }
+
+@derive(Eq)
+pub struct RemoteWordsRequest { id: u64, words: RemoteWords }
+
+@derive(std.Json)
+priv struct WordsKind { cmd: str = "" }
+
+@derive(std.Json)
+priv struct WordsLine { cmd: str, req: Option<str> = .None, text: Option<str> = .None, version: Option<u64> = .None }
+
+/// 8 to 32 of `a-z`, `0-9` and `-`.
+pub fn remote_req_ok(req: str) -> bool {
+    if req.len() < 8 || req.len() > 32 { return false }
+    for c in req.chars() { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
+    true
+}
+
+/// `.None` if `cmd` is not one of these: then it is for `read_remote_command`. Checks length, version, `req` and `text`.
+pub fn read_remote_words(bytes: [u8]) -> Option<RemoteWordsRequest> fails { RemoteRefused } {
+    if bytes.len() > MAX_REMOTE_COMMAND { fail RemoteRefused { id: 0, why: .TooLong } }
+    let id = remote_version(bytes)?
+    let kind = try { std.json.decode_bytes<WordsKind>(bytes)? } catch { std.json.Bad { .. } => fail RemoteRefused { id, why: .Malformed } }
+    if !match kind.cmd { "compose" | "compose_cancel" | "compose_new" | "compose_pick" => true, _ => false } { return .None }
+    let line = try { std.json.decode_bytes<WordsLine>(bytes)? } catch { std.json.Bad { .. } => fail RemoteRefused { id, why: .Malformed } }
+    let words = try { line.words()? } catch { why => fail RemoteRefused { id, why } }
+    .Some(RemoteWordsRequest { id, words })
+}
+
+priv fn WordsLine.words(l: WordsLine) -> RemoteWords fails { RemoteRefusal } {
+    if l.cmd == "compose_new" { return .Fresh }
+    let req = needed(l.req)?
+    if !remote_req_ok(req) { fail .Malformed }
+    match l.cmd {
+        "compose" => {
+            let raw = needed(l.text)?
+            if raw.len() > MAX_REMOTE_WORDS { fail .TooLong }
+            // A new line is a space between two words.
+            let text = clean_line(raw.replace("\n", " ").replace("\t", " "), MAX_REMOTE_WORDS)
+            if text == "" { fail .Malformed }
+            .Compose { req, text }
+        }
+        "compose_pick" => {
+            let version = needed(l.version)?
+            if version == 0 || version > MAX_REMOTE_VERSIONS { fail .Value }
+            .Pick { req, version }
+        }
+        _ => .Cancel { req }
+    }
+}
+
+/// The message for a request, as `read_remote_words` reads it.
+pub fn write_remote_words(id: u64, words: RemoteWords) -> str {
+    let (cmd, fields) = match words {
+        .Compose { req, text } => ("compose", ",\"req\":${std.json.encode(req.clone())},\"text\":${std.json.encode(text.clone())}")
+        .Cancel { req } => ("compose_cancel", ",\"req\":${std.json.encode(req.clone())}")
+        .Fresh => ("compose_new", "")
+        .Pick { req, version } => ("compose_pick", ",\"req\":${std.json.encode(req.clone())},\"version\":$version")
+    }
+    "{\"v\":$REMOTE_VERSION,\"id\":$id,\"cmd\":\"$cmd\"$fields}"
+}

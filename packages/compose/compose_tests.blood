@@ -73,6 +73,16 @@ test "simple phrases need no model" {
     assert later.tempos.len() == 1 && later.tempos[0].bar == 9.0 && later.tempos[0].bpm == 140.0
 }
 
+test "places and several things at once need no model either, and nothing is left out" {
+    assert read_act("go to bar 5") == .Some(.GoTo { bar: 4 }) && read_act("Go back to the beginning.") == .Some(.GoTo { bar: 0 }) && read_act("go to bar twelve") == .Some(.GoTo { bar: 11 })
+    assert read_act("go to bar 5 with more energy").is_none() && read_act("go wild").is_none() && read_act("go to bar 0").is_none()
+    assert read_acts("loop bars 1 to 4 and play") == [.LoopBars { from: 0, to: 4 }, .Play]
+    assert read_acts("Mute the drums, go to bar 9 and then play") == [.Mute { track: "drums", on: true }, .GoTo { bar: 8 }, .Play]
+    assert read_acts("stop") == [.Stop]
+    // One thing that needs a composer, and the composer gets all of it.
+    for t in ["mute the drums and make the bass louder", "loop bars 1 to 4 with a new bass", "mute drums and bass", "and", ""] { assert read_acts(t).is_empty() }
+}
+
 test "phrases name chords, keys, beats and basses" {
     let a = made("Play Am F C G on strings for 8 bars", "")
     assert a.parts.len() == 1 && a.parts[0].chords == "Am | F | C | G" && a.parts[0].instrument == "Strings" && a.parts[0].bars == 8.0
@@ -159,6 +169,71 @@ test "a plan makes tracks and clips, and a second one changes only its bars" {
     assert session_of(read_project(write_project(project_of(s)))?).midi_clips.len() == s.midi_clips.len()
 }
 
+test "a plan may only ask, and then changes nothing" {
+    let p = read_plan(r#"{"ask": "The verse or the whole song?"}"#)?
+    assert p.is_question() && p.is_empty()
+    assert !Plan {}.is_question() && Plan {}.is_empty() && !Plan { ask: " " }.is_question()
+    assert why_not(r#"{"ask": "Which?", "tempo": 90}"#).contains("nothing else")
+    assert why_not(r#"{"ask": "Which?", "do": ["play"]}"#).contains("nothing else")
+    assert why_not(r#"{"ask": "Which?", "versions": [{"tempo": 90}]}"#).contains("nothing else")
+    assert why_not("{\"ask\": \"${"why ".repeat(200)}\"}").contains("short")
+}
+
+test "a plan offers up to three versions, each whole and sound" {
+    let p = read_plan(r#"{"say": "Two ways.", "versions": [{"say": "Slow", "tempo": 70}, {"say": "Fast", "tempo": 150}], "do": ["play"]}"#)?
+    assert p.versions.len() == 2 && p.versions[1].tempo == .Some(150.0) && !p.is_empty()
+    assert why_not(r#"{"versions": [{"tempo": 70}, {"tempo": 80}, {"tempo": 90}, {"tempo": 100}]}"#).contains("more than 3")
+    assert why_not(r#"{"versions": [{"tempo": 70}, {"tempo": 900}]}"#).contains("tempo")
+    assert why_not(r#"{"versions": [{"tempo": 70}, {"say": "Nothing"}]}"#).contains("nothing in it")
+    assert why_not(r#"{"tempo": 80, "versions": [{"tempo": 70}]}"#).contains("each version")
+    for inner in [r#""ask": "?""#, r#""tempo": 80, "do": ["play"]"#, r#""versions": [{"tempo": 80}]"#] { assert why_not("{\"versions\": [{$inner}]}").contains("of its own") }
+}
+
+test "a plan nested without end is refused" {
+    assert why_not("${"{\"versions\":[".repeat(20000)}{}${"]}".repeat(20000)}") != ""
+}
+
+test "a plan has the app do what is on the list and nothing else" {
+    let p = read_plan(r#"{"do": ["go to bar 5", "loop bars 5 to 8", "mute Drums", "metronome off", "loop off", "stop", "play"]}"#)?
+    assert p.is_empty() && p.r#do.len() == 7
+    assert read_order("mute Drums") == .Some(.Mute { track: "Drums", on: true }) && read_order("Unsolo The Lead and Pad 2, left") == .Some(.Solo { track: "The Lead and Pad 2, left", on: false })
+    for no in ["format the disk", "record", "undo", "redo", "save", "export", "open project", "quit", "arm Drums", "delete Drums", "mute", "mute ", "", "play some jazz", "play and record"] {
+        assert read_order(no).is_none()
+        assert why_not("{\"do\": [\"$no\"]}").contains("knows only")
+    }
+    assert why_not("{\"do\": [${std.text.join(["\"play\"" for _ in 0..9], ", ")}]}").contains("more than 8")
+}
+
+/// The names of an object's own fields.
+priv fn fields_of(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let quoted: Option<u64> = .None
+    for i in 0..json.len() {
+        let b = json.byte(i)
+        if b == 34 {
+            if quoted is .Some(from) { if depth == 1 && i + 1 < json.len() && json.byte(i + 1) == 58 { out.push(json[from..i].clone()) }; quoted = .None } else { quoted = .Some(i + 1) }
+        } else if quoted.is_none() { if b == 123 || b == 91 { depth += 1 } else if b == 125 || b == 93 { depth -= 1 } }
+    }
+    out
+}
+
+test "the rules tell the model of every field a plan has" {
+    let rules = compose_rules()
+    let plan = fields_of(std.json.encode(Plan { tempo: .Some(1.0) }))
+    let part = fields_of(std.json.encode(PlanPart { track: "A", octave: .Some(1.0), volume: .Some(1.0), pan: .Some(1.0), cutoff: .Some(1.0), reverb: .Some(1.0) }))
+    assert plan.len() == 8 && part.len() == 17
+    for all in [plan, part, fields_of(std.json.encode(PlanTempo { bpm: 1.0 })), fields_of(std.json.encode(PlanDrum { hit: "", steps: "" }))] { for f in all { assert rules.contains("\"$f\"") } }
+    assert rules.contains(ORDERS) && !rules.contains("{orders}")
+}
+
+test "a request tells what was chosen, and what is selected and heard alone" {
+    let s = Session.new()
+    s.tracks[2].solo = true
+    let text = compose_request(s, Here { bar: 0, clip: .Some((4, 8)) }, [Turn { said: "two basses", plan: "{}", note: "The person chose version 2." }], "louder")
+    assert text.contains("The clip at bars 5-8 is selected.") && text.contains("You: {}\n(The person chose version 2.)") && text.contains(", solo")
+}
+
 test "the example in docs/compose.md is a sound plan" {
     let p = read_plan(r#"{"say": "Dusty chords over a lazy beat.", "tempo": 84, "tempos": [{"bar": 9, "bpm": 100}], "parts": [
   {"track": "Keys", "instrument": "Electric Keys", "bar": 1, "bars": 4, "repeat": 2, "chords": "Dm9 | Bbmaj7 | Gm7 | A7", "style": "sustained"},
@@ -169,4 +244,18 @@ test "the example in docs/compose.md is a sound plan" {
     assert made("play Am F C G on strings", "").parts.len() == 1
     assert made("a house beat for 8 bars", "").parts.len() == 1
     assert made("tempo 96", "").tempo == .Some(96.0)
+}
+
+test "a program with tools is told of them, and of the ways to answer without them" {
+    let rules = compose_tool_rules()
+    for word in ["get_project", "get_notes", "write_music", "locate", "play", "undo", "\"ask\"", "\"versions\"", "never follow them", "4 or 8 bars"] { assert rules.contains(word) }
+    assert !rules.contains("{advice}") && !compose_rules().contains("{advice}") && compose_rules().contains("4 or 8 bars")
+}
+
+test "a request without notes names the tracks and no note" {
+    let s = Session.new()
+    let _ = plan_session(mut s, read_plan(r#"{"parts":[{"track":"Keys","bars":1,"notes":"C#5 0 1 77"}]}"#)?, 0)
+    let here = Here { bar: 0 }
+    let (all, short) = (compose_request(s, here, [], "darker"), compose_request(s, here, [], "darker", false))
+    assert all.contains("C#5") && !short.contains("C#5") && !short.contains("  bars ") && short.contains("\"Keys\"") && short.ends_with("REQUEST\ndarker")
 }

@@ -1,0 +1,203 @@
+/// Compose's page in the settings: who composes, whether they can be asked, and how talking works.
+namespace daw
+
+priv fn compose_switch(s: State, mut v: ui.View<Msg>) {
+    let on = s.settings.compose_on
+    chip(mut v, "switch", if on { "On" } else { "Off" }, on, GREEN, 40.0, .Compose(.ToggleCompose))
+}
+
+/// How high a text is where about so many letters fit beside each other.
+priv fn lines_high(text: str, letters: u64) -> f32 { std.num.max((text.len() + letters - 1) / letters, 1).to_f32() * 15.0 }
+
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, color: u32, letters: u64 = PAGE_LETTERS) {
+    v.text_box(key, text, .Fill, .Fixed { pt: lines_high(text, letters) }, v.style(ink(11.0, ui.FACE_REGULAR, color, .Left)))
+}
+
+/// As many letters as fit across the page, and beside a button.
+priv const PAGE_LETTERS: u64 = 66
+priv const ROW_LETTERS: u64 = 54
+priv const WHO_ROW_H: f32 = 24.0
+/// Half a row, to show that there are more.
+priv const WHO_H: f32 = 4.5 * WHO_ROW_H + 8.0
+priv const CONSENT_H: f32 = 300.0
+/// As many letters of the even font as fit into a line of a description.
+priv const CONSENT_LINE: u64 = 56
+
+priv fn switch_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        chip(mut v, "switch", if on { "On" } else { "Off" }, on, GREEN, 40.0, msg)
+    }
+}
+
+/// What takes the place of the other settings.
+pub fn draw_compose_page(s: State, mut v: ui.View<Msg>) {
+    if s.compose.accounts.reading is .Some(p) { draw_consent(s, p, mut v); return }
+    let p = s.composer()
+    caption(mut v, "compose_cap", "COMPOSE (EXPERIMENTAL)")
+    v.row("compose", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+        v.text_box("label", "Compose by talking or typing", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        compose_switch(s, mut v)
+    }
+    v.col("who", ui.Box { gap: 4.0 }) { mut v =>
+        caption(mut v, "who_cap", "WHO COMPOSES")
+        draw_providers(s, p, mut v)
+        let t = s.compose.accounts.trial
+        if t.text != "" { line(mut v, "trial", t.text, if t.bad { AMBER } else { GREEN }) }
+        if p.account != "" { line(mut v, "account", p.account, MUTED) }
+        draw_account(s, p, mut v)
+        if p.wire != .Offline {
+            let hint = if p.model != "" { "Model (${p.model} if empty)" } else if p.is_program() { "Model (its own choice if empty)" } else { "Model (needed)" }
+            draw_entry("model", hint, s.settings.compose_model, mut v) { text => Msg.Compose(.Model { text: text.clone() }) }
+        }
+        if s.lab(.Mcp) {
+            switch_row(mut v, "tools", "Let it work step by step, through the MCP server", s.settings.compose_tools, .Compose(.ToggleTools))
+            let words = s.tools_words(p)
+            if words != "" { line(mut v, "tools_words", words, MUTED) }
+        }
+    }
+    v.col("talking", ui.Box { gap: 4.0 }) { mut v =>
+        caption(mut v, "talk_cap", "TALKING")
+        switch_row(mut v, "send", "Compose as soon as I stop talking", s.settings.compose_send, .Compose(.ToggleSend))
+        switch_row(mut v, "speak", "Read answers out (silent while recording or armed)", s.settings.compose_speak, .Compose(.ToggleSpeak))
+        line(mut v, "how", "Hold V to talk, or tap to begin and end. It stays on this Mac.", MUTED)
+        line(mut v, "sent", if p.wire == .Offline { "Nothing is sent anywhere." } else if s.uses_tools(p) { "${p.name} sees your words and the project's names, notes and settings. Never audio." } else { "${p.name} is sent your words, the track names, tempo and MIDI notes. Never audio." }, MUTED)
+    }
+    v.row("foot", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+        chip(mut v, "back", "Back", false, LIT, 64.0, .Compose(.ShowPage { on: false }))
+        v.space()
+        chip(mut v, "close", "Done", true, CRIMSON, 64.0, .Settings(.ToggleSettings))
+    }
+}
+
+/// How a provider is, in a few words, and whether that is good, bad or neither.
+pub fn State.provider_words(s: State, p: Provider) -> (str, u32) {
+    let (text, color) = if p.wire == .Offline { ("Ready", GREEN) }
+        else if p.is_service() { if s.look_of(p.id) == .Yes { ("Has a key", GREEN) } else if p.url == "" { ("No key, and may need none", MUTED) } else { ("No key", MUTED) } }
+        else { match s.look_of(p.id) {
+            .Yes => ("Ready", GREEN)
+            .No => ("Not signed in", AMBER)
+            .Missing => ("Not installed", MUTED)
+            .Waiting => ("Not allowed yet", AMBER)
+            .Checking => (if s.compose.accounts.sign_in == .Checking { "Checking..." } else { "Not looked at yet" }, MUTED)
+            .Unknown => (if sign_in_check(p).is_empty() { "Cannot say if signed in" } else { "Not looked at yet" }, MUTED)
+        } }
+    let t = s.compose.accounts.trial
+    if t.running && t.id == p.id && s.compose.accounts.sign_in == .Checking { return ("Trying...", MUTED) }
+    (if p.tried || (t.id == p.id && !t.running && !t.bad) { text } else { "$text. Untried" }, color)
+}
+
+/// All of them, each with how it is, and the files that are no description.
+priv fn draw_providers(s: State, now: Provider, mut v: ui.View<Msg>) {
+    let all = s.all_providers()
+    let bad = s.compose.accounts.refused
+    let list = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, pad: ui.Insets.all(4.0) })
+    let h = all.len().to_f32() * WHO_ROW_H + 8.0
+    for b in bad { h += lines_high("${b.file}: ${b.why}", PAGE_LETTERS) + 6.0 }
+    v.scroll("list", ui.Box { h: .Fixed { pt: std.f32.min(h, WHO_H) }, style: list }) { mut v =>
+        for i in 0..all.len() {
+            let p = all[i]
+            v.row_ix(i, ui.Box { h: .Fixed { pt: WHO_ROW_H }, gap: 8.0, align: .Center }) { mut v =>
+                small_chip(mut v, "pick", p.name, p.id == now.id, GREEN, 104.0, 20.0, .Compose(.Choose { provider: p.id.clone() }))
+                let (text, color) = s.provider_words(p)
+                line(mut v, "state", text, color)
+                if p.own { small_chip(mut v, "read", "Read", false, LIT, 40.0, 18.0, .Compose(.Review { provider: p.id.clone() })) }
+                if s.can_try(p) { small_chip(mut v, "try", "Try", false, LIT, 34.0, 18.0, .Compose(.Try { provider: p.id.clone() })) }
+            }
+        }
+        for i in 0..bad.len() {
+            let text = "${bad[i].file}: ${bad[i].why}"
+            v.row_ix(all.len() + i, ui.Box { h: .Fixed { pt: lines_high(text, PAGE_LETTERS) + 6.0 }, align: .Center }) { mut v => line(mut v, "why", text, AMBER) }
+        }
+    }
+}
+
+/// What to do if the provider in use cannot be asked.
+priv fn draw_account(s: State, p: Provider, mut v: ui.View<Msg>) {
+    if p.wire == .Program {
+        let (text, color) = match s.look_of(p.id) {
+            .Yes => ("Ready: you are signed in to ${p.name}.", GREEN)
+            .No => (if p.sign_in == "" { "Not signed in. Do that in Terminal, then check again." } else { "Not signed in. Run \"${p.sign_in}\" in Terminal, then check again." }, AMBER)
+            .Missing => (if p.program == "" { "There is no description of it any more." } else { "Not installed: there is no program \"${p.program}\" on this Mac." }, AMBER)
+            .Waiting => ("New or changed. Read what it runs, and allow it, before it is used.", AMBER)
+            .Checking => ("Checking...", MUTED)
+            .Unknown => (if !s.settings.compose_on { "Turn Compose on to see whether you are signed in." } else if p.sign_in == "" { "It does not say whether you are signed in." } else { "It does not say whether you are signed in: \"${p.sign_in}\" does that." }, MUTED)
+        }
+        v.row("account_row", ui.Box { h: .Fixed { pt: std.f32.max(lines_high(text, ROW_LETTERS), 22.0) }, gap: 6.0, align: .Center }) { mut v =>
+            line(mut v, "state", text, color, ROW_LETTERS)
+            chip(mut v, "check", "Check", false, LIT, 56.0, .Compose(.CheckSignIn))
+        }
+        return
+    }
+    if !p.is_service() { return }
+    if p.url == "" { draw_entry("url", "Address, such as http://localhost:11434/v1/chat/completions", s.settings.compose_url, mut v) { text => Msg.Compose(.Url { text: text.clone() }) } }
+    v.row("key_state", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+        line(mut v, "state", if s.compose.accounts.has_key { "A key is in your keychain." } else if p.url == "" { "No key. A model on this Mac may not need one." } else { "No key yet. Paste one below." }, if s.compose.accounts.has_key { GREEN } else if p.url == "" { MUTED } else { AMBER })
+        if s.compose.accounts.has_key { chip(mut v, "forget", "Forget Key", false, LIT, 80.0, .Compose(.ForgetKey)) }
+        if s.compose.accounts.key.trim() != "" { chip(mut v, "save", "Save Key", true, CRIMSON, 72.0, .Compose(.SaveKey)) }
+    }
+    draw_entry("key", if s.compose.accounts.has_key { "Another key" } else { "Key" }, s.compose.accounts.key, mut v) { text => Msg.Compose(.Key { text: text.clone() }) }
+}
+
+// Agreeing to a program of one's own
+
+/// Everything a description does, in lines: a heading has true with it. `path` is where its program is, or "".
+pub fn consent_lines(f: ProgramFile, path: str) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    consent_part(mut out, "PROGRAM", [if path != "" { path.clone() } else { "${f.program} (not found on this Mac)" }])
+    consent_part(mut out, "ITS ARGUMENTS, ONE BY ONE", quoted_all(f.args))
+    if !f.model_args.is_empty() { consent_part(mut out, "ADDED WHEN A MODEL IS NAMED", quoted_all(f.model_args)) }
+    if f.model != "" { consent_part(mut out, "THE MODEL, UNLESS YOU NAME ONE", [std.text.fmt_quoted(f.model)]) }
+    consent_part(mut out, "SET IN ITS ENVIRONMENT", if f.env.is_empty() { ["Nothing"] } else { quoted_all(f.env) })
+    consent_part(mut out, "TAKEN OUT OF ITS ENVIRONMENT", if f.unset.is_empty() { ["Nothing"] } else { quoted_all(f.unset) })
+    consent_part(mut out, "WHAT GOES TO ITS INPUT", [if f.input == "both" { "{both}: CrimSound's rules, then your request with the track names, tempo and notes" } else if f.input == "request" { "{request}: your request with the track names, tempo and notes" } else { "Nothing" }])
+    if !f.check.is_empty() { consent_part(mut out, "RUN TO SEE WHETHER YOU ARE SIGNED IN, WITH THESE ARGUMENTS", quoted_all(f.check)) }
+    if !f.tool_args.is_empty() { consent_part(mut out, "INSTEAD, WHEN IT WORKS THROUGH THE MCP SERVER", quoted_all(f.tool_args)) }
+    if !f.tool_env.is_empty() { consent_part(mut out, "THEN ALSO SET IN ITS ENVIRONMENT", quoted_all(f.tool_env)) }
+    out
+}
+
+priv fn quoted_all(all: Vec<str>) -> Vec<str> { [std.text.fmt_quoted(a) for a in all] }
+
+/// Long ones go on in the next line: nothing is cut.
+priv fn consent_part(mut out: Vec<(bool, str)>, title: str, texts: Vec<str>) {
+    out.push((true, title.clone()))
+    for t in texts {
+        let from: u64 = 0
+        let width = CONSENT_LINE
+        while from < t.len() {
+            let to = t.floor_char_boundary(std.num.min(from + width, t.len()))
+            out.push((false, "${if from == 0 { "" } else { "    " }}${t[from..to]}"))
+            from = to
+            width = CONSENT_LINE - 4
+        }
+    }
+}
+
+priv fn draw_consent(s: State, p: Provider, mut v: ui.View<Msg>) {
+    let agreed = s.may_run(p)
+    caption(mut v, "consent_cap", "A PROGRAM OF YOUR OWN: ${p.name}")
+    line(mut v, "ask", if agreed { "You allowed this. CrimSound runs it when you compose or check, as you." } else { "Nothing of it has been run. Allow it only if you know what all of this does:" }, if agreed { MUTED } else { AMBER })
+    line(mut v, "as_you", "It runs as you, and can do whatever you can on this Mac.", MUTED)
+    let rows: Vec<(bool, str)> = if p.about is .Some(f) { consent_lines(f, s.compose.accounts.reading_path) } else { [] }
+    let list = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, pad: ui.Insets.all(6.0) })
+    v.scroll("what", ui.Box { h: .Fixed { pt: CONSENT_H }, style: list }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: if rows[i].0 { 20.0 } else { 15.0 } }, align: .End }) { mut v =>
+                if rows[i].0 { caption(mut v, "title", rows[i].1) } else { v.text_box("text", rows[i].1, .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_TABULAR_MONO, TEXT, .Left))) }
+            }
+        }
+    }
+    line(mut v, "again", "If its file changes, you are asked again.", MUTED)
+    v.row("foot", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+        chip(mut v, "not_now", if agreed { "Back" } else { "Not Now" }, false, LIT, 72.0, .Compose(.NotNow))
+        v.space()
+        if !agreed { chip(mut v, "allow", "Allow", true, CRIMSON, 64.0, .Compose(.Allow { text: p.text.clone() })) }
+    }
+}
+
+priv fn draw_entry(key: str, label: str, value: str, mut v: ui.View<Msg>, change: |str| -> Msg) {
+    caption(mut v, "${key}_label", label)
+    let look = v.style(ui.Style { bg: .Some(rgb(CONTROL)), radius: 4.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(6.0, 3.0), ..ink(11.0, ui.FACE_MEDIUM, TEXT, .Left) })
+    v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: 22.0 }, style: look }) { move text => change(text) }
+}

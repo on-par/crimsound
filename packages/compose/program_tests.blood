@@ -1,0 +1,138 @@
+namespace daw
+
+priv struct ProgramAsk { program: str, args: Vec<str>, env: Vec<str>, unset: Vec<str>, input: str }
+
+priv fn program_asked(c: AskCall) -> Option<ProgramAsk> {
+    match c { .Run { program, args, env, unset, input } => .Some(ProgramAsk { program: program.clone(), args: args.clone(), env: env.clone(), unset: unset.clone(), input: input.clone() }), _ => .None }
+}
+
+priv fn program_run(id: str, model: str) -> ProgramAsk {
+    program_asked(ask_of(provider_named(id), model, "", "RULES", "REQUEST")) ?? ProgramAsk { program: "", args: [], env: [], unset: [], input: "" }
+}
+
+/// Why a description is refused, or "".
+priv fn program_refused(text: str) -> str { try { let _ = read_program(text)?; "" } catch { BadProgram { why } => why.clone() } }
+
+/// A sound description with something more in it.
+priv fn program_with(more: str) -> str { "{\"id\":\"mine\",\"name\":\"Mine\",\"program\":\"mine\"$more}" }
+
+test "the built-in descriptions ask exactly as they always did" {
+    assert built_in_programs().len() == 4
+    let a = program_run("claude-code", "")
+    assert a.program == "claude" && a.env.is_empty() && a.input == "REQUEST" && a.unset == ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+    assert a.args == ["-p", "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands", "--output-format", "json", "--model", "sonnet", "--system-prompt", "RULES"]
+    assert program_run("claude-code", " opus ").args[11] == "opus"
+    let b = program_run("codex", "")
+    assert b.program == "codex" && b.env.is_empty() && b.input == "RULES\n\nREQUEST" && b.unset == ["OPENAI_API_KEY", "CODEX_API_KEY"]
+    assert b.args == ["exec", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only", "-c", "approval_policy=\"never\"", "--json", "-"]
+    assert program_run("codex", "gpt").args.slice(9, 13) == ["--json", "-m", "gpt", "-"]
+    let c = program_run("opencode", "")
+    assert c.program == "opencode" && c.env == ["OPENCODE_CONFIG_CONTENT={\"permission\":{\"*\":\"deny\"}}"] && c.input == "RULES\n\nREQUEST" && c.unset.is_empty()
+    assert c.args == ["run", "--standalone", "--format", "json"]
+    assert program_run("opencode", "a/b").args == ["run", "--standalone", "--format", "json", "--model", "a/b"]
+    let d = program_run("copilot", "")
+    assert d.program == "copilot" && d.env.is_empty() && d.input == "RULES\n\nREQUEST" && d.unset.is_empty()
+    assert d.args == ["-s", "--available-tools=", "--no-custom-instructions", "--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"]
+    assert program_run("copilot", "x").args.slice(6, 8) == ["--model", "x"]
+    for id in ["claude-code", "codex", "opencode", "copilot"] { let p = provider_named(id); assert p.id == id && !p.own && p.text == "" && p.is_program() && p.account != "" && p.sign_in != "" }
+}
+
+test "whether a program is signed in is read from what it says" {
+    let (claude, codex, open) = (provider_named("claude-code"), provider_named("codex"), provider_named("opencode"))
+    assert sign_in_check(claude) == ["auth", "status"] && sign_in_check(codex) == ["login", "status"] && sign_in_check(open) == ["auth", "list"]
+    assert sign_in_check(provider_named("copilot")).is_empty()
+    assert signed_in(claude, true, "{\"loggedIn\": true, \"x\": 1}\n") && signed_in(claude, false, "{\"loggedIn\":true}")
+    assert !signed_in(claude, true, "{\"loggedIn\":false}") && !signed_in(claude, true, "{}") && !signed_in(claude, true, "yes")
+    assert signed_in(codex, true, "") && !signed_in(codex, false, "Not logged in")
+    assert signed_in(open, true, "OpenCode Go") && !signed_in(open, true, "No authenticated integrations\n") && !signed_in(open, false, "OpenCode Go")
+}
+
+test "who has never answered anybody is marked as untried" {
+    for p in providers() { assert p.tried == (p.id == "claude-code" || p.id == "codex" || p.id == "opencode" || p.id == "offline") }
+}
+
+test "a program's trouble is told, and a text that came with it is not taken" {
+    let codex = provider_named("codex")
+    let said = try { answer_of(codex, false, "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"hi\"}}\n{\"type\":\"error\",\"message\":\"Over the limit\"}", "")? } catch { NoAnswer { why } => why.clone() }
+    assert said == "Codex: Over the limit"
+    let open = try { answer_of(provider_named("opencode"), true, "{\"type\":\"text\",\"part\":{\"text\":\"a\"}}\nnoise\n{\"type\":\"text\",\"part\":{\"text\":\"b\"}}", "")? } catch { NoAnswer { why } => why.clone() }
+    assert open == "ab"
+    // Without the field that says it is an error, it is none.
+    let claude = try { answer_of(provider_named("claude-code"), true, "{\"result\":\"hi\"}", "")? } catch { NoAnswer { why } => why.clone() }
+    assert claude == "hi"
+}
+
+test "a description of one's own is read, with every field" {
+    let text = r#"{"id":"mine-2","name":"Mine","program":"/opt/mine","sign_in":"mine login","account":"Mine","model":"small","args":["ask","{both}"],"model_args":["-m={model}"],
+"input":"none","env":["A=1"],"unset":["B"],"answer":"json","text_at":"a.b","where":["ok=true"],"error_at":"e","joins":false,"check":["who"],"check_json_true":"in","check_lacks":"","tool_args":["{helper}"],"tool_env":["T={token}"],"tried":false}"#
+    let f = read_program(text)?
+    assert f.r#where == ["ok=true"] && f.program == "/opt/mine"
+    let p = provider_of(f, text)
+    assert p.own && p.text == text
+    let a = program_asked(ask_of(p, "", "", "R", "Q")) ?? ProgramAsk { program: "", args: [], env: [], unset: [], input: "x" }
+    assert a.args == ["ask", "R\n\nQ", "-m=small"] && a.input == "" && a.env == ["A=1"] && a.unset == ["B"]
+    assert answer_of(p, true, "{\"ok\":true,\"a\":{\"b\":\"hi\"}}", "")? == "hi"
+    assert signed_in(p, false, "{\"in\":true}") && !signed_in(p, true, "{\"in\":false}")
+}
+
+test "a description that is not sound is refused with its reason" {
+    let args = ",\"args\":[\"a\"]"
+    assert program_refused(program_with(args)) == ""
+    assert program_refused(program_with("")).contains("no \"args\"")
+    assert program_refused("{\"name\":\"Mine\",\"program\":\"mine\",\"args\":[]}").contains("no \"id\"")
+    assert program_refused("{\"id\":\"mine\",\"program\":\"mine\",\"args\":[]}").contains("no \"name\"")
+    assert program_refused("{\"id\":\"mine\",\"name\":\"Mine\",\"args\":[]}").contains("no \"program\"")
+    assert program_refused("nonsense").contains("not JSON") && program_refused("[1]").contains("not a JSON object")
+    assert program_refused(program_with(",\"args\":\"a\"")).contains("not what it should be")
+    for p in providers() { assert program_refused("{\"id\":\"${p.id}\",\"name\":\"Mine\",\"program\":\"mine\",\"args\":[]}").contains("belongs to ${p.name}") }
+    assert program_refused("{\"id\":\"mine\",\"name\":\"claude code\",\"program\":\"mine\",\"args\":[]}").contains("is taken")
+    assert program_refused("{\"id\":\"My Id\",\"name\":\"Mine\",\"program\":\"mine\",\"args\":[]}").contains("small letters")
+    for path in ["bin/mine", "./mine", "../mine", "~/mine"] { assert program_refused("{\"id\":\"mine\",\"name\":\"Mine\",\"program\":\"$path\",\"args\":[]}").contains("whole path") }
+    assert program_refused("{\"id\":\"mine\",\"name\":\"Mine\",\"program\":\"/opt/bin/mine\",\"args\":[]}") == ""
+    // Nothing that a person could not know the meaning of, or not see.
+    assert program_refused(program_with("$args,\"unsets\":[]")).contains("unsets")
+    assert program_refused(program_with("$args,\"args\":[\"b\"]")).contains("twice")
+    assert program_refused(program_with(",\"args\":[\"a\\nb\"]")).contains("cannot be seen")
+    assert program_refused(program_with(",\"args\":[\"a\\u202eb\"]")).contains("cannot be seen")
+    assert program_refused(program_with("$args,\"tool_args\":[\"a\\u200bb\"]")).contains("cannot be seen")
+    assert program_refused(program_with("$args,\"input\":\"file\"")).contains("\"input\"")
+    assert program_refused(program_with("$args,\"input\":\"none\"")).contains("never be told")
+    assert program_refused(program_with("$args,\"answer\":\"xml\"")).contains("\"answer\"")
+    assert program_refused(program_with("$args,\"answer\":\"json\"")).contains("text_at")
+    assert program_refused(program_with("$args,\"where\":[\"type\"]")).contains("field=value")
+    assert program_refused(program_with("$args,\"env\":[\"PLAIN\"]")).contains("NAME=value")
+    assert program_refused(program_with("$args,\"unset\":[\"A=1\"]")).contains("not a name")
+    assert program_refused(program_with("$args,\"account\":\"${std.text.join(Vec.filled<str>(20000, "a"), "")}\"")).contains("longer")
+}
+
+priv fn program_many(n: u64) -> str { "[${std.text.join(Vec.filled<str>(n, "\"a\""), ",")}]" }
+
+test "64 arguments are taken and 65 are not" {
+    assert program_refused(program_with(",\"args\":${program_many(64)}")) == ""
+    assert program_refused(program_with(",\"args\":${program_many(65)}")).contains("more than 64")
+    assert program_refused(program_with(",\"args\":${program_many(63)},\"model_args\":[\"-m\",\"{model}\"]")).contains("more than 64")
+    assert program_refused(program_with(",\"args\":[],\"check\":${program_many(65)}")).contains("more than 64")
+    assert program_refused(program_with(",\"args\":[],\"tool_args\":${program_many(65)}")).contains("more than 64")
+}
+
+test "what takes the place of a word stays within its argument and is not read again" {
+    let f = read_program(program_with(",\"args\":[\"--x={rules}\",\"{request}\",\"{other} {model}\",\"{\"],\"model\":\"m\""))?
+    let nasty = "one two\n--flag \"q\" {rules} {model} é"
+    let a = program_asked(ask_of(provider_of(f, "x"), "", "", "R {request}", nasty)) ?? ProgramAsk { program: "", args: [], env: [], unset: [], input: "" }
+    assert a.args == ["--x=R {request}", nasty, "{other} m", "{"]
+}
+
+test "tools are only for a program whose description has them" {
+    let seat = ToolSeat { mcp_config: "{\"mcpServers\":{}}", helper: "/x y/helper", token: "abc" }
+    for p in providers() { assert program_asked(tool_call(p, "", "R", "Q", seat)).is_some() == (p.id == "claude-code") }
+    // None of its own tools, no other server, none of the person's settings, and nobody to ask.
+    let c = program_asked(tool_call(provider_named("claude-code"), "", "R", "Q", seat)) ?? ProgramAsk { program: "", args: [], env: [], unset: [], input: "" }
+    assert c.args == ["-p", "--restricted", "--setting-sources", "", "--tools", "", "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}", "--allowedTools", "mcp__crimsound", "--permission-mode", "dontAsk", "--no-session-persistence", "--disable-slash-commands", "--output-format", "json", "--model", "sonnet", "--system-prompt", "R"]
+    assert c.env == ["CRIMSOUND_MCP_WORK=abc"] && c.input == "Q" && c.unset == ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+    let f = read_program(program_with(",\"args\":[\"plan\"],\"env\":[\"A={token}\"],\"tool_args\":[\"--mcp\",\"{mcp_config}\",\"{model_args}\",\"{helper}\",\"{request}\"],\"tool_env\":[\"T={token}\"],\"model_args\":[\"-m\",\"{model}\"]"))?
+    let p = provider_of(f, "x")
+    let a = program_asked(tool_call(p, "big", "R", "Q {token}", seat)) ?? ProgramAsk { program: "", args: [], env: [], unset: [], input: "" }
+    assert a.args == ["--mcp", "{\"mcpServers\":{}}", "-m", "big", "/x y/helper", "Q {token}"] && a.env == ["A={token}", "T=abc"]
+    let plain = program_asked(ask_of(p, "", "", "R", "Q")) ?? ProgramAsk { program: "", args: [], env: [], unset: [], input: "" }
+    assert plain.args == ["plan"] && plain.env == ["A={token}"]
+}

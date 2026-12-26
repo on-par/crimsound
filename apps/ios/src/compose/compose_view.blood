@@ -1,0 +1,211 @@
+/// The Compose page: the conversation with the newest on top, and below it, where a thumb is, what is about to be said.
+namespace companion
+
+priv const COMPOSE_HEAD_H: f32 = 52.0
+priv const FIELD_H: f32 = 48.0
+priv const TALK_H: f32 = 76.0
+priv const SEND_W: f32 = 112.0
+priv const WORDS_LINE_H: f32 = 22.0
+priv const RED: u32 = 0xff8a80
+
+/// The field's identity, which the keyboard follows.
+pub fn words_field() -> ui.Id { ui.key("app").child("page").child("compose").child("body").child("desk").child("write").child("words") }
+
+pub fn draw_compose(c: Compose, r: Remote, mut v: ui.View<Msg>) {
+    v.col("compose", ui.Box { h: .Fill, style: v.style(filled(REMOTE_BG)) }) { mut v =>
+        draw_compose_head(c, r, mut v)
+        // While someone types on a phone that lies, there is room for the field and no more.
+        if r.w > r.h && !c.typing {
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                v.col("said", ui.Box { w: pt(r.w * 0.5), h: .Fill }) { mut v => draw_conversation(c, r, mut v) }
+                draw_desk(c, r, r.w * 0.5, mut v)
+            }
+        } else {
+            v.col("body", ui.Box { h: .Fill }) { mut v =>
+                v.col("said", ui.Box { h: .Fill }) { mut v => draw_conversation(c, r, mut v) }
+                draw_desk(c, r, r.w, mut v)
+            }
+        }
+    }
+}
+
+/// Which Mac it is, or for a moment what there is to say.
+priv fn draw_compose_head(c: Compose, r: Remote, mut v: ui.View<Msg>) {
+    let note = if c.note != "" { c.note.clone() } else { r.note.clone() }
+    if note != "" {
+        v.col("note", ui.Box { style: v.style(ui.Style { bg: .Some(rgb(AMBER)), pad: ui.Insets.xy(MARGIN, 9.0) }) }) { mut v =>
+            v.text_box("text", note, .Fill, .Hug, v.style(ink(15.0, ui.FACE_SEMIBOLD, DARK)))
+        }
+        return
+    }
+    let state = r.composing()
+    v.row("head", ui.Box { h: pt(COMPOSE_HEAD_H), gap: GAP, align: .Center, style: v.style(ui.Style { bg: .Some(rgb(BOX)), pad: ui.Insets.xy(MARGIN, 0.0) }) }) { mut v =>
+        v.col("mac", ui.Box { gap: 1.0 }) { mut v =>
+            line(mut v, "name", if state is .Some(_) { "Compose on ${r.goal}" } else { "Compose" }, 16.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+            let about = if state is .Some(s) { if s.who != "" { "${if r.state is .Some(all) { all.project.clone() } else { "" }}, with ${s.who}" } else { "Connected" } } else { "Your Mac writes the music" }
+            line(mut v, "about", about, 13.0, ui.FACE_REGULAR, SOFT)
+        }
+        if state is .Some(s) { if !s.log.is_empty() && !c.fresh(s) { any_key(mut v, "new", "Start Over", Key { w: pt(100.0), size: 14.0 }, .Compose(.Fresh)) } }
+    }
+}
+
+// The conversation
+
+priv fn hugging(mut v: ui.View<Msg>, name: str, text: str, size: f32, face: u8, color: u32) { v.text_box(name, text, .Fill, .Hug, v.style(ink(size, face, color))) }
+
+priv fn draw_conversation(c: Compose, r: Remote, mut v: ui.View<Msg>) {
+    v.scroll("log", ui.Box { h: .Fill, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.all(MARGIN) }) }) { mut v =>
+        if missing(r) is .Some(m) {
+            v.col("missing", ui.Box { gap: 10.0, style: v.style(ui.Style { bg: .Some(rgb(0x3a2e14)), radius: 12.0, pad: ui.Insets.all(14.0) }) }) { mut v =>
+                hugging(mut v, "why", m.text, 16.0, ui.FACE_MEDIUM, 0xfcd34d)
+                if m.find { any_key(mut v, "find", "Choose a Mac", Key { h: 48.0, size: 16.0 }, .Compose(.FindMac)) }
+            }
+        }
+        let state = r.composing()
+        if c.pending is .Some(p) {
+            let known = if state is .Some(s) { exchange_of(s, p.req) is .Some(_) } else { false }
+            if !known {
+                v.col("pending", card(mut v, BLUE)) { mut v =>
+                    hugging(mut v, "said", p.text, 16.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+                    hugging(mut v, "stage", if p.cancels { "Cancelling..." } else if state is .None { "It waits for ${p.mac}, and is not lost." } else { "Sending to ${p.mac}..." }, 15.0, ui.FACE_REGULAR, SOFT)
+                }
+            }
+        }
+        let .Some(s) = state else { return }
+        if c.fresh(s) { hugging(mut v, "fresh", "Your next request begins a new conversation.", 14.0, ui.FACE_REGULAR, SOFT) }
+        if s.log.is_empty() && c.pending is .None && missing(r) is .None {
+            hugging(mut v, "how", "Say what you want to hear, such as \"four bars of mellow chords in D minor with a slow beat\". Then go on from there: \"make that darker\".", 16.0, ui.FACE_REGULAR, SOFT)
+        }
+        let n = s.log.len()
+        for back in 0..n { draw_exchange(c, s, n - 1 - back, mut v) }
+    }
+}
+
+priv fn card(mut v: ui.View<Msg>, edge: u32) -> ui.Box {
+    ui.Box { gap: 6.0, style: v.style(ui.Style { bg: .Some(rgb(BOX)), border_w: 1.0, border: .Some(rgb(edge)), radius: 12.0, pad: ui.Insets.all(12.0) }) }
+}
+
+/// What the Mac says of an exchange, and in which colour.
+pub fn stage_text(s: daw.RemoteComposeState, e: daw.RemoteExchange) -> (str, u32) {
+    let who = if s.who == "" { "The Mac" } else { s.who.clone() }
+    match e.stage {
+        "asking" => ("$who is working on it...", 0x93c5fd)
+        "again" => ("$who is trying again, as its first answer could not be used...", 0x93c5fd)
+        "done" => (if e.reply == "" { "Done." } else { e.reply.clone() }, REMOTE_TEXT)
+        "question" => (e.reply.clone(), 0xfcd34d)
+        "failed" => (if e.reply == "" { "It did not work." } else { e.reply.clone() }, RED)
+        "cancelled" => ("Cancelled.", SOFT)
+        _ => (e.reply.clone(), REMOTE_TEXT)
+    }
+}
+
+priv fn draw_exchange(c: Compose, s: daw.RemoteComposeState, i: u64, mut v: ui.View<Msg>) {
+    let e = s.log[i]
+    let last = i + 1 == s.log.len()
+    let edge = if is_at_work(e) { BLUE } else if last && e.stage == "question" { AMBER } else { 0x262b33 }
+    v.col(e.req, card(mut v, edge)) { mut v =>
+        hugging(mut v, "said", e.said, 16.0, ui.FACE_SEMIBOLD, if last { REMOTE_TEXT } else { SOFT })
+        let (text, color) = stage_text(s, e)
+        hugging(mut v, "stage", text, 16.0, ui.FACE_REGULAR, if last { color } else { SOFT })
+        if e.changed != "" { hugging(mut v, "changed", "Changed: ${e.changed}", 14.0, ui.FACE_REGULAR, 0x86efac) }
+        if last && (e.stage == "failed" || e.stage == "cancelled") && c.draft == "" && c.pending is .None && !c.talks() {
+            any_key(mut v, "reuse", "Change the Words", Key { h: 48.0, size: 15.0 }, .Compose(.Type { text: e.said.clone() }))
+        }
+        // The Mac takes a choice for a device's own requests, and only while the song is as they left it.
+        if last && e.versions > 1 && !e.req.starts_with("mac-") && c.pending is .None {
+            v.row("versions", ui.Box { h: pt(48.0), gap: GAP }) { mut v =>
+                for n in 1..e.versions + 1 { any_key(mut v, "version$n", "Version $n", Key { on: n == e.picked, lit: GREEN, h: 48.0, w: .Fill }, .Compose(.Pick { req: e.req.clone(), version: n })) }
+            }
+        }
+    }
+    if e.fresh && i > 0 { hugging(mut v, "before${e.req}", "Before that, another conversation:", 13.0, ui.FACE_REGULAR, SOFT) }
+}
+
+// What is about to be said
+
+priv fn draw_desk(c: Compose, r: Remote, w: f32, mut v: ui.View<Msg>) {
+    v.col("desk", ui.Box { gap: GAP, h: if r.w > r.h && !c.typing { .Fill } else { .Hug }, style: v.style(ui.Style { bg: .Some(rgb(BOX)), pad: ui.Insets.xy(MARGIN, 10.0) }) }) { mut v =>
+        let room = w - 2.0 * MARGIN
+        if r.live() && !c.typing { draw_transport_keys(r, mut v) }
+        if c.deaf != "" && !c.typing { hugging(mut v, "deaf", c.deaf, 14.0, ui.FACE_MEDIUM, 0xfcd34d) }
+        draw_whole(c, r, room, mut v)
+        v.row("write", ui.Box { h: pt(FIELD_H), gap: GAP }) { mut v =>
+            let look = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(if c.typing { BLUE } else { KEY_EDGE })), radius: 9.0, color: .Some(rgb(if c.draft == "" { SOFT } else { REMOTE_TEXT })), font: ui.Font.sized(17.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 12.0) })
+            let label = if c.question(r) is .Some(_) { "Your answer" } else { "Or type here" }
+            // UIKit's field sends what is typed, in `app.blood`. This is for the rest, such as an undo.
+            v.field("words", label, c.draft, ui.FieldSpec { h: pt(FIELD_H), style: look }) { move text => Msg.Compose(.Type { text }) }
+            if c.draft != "" { any_key(mut v, "clear", "Clear", Key { w: pt(64.0), h: FIELD_H, size: 14.0 }, .Compose(.Clear)) }
+        }
+        if c.typing {
+            v.row("typed", ui.Box { h: pt(48.0), gap: GAP }) { mut v =>
+                any_key(mut v, "done", "Hide Keyboard", Key { h: 48.0 }, .Compose(.DoneTyping))
+                draw_send(c, r, 48.0, mut v)
+            }
+        } else {
+            v.row("say", ui.Box { h: pt(TALK_H), gap: GAP }) { mut v =>
+                draw_talk(c, r, mut v)
+                draw_send(c, r, TALK_H, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_transport_keys(r: Remote, mut v: ui.View<Msg>) {
+    let .Some(s) = r.state else { return }
+    v.row("transport", ui.Box { h: pt(48.0), gap: GAP }) { mut v =>
+        let k = Key { h: 48.0, size: 16.0 }
+        key(mut v, "play", "Play", Key { on: s.playing, lit: GREEN, ..k }, .Do { what: .Play })
+        key(mut v, "stop", "Stop", k, .Do { what: .Stop })
+        key(mut v, "undo", if s.undo == "" { "Undo" } else { s.undo.clone() }, Key { faint: s.undo == "" || s.recording, size: 14.0, ..k }, .Do { what: .Undo })
+    }
+}
+
+/// All of a text that is longer than the field, which shows one line of it.
+priv fn draw_whole(c: Compose, r: Remote, room: f32, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(17.0, ui.FACE_REGULAR)
+    let wide = v.measure_text(c.draft, font)
+    if wide <= room - 98.0 { return }
+    let lines = std.f32.ceil(wide * 1.12 / std.f32.max(room, 1.0))
+    let most: f32 = if r.w > r.h { 2.0 } else if c.typing { 3.0 } else { 6.0 }
+    let text = c.draft.clone()
+    if lines > most {
+        // The end of it, as that is where one is.
+        let from = text.floor_char_boundary((text.len().to_f32() * (1.0 - most * 0.9 / lines)).to_u64())
+        text = "...${text[from..text.len()]}"
+    }
+    v.col("whole", ui.Box { h: pt(std.f32.min(lines, most) * WORDS_LINE_H + 4.0), style: v.style(ui.Style { clip_children: true, pad: ui.Insets.zero() }) }) { mut v => hugging(mut v, "text", text, 17.0, ui.FACE_REGULAR, 0xffd7b0) }
+}
+
+priv fn centred(size: f32, face: u8, color: u32) -> ui.Style { ui.Style { font: ui.Font.aligned(size, face, .Center), color: .Some(rgb(color)), pad: ui.Insets.zero() } }
+
+priv fn draw_talk(c: Compose, r: Remote, mut v: ui.View<Msg>) {
+    let (title, about) = match c.talk {
+        .Listening => if c.held { ("Listening...", "Let go when you are done") } else { ("Listening...", "Tap when you are done") }
+        .Asking => ("One moment...", "")
+        .Ending => ("Understanding...", "")
+        _ => if c.question(r) is .Some(_) { ("Hold to Answer", "or tap, and tap again") } else { ("Hold to Talk", "or tap, and tap again") }
+    }
+    v.stack("talk", ui.Box { h: pt(TALK_H) }) { mut v =>
+        let bg = rgb(if c.talks() { 0x7f1d1d } else { CRIMSON })
+        let st = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(bg), pressed_bg: .Some(bg), radius: 14.0, pad: ui.Insets.zero() })
+        v.button_box("hold", if about == "" { title.clone() } else { "$title, $about" }, .Fill, pt(TALK_H), st, .Compose(.Press))
+        v.on_drag { ev => if ev.kind is .Move { .None } else { .Some(.Compose(.Hold { kind: ev.kind })) } }
+        v.col("face", ui.Box { h: .Fill, gap: 3.0, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 14.0) }) }) { mut v =>
+            v.decorative()
+            v.text_box("title", title, .Fill, pt(26.0), v.style(centred(20.0, ui.FACE_BOLD, 0xffffff)))
+            if c.talk == .Listening {
+                v.stack("level", ui.Box { h: pt(8.0), style: v.style(ui.Style { bg: .Some(rgb(0x450a0a)), radius: 4.0, clip_children: true, pad: ui.Insets.zero() }) }) { mut v => fill(mut v, 0.0, 0.0, 240.0 * meter_share(c.level), 8.0, rgb(0xffffff), 4.0) }
+            }
+            if about != "" { v.text_box("about", about, .Fill, pt(18.0), v.style(centred(13.0, ui.FACE_MEDIUM, 0xffe4e1))) }
+        }
+    }
+}
+
+priv fn draw_send(c: Compose, r: Remote, h: f32, mut v: ui.View<Msg>) {
+    if c.pending is .Some(p) {
+        any_key(mut v, "cancel", if p.cancels { "Cancelling" } else { "Cancel" }, Key { w: pt(SEND_W), h, size: 17.0, faint: p.cancels }, .Compose(.Cancel))
+        return
+    }
+    let can = (c.draft != "" || c.talks()) && missing(r) is .None && !c.waits_for_other(r)
+    any_key(mut v, "send", if c.question(r) is .Some(_) { "Answer" } else { "Send" }, Key { on: can, lit: BLUE, faint: !can, w: pt(SEND_W), h, size: 18.0 }, .Compose(.Send))
+}

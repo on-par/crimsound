@@ -8,6 +8,8 @@ priv const BAR_LINE: u32 = 0x262b33
 priv const TEXT: u32 = 0xe6e8ec
 priv const MUTED: u32 = 0x9aa0aa
 priv const NOTE: u32 = 0xf2f4f8
+/// A clip without its audio.
+priv const GONE_CLIP: u32 = 0x6b7280
 /// A clip's repeats are not drawn when they are narrower than this.
 priv const LEAST_ROUND: f32 = 4.0
 
@@ -32,9 +34,9 @@ priv fn write_at(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, size: f
     let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y, w, size + 5.0), color: rgb(color), font: ui.Font.aligned(size, ui.FACE_MEDIUM, .Left) })
 }
 
-pub fn draw_timeline(t: Timeline, mut v: ui.View<Msg>) {
+pub fn draw_timeline(t: Timeline, files: Files, mut v: ui.View<Msg>) {
     v.col("timeline", ui.Box { h: .Fill, style: v.style(filled(PANEL)) }) { mut v =>
-        draw_bar(t, mut v)
+        draw_bar(t, files, mut v)
         draw_ruler(t, mut v)
         v.stack("view", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(LANE) }) }) { mut v =>
             v.on_drag { ev => .Some(.Timeline(.Pan { kind: ev.kind, dx: ev.dx, dy: ev.dy })) }
@@ -43,7 +45,7 @@ pub fn draw_timeline(t: Timeline, mut v: ui.View<Msg>) {
                 for i in at.first..at.end {
                     v.row_ix(i, ui.Box { h: .Fixed { pt: LANE_H } }) { mut v =>
                         draw_head(t.project.tracks[i], i, mut v)
-                        draw_lane(t, i, mut v)
+                        draw_lane(t, files, i, mut v)
                     }
                 }
             }
@@ -51,11 +53,10 @@ pub fn draw_timeline(t: Timeline, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_bar(t: Timeline, mut v: ui.View<Msg>) {
+priv fn draw_bar(t: Timeline, files: Files, mut v: ui.View<Msg>) {
     v.row("bar", ui.Box { h: .Fixed { pt: BAR_H }, gap: 10.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
-        v.text("name", "CrimSound", v.style(ink(15.0, ui.FACE_SEMIBOLD, TEXT)))
         let n = t.project.tracks.len()
-        v.text("about", "$n ${if n == 1 { "track" } else { "tracks" }}, ${std.f64.round(t.bpm() * 10.0) / 10.0} bpm", v.style(ink(12.0, ui.FACE_REGULAR, MUTED)))
+        draw_files(files, "$n ${if n == 1 { "track" } else { "tracks" }}, ${std.f64.round(t.bpm() * 10.0) / 10.0} bpm", mut v)
     }
 }
 
@@ -91,16 +92,17 @@ priv fn draw_ruler(t: Timeline, mut v: ui.View<Msg>) {
 
 priv fn draw_head(t: daw.TrackFile, i: u64, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets { left: 12.0, top: 10.0, right: 4.0, bottom: 4.0 } })
-    v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 5.0, style: st }) { mut v =>
+    v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, style: st }) { mut v =>
         fill(mut v, 0.0, 0.0, 4.0, LANE_H, rgb(track_color(i)))
         fill(mut v, 0.0, LANE_H - 1.0, HEAD_W, 1.0, rgb(LINE))
         v.text_box("name", t.name, .Fill, .Fixed { pt: 17.0 }, v.style(ink(13.0, ui.FACE_SEMIBOLD, TEXT)))
         let kind = if t.kind == "midi" { "MIDI" } else { "Audio" }
-        v.text_box("kind", "$kind${if t.mute { ", muted" } else if t.solo { ", solo" } else { "" }}", .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_REGULAR, MUTED)))
+        v.text_box("kind", "$kind${if t.solo { ", solo" } else { "" }}", .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_REGULAR, MUTED)))
+        draw_mute(i, t.mute, mut v)
     }
 }
 
-priv fn draw_lane(t: Timeline, i: u64, mut v: ui.View<Msg>) {
+priv fn draw_lane(t: Timeline, files: Files, i: u64, mut v: ui.View<Msg>) {
     v.stack("lane", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(LANE) }) }) { mut v =>
         let step = bar_step(t, 20.0)
         let bar = (t.left / t.bar()).to_u64() / step * step
@@ -114,7 +116,9 @@ priv fn draw_lane(t: Timeline, i: u64, mut v: ui.View<Msg>) {
             for c in t.project.clips {
                 if c.track != i { continue }
                 let name = if c.takes.len() > 1 { "Comp of ${c.takes.len()} takes" } else { c.file.clone() }
-                draw_clip(t, frames_s(c.start), frames_s(c.start + c.frames), name, track_color(i), mut v)
+                let lacks = false
+                for (file, _) in c.files() { lacks = lacks || files.lacks(file) }
+                let _ = draw_clip(t, frames_s(c.start), frames_s(c.start + c.frames), if lacks { "Missing: $name" } else { name }, if lacks { GONE_CLIP } else { track_color(i) }, mut v)
             }
             for c in t.project.midi_clips { if c.track == i { draw_midi_clip(t, c, mut v) } }
         }

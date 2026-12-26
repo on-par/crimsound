@@ -2,7 +2,7 @@
 // the same session gives the same bytes every time.
 #include "sink.h"
 #import <Foundation/Foundation.h>
-#include <CoreAudio/HostTime.h>
+#include "host_time.h"
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>

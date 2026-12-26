@@ -14,10 +14,15 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <TargetConditionals.h>
 #include <unistd.h>
 
 #define PAGE_FLOATS 32768u // a third of a second of stereo
+#if TARGET_OS_IPHONE
+#define CACHE_PAGES 512u   // 64 MB: iOS ends an app that takes too much
+#else
 #define CACHE_PAGES 1536u  // 192 MB
+#endif
 #define WANTS 2048u
 
 typedef struct Page {

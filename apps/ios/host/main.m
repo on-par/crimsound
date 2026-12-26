@@ -2,10 +2,11 @@
 // in the window is drawn by Blood. `ui` is Blood's package of that name, which scripts/build-blood.sh puts
 // beside the build. Its surface is private to this file, so the file is included instead of compiled by itself.
 #include "ios/BloodViewController.m"
+#import "player.h"
 #import "remote.h"
 
 // As in src/app/app.blood.
-enum { Pinch = 1024, Remote };
+enum { Pinch = 1024, Remote = 1025, PlayerNews = 1536 };
 
 @interface ProjectController : BloodViewController
 @end
@@ -18,6 +19,7 @@ enum { Pinch = 1024, Remote };
     // On the whole view, as a finger may be outside the safe area that the surface keeps to.
     [self.view addGestureRecognizer:pinch];
     __weak BloodSurface *surface = self.view.subviews.firstObject;
+    player_begin(^{ [surface send:PlayerNews mods:0 a:0 b:0 text:nil]; });
     remote_begin(^{ [surface send:Remote mods:0 a:0 b:0 text:nil]; });
 }
 
@@ -46,8 +48,7 @@ enum { Pinch = 1024, Remote };
     (void)session; (void)options;
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     // Blood gets the bytes of this file in blood_ios_open. The app never asks to write them.
-    NSURL *project = [NSBundle.mainBundle URLForResource:@"project" withExtension:@"json"];
-    self.window.rootViewController = [[ProjectController alloc] initWithSnapshotURL:project];
+    self.window.rootViewController = [[ProjectController alloc] initWithSnapshotURL:player_project()];
     [self.window makeKeyAndVisible];
 }
 @end

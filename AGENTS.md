@@ -16,7 +16,7 @@ make compare              # BASE=origin/main unless you name another commit
 
 It builds, tests, bundles and starts the app as it was at `BASE` and as it is at `HEAD`, and fails if the files, tests, module uses, machine code, bundle or launch differ. It opens CrimSound's window a few times, with settings of its own. `NO_LAUNCH=1` leaves that out: then nothing checks how the app finds its icon and its project from the folder it starts in.
 
-`make verify` checks and tests the Blood code of the iPhone app, but does not build that app, which needs Xcode with the iOS SDK. After a change to `apps/ios`, `packages/session`, `packages/dsp`, `packages/remote` or `packages/remote-link`, run `make ios` and `make ios-device` too.
+`make verify` checks and tests the Blood code of the iPhone app, but does not build that app, which needs Xcode with the iOS SDK. After a change to `apps/ios` or to a package, run `make ios` and `make ios-device` too.
 
 What is drawn or heard has no tests: say so in the pull request, and say what you tried in the app (`make run`).
 
@@ -30,30 +30,32 @@ A module is a folder. One stream of work should stay inside one or two of them.
 |---|---|---|
 | `packages/dsp` | Effects, synth, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
 | `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. No service, no C, no UI | |
+| `packages/engine` | The engine without a device: transport, mixing, clips, streaming, MIDI and bouncing. In Blood, what a `Session` is to it: lists of regions, notes and automation. `ffi/internal.h` says at its end what a program has to bring | in `packages/engine/ffi`: `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `clips.c`, `stream.c`, `midi.c`, `automation.c`, `delays.c`, `master.c`, `bounce.m`, `sink.c`, `diag.c` |
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
 | `packages/remote-link` | The connection of a remote control, for the iPhone app and the test client: finding Macs, the keys, the encrypted link. It knows nothing of what the messages say | its own: `ffi/link.m` |
-| `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `output.c`, `delays.c`, `master.c`, `resample.c` |
-| `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
+| `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_mac.h`, `mac.h`, `output.c`, `resample.c` |
+| `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
-| `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing | `clips.c`, `stream.c` |
-| `apps/mac/src/automation` | Lanes, recording them, what settings are called | `automation.c` |
+| `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing | |
+| `apps/mac/src/automation` | Lanes, recording them, what settings are called | |
 | `apps/mac/src/roll` | The piano roll | |
-| `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi.c`, `midi_input.m` |
+| `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi_input.m` |
 | `apps/mac/src/record` | Inputs, arming, monitoring, takes | `input.m`, `record.c`, `monitor.c` |
 | `apps/mac/src/synth` | The instrument's page in the rack | |
 | `apps/mac/src/rack` | The effects' controls and pictures | |
 | `apps/mac/src/mixer` | Mixer, inspector, mastering | |
 | `apps/mac/src/plugins` | Audio Units and VST3 in their slots | `plugins.m`, `plugin_*.m`, `vst3_*` |
-| `apps/mac/src/export` | Export and its presets | `bounce.m`, `sink.c` |
+| `apps/mac/src/export` | Export and its presets | |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project | |
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
 | `apps/ios/src/app` | The iPhone app's state, the bar with its pages, and the functions UIKit calls | in `apps/ios/host`: `main.m`, `metal.m` |
 | `apps/ios/src/timeline` | Its timeline: tracks, clips, notes, scrolling and zoom | |
 | `apps/ios/src/remote` | Its remote control: Macs and pairing, the transport and the mixer. `remote` has the state and no connection, `remote_wire` ties it to `packages/remote-link` | in `apps/ios/host`: `remote.m` |
+| `apps/ios/src/player` | Playing the project without a Mac: loading its audio, telling the engine what it is, the transport bar, the playhead, and which plugins are missed. `App.play_from` gives it another project | in `apps/ios/host`: `player.m`, the output on `AVAudioSession` and RemoteIO, and `absent.c`, what the engine asks for and an iPhone lacks. Xcode compiles these and `packages/engine/ffi` |
 
-`*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out.
+`*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp`, `packages/engine` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out.
 
 ## Adding to a feature
 
@@ -78,8 +80,8 @@ Tests go beside the code as `*_tests.blood`.
 - These files are shared by every feature. Make small additions, do not reorder or reformat, and merge changes to them early:
   - `apps/mac/src/app/state.blood`, `msg.blood`, `update.blood`, `commands.blood`
   - `packages/session/project_file.blood`, the saved format, `session.blood`, what the app holds of it, and `session_file.blood`, which turns one into the other. `apps/mac/src/project/project.blood` adds what only the app has
-  - `apps/mac/src/engine/audio.blood` with `apps/mac/ffi/daw_audio.h` and `internal.h`. A struct or function in both must change in both
-  - `apps/mac/package.blood`: C files are one to a line, sorted
+  - `packages/engine/engine.blood` and `apps/mac/src/engine/audio.blood` with the engine's `daw_audio.h` and `internal.h` and the Mac's `daw_mac.h`. A struct or function in both must change in both
+  - `apps/mac/package.blood` and `packages/engine/package.blood`: C files are one to a line, sorted
 - A change to one of those that is more than an addition is a stream of its own. Land it first.
 - `scripts/module-deps.txt` lists which module uses which, and `make verify` fails on a use that is new. Look for a way without it. If it belongs there, run `scripts/check-modules.sh --write` and commit the file. A package may never use an app, nor an app another app.
 

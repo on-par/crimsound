@@ -1,0 +1,252 @@
+// Public C ABI of the engine: its types are mirrored in ../engine.blood, its functions by a service of each program,
+// such as `daw.Audio` in apps/mac/src/engine/audio.blood.
+// Every call is made from the UI thread. A non-zero int32_t result is an OSStatus or a DAW_ERR_*.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#define DAW_SAMPLE_RATE 48000
+#define DAW_MAX_TRACKS 64
+#define DAW_MAX_AUX 4
+// A bus is a track, an aux return or the master. Meters use the same numbers.
+#define DAW_BUS_AUX DAW_MAX_TRACKS
+#define DAW_BUS_MASTER (DAW_BUS_AUX + DAW_MAX_AUX)
+#define DAW_BUSES (DAW_BUS_MASTER + 1)
+#define DAW_INSERTS 4 // effect plugin slots per bus
+#define DAW_INSTRUMENT_SLOT DAW_INSERTS // one more slot, for the plugin instrument of a MIDI track
+#define DAW_LIVE UINT32_MAX // as a track number: the one live input goes to, or none
+#define DAW_PEAK_FRAMES 512 // frames summarised by one waveform bin
+
+enum {
+    DAW_ERR_MIC_DENIED = -20001,
+    DAW_ERR_MIC_PENDING = -20002, // the permission dialog is on screen
+    DAW_ERR_BUSY = -20003,
+    DAW_ERR_NO_MEMORY = -20004,
+    DAW_ERR_LIMIT = -20005,
+    DAW_ERR_EMPTY_TAKE = -20006,
+    DAW_ERR_NO_PLUGIN = -20007,  // not installed, or not an effect this host can run
+    DAW_ERR_STATE = -20008,      // saved plugin state is unusable
+    DAW_ERR_NOT_FINITE = -20009, // a plugin returned NaN or infinity
+    DAW_ERR_LAYOUT = -20010,     // a plugin has no stereo in and out
+    DAW_ERR_VST3 = -20011,       // a VST3 call failed; the log line before it has its result
+    DAW_ERR_CANCELLED = -20012,
+    DAW_ERR_NO_ENCODER = -20013, // libmp3lame is not installed
+    DAW_ERR_TOO_LONG = -20014,   // more than a WAV file can hold
+    DAW_ERR_NO_INPUT = -20030,   // the chosen input device is not connected, or there is none
+    DAW_ERR_NO_CHANNEL = -20031, // a track listens to a channel that the device does not have
+    DAW_ERR_INPUT_LOST = -20032, // the device went away or fell silent
+
+    DAW_PLUGIN_LOADING = 1,
+};
+
+typedef struct {
+    uint64_t position;   // what is being heard: the playhead less the engine's own delay, in frames
+    uint64_t rec_start;  // timeline frame where the current take began
+    uint64_t rec_frames; // how much of it has been played, every pass counted
+    int32_t output_status; // 0 while a device is playing, otherwise the software transport runs
+    uint32_t playing;
+    uint32_t recording;
+    uint32_t input_open;
+    uint32_t midi_sources; // connected CoreMIDI sources
+    uint32_t mouse_down;   // the left button is held, anywhere on screen
+    uint64_t cycle_from, cycle_to; // what the current take repeats, or 0 and 0
+    uint64_t now_ms;       // a clock for the UI, from no particular beginning
+    uint32_t latency;      // frames by which plugins and the limiter delay the output
+    uint32_t block;        // frames the device asks for at a time
+    float load;            // share of its time the renderer has needed lately
+    uint32_t count_in;     // beats left until the take that `recording` announces begins, or 0
+    uint32_t interrupted;  // since the previous call the computer went to sleep, which stops the transport
+    int32_t input_status;  // why the input that was asked for is not open, or 0
+    int32_t take_status;   // why the current take cannot go on, or 0
+} DawStatus;
+
+// Since the last reset.
+typedef struct {
+    uint64_t callbacks, elapsed_ms;
+    float longest_ms;      // a callback has taken
+    float most_load;       // the largest share of its time a callback has needed
+    uint32_t overloads;    // the system says the device was not served in time
+    uint32_t underruns;    // gaps because a long file had not been read
+    uint32_t allocations;  // and frees, on the audio thread
+    uint32_t lost_notes, lost_midi, lost_loudness; // log lines, MIDI events and 100 ms blocks that found their ring full
+    uint32_t restarts;     // how often the output was opened again
+    float streamed_mb;     // memory that long files take up now
+    uint32_t lost_input;   // blocks from the input device that never got into its ring
+} DawDiag;
+
+// Loudness of the master in LUFS, its highest true peak in dBTP and sample peak in dBFS since the
+// last reset, and the limiter's most gain reduction since the previous call.
+typedef struct {
+    float momentary, short_term, integrated, true_peak, sample_peak, limiter_db;
+} DawMaster;
+
+typedef struct {
+    float peak_l, peak_r, rms_l, rms_r;
+    float reduction_db; // most compressor gain reduction since the previous call
+} DawLevels;
+
+// A take as captured, or audio that was loaded. `id` names the source that holds its samples.
+typedef struct {
+    uint64_t start;
+    uint64_t frames;
+    int32_t id;
+    uint32_t channels; // of the source, 1 or 2
+} DawClip;
+
+enum { DAW_LINEAR, DAW_EQUAL_POWER };
+
+// A gain that rises from 0 at `from` to 1 at `to` if `up`, else falls from 1 to 0. Timeline frames.
+typedef struct {
+    uint64_t from, to;
+    uint32_t up, curve;
+} DawRamp;
+
+// Part of a source on the timeline: `src` is the source's frame heard at `start`. Its gain is
+// `gain` times every ramp in `ramps[first..first + count]`.
+typedef struct {
+    uint64_t start, end, src;
+    int32_t source;
+    float gain;
+    uint32_t first, count;
+} DawRegion;
+
+// What an automation lane drives. The numbers are those of `Target` in packages/dsp/params.blood.
+enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN, DAW_AUTO_LIMITER };
+
+// `param` is a return, a word of the rack's or synth's settings, or a plugin's own parameter id.
+typedef struct {
+    uint32_t kind, slot, param;
+    uint32_t first, count; // its points
+} DawLane;
+
+// `value` is 0 to 1 across the target's range, `curve` bends the way to the next point.
+typedef struct {
+    uint64_t at;
+    float value, curve;
+} DawPoint;
+
+// What sounds on a track besides its audio clips.
+enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT };
+
+typedef struct {
+    uint64_t start, end; // timeline frames, end exclusive
+    uint32_t pitch, velocity, channel, spare;
+} DawNote;
+
+// A controller, pitch bend or channel pressure on a track, as its MIDI message.
+typedef struct {
+    uint64_t frame;
+    uint8_t status, a, b, spare;
+} DawControl;
+
+// What was played into a take. `frame` counts on from the take's first frame through every pass of the
+// loop. `source` tells players apart; a status of 0xff says that one was unplugged.
+typedef struct {
+    uint64_t frame;
+    uint8_t status, a, b, source;
+} DawTakeEvent;
+
+// Sizes from the Blood sources, which alone know what is in these: the state and settings of a strip
+// (with the floats its delay and reverb lines take), of a synth and of the limiter, and the two
+// halves of the loudness meter.
+typedef struct {
+    uint64_t strip, strip_params, space_floats;
+    uint64_t synth, synth_params;
+    uint64_t limiter, limiter_params;
+    uint64_t loudness_tap, loudness_stats;
+    uint64_t tracks, returns; // what it takes bus numbers to mean, checked against the defines above
+} DawSizes;
+
+int32_t daw_audio_init(const DawSizes *sizes);
+void daw_audio_shutdown(void);
+void daw_audio_poll(DawStatus *out);
+void daw_audio_diag(DawDiag *out);
+void daw_audio_diag_reset(void);
+
+void daw_audio_play(void);
+void daw_audio_stop(void);
+void daw_audio_seek(uint64_t frame);
+void daw_audio_set_tempo(float bpm);
+void daw_audio_set_metronome(uint32_t on);
+void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
+// A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
+void daw_audio_set_count_in(uint32_t on);
+void daw_audio_set_bus(uint32_t bus, float gain, float pan, uint32_t mute, uint32_t solo);
+void daw_audio_set_send(uint32_t track, uint32_t aux, float gain, uint32_t pre);
+void daw_audio_set_fx(uint32_t bus, const void *params);
+// Gives a bus the memory its delay and reverb need. Call it before switching either on.
+int32_t daw_audio_prepare_space(uint32_t bus);
+// Peaks are the maximum since the previous call for the same meter.
+void daw_audio_take_levels(uint32_t meter, DawLevels *out);
+
+void daw_audio_set_limiter(const void *params);
+void daw_audio_take_master(DawMaster *out);
+void daw_audio_reset_loudness(void);
+
+// Bouncing: add the files to write, then start. The graph is taken from the device while a worker
+// thread renders it as fast as it can, so nothing else may change the engine until it has ended.
+enum { DAW_WAV, DAW_FLAC, DAW_MP3 };
+enum { DAW_TAIL_NONE, DAW_TAIL_AUTO, DAW_TAIL_FIXED };
+enum { DAW_KEEP_LEVEL, DAW_NORMALIZE_PEAK, DAW_NORMALIZE_TRUE_PEAK };
+enum { DAW_BOUNCE_IDLE, DAW_BOUNCE_RUNNING, DAW_BOUNCE_DONE, DAW_BOUNCE_CANCELLED, DAW_BOUNCE_FAILED };
+
+typedef struct {
+    uint64_t from, to; // timeline frames
+    uint32_t format;
+    uint32_t bits;     // 16, 24, or 32 for float
+    uint32_t kbps;     // MP3 only; 0 and 2 for the variable bit rates V0 and V2
+    uint32_t dither;
+    uint32_t tail;
+    float tail_seconds;
+    uint32_t normalize;
+    float target_db;   // the highest peak of all files together
+    float gap_seconds; // the longest silence the racks' delays may leave between two echoes
+    uint32_t live_plugins; // for plugins that misbehave offline: they are told it is real time
+} DawBounceSpec;
+
+typedef struct {
+    uint32_t state;
+    int32_t status;
+    float progress;    // 0 to 1
+    uint32_t files;
+    uint64_t frames;   // the length of each file
+    float speed;       // seconds of audio per second of work
+    float gain_db;     // what normalizing added
+    float momentary, short_term, integrated, true_peak, sample_peak; // of the first file, as written
+} DawBounce;
+
+// Also forgets files added earlier but never started. `bus` DAW_BUS_MASTER is the full mix; a track or
+// return is taken after its fader, before the master.
+void daw_bounce_clear(void);
+int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len);
+int32_t daw_bounce_start(const DawBounceSpec *spec);
+void daw_bounce_cancel(void);
+void daw_bounce_status(DawBounce *out);
+uint32_t daw_bounce_has_mp3(void);
+
+// Replaces a bus's automation. Each lane's points must be sorted.
+int32_t daw_audio_set_autos(uint32_t bus, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count);
+
+int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out);
+// Forgets every source, and with them every track's regions.
+void daw_audio_sources_clear(void);
+// Replaces what a track plays.
+int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count);
+// Writes a bin per DAW_PEAK_FRAMES frames, which is an absolute peak for each channel in turn, and
+// returns how many bins were written. `cap` counts the floats.
+uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap);
+// Copies any audio file that the system can read into a 48 kHz float WAV.
+int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
+
+int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);
+void daw_midi_set_synth(uint32_t track, const void *params);
+// Replaces a track's notes and controllers, each sorted by time.
+int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count, const DawControl *controls, size_t control_count);
+// Chooses the track that hears CoreMIDI and musical typing.
+void daw_midi_set_live(uint32_t track);
+// Ends every note, puts controllers to rest and stops what rings in the racks.
+void daw_midi_panic(void);
+// Sends one event to a track, or with DAW_LIVE as if it came from a keyboard.
+void daw_midi_send(uint32_t track, uint32_t status, uint32_t a, uint32_t b);
+// Hands over the events played since the previous call and returns how many there are.
+uint64_t daw_midi_take_events(DawTakeEvent *out, size_t cap);

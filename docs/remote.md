@@ -57,7 +57,7 @@ There is nothing else: no files, no projects, no plugins. The Mac's own rules ho
 - What is on the screen is the Mac's `state`, never what was asked for. While a finger holds a fader, an amber outline shows where the finger is, and the cap stays where the Mac has it. Commands of a drag go out one at a time, the next one after the answer, so that a slow network makes the fader coarser and not late. A refused command changes nothing and says why.
 - After 1.5 seconds without news it sends a `ping`. Without news for 2.5 seconds, it hides every control and says that there is no answer. After 8 it hangs up and connects again.
 - It connects by itself to a paired Mac, also after the network or the Mac was away, until **Leave**. When a Mac refuses its key three times in a row, it stops and says that it has to be paired again.
-- In the background iOS stops the app, so it hangs up before that and connects again afterwards. A take goes on without it.
+- In the background it hangs up, and it connects again afterwards: iOS stops the app there, or while the iPhone plays a project, lets it go on without anyone to see the Mac. A take goes on without it.
 - It resolves the Mac's Bonjour name and connects to the address: a connection to the name itself goes on looking after TLS has failed, and never says that the key was refused.
 - Its keys are in the iPhone's keychain, for this device alone and only while it is unlocked, one for each Mac by its name.
 

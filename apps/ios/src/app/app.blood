@@ -2,18 +2,20 @@
 /// sends every touch and frame through `blood_ios_event`; `host/surface.m` adds the pinch.
 namespace companion
 
-pub enum Msg { Show { page: Page }, Timeline(TimelineMsg), Remote(RemoteMsg) }
+pub enum Msg { Show { page: Page }, Timeline(TimelineMsg), Player(PlayerMsg), Remote(RemoteMsg) }
 
 /// Without a `timeline` the project could not be read, and `refused` says why.
-pub struct App { page: Page = .Timeline, timeline: Option<Timeline> = .None, refused: str = "", remote: Remote = Remote {} }
+pub struct App { page: Page = .Timeline, timeline: Option<Timeline> = .None, refused: str = "", player: Player = Player {}, remote: Remote = Remote {} }
 
 /// The host's own kind of event: two fingers, `a` their spread in 1/65536 of what it was at first, `b` the
 /// middle between them in 1/16 of a point, `mods` 1 at first.
 pub const EV_PINCH: u32 = 1024
 /// Another of its own: there may be news from the Mac, or it is time to look.
 pub const EV_REMOTE: u32 = 1025
+/// Another of its own: `host/player.m` went on playing without being asked.
+pub const EV_PLAYER: u32 = 1536
 
-priv struct Running { app: App, surface: ui.ios.Surface<Msg> }
+priv struct Running { app: App, surface: ui.ios.Surface<Msg>, w: f32 = 0.0, h: f32 = 0.0 }
 
 pub fn open_project(text: str) -> App {
     try { App { timeline: .Some(Timeline { project: daw.read_project(text)? }) } } catch {
@@ -30,7 +32,13 @@ priv fn draw(a: App, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_project(a: App, mut v: ui.View<Msg>) {
-    if a.timeline is .Some(t) { draw_timeline(t, mut v); return }
+    if a.timeline is .Some(t) {
+        v.col("project", ui.Box { h: .Fill }) { mut v =>
+            draw_timeline(t, a.player, mut v)
+            draw_player(a.player, mut v)
+        }
+        return
+    }
     v.col("refused", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(0x191c22)), pad: ui.Insets.all(24.0) }) }) { mut v =>
         v.text("why", a.refused, v.style(ink(15.0, ui.FACE_REGULAR, 0xe6e8ec)))
     }
@@ -40,12 +48,13 @@ priv fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match move msg {
         .Show { page } => { a.page = page; if page == .Remote { a.remote.opened() } }
         .Timeline(m) => a.with_timeline { mut t => update_timeline(mut t, m) }
+        .Player(m) => update_player(mut a.player, m)
         .Remote(m) => update_remote(mut a.remote, move m)
     }
     cmds
 }
 
-pub fn App.with_timeline(mut a: App, change: |mut Timeline| -> ()) {
+priv fn App.with_timeline(mut a: App, change: |mut Timeline| -> ()) {
     let open: Option<Timeline> = .None
     std.mem.swap(mut open, mut a.timeline)
     let .Some(t) = move open else { return }
@@ -53,17 +62,31 @@ pub fn App.with_timeline(mut a: App, change: |mut Timeline| -> ()) {
     a.timeline = .Some(move t)
 }
 
+/// Plays the project on screen, whose audio is in `folder`.
+pub fn App.play_from(mut a: App, move folder: str) { if a.timeline is .Some(t) { a.player.open(t.project, move folder) } }
+
+/// Gives the timeline what the player leaves of the page, and keeps the playhead in view if it was.
+priv fn App.follow_player(mut a: App, w: f32, h: f32, was: f64) {
+    let room = h - a.player.height()
+    let at = a.player.at()
+    a.with_timeline { mut t =>
+        if t.w != w || t.h != room { t.resize(w, room) }
+        if at != was { t.keep_in_view(was, at) }
+    }
+}
+
 /// `project` is what is in the bundled `project.json`: the host reads the file it was given as its snapshot.
 /// It is never written, as the app never asks for `ui.ios.REQ_SNAPSHOT`.
 @export("blood_ios_open")
 pub fn ios_open(project: [u8]) -> u64 {
     let app = open_project(std.text.from_utf8_lossy(project))
+    provide { Engine } { app.play_from(first_folder()) }
     std.hot.box_new<Running>(Running { app: move app, surface: ui.ios.Surface.new<Msg>(4096, .Dark) })
 }
 
 @export("blood_ios_event")
 pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _reduce_motion: bool, _text: [u8]) -> u32 {
-    provide { ui.WindowHost, daw.RemoteWire } {
+    provide { ui.WindowHost, Engine, daw.RemoteWire } {
         let r = std.hot.box_take<Running>(handle)
         if kind == EV_PINCH {
             let msg = Msg.Timeline(.Pinch { first: mods == 1, scale: a.to_f64() / 65536.0, x: b.to_f32() / 16.0 })
@@ -73,7 +96,9 @@ pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _
             if r.app.page == .Remote { r.surface.window.invalidate() }
         } else {
             if kind == ui.engine.EV_RESIZE {
-                r.app.resize(a.to_f32() / 16.0, b.to_f32() / 16.0)
+                r.w = a.to_f32() / 16.0
+                r.h = b.to_f32() / 16.0
+                r.app.remote.resize(r.w, r.h)
                 // Also after a rest, when what was on screen may no longer be so.
                 r.app.remote.listen(t_ns / 1_000_000)
             }
@@ -81,8 +106,14 @@ pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _
         }
         r.app.remote.carry_out()
         scroll_strips(mut r.app.remote, mut r.surface.window)
+        // On either page: what plays here goes on, and has to end.
+        let was = r.app.player.at()
+        let moved = r.app.player.moves()
+        run_player(mut r.app.player, kind == ui.engine.EV_TICK)
+        r.app.follow_player(r.w, page_height(r.h), was)
+        if r.app.page == .Timeline && (moved || r.app.player.moves()) { r.surface.window.invalidate() }
         r.surface.frame_with(r.app, handle, draw)
-        let wants = r.surface.requests(0, false)
+        let wants = r.surface.requests(0, false) | if r.app.player.moves() { ui.ios.REQ_WANTS_FRAME } else { 0 }
         std.hot.box_put<Running>(handle, move r)
         wants
     }

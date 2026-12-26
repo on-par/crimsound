@@ -3,8 +3,7 @@
 //
 // Only one thread renders at a time: the device's, or a bounce's while the graph is detached.
 #include "internal.h"
-#include <CoreAudio/HostTime.h>
-#include <CoreGraphics/CoreGraphics.h>
+#include "host_time.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -368,7 +367,7 @@ void engine_interrupt(void) {
 
 int32_t daw_audio_init(const DawSizes *sizes) {
     if (sizes->tracks != DAW_MAX_TRACKS || sizes->returns != DAW_MAX_AUX) {
-        daw_log("error", "audio.init", DAW_ERR_LIMIT, "src/engine/audio.blood and daw_audio.h disagree about bus numbers");
+        daw_log("error", "audio.init", DAW_ERR_LIMIT, "packages/engine/engine.blood and daw_audio.h disagree about bus numbers");
         return DAW_ERR_LIMIT;
     }
     diag_init();
@@ -387,7 +386,6 @@ void daw_audio_shutdown(void) {
     atomic_store(&playing, false);
     bounce_stop();
     input_stop();
-    daw_midi_type_stop();
     midi_input_stop();
     output_stop();
     plugins_free();
@@ -427,7 +425,7 @@ void daw_audio_poll(DawStatus *out) {
         .recording = taking,
         .input_open = input_is_open(),
         .midi_sources = midi_input_sources(),
-        .mouse_down = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft),
+        .mouse_down = app_mouse_down(),
         .cycle_from = taking ? atomic_load(&cycle_start) : 0,
         .cycle_to = taking ? atomic_load(&cycle_end) : 0,
         .now_ms = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()) / 1000000,

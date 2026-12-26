@@ -7,7 +7,7 @@ need_blood = command -v blood >/dev/null || { echo "Blood not found: run make se
 # What `make compare` compares with.
 BASE ?= origin/main
 
-.PHONY: setup check test modules test-ios-files verify compare build remote-client run bundle app ios ios-device clean
+.PHONY: setup check test modules test-ios-files verify verify-portable compare build remote-client run bundle app ios ios-device clean
 
 setup:
 	./scripts/setup.sh
@@ -28,6 +28,10 @@ test-ios-files:
 # What must pass before a change is done. One after another: they share the store in .blood.
 verify:
 	@$(need_blood) && blood check && blood test && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client
+
+# The part of verify that needs no Mac: what GitHub runs, on Linux, for every pull request.
+verify-portable:
+	@$(need_blood) && blood check && blood test packages/* && ./scripts/check-modules.sh
 
 # For a change that should change nothing, such as moving files: builds and starts BASE and HEAD, and compares.
 compare:

@@ -7,6 +7,7 @@ make setup                           # first time on a Mac: checks the build too
 make check                           # the Blood code only
 make test                            # its tests
 make verify                          # everything a change has to pass: check, tests, module uses, saving on the iPhone and a build
+make verify-portable                 # the part of it that needs no Mac, which GitHub runs on Linux for every pull request
 make compare                         # for a change that should change nothing: compares HEAD with origin/main
 make build                           # and the C code, into build/crimsound
 make run                             # builds and starts it; or make run PROJECT=path/to/project

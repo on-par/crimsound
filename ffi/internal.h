@@ -27,7 +27,7 @@ void diag_end_render(uint64_t ns, float load);
 // Zeroed memory whose pages are all there already, for state the audio thread will write.
 void *alloc_touched(size_t bytes);
 
-// src/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
+// packages/dsp/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
 float daw_dsp_strip(void *state, const void *params, float *space, size_t space_len,
                     float *l, size_t l_len, float *r, size_t r_len);
 
@@ -37,20 +37,20 @@ typedef struct {
     uint8_t status, a, b, spare;
 } DawMidi;
 
-// src/synth.blood, called on the audio thread. Adds to `l` and `r`. False if it had to be reset.
+// packages/dsp/synth.blood, called on the audio thread. Adds to `l` and `r`. False if it had to be reset.
 // `beat` is where the transport is at the first frame, or below 0 while it stands still.
 bool daw_synth_render(void *state, const void *params, double tempo, double beat, const DawMidi *events, size_t count, float *l, size_t l_len, float *r, size_t r_len);
 
-// src/params.blood, called on the audio thread: a lane's height at a frame, from 0 to 1 (just before
+// packages/dsp/params.blood, called on the audio thread: a lane's height at a frame, from 0 to 1 (just before
 // that frame if `before`), and what such a height means to its target.
 float daw_auto_at(const DawPoint *points, size_t count, uint64_t at, uint32_t before);
 float daw_auto_value(uint32_t kind, uint32_t param, float height);
 
-// src/limiter.blood, called on the audio thread, and the delay its settings cause.
+// packages/dsp/limiter.blood, called on the audio thread, and the delay its settings cause.
 float daw_limiter(void *state, const void *params, float *l, size_t l_len, float *r, size_t r_len);
 uint32_t daw_limiter_latency(const void *params);
 
-// src/loudness.blood. The tap runs on the audio thread; it is true when a block of 100 ms is in `out`.
+// packages/dsp/loudness.blood. The tap runs on the audio thread; it is true when a block of 100 ms is in `out`.
 typedef struct {
     double left, right;
     float true_peak, sample_peak;

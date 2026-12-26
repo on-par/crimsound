@@ -1,0 +1,54 @@
+/// The diagnostics panel: whether the audio thread, the disk and the UI keep up.
+namespace daw
+
+priv const HUD_W: f32 = 226.0
+priv const HUD_PAD: f32 = 12.0
+priv const HUD_ROW: f32 = 15.0
+
+/// A reading, amber once it stands for something that was, or could have been, heard.
+priv struct Reading { label: str, value: str, bad: bool = false }
+
+priv fn counted(move label: str, n: u32) -> Reading { Reading { label, value: "$n", bad: n > 0 } }
+
+priv fn State.readings(s: State) -> Vec<Reading> {
+    let d = s.diag
+    let (secs, pace) = (d.elapsed_ms / 1000, s.pace.longest_ms)
+    [
+        Reading { label: "Since reset", value: "${secs / 60} min ${secs % 60} s" },
+        Reading { label: "Audio callbacks", value: "${d.callbacks}" },
+        Reading { label: "Longest callback", value: "${std.text.fmt_f32_fixed(d.longest_ms, 2)} ms, ${std.text.fmt_f32_fixed(d.most_load * 100.0, 0)}%", bad: d.most_load >= 1.0 },
+        counted("Device overloads", d.overloads),
+        counted("Disk underruns", d.underruns),
+        counted("Audio allocations", d.allocations),
+        counted("Lost input blocks", d.lost_input),
+        counted("Lost MIDI events", d.lost_midi),
+        counted("Lost log lines", d.lost_notes),
+        counted("Lost loudness blocks", d.lost_loudness),
+        counted("Output reopened", d.restarts),
+        Reading { label: "Streaming memory", value: "${std.text.fmt_f32_fixed(d.streamed_mb, 0)} MB" },
+        Reading { label: "Longest UI frame", value: "$pace ms", bad: pace > 100 },
+    ]
+}
+
+/// Lies over the right end of the arrange view, under the reading that opens it.
+pub fn draw_hud(s: State, mut v: ui.View<Msg>) {
+    let rows = s.readings()
+    let h = 2.0 * HUD_PAD + 28.0 + rows.len().to_f32() * HUD_ROW
+    let place = v.style(ui.Style { pad: ui.Insets { left: s.window_w - HUD_W - 14.0, top: TOP_H + EDIT_H + RULER_H + 10.0 } })
+    v.col("hud_place", ui.Box { style: place }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(LCD)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(HUD_PAD, HUD_PAD), overlay: true, blocks_input: false })
+        v.col("hud", ui.Box { w: .Fixed { pt: HUD_W }, h: .Fixed { pt: h }, style: st }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, gap: 4.0 }) { mut v =>
+                v.text_box("title", "Diagnostics", .Fill, .Fixed { pt: 18.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+                small_chip(mut v, "reset", "Reset", false, LIT, 44.0, 18.0, .Panels(.ResetDiag))
+                small_chip(mut v, "close", "Close", false, LIT, 44.0, 18.0, .Panels(.ToggleHud))
+            }
+            for i in 0..rows.len() {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: HUD_ROW } }) { mut v =>
+                    v.text_box("label", rows[i].label, .Fill, .Fixed { pt: 13.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left)))
+                    v.text_box("value", rows[i].value, .Fixed { pt: 88.0 }, .Fixed { pt: 13.0 }, v.style(ink(10.0, ui.FACE_TABULAR_MONO, if rows[i].bad { AMBER } else { TEXT }, .Right)))
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,58 @@
+/// Messages about inputs, arming and monitoring, and what they do.
+namespace daw
+
+pub enum RecordMsg {
+    RecordOffset { ms: f32 }
+    /// The input device by name, or "" for the default. What an audio track records of it, and whether
+    /// that is heard.
+    ChooseInput { name: str }
+    /// Names an input of the device in use, or the pair that begins there, and has the tracks' lists show
+    /// it or not. `ShowInputs` does so for all inputs, or all pairs.
+    NameInput { channel: u32, stereo: bool, name: str }
+    ShowInput { channel: u32, stereo: bool, on: bool }
+    ShowInputs { stereo: bool, on: bool }
+    TrackInput { track: u64, channel: u32, stereo: bool }
+    Monitoring { track: u64, monitor: Monitor }
+    Arm { track: u64 }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn RecordMsg.aside(m: RecordMsg) -> bool {
+    match m {
+        .ChooseInput { .. } | .NameInput { .. } | .ShowInput { .. } | .ShowInputs { .. } => true
+        _ => false
+    }
+}
+
+/// The gesture a message is part of, if it comes in streams.
+pub fn RecordMsg.gesture(m: RecordMsg, _s: State) -> Option<Gesture> {
+    match m {
+        .RecordOffset { .. } => .Some(.RecordOffset)
+        _ => .None
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn RecordMsg.step_name(m: RecordMsg, _s: State) -> Option<str> {
+    .Some(match m {
+        .TrackInput { .. } => "Audio Input"
+        .Monitoring { .. } => "Monitoring"
+        .RecordOffset { .. } => "Record Offset"
+        _ => return .None
+    })
+}
+
+pub fn update_record(mut s: State, move m: RecordMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let recording = s.engine.recording != 0
+    match m {
+        .RecordOffset { ms } => s.record_offset_ms = std.f32.clamp(ms, -OFFSET_MOST, OFFSET_MOST)
+        .ChooseInput { name } => choose_input(mut s, name)
+        .NameInput { channel, stereo, name } => name_input(mut s, channel, stereo, name)
+        .ShowInput { channel, stereo, on } => show_input(mut s, channel, stereo, on)
+        .ShowInputs { stereo, on } => show_inputs(mut s, stereo, on)
+        .TrackInput { track, channel, stereo } => set_track_input(mut s, track, channel, stereo)
+        .Monitoring { track, monitor } => set_monitor(mut s, track, monitor)
+        .Arm { track } => if recording { s.message = "Stop recording before arming or disarming tracks" } else { arm_track(mut s, track, !s.tracks[track].arm) }
+    }
+}

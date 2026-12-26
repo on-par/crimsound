@@ -1,0 +1,297 @@
+/// The CoreAudio shim's C ABI (`ffi/daw_audio.h`), and the few constants both sides share.
+namespace daw
+
+pub const PEAK_FRAMES: u64 = 512
+
+/// A waveform: for every `PEAK_FRAMES` frames a peak of each channel in turn.
+pub struct Peaks { channels: u64 = 1, all: Vec<f32> = [] }
+
+pub fn Peaks.bins(p: Peaks) -> u64 { p.all.len() / p.channels }
+
+/// Bus numbers: tracks from 0, then the aux returns, then the master. Meters share them. They are not
+/// saved, so `MAX_TRACKS` may change together with `DAW_MAX_TRACKS`.
+pub const MAX_TRACKS: u64 = 64
+pub const AUX_BUS: u64 = MAX_TRACKS
+pub const MAX_AUXES: u64 = 4
+pub const MASTER_BUS: u64 = AUX_BUS + MAX_AUXES
+/// Effect plugin slots per bus, the slot after them for a MIDI track's plugin instrument, and `plugin_insert`'s answer while a plugin starts in the background.
+pub const INSERTS: u64 = 4
+pub const INSTRUMENT_SLOT: u64 = INSERTS
+/// What `midi_set_instrument` takes.
+pub const NO_INSTRUMENT: u32 = 0
+pub const SYNTH_INSTRUMENT: u32 = 1
+pub const PLUGIN_INSTRUMENT: u32 = 2
+/// As a track number: no track, or for `midi_send` the one live input goes to.
+pub const LIVE_TRACK: u32 = std.u32.MAX
+pub const PLUGIN_LOADING: i32 = 1
+pub const ERR_NO_MEMORY: i32 = -20004
+pub const ERR_LIMIT: i32 = -20005
+pub const ERR_NO_PLUGIN: i32 = -20007
+pub const ERR_NO_ENCODER: i32 = -20013
+pub const ERR_TOO_LONG: i32 = -20014
+pub const ERR_MIC_DENIED: i32 = -20001
+pub const ERR_MIC_PENDING: i32 = -20002
+pub const ERR_EMPTY_TAKE: i32 = -20006
+pub const ERR_NO_INPUT: i32 = -20030
+pub const ERR_NO_CHANNEL: i32 = -20031
+pub const ERR_INPUT_LOST: i32 = -20032
+/// The system's own ENOSPC.
+pub const DISK_FULL: i32 = 28
+
+@repr(C) @derive(Copy)
+pub struct EngineStatus {
+    position: u64 = 0
+    rec_start: u64 = 0
+    rec_frames: u64 = 0
+    output_status: i32 = 0
+    playing: u32 = 0
+    recording: u32 = 0
+    input_open: u32 = 0
+    midi_sources: u32 = 0
+    /// The left mouse button is held, anywhere on screen.
+    mouse_down: u32 = 0
+    /// What the take being recorded repeats, or 0 and 0.
+    cycle_from: u64 = 0
+    cycle_to: u64 = 0
+    /// A clock, from no particular beginning.
+    now_ms: u64 = 0
+    /// Frames by which plugins and the limiter delay the output, and the device's block size.
+    latency: u32 = 0
+    block: u32 = 0
+    /// Share of its time the renderer has needed lately.
+    load: f32 = 0.0
+    /// Beats left until the take that `recording` announces begins, or 0.
+    count_in: u32 = 0
+    /// The computer went to sleep, which stopped the transport.
+    interrupted: u32 = 0
+    /// Why the input that is needed is not open, and why the take cannot go on, or 0.
+    input_status: i32 = 0
+    take_status: i32 = 0
+}
+
+/// What the diagnostics panel shows, since its last reset.
+@repr(C) @derive(Copy)
+pub struct EngineDiag {
+    callbacks: u64 = 0
+    elapsed_ms: u64 = 0
+    longest_ms: f32 = 0.0
+    most_load: f32 = 0.0
+    overloads: u32 = 0
+    underruns: u32 = 0
+    allocations: u32 = 0
+    lost_notes: u32 = 0
+    lost_midi: u32 = 0
+    lost_loudness: u32 = 0
+    restarts: u32 = 0
+    streamed_mb: f32 = 0.0
+    lost_input: u32 = 0
+}
+
+/// How the shim learns the sizes of the engine's internal state.
+@repr(C) @derive(Copy)
+pub struct EngineSizes { strip: u64, strip_params: u64, space_floats: u64, synth: u64, synth_params: u64, limiter: u64, limiter_params: u64, loudness_tap: u64, loudness_stats: u64, tracks: u64, returns: u64 }
+
+pub fn engine_sizes() -> EngineSizes {
+    return EngineSizes {
+        strip: std.mem.size_of<StripDsp>()
+        strip_params: std.mem.size_of<RackParams>()
+        space_floats: SPACE_LEN
+        synth: std.mem.size_of<SynthState>()
+        synth_params: std.mem.size_of<SynthParams>()
+        limiter: std.mem.size_of<LimiterState>()
+        limiter_params: std.mem.size_of<LimiterParams>()
+        loudness_tap: std.mem.size_of<LoudnessTap>()
+        loudness_stats: std.mem.size_of<LoudnessStats>()
+        tracks: MAX_TRACKS
+        returns: MAX_AUXES
+    }
+}
+
+/// The master's loudness, and the limiter's most gain reduction since the last look.
+@repr(C) @derive(Copy)
+pub struct MasterReadout { loudness: Loudness = Loudness {}, limiter_db: f32 = 0.0 }
+
+pub const WAV: u32 = 0
+pub const FLAC: u32 = 1
+pub const MP3: u32 = 2
+pub const TAIL_NONE: u32 = 0
+pub const TAIL_AUTO: u32 = 1
+pub const TAIL_FIXED: u32 = 2
+pub const KEEP_LEVEL: u32 = 0
+pub const NORMALIZE_PEAK: u32 = 1
+pub const NORMALIZE_TRUE_PEAK: u32 = 2
+
+/// Timeline frames, and the format and options as `ExportSettings` has them.
+@repr(C) @derive(Copy)
+pub struct BounceSpec { from: u64 = 0, to: u64 = 0, format: u32 = WAV, bits: u32 = 24, kbps: u32 = 320, dither: u32 = 0, tail: u32 = TAIL_AUTO, tail_seconds: f32 = 0.0, normalize: u32 = KEEP_LEVEL, target_db: f32 = -1.0, gap_seconds: f32 = 0.0, live_plugins: u32 = 0 }
+
+pub const BOUNCE_IDLE: u32 = 0
+pub const BOUNCE_RUNNING: u32 = 1
+pub const BOUNCE_DONE: u32 = 2
+pub const BOUNCE_CANCELLED: u32 = 3
+pub const BOUNCE_FAILED: u32 = 4
+
+/// `frames` is the length of each file, `speed` in seconds of audio per second, `loudness` the first file's.
+@repr(C) @derive(Copy)
+pub struct BounceStatus { state: u32 = BOUNCE_IDLE, status: i32 = 0, progress: f32 = 0.0, files: u32 = 0, frames: u64 = 0, speed: f32 = 0.0, gain_db: f32 = 0.0, loudness: Loudness = Loudness {} }
+
+@repr(C) @derive(Copy)
+pub struct Levels { peak_l: f32 = 0.0, peak_r: f32 = 0.0, rms_l: f32 = 0.0, rms_r: f32 = 0.0, reduction_db: f32 = 0.0 }
+
+/// A take, or a file's audio. `id` names the engine's source, and stays negative if there is none.
+@repr(C) @derive(Copy)
+pub struct EngineClip { start: u64 = 0, frames: u64 = 0, id: i32 = -1, channels: u32 = 1 }
+
+/// A gain that rises from 0 at `from` to 1 at `to` if `up`, else falls from 1 to 0, in timeline
+/// frames. `curve` is `LINEAR` or `EQUAL_POWER`.
+@repr(C) @derive(Copy)
+pub struct EngineRamp { from: u64 = 0, to: u64 = 0, up: u32 = 0, curve: u32 = 0 }
+
+/// Part of a source on the timeline, from its frame `src` on, with `count` ramps from `first`.
+@repr(C) @derive(Copy)
+pub struct EngineRegion { start: u64 = 0, end: u64 = 0, src: u64 = 0, source: i32 = -1, gain: f32 = 1.0, first: u32 = 0, count: u32 = 0 }
+
+/// An automation lane: a `Target`, and `count` points from `first`.
+@repr(C) @derive(Copy)
+pub struct EngineLane { kind: u32 = 0, slot: u32 = 0, param: u32 = 0, first: u32 = 0, count: u32 = 0 }
+
+/// A parameter moved in a plugin's own editor.
+@repr(C) @derive(Copy)
+pub struct PluginEdit { bus: u32 = 0, slot: u32 = 0, param: u32 = 0, phase: u32 = 0, value: f32 = 0.0 }
+pub const EDIT_BEGIN: u32 = 0
+pub const EDIT_CHANGE: u32 = 1
+pub const EDIT_END: u32 = 2
+
+/// A note in timeline frames, `end` exclusive.
+@repr(C) @derive(Copy)
+pub struct EngineNote { start: u64 = 0, end: u64 = 0, pitch: u32 = 0, velocity: u32 = 0, channel: u32 = 0, spare: u32 = 0 }
+
+/// A controller, pitch bend or channel pressure as its MIDI message, at a timeline frame.
+@repr(C) @derive(Copy)
+pub struct EngineControl { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
+
+/// An event as it was played, at the frame that was being heard, counted on through the passes of a
+/// loop. `source` tells players apart, and a status of `SOURCE_GONE` says that one was unplugged.
+@repr(C) @derive(Copy)
+pub struct TakeEvent { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, source: u8 = 0 }
+pub const SOURCE_GONE: u8 = 0xff
+
+/// Where files were dropped, in points from the window's top left; `dropped` is 0 for chosen ones.
+@repr(C) @derive(Copy)
+pub struct Place { x: f32 = 0.0, y: f32 = 0.0, dropped: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Pinch { x: f32 = 0.0, y: f32 = 0.0, scale: f32 = 1.0 }
+
+/// A window's place on the screen. Only the shim knows what the numbers count from.
+@repr(C) @derive(Copy, std.Json)
+pub struct Frame { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+/// Results are 0, an `OSStatus` or a `DAW_ERR_*`; the shim has already logged any failure.
+pub extern service Audio {
+    fn init(sizes: EngineSizes) -> i32 = "daw_audio_init"
+    fn shutdown() = "daw_audio_shutdown"
+    fn poll(mut out: EngineStatus) = "daw_audio_poll"
+    fn diag(mut out: EngineDiag) = "daw_audio_diag"
+    fn diag_reset() = "daw_audio_diag_reset"
+    fn play() = "daw_audio_play"
+    fn stop() = "daw_audio_stop"
+    fn seek(frame: u64) = "daw_audio_seek"
+    fn set_tempo(bpm: f32) = "daw_audio_set_tempo"
+    fn set_metronome(on: u32) = "daw_audio_set_metronome"
+    fn set_count_in(on: u32) = "daw_audio_set_count_in"
+    fn set_loop(on: u32, start: u64, end: u64) = "daw_audio_set_loop"
+    fn set_bus(bus: u32, gain: f32, pan: f32, mute: u32, solo: u32) = "daw_audio_set_bus"
+    fn set_send(track: u32, aux: u32, gain: f32, pre: u32) = "daw_audio_set_send"
+    fn set_fx(bus: u32, params: RackParams) = "daw_audio_set_fx"
+    fn prepare_space(bus: u32) -> i32 = "daw_audio_prepare_space"
+    fn take_levels(meter: u32, mut out: Levels) = "daw_audio_take_levels"
+    fn set_limiter(params: LimiterParams) = "daw_audio_set_limiter"
+    fn take_master(mut out: MasterReadout) = "daw_audio_take_master"
+    fn reset_loudness() = "daw_audio_reset_loudness"
+    fn bounce_clear() = "daw_bounce_clear"
+    fn bounce_add(bus: u32, path: [u8]) -> i32 = "daw_bounce_add"
+    fn bounce_start(spec: BounceSpec) -> i32 = "daw_bounce_start"
+    fn bounce_cancel() = "daw_bounce_cancel"
+    fn bounce_status(mut out: BounceStatus) = "daw_bounce_status"
+    fn bounce_has_mp3() -> u32 = "daw_bounce_has_mp3"
+    fn app_within(path: [u8], folder: [u8]) -> u32 = "daw_app_within"
+    fn app_setup() = "daw_app_setup"
+    fn app_choose_folder() = "daw_app_choose_folder"
+    fn app_chosen_folder(mut out: [u8]) -> i64 = "daw_app_chosen_folder"
+    fn app_wake_fd() -> i32 = "daw_app_wake_fd"
+    fn app_take_pinch(mut out: Pinch) -> u32 = "daw_app_take_pinch"
+    fn app_choose_audio() = "daw_app_choose_audio"
+    fn app_next_file(mut place: Place, mut out: [u8]) -> i64 = "daw_app_next_file"
+    fn app_reveal(path: [u8]) = "daw_app_reveal"
+    fn app_place(which: u32, mut out: [u8]) -> i64 = "daw_app_place"
+    fn app_trash(path: [u8]) -> i32 = "daw_app_trash"
+    fn app_lock(path: [u8]) -> i32 = "daw_app_lock"
+    fn app_unlock(lock: i32) = "daw_app_unlock"
+    fn app_ask_open(dir: [u8]) = "daw_app_ask_open"
+    fn app_ask_save(dir: [u8], name: [u8]) = "daw_app_ask_save"
+    fn app_next_answer(mut kind: u32, mut out: [u8]) -> i64 = "daw_app_next_answer"
+    fn app_mark(edited: u32) = "daw_app_mark"
+    fn app_frame(mut out: Frame) -> u32 = "daw_app_frame"
+    fn app_set_frame(frame: Frame) = "daw_app_set_frame"
+    fn app_cursor(window: u64, kind: u32) = "daw_app_cursor"
+    fn app_title_bar(twice: u32) = "daw_app_title_bar"
+    fn app_animate(on: u32) -> u32 = "daw_app_animate"
+    fn app_set_menus(spec: [u8]) -> i32 = "daw_app_set_menus"
+    fn app_next_command() -> i32 = "daw_app_next_command"
+    fn app_about() = "daw_app_about"
+    fn input_open() -> i32 = "daw_audio_input_open"
+    fn input_close() = "daw_audio_input_close"
+    fn input_setup() -> u32 = "daw_audio_input_setup"
+    fn input_name(ix: u32, mut out: [u8]) -> i64 = "daw_audio_input_name"
+    fn input_channels(ix: u32) -> u32 = "daw_audio_input_channels"
+    fn input_choose(name: [u8]) -> i32 = "daw_audio_input_choose"
+    fn input_levels(channel: u32, stereo: u32, mut out: Levels) = "daw_audio_input_levels"
+    fn set_track_input(track: u32, channel: u32, stereo: u32, armed: u32, monitor: u32) = "daw_audio_set_track_input"
+    fn record_add(channel: u32, stereo: u32, path: [u8]) -> i32 = "daw_audio_record_add"
+    fn record_start(midi: u32) -> i32 = "daw_audio_record_start"
+    fn record_stop(mut out: EngineClip) = "daw_audio_record_stop"
+    fn record_take(ix: u32, mut out: EngineClip) -> i32 = "daw_audio_record_take"
+    fn record_clear() = "daw_audio_record_clear"
+    fn record_cancel() = "daw_audio_record_cancel"
+    fn source_load(path: [u8], mut out: EngineClip) -> i32 = "daw_audio_source_load"
+    fn file_copy(from: [u8], to: [u8]) -> i32 = "daw_audio_file_copy"
+    fn sources_clear() = "daw_audio_sources_clear"
+    fn source_peaks(id: i32, mut out: [f32]) -> u64 = "daw_audio_source_peaks"
+    fn set_regions(track: u32, regions: [EngineRegion], ramps: [EngineRamp]) -> i32 = "daw_audio_set_regions"
+    fn set_autos(track: u32, lanes: [EngineLane], points: [AutoPoint]) -> i32 = "daw_audio_set_autos"
+    fn take_peaks(ix: u32, first_bin: u64, mut out: [f32]) -> u64 = "daw_audio_take_peaks"
+    fn plugin_scan() -> u32 = "daw_plugin_scan"
+    fn plugin_text(ix: u32, field: u32, mut out: [u8]) -> i64 = "daw_plugin_text"
+    fn plugin_insert(bus: u32, slot: u32, id: [u8], state: [u8]) -> i32 = "daw_plugin_insert"
+    fn plugin_status(bus: u32, slot: u32) -> i32 = "daw_plugin_status"
+    fn plugin_remove(bus: u32, slot: u32) = "daw_plugin_remove"
+    fn plugin_cancel(bus: u32, slot: u32) = "daw_plugin_cancel"
+    fn plugin_move(bus: u32, slot: u32, to_bus: u32, to_slot: u32, shift: u32) -> i32 = "daw_plugin_move"
+    fn plugin_order(from: [u32]) = "daw_plugin_order"
+    fn plugin_set_bypass(bus: u32, slot: u32, on: u32) = "daw_plugin_set_bypass"
+    fn plugin_state(bus: u32, slot: u32, mut out: [u8]) -> i64 = "daw_plugin_state"
+    fn plugin_restore(bus: u32, slot: u32, state: [u8]) -> i32 = "daw_plugin_restore"
+    fn plugin_settled(bus: u32, slot: u32, now: u32) -> u32 = "daw_plugin_settled"
+    fn plugin_changed(bus: u32, slot: u32) -> u32 = "daw_plugin_changed"
+    fn plugin_editing(bus: u32, slot: u32) -> u32 = "daw_plugin_editing"
+    fn plugin_retitle(bus: u32, slot: u32, title: [u8]) = "daw_plugin_retitle"
+    fn plugin_edit(bus: u32, slot: u32, title: [u8]) -> i32 = "daw_plugin_edit"
+    fn plugin_param_count(bus: u32, slot: u32) -> u32 = "daw_plugin_param_count"
+    fn plugin_param_text(bus: u32, slot: u32, ix: u32, mut id: u32, mut out: [u8]) -> i64 = "daw_plugin_param_text"
+    fn plugin_param_get(bus: u32, slot: u32, id: u32) -> f32 = "daw_plugin_param_get"
+    fn plugin_param_set(bus: u32, slot: u32, id: u32, value: f32) = "daw_plugin_param_set"
+    fn plugin_take_edits(mut out: [PluginEdit]) -> u64 = "daw_plugin_take_edits"
+    fn midi_set_instrument(track: u32, instrument: u32) -> i32 = "daw_midi_set_instrument"
+    fn midi_set_synth(track: u32, params: SynthParams) = "daw_midi_set_synth"
+    fn midi_set_notes(track: u32, notes: [EngineNote], controls: [EngineControl]) -> i32 = "daw_midi_set_notes"
+    fn midi_set_live(track: u32) = "daw_midi_set_live"
+    fn midi_set_filter(track: u32, source: [u8], channel: u32) = "daw_midi_set_filter"
+    fn midi_source_name(ix: u32, mut out: [u8]) -> i64 = "daw_midi_source_name"
+    fn midi_setup() -> u32 = "daw_midi_setup"
+    fn midi_panic() = "daw_midi_panic"
+    fn midi_send(track: u32, status: u32, a: u32, b: u32) = "daw_midi_send"
+    fn midi_type(ch: u32, pitch: u32, velocity: u32) = "daw_midi_type"
+    fn midi_type_stop() = "daw_midi_type_stop"
+    fn midi_take_events(mut out: [TakeEvent]) -> u64 = "daw_midi_take_events"
+}

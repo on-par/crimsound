@@ -1,0 +1,107 @@
+/// Messages about clips, takes and the view of the timeline, and what they do.
+namespace daw
+
+pub enum ArrangeMsg {
+    CutClips
+    Lane { track: u64, p: Pointer }
+    NewClip
+    SplitClip
+    LoopClip
+    DuplicateClip
+    CopyClips
+    PasteClips
+    PickTool { tool: ArrangeTool }
+    NextSnap
+    Flatten
+    Pack
+    /// For the selected audio clip.
+    ClipGain { db: f32 }
+    ClipFade { out: bool, frames: u64 }
+    ClipCurve { edge: Edge }
+    Crossfade
+    /// The comp's row without a `take`.
+    TakeLane { track: u64, take: Option<u64>, p: Pointer }
+    UseTake { track: u64, take: u64 }
+    Zoom { factor: f32 }
+    ZoomFit
+    Scroll { seconds: f64 }
+    /// In points; `x` is where in the lanes.
+    Wheel { x: f32, dx: f32, dy: f32, zoom: bool }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn ArrangeMsg.aside(m: ArrangeMsg) -> bool {
+    match m {
+        .CopyClips | .PickTool { .. } | .NextSnap | .Zoom { .. } | .ZoomFit | .Scroll { .. } | .Wheel { .. } => true
+        _ => false
+    }
+}
+
+/// The gesture a message is part of, if it comes in streams.
+pub fn ArrangeMsg.gesture(m: ArrangeMsg, _s: State) -> Option<Gesture> {
+    match m {
+        .ClipGain { .. } => .Some(.ClipGain)
+        .ClipFade { out, .. } => .Some(.ClipFade { out })
+        .Lane { p, .. } | .TakeLane { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
+        _ => .None
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn ArrangeMsg.step_name(m: ArrangeMsg, s: State) -> Option<str> {
+    .Some(match m {
+        .NewClip => "Add Clip"
+        .SplitClip => "Split Clip"
+        .LoopClip => "Loop Clip"
+        .DuplicateClip => "Duplicate Clip"
+        .CutClips => "Cut Clips"
+        .PasteClips => "Paste Clips"
+        .ClipGain { .. } => "Clip Gain"
+        .ClipFade { .. } => "Clip Fade"
+        .ClipCurve { .. } => "Fade Curve"
+        .Crossfade => "Crossfade"
+        .TakeLane { .. } | .UseTake { .. } => "Comp Takes"
+        .Flatten => "Flatten Takes"
+        .Pack => "Pack Takes"
+        .Lane { p, .. } => match p.kind {
+            .Down => "Add Clip"
+            .Move => if s.drag is .Clip { grip, .. } { match grip { .Body => "Move Clip", .Left | .Right => "Trim Clip", .FadeIn | .FadeOut => "Clip Fade" } } else { return .None }
+            .Up => return .None
+        }
+        _ => return .None
+    })
+}
+
+pub fn update_arrange(mut s: State, move m: ArrangeMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .CutClips => { copy_selection(mut s); delete_clips(mut s) }
+        .Lane { track, p } => lane_pointer(mut s, track, p)
+        .NewClip => if s.tracks[s.selected_track].is_midi() { new_clip(mut s, s.selected_track, s.engine.position) } else { s.message = "Select a MIDI track to add a clip" }
+        .SplitClip => split_clips(mut s)
+        .LoopClip => loop_clip(mut s)
+        .DuplicateClip => duplicate_clips(mut s)
+        .CopyClips => copy_selection(mut s)
+        .PasteClips => paste_clips(mut s)
+        .PickTool { tool } => s.tool = tool
+        .NextSnap => s.snap = next_snap(s.snap)
+        .Flatten => flatten_clips(mut s)
+        .Pack => pack_clips(mut s)
+        .ClipGain { db } => edit_clip(mut s) { mut c => c.gain_db = db }
+        .ClipFade { out, frames } => edit_clip(mut s) { mut c => c.set_fade(out, frames) }
+        .ClipCurve { edge } => edit_clip(mut s) { mut c =>
+            match edge {
+                .In => c.in_curve = EQUAL_POWER - c.in_curve
+                .Out => c.out_curve = EQUAL_POWER - c.out_curve
+                .Cross => c.cross_curve = EQUAL_POWER - c.cross_curve
+            }
+        }
+        .Crossfade => cycle_crossfade(mut s)
+        .TakeLane { track, take, p } => take_pointer(mut s, track, take, p)
+        .UseTake { track, take } => use_take(mut s, track, take)
+        .Zoom { factor } => zoom_by(mut s, factor)
+        .ZoomFit => zoom_fit(mut s)
+        .Scroll { seconds } => scroll_by(mut s, (seconds * s.pps.to_f64()).to_f32())
+        .Wheel { x, dx, dy, zoom } => wheel(mut s, x, dx, dy, zoom)
+    }
+}

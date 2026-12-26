@@ -1,0 +1,99 @@
+/// Turns messages into state changes and engine calls.
+namespace daw
+
+/// While a bounce renders, the engine is its own: nothing may change what it plays.
+priv fn waits_for_export(s: State, msg: Msg) -> bool {
+    s.export.running() && match msg { .Tick | .Resized { .. } | .Export(.CancelExport) => false, _ => true }
+}
+
+pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if msg is .Do { act } {
+        if s.can(act) { update(mut s, s.message_for(act)) }
+        return
+    }
+    if waits_for_export(s, msg) {
+        if msg is .Project(.Close) { s.export.quits = true }
+        return
+    }
+    // Whatever is chosen from a list, or done instead, closes it.
+    if s.menu.is_some() && !match msg { .Tick | .Menu(.StepMenu { .. } | .ScrollMenu { .. }) | .Auto(.HoverPoint { .. }) | .Panels(.HoverTip { .. } | .Grip { .. }) => true, _ => false } { s.menu = .None }
+    // Doing anything else gives a track the name typed so far.
+    if s.rename.is_some() && !match msg { .Tick | .Resized { .. } | .Tracks(.FocusName | .TypeName { .. } | .EndRename { .. }) | .Arrange(.Wheel { .. }) => true, .Tracks(.Head { p, .. }) => p.kind == .Up, _ => false } {
+        end_rename(mut s, true)
+        s.history.label = "Rename Track"
+        commit(mut s)
+    }
+    let recording = s.engine.recording != 0
+    let gesture = msg.gesture(s)
+    let records = !msg.aside()
+    let ticked = msg is .Tick
+    let ends = match msg { .Mixer(.Release) => true, .Arrange(.Lane { .. } | .TakeLane { .. }) | .Tracks(.Head { .. }) | .Auto(.Auto { .. }) | .Roll(.Grid { .. } | .Velocity { .. }) | .Rack(.Curve { .. }) => gesture.is_none(), _ => false }
+    if records && !ends && s.history.open.is_some() && s.history.open != gesture {
+        drop_roll_drag(mut s)
+        commit(mut s)
+    }
+    // What a key or a button does in the middle of a drag may change the notes it holds.
+    let on_notes = match msg { .Roll(.Grid { .. } | .Velocity { .. }) => true, _ => false }
+    if records && !on_notes { drop_roll_drag(mut s) }
+    let named = if records { msg.step_name(s) ?? "" } else { "" }
+    if named != "" { s.history.label = named.clone() }
+    match msg {
+        .Tick => {}
+        .Resized { width, height } => {
+            s.window_w = width
+            s.window_h = height
+            lay_out(mut s)
+        }
+        .Do { act } => {}
+        .Undo => step(mut s, false)
+        .Redo => step(mut s, true)
+        .Delete => if !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clips(mut s) }
+        .SelectAllNotes => if s.roll.open && s.roll_clip().is_some() { select_all_notes(mut s) } else { select_all_clips(mut s) }
+        .ShowAbout => Audio.app_about()
+        .Transport(m) => update_transport(mut s, m)
+        .Project(m) => update_project(mut s, m)
+        .Settings(m) => update_settings(mut s, m)
+        .Panels(m) => update_panels(mut s, m)
+        .Menu(m) => update_menu(mut s, m)
+        .Arrange(m) => update_arrange(mut s, m)
+        .Tracks(m) => update_tracks(mut s, m)
+        .Auto(m) => update_auto(mut s, m)
+        .Roll(m) => update_roll(mut s, m)
+        .Midi(m) => update_midi(mut s, m)
+        .Record(m) => update_record(mut s, m)
+        .Synth(m) => update_synth(mut s, m)
+        .Mixer(m) => update_mixer(mut s, m)
+        .Rack(m) => update_rack(mut s, m)
+        .Plugins(m) => update_plugins(mut s, m)
+        .Export(m) => update_export(mut s, m)
+    }
+    clamp_lanes(mut s)
+    // What had to become a step first has used up the name.
+    if s.history.label == "" { s.history.label = named }
+    if records {
+        if gesture.is_some() {
+            s.history.open = gesture
+            s.history.last_ms = s.engine.now_ms
+        } else { commit(mut s) }
+    }
+    tick(mut s)
+    s.keep_pace(ticked)
+    // Nothing more comes in while the computer sleeps, or once the input or the disk has given up.
+    if s.engine.recording != 0 && (s.engine.interrupted != 0 || s.engine.take_status != 0) {
+        finish_take(mut s)
+        commit(mut s)
+        tick(mut s)
+    }
+    follow_export(mut s)
+    poll_folder(mut s)
+    poll_window(mut s)
+    if s.export.quits && !s.export.running() {
+        s.export.quits = false
+        s.export.open = false
+        request(mut s, .Quit)
+    }
+    poll_files(mut s)
+    watch_inserts(mut s)
+    follow(mut s)
+    if ticked { if poll_menus(mut s) is .Some(chosen) { update(mut s, chosen) } }
+}

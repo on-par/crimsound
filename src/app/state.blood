@@ -1,0 +1,344 @@
+/// The session: tracks, returns, clips, transport settings and what the engine last reported.
+namespace daw
+
+pub const BEATS_PER_BAR: u64 = 4
+
+/// How much of a track feeds one aux return, tapped before or after the track's fader.
+@derive(Copy)
+pub struct Send { db: f32 = DB_FLOOR, pre: bool = false }
+
+/// What a track holds: takes, or notes for its instrument.
+@derive(Copy, Eq)
+pub enum TrackKind { Audio, Midi }
+
+/// A mixer strip. The aux returns and the master are strips too: they never arm and have no sends.
+pub struct Track {
+    name: str
+    /// Tells tracks apart whatever their order.
+    uid: u64 = 0
+    kind: TrackKind = .Audio
+    db: f32 = 0.0
+    pan: f32 = 0.0
+    mute: bool = false
+    solo: bool = false
+    arm: bool = false
+    /// What an audio track records: this channel of the input, from 0, or it and the next.
+    input: u32 = 0
+    stereo: bool = false
+    monitor: Monitor = .Off
+    fx: FxParams = FxParams {}
+    /// One per aux return, in the same order.
+    sends: Vec<Send> = []
+    /// The built-in instrument of a MIDI track, silent while a plugin is in `INSTRUMENT_SLOT`.
+    synth: SynthParams = SynthParams {}
+    /// What a MIDI track listens to: the CoreMIDI source of this name, or all, and a channel from 1, or all.
+    midi_from: str = ""
+    midi_channel: u32 = 0
+    /// Plugins that follow the rack, and a MIDI track's plugin instrument.
+    inserts: Vec<Insert> = []
+    autos: Vec<AutoLane> = []
+    auto_mode: AutoMode = .Read
+    /// Whether the track's automation and take lanes are unfolded.
+    show_auto: bool = false
+    show_takes: bool = false
+    meter: Levels = Levels {}
+    /// The meter's peaks, held for a while, and how long ago they were reached, in ms.
+    hold_l: f32 = 0.0
+    hold_r: f32 = 0.0
+    held_l: u64 = 0
+    held_r: u64 = 0
+    /// It has gone over 0 dBFS since the light was last put out.
+    clipped: bool = false
+}
+
+pub struct State {
+    tracks: Vec<Track>
+    auxes: Vec<Track>
+    master: Track
+    sources: Vec<Source> = []
+    clips: Vec<Clip> = []
+    midi_clips: Vec<MidiClip> = []
+    limiter: LimiterParams = LimiterParams {}
+    readout: MasterReadout = MasterReadout {}
+    /// Whether the loudness meter starts afresh whenever playback does.
+    loudness_auto: bool = false
+    export: Export = Export {}
+    /// The bus in the inspector and the rack, and which panels are open. The piano roll takes the
+    /// mixer's place.
+    focus: u64 = 0
+    show_inspector: bool = true
+    show_rack: bool = true
+    show_mixer: bool = true
+    /// The first track in the mixer, when it has not room for all.
+    first_strip: u64 = 0
+    selected_track: u64 = 0
+    selected: Option<ClipRef> = .None
+    /// The other selected clips.
+    also: Vec<ClipRef> = []
+    board: Board = Board {}
+    /// The selected clips as they were when a drag began, and those a swipe adds to.
+    held: Vec<Held> = []
+    kept: Vec<ClipRef> = []
+    tool: ArrangeTool = .Pointer
+    snap: Snap = .Adaptive
+    rename: Option<Rename> = .None
+    /// For the next track.
+    next_uid: u64 = 1
+    /// For a MIDI track's rack: its effects instead of its instrument.
+    show_fx: bool = false
+    synth_page: SynthPage = .Sound
+    roll: Roll = Roll {}
+    drag: Drag = .Nothing
+    roll_base: RollBase = RollBase {}
+    /// The audio clip being dragged as it was at first.
+    base: Option<Clip> = .None
+    /// The control being held, and when it last moved.
+    touch: Option<Touch> = .None
+    /// The second control held by the same hand, as by a node of the EQ's curve.
+    touch2: Option<Touch> = .None
+    /// The node of the EQ's curve being dragged, and where a control stood when a drag began that turns it.
+    curve: Option<CurveDrag> = .None
+    turned: f32 = 0.0
+    touched_ms: u64 = 0
+    /// The lane whose breakpoints are selected, and the one under the pointer.
+    point: Option<PointRef> = .None
+    hover: Option<PointRef> = .None
+    /// The points of the lane being edited, and which were selected, when the drag began.
+    auto_base: Vec<AutoPoint> = []
+    auto_picked: Vec<u64> = []
+    /// When a `Write` mode chosen during playback begins, in `EngineStatus.now_ms`.
+    write_ms: u64 = 0
+    /// The button whose name is shown beside it.
+    tip: Option<Tip> = .None
+    targets: Option<TargetPicker> = .None
+    menu: Option<Menu> = .None
+    history: History = History {}
+    audition: Option<Audition> = .None
+    /// Musical typing, and the MIDI octave its A key plays in.
+    typing: bool = false
+    octave: u32 = 5
+    bpm: f32 = 120.0
+    metronome: bool = false
+    /// A bar of clicks before a take.
+    count_in: bool = false
+    loop_on: bool = false
+    /// Loop region in whole bars, end exclusive.
+    loop_from: u64 = 0
+    loop_to: u64 = 4
+    /// Left edge of the arrange view in frames, its zoom in points per second, and its width.
+    view_start: u64 = 0
+    pps: f32 = 48.0
+    /// How far the tracks are scrolled up, in points.
+    lanes_top: f32 = 0.0
+    /// Whether the view goes along with the playhead. Scrolling away from it stops that.
+    follows: bool = true
+    window_w: f32 = WINDOW_W
+    lane_w: f32 = lane_width(WINDOW_W, INSPECTOR_W)
+    window_h: f32 = WINDOW_H
+    engine: EngineStatus = EngineStatus {}
+    /// `engine.load`, falling slowly.
+    load: f32 = 0.0
+    show_hud: bool = false
+    diag: EngineDiag = EngineDiag {}
+    pace: Pace = Pace {}
+    /// The tempo when a drag on it began.
+    dragged_bpm: f32 = 0.0
+    /// Installed effects, sorted by maker, and the slot one is being picked for.
+    plugins: Vec<PluginInfo> = []
+    picker: Option<Picker> = .None
+    /// Picked plugins that are still loading, and an insert being dragged.
+    arriving: Vec<Arrival> = []
+    carry: Option<Carry> = .None
+    last_uid: u64 = 0
+    /// The take being recorded: its audio tracks, and its notes.
+    live: Vec<LiveTake> = []
+    take_notes: Vec<TakeNote> = []
+    take_controls: Vec<TakeControl> = []
+    /// How much earlier than they arrived recordings are put on the timeline, notes and audio alike.
+    record_offset_ms: f32 = 0.0
+    /// Recording notes over a loop adds every pass to the clip, instead of making each a take.
+    loop_merge: bool = false
+    /// The names of the connected MIDI sources, and the shim's count of changes they belong to.
+    midi_inputs: Vec<str> = []
+    midi_setup: u32 = 0
+    /// The connected input devices, the shim's count of changes they belong to, and the name and the
+    /// channels of the one in use, "" and 0 if it is missing.
+    inputs: Vec<InputDevice> = []
+    input_setup: u32 = 0
+    input_used: str = ""
+    input_channels: u32 = 0
+    message: str
+    project: Project = Project {}
+    scratch: Scratch = Scratch {}
+    /// What is being asked, and what goes on after the save it led to.
+    ask: Option<Ask> = .None
+    after_save: Option<Then> = .None
+    /// The app may end now.
+    quits: bool = false
+    /// CrimSound's folders in Application Support and in Music, empty until `start_project`. Without the
+    /// first nothing is written there. `home` is where new projects are suggested.
+    support: str = ""
+    music: str = ""
+    home: str = ""
+    /// The window shows that there are unsaved changes, and has been put in its place.
+    marked: bool = false
+    placed_window: bool = false
+    settings: Settings = Settings {}
+    /// As written last, and when it was last compared.
+    /// The settings on disk could be neither read nor put aside.
+    settings_stay: bool = false
+    settings_text: str = ""
+    settings_ms: u64 = 0
+    show_settings: bool = false
+    /// The bar between panels under the pointer, and whether it is being dragged.
+    grip: Option<Pane> = .None
+    gripped: bool = false
+    /// Where the views draw the playhead. The engine moves it a block at a time; this moves evenly.
+    playhead: u64 = 0
+    /// The display's own frames send the ticks while something moves.
+    by_frame: bool = false
+    /// The command that gets the next key pressed, and a key that another command has already.
+    recording_key: Option<u64> = .None
+    clash: Option<(u64, str)> = .None
+    bindings: Vec<Binding> = bindings_of([])
+    menu_text: str = ""
+    menu_ms: u64 = 0
+}
+
+/// How regularly the UI gets to draw while it animates.
+@derive(Copy)
+pub struct Pace {
+    /// It has animated since the last tick, which was then.
+    steady: bool = false
+    last_ms: u64 = 0
+    /// The longest time between two ticks.
+    longest_ms: u64 = 0
+}
+
+pub fn State.new() -> State {
+    let tracks: Vec<Track> = []
+    let auxes = default_auxes()
+    for i in 1..=2u64 { tracks.push(new_track(.Audio, i, auxes.len())) }
+    tracks.push(new_track(.Midi, 1, auxes.len()))
+    let s = State { tracks, auxes, master: Track { name: "Master" }, message: "Ready" }
+    number_tracks(mut s)
+    s
+}
+
+/// Adding a return here, up to `MAX_AUXES`, gives it a strip and every track a send to it.
+pub fn default_auxes() -> Vec<Track> {
+    let delay = DelayParams { on: true, mix: 1.0, ..DelayParams {} }
+    let reverb = ReverbParams { on: true, mix: 1.0, ..ReverbParams {} }
+    [
+        Track { name: "Aux 1 Delay", fx: FxParams { delay, ..FxParams {} } },
+        Track { name: "Aux 2 Reverb", fx: FxParams { reverb, ..FxParams {} } },
+    ]
+}
+
+pub fn new_track(kind: TrackKind, number: u64, auxes: u64) -> Track {
+    Track { name: "${if kind == .Midi { "MIDI" } else { "Audio" }} $number", kind, sends: Vec.filled<Send>(auxes, Send {}) }
+}
+
+/// The number for the next new track of a kind.
+pub fn State.next_number(s: State, kind: TrackKind) -> u64 {
+    let n: u64 = 1
+    for t in s.tracks { if t.kind == kind { n += 1 } }
+    n
+}
+
+pub fn State.strip(s: State, bus: u64) -> view Track from { s } {
+    if bus == MASTER_BUS { s.master } else if bus >= AUX_BUS { s.auxes[bus - AUX_BUS] } else { s.tracks[bus] }
+}
+
+pub fn change_strip(mut s: State, bus: u64, change: (mut Track) -> ()) {
+    if bus == MASTER_BUS { change(mut s.master) } else if bus >= AUX_BUS { change(mut s.auxes[bus - AUX_BUS]) } else { change(mut s.tracks[bus]) }
+}
+
+/// A bus's place in the colour cycle, apart from the master.
+pub fn bus_color(bus: u64) -> u32 {
+    if bus == MASTER_BUS { TEXT } else if bus >= AUX_BUS { aux_color(bus - AUX_BUS) } else { track_color(bus) }
+}
+
+pub fn State.beat_frames(s: State) -> f64 { SAMPLE_RATE * 60.0 / s.bpm.to_f64() }
+
+pub fn State.bar_frames(s: State) -> f64 { s.beat_frames() * BEATS_PER_BAR.to_f64() }
+
+pub fn State.bar_start(s: State, bar: u64) -> u64 { std.f64.round(s.bar_frames() * bar.to_f64()).to_u64() }
+
+/// What the scrubber spans: at least 32 bars, and always past the last clip and the playhead.
+pub fn State.song_frames(s: State) -> u64 {
+    let end = std.num.max(s.bar_start(32), s.engine.position)
+    for c in s.clips { end = std.num.max(end, c.end()) }
+    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
+    end
+}
+
+pub fn State.x_of(s: State, frame: u64) -> f32 {
+    ((frame.to_f64() - s.view_start.to_f64()) / SAMPLE_RATE * s.pps.to_f64()).to_f32()
+}
+
+/// Nothing is put beyond this, half of what a project may hold, so that what is put there fits as well.
+pub fn State.last_place(s: State) -> u64 { std.num.min(MAX_FRAMES / 2, s.frames_of(MAX_BARS / 2 * BAR_TICKS)) }
+
+pub fn State.frame_at(s: State, x: f32) -> u64 {
+    std.f64.clamp(s.view_start.to_f64() + x.to_f64() / s.pps.to_f64() * SAMPLE_RATE, 0.0, s.last_place().to_f64()).to_u64()
+}
+
+/// True while something on screen moves between user actions.
+pub fn State.animates(s: State) -> bool {
+    if s.engine.playing != 0 || s.engine.recording != 0 || s.engine.input_open != 0 || s.export.running() || s.export.waits_ms > 0 || s.readout.limiter_db > 0.05 || s.touch.is_some() || s.history.open.is_some() || s.master.moves() { return true }
+    for t in s.tracks { if t.moves() { return true } }
+    for t in s.auxes { if t.moves() { return true } }
+    false
+}
+
+/// The numbers of every bus in use.
+pub fn State.buses(s: State) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..s.tracks.len() { all.push(i) }
+    for a in 0..s.auxes.len() { all.push(AUX_BUS + a) }
+    all.push(MASTER_BUS)
+    all
+}
+
+/// True while the strip's meters are above the bottom of their scales.
+priv fn Track.moves(t: Track) -> bool { t.hold_l > 0.003 || t.hold_r > 0.003 || t.meter.reduction_db > 0.05 }
+
+/// Meters run from -48 to 0 dB.
+pub fn meter_ratio(db: f32) -> f32 { std.f32.clamp((db + 48.0) / 48.0, 0.0, 1.0) }
+
+/// Position of a linear level on the meter scale, 0 to 1.
+pub fn scale_of(gain: f32) -> f32 {
+    if gain <= 0.001 { return 0.0 }
+    meter_ratio(20.0 * std.f32.log10(gain))
+}
+
+pub fn db_ratio(db: f32) -> f32 { std.f32.clamp((db - DB_FLOOR) / (DB_TOP - DB_FLOOR), 0.0, 1.0) }
+
+pub fn db_text(db: f32) -> str { if db <= DB_FLOOR { "-inf" } else { std.text.fmt_f32_fixed(db, 1) } }
+
+pub fn time_text(frame: u64) -> str {
+    let ms = (frame.to_f64() / SAMPLE_RATE * 1000.0).to_u64()
+    let s = ""
+    s.push_u64_pad_start(ms / 60000, 2, std.text.Char('0'))
+    s.push(":")
+    s.push_u64_pad_start(ms / 1000 % 60, 2, std.text.Char('0'))
+    s.push(".")
+    s.push_u64_pad_start(ms % 1000, 3, std.text.Char('0'))
+    s
+}
+
+/// Bar, beat and sixteenth, counted from 1 and as wide as a bar number up to 999 needs.
+pub fn State.bar_text(s: State, frame: u64) -> str {
+    let sixteenth = (frame.to_f64() / s.beat_frames() * 4.0 + 0.0001).to_u64()
+    let beat = sixteenth / 4
+    let text = ""
+    text.push_u64_pad_start(beat / BEATS_PER_BAR + 1, 3, std.text.Char('0'))
+    text.push(".0${beat % BEATS_PER_BAR + 1}.0${sixteenth % 4 + 1}")
+    text
+}
+
+/// One stderr line in the shim's own format.
+pub fn log(level: str, op: str, detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[daw] $level op=$op $detail")
+}

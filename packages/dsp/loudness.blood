@@ -1,0 +1,209 @@
+/// Loudness and true peak after ITU-R BS.1770-4.
+///
+/// The audio thread only filters and sums: `loudness_tap` gives one `LoudnessBlock` per 100 ms, which
+/// the shim passes on through a ring. Whoever reads the ring keeps a `LoudnessStats` of them. Bounces
+/// run through the same two halves. Nothing here allocates.
+namespace daw
+
+/// 100 ms, a quarter of the standard's gating block, which so overlaps by 75 %.
+priv const TAP_FRAMES: u64 = 4800
+priv const MOMENTARY: u64 = 4
+priv const SHORT_TERM: u64 = 30
+priv const ABSOLUTE_GATE: f64 = -70.0
+/// Gating blocks are counted in steps of 0.1 LU from the absolute gate up, so memory stays bounded.
+priv const BINS: u64 = 1000
+/// What stands for silence, or for nothing measured yet.
+pub const NO_LOUDNESS: f32 = -120.0
+
+/// Interpolates an eighth and three eighths of the way between two frames; two more places mirror them.
+/// A windowed sinc: the shorter example in the standard's annex 2 is off by up to 3 dB above 16 kHz.
+priv const PHASES: [f32; 64] = [
+    -0.000201542, 0.000445317, -0.000814649, 0.001344423, -0.002075154, 0.003054729, -0.004341758, 0.006011885
+    -0.008169705, 0.010971964, -0.014675328, 0.019743769, -0.027122784, 0.039086059, -0.062790597, 0.138205898
+    0.974516447, -0.106972000, 0.054864420, -0.035431032, 0.024974962, -0.018309670, 0.013644808, -0.010199343
+    0.007577171, -0.005553375, 0.003987416, -0.002783530, 0.001871163, -0.001194831, 0.000708724, -0.000373856
+    -0.000609582, 0.001266795, -0.002247124, 0.003637951, -0.005541052, 0.008077570, -0.011397505, 0.015697555
+    -0.021254975, 0.028494260, -0.038127051, 0.051475401, -0.071331319, 0.104780860, -0.176452581, 0.468936033
+    0.783460270, -0.210064937, 0.117240171, -0.077957037, 0.055663731, -0.041042471, 0.030640613, -0.022885786
+    0.016955684, -0.012371536, 0.008827409, -0.006110532, 0.004061352, -0.002552644, 0.001478388, -0.000747911
+]
+priv const PHASE_LEN: u64 = 32
+/// How many frames before the newest one `peak_between` looks: between this one and the next.
+pub const PEAK_LAG: u64 = 16
+
+/// The highest level at four times the sample rate between two neighbouring frames, themselves
+/// included. `line` is a ring whose length is a power of two, `at` the place of its newest frame.
+pub fn peak_between(line: [f32], at: u64) -> f32 {
+    let mask = line.len() - 1
+    let sums: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..PHASE_LEN {
+        let x = line[(at - k) & mask]
+        let y = line[(at + k + 1 - PHASE_LEN) & mask]
+        sums[0] += x * PHASES[k]
+        sums[1] += x * PHASES[PHASE_LEN + k]
+        sums[2] += y * PHASES[PHASE_LEN + k]
+        sums[3] += y * PHASES[k]
+    }
+    let peak = std.f32.max(line[(at - PEAK_LAG) & mask].abs(), line[(at + 1 - PEAK_LAG) & mask].abs())
+    for s in sums { peak = std.f32.max(peak, s.abs()) }
+    peak
+}
+
+@repr(C) @derive(Copy)
+priv struct Biquad { a: f64 = 0.0, b: f64 = 0.0 }
+
+@derive(Copy)
+priv struct BiquadCoefs { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+@derive(Copy)
+priv struct Weighting { shelf: BiquadCoefs, high: BiquadCoefs }
+
+/// The K-weighting for a sample rate: a shelf for the head's effect, then a high-pass. The standard has
+/// a table for 48 kHz only; these are the analog filters behind it, taken over by the bilinear
+/// transform, which gives that table back to within a few parts in 10^14.
+priv fn weighting(rate: f64) -> Weighting {
+    let g = std.f64.tan(std.f64.PI * 1681.974450955533 / rate)
+    let k = g / 0.7071752369554196
+    let high = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let band = std.f64.pow(high, 0.4996667741545416)
+    let n = 1.0 + k + g * g
+    let h = std.f64.tan(std.f64.PI * 38.13547087602444 / rate)
+    let q = h / 0.5003270373238773
+    let m = 1.0 + q + h * h
+    Weighting {
+        shelf: BiquadCoefs { b0: (high + band * k + g * g) / n, b1: 2.0 * (g * g - high) / n, b2: (high - band * k + g * g) / n, a1: 2.0 * (g * g - 1.0) / n, a2: (1.0 - k + g * g) / n }
+        // The standard leaves this one's gain a little above 1.
+        high: BiquadCoefs { b0: 1.0, b1: -2.0, b2: 1.0, a1: 2.0 * (h * h - 1.0) / m, a2: (1.0 - q + h * h) / m }
+    }
+}
+
+@inline
+priv fn biquad(mut s: Biquad, c: BiquadCoefs, x: f64) -> f64 {
+    let y = c.b0 * x + s.a
+    s.a = c.b1 * x - c.a1 * y + s.b
+    s.b = c.b2 * x - c.a2 * y
+    y
+}
+
+/// One side: its filters, the energy so far, and its last frames.
+@repr(C) @derive(Copy)
+priv struct Ear { shelf: Biquad = Biquad {}, high: Biquad = Biquad {}, energy: f64 = 0.0, line: [f32; 32] = [0.0f32; 32] }
+
+priv fn Ear.hear(mut e: Ear, w: Weighting, x: f32, at: u64) -> f32 {
+    let y = biquad(mut e.high, w.high, biquad(mut e.shelf, w.shelf, x.to_f64()))
+    e.energy += y * y
+    e.line[at & 31] = x
+    peak_between(e.line, at)
+}
+
+/// The audio thread's half. All zero is its state before any audio.
+@repr(C) @derive(Copy)
+pub struct LoudnessTap { left: Ear = Ear {}, right: Ear = Ear {}, at: u64 = 0, count: u64 = 0, true_peak: f32 = 0.0, sample_peak: f32 = 0.0 }
+
+/// 100 ms of audio: each side's K-weighted mean square, and the highest levels of either.
+@repr(C) @derive(Copy)
+pub struct LoudnessBlock { left: f64 = 0.0, right: f64 = 0.0, true_peak: f32 = 0.0, sample_peak: f32 = 0.0 }
+
+/// Listens to at most `TAP_FRAMES` frames. True if they completed a block, which is then in `out`.
+pub fn loudness_tap(mut t: LoudnessTap, l: [f32], r: [f32], mut out: LoudnessBlock) -> bool {
+    let done = false
+    let w = weighting(SAMPLE_RATE)
+    for i in 0..l.len() {
+        // Counted from 32 on, so that looking back from the first frames stays above 0.
+        let at = t.at + 32
+        let peak = std.f32.max(t.left.hear(w, l[i], at), t.right.hear(w, r[i], at))
+        t.true_peak = std.f32.max(t.true_peak, peak)
+        t.sample_peak = std.f32.max(t.sample_peak, std.f32.max(l[i].abs(), r[i].abs()))
+        t.at = (t.at + 1) & 0xffffffff
+        t.count += 1
+        if t.count < TAP_FRAMES { continue }
+        let n = TAP_FRAMES.to_f64()
+        out = LoudnessBlock { left: t.left.energy / n, right: t.right.energy / n, true_peak: t.true_peak, sample_peak: t.sample_peak }
+        t.left.energy = 0.0
+        t.right.energy = 0.0
+        t.true_peak = 0.0
+        t.sample_peak = 0.0
+        t.count = 0
+        done = true
+    }
+    if std.f64.is_finite(t.left.energy + t.right.energy) { return done }
+    t = LoudnessTap {}
+    false
+}
+
+/// The reader's half. All zero is its state after a reset.
+@repr(C) @derive(Copy)
+pub struct LoudnessStats {
+    /// The last blocks' energy, both sides summed.
+    recent: [f64; 30] = [0.0f64; 30]
+    seen: u64 = 0
+    counts: [u64; 1000] = [0u64; 1000]
+    energies: [f64; 1000] = [0.0f64; 1000]
+    true_peak: f32 = 0.0
+    sample_peak: f32 = 0.0
+}
+
+/// LUFS, and the highest levels since the reset in dBTP and dBFS.
+@repr(C) @derive(Copy)
+pub struct Loudness { momentary: f32 = NO_LOUDNESS, short_term: f32 = NO_LOUDNESS, integrated: f32 = NO_LOUDNESS, true_peak: f32 = NO_LOUDNESS, sample_peak: f32 = NO_LOUDNESS }
+
+priv fn lufs(energy: f64) -> f64 { if energy <= 0.0 { NO_LOUDNESS.to_f64() } else { std.f64.max(-0.691 + 10.0 * std.f64.log10(energy), NO_LOUDNESS.to_f64()) } }
+
+priv fn level_db(peak: f32) -> f32 { if peak <= 0.000001 { NO_LOUDNESS } else { 20.0 * std.f32.log10(peak) } }
+
+/// The mean of the last `n` blocks; before there are as many, the missing ones count as silence.
+priv fn LoudnessStats.last(s: LoudnessStats, n: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..n { sum += s.recent[(s.seen + SHORT_TERM - 1 - i) % SHORT_TERM] }
+    sum / n.to_f64()
+}
+
+pub fn loudness_add(mut s: LoudnessStats, b: LoudnessBlock) {
+    s.recent[s.seen % SHORT_TERM] = b.left + b.right
+    s.seen += 1
+    s.true_peak = std.f32.max(s.true_peak, b.true_peak)
+    s.sample_peak = std.f32.max(s.sample_peak, b.sample_peak)
+    if s.seen < MOMENTARY { return }
+    let energy = s.last(MOMENTARY)
+    let above = lufs(energy) - ABSOLUTE_GATE
+    if above <= 0.0 { return }
+    let bin = std.num.min((above * 10.0).to_u64(), BINS - 1)
+    s.counts[bin] += 1
+    s.energies[bin] += energy
+}
+
+/// After the last frame: counts the peaks of a block that was never filled, up to the interpolator's end.
+pub fn loudness_end(mut t: LoudnessTap, mut s: LoudnessStats) {
+    let w = weighting(SAMPLE_RATE)
+    for _ in 0..PEAK_LAG {
+        let at = t.at + 32
+        t.true_peak = std.f32.max(t.true_peak, std.f32.max(t.left.hear(w, 0.0, at), t.right.hear(w, 0.0, at)))
+        t.at = (t.at + 1) & 0xffffffff
+    }
+    s.true_peak = std.f32.max(s.true_peak, t.true_peak)
+    s.sample_peak = std.f32.max(s.sample_peak, t.sample_peak)
+}
+
+/// The mean energy of the gating blocks from a bin up.
+priv fn LoudnessStats.gated(s: LoudnessStats, from: u64) -> f64 {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for i in from..BINS {
+        sum += s.energies[i]
+        count += s.counts[i]
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f64() }
+}
+
+pub fn loudness_read(s: LoudnessStats, mut out: Loudness) {
+    // The relative gate lies 10 LU under the mean of what passes the absolute one.
+    let gate = lufs(s.gated(0)) - 10.0 - ABSOLUTE_GATE
+    let from = if gate <= 0.0 { 0 } else { std.num.min((gate * 10.0).to_u64(), BINS - 1) }
+    out = Loudness {
+        momentary: lufs(s.last(MOMENTARY)).to_f32()
+        short_term: lufs(s.last(SHORT_TERM)).to_f32()
+        integrated: lufs(s.gated(from)).to_f32()
+        true_peak: level_db(s.true_peak)
+        sample_peak: level_db(s.sample_peak)
+    }
+}

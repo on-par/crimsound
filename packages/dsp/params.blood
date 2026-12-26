@@ -1,0 +1,158 @@
+/// Every setting that a control, automation or an undo step can address, and how each is spaced.
+///
+/// A value in transit is a height from 0 to 1 across the setting's range, as a control shows it. The
+/// audio thread turns heights into what the DSP takes with `auto_value`.
+namespace daw
+
+/// The kinds of `Target`, the same in `ffi/daw_audio.h`.
+pub const VOLUME: u32 = 0
+pub const PAN: u32 = 1
+pub const SEND: u32 = 2
+pub const FX: u32 = 3
+pub const SYNTH: u32 = 4
+pub const PLUGIN: u32 = 5
+pub const LIMITER: u32 = 6
+
+/// One setting of a strip. `param` is a return for `SEND`, a 32-bit word of `FxParams` or
+/// `SynthParams` for `FX` and `SYNTH`, and the plugin's own parameter id for `PLUGIN`.
+/// `LIMITER` is only on the master, with a word of `LimiterParams`.
+@derive(Copy, Eq)
+pub struct Target { kind: u32 = 0, slot: u32 = 0, param: u32 = 0 }
+
+pub fn Target.fx(param: u32) -> Target { Target { kind: FX, param } }
+pub fn Target.synth(param: u32) -> Target { Target { kind: SYNTH, param } }
+
+/// Words of `LimiterParams` that can be automated.
+pub const DRIVE_IX: u32 = 1
+pub const CEILING_IX: u32 = 2
+/// Words of `FxParams`; the ones between belong to the bypass switches.
+pub const LOW_HZ_IX: u32 = 1
+pub const THRESHOLD_IX: u32 = 11
+pub const RATIO_IX: u32 = 12
+pub const ATTACK_IX: u32 = 13
+pub const RELEASE_IX: u32 = 14
+pub const MAKEUP_IX: u32 = 15
+pub const TIME_IX: u32 = 17
+pub const FEEDBACK_IX: u32 = 18
+pub const FILTER_IX: u32 = 19
+pub const DELAY_MIX_IX: u32 = 20
+pub const SIZE_IX: u32 = 22
+pub const CUT_IX: u32 = 26
+pub const RIGHT_IX: u32 = 28
+pub const DECAY_IX: u32 = 32
+pub const PRE_IX: u32 = 33
+pub const FX_WORDS: u32 = 34
+/// Words of `SynthParams`. The first two, wave and unison, are whole numbers and not automated.
+pub const DETUNE_IX: u32 = 2
+pub const CUTOFF_IX: u32 = 6
+pub const AMP_IX: u32 = 9
+pub const FILTER_ENV_IX: u32 = 13
+/// What was added since: the second oscillator, noise, the filter's tracking and the LFO.
+pub const SEMITONES_IX: u32 = 18
+pub const FINE_IX: u32 = 19
+pub const MIX_IX: u32 = 20
+pub const WIDTH_IX: u32 = 21
+pub const WIDTH2_IX: u32 = 22
+pub const NOISE_IX: u32 = 23
+pub const KEY_TRACK_IX: u32 = 26
+pub const LFO_HZ_IX: u32 = 29
+pub const LFO_PITCH_IX: u32 = 30
+pub const LFO_OCTAVES_IX: u32 = 31
+pub const LFO_AMP_IX: u32 = 32
+pub const LFO_WHEEL_IX: u32 = 33
+pub const SYNTH_WORDS: u32 = 34
+
+/// Not for words of a switch or a whole number. Real-time safe.
+pub fn fx_range(param: u32) -> Range {
+    match param {
+        1 => LOW_HZ, 4 => MID_HZ, 7 => HIGH_HZ
+        2 | 5 | 8 => EQ_DB
+        3 | 6 | 9 => EQ_Q
+        11 => THRESHOLD_DB, 12 => RATIO, 13 => ATTACK_MS, 14 => RELEASE_MS, 15 => MAKEUP_DB
+        17 | 28 => TIME_MS, 18 => FEEDBACK, 19 => FILTER_HZ
+        26 => CUT_HZ, 32 => DECAY_S, 33 => PRE_MS
+        _ => UNIT
+    }
+}
+
+pub fn synth_range(param: u32) -> Range {
+    match param {
+        2 => DETUNE, 5 => LEVEL_DB, 6 => CUTOFF_HZ, 8 => ENV_OCTAVES
+        9 | 13 => ENV_ATTACK
+        10 | 12 | 14 | 16 => ENV_FALL
+        18 => SEMITONES, 19 => FINE, 21 | 22 => PULSE
+        29 => LFO_HZ, 30 => LFO_PITCH, 31 => LFO_OCTAVES
+        _ => UNIT
+    }
+}
+
+pub fn limiter_range(param: u32) -> Range { if param == DRIVE_IX { DRIVE_DB } else { CEILING_DB } }
+
+/// What a height means to the DSP: a gain, a pan from -1 to 1, or a setting in its own unit.
+pub fn auto_value(kind: u32, param: u32, height: f32) -> f32 {
+    let h = std.f32.clamp(height, 0.0, 1.0)
+    if kind == VOLUME || kind == SEND { return gain_of(DB_FLOOR + h * (DB_TOP - DB_FLOOR)) }
+    if kind == PAN { return h * 2.0 - 1.0 }
+    if kind == FX { return fx_range(param).at(h) }
+    if kind == SYNTH { return synth_range(param).at(h) }
+    if kind == LIMITER { return limiter_range(param).at(h) }
+    h
+}
+
+pub fn FxParams.get(p: FxParams, param: u32) -> f32 {
+    match param {
+        1 => p.eq.low_hz, 2 => p.eq.low_db, 3 => p.eq.low_q
+        4 => p.eq.mid_hz, 5 => p.eq.mid_db, 6 => p.eq.mid_q
+        7 => p.eq.high_hz, 8 => p.eq.high_db, 9 => p.eq.high_q
+        11 => p.comp.threshold_db, 12 => p.comp.ratio, 13 => p.comp.attack_ms, 14 => p.comp.release_ms, 15 => p.comp.makeup_db
+        17 => p.delay.time_ms, 18 => p.delay.feedback, 19 => p.delay.filter_hz, 20 => p.delay.mix
+        22 => p.reverb.size, 23 => p.reverb.damping, 24 => p.reverb.mix
+        26 => p.cut.hz, 28 => p.echo.right_ms, 32 => p.room.decay_s, 33 => p.room.pre_ms
+        _ => 0.0
+    }
+}
+
+pub fn FxParams.set(mut p: FxParams, param: u32, x: f32) {
+    match param {
+        1 => p.eq.low_hz = x, 2 => p.eq.low_db = x, 3 => p.eq.low_q = x
+        4 => p.eq.mid_hz = x, 5 => p.eq.mid_db = x, 6 => p.eq.mid_q = x
+        7 => p.eq.high_hz = x, 8 => p.eq.high_db = x, 9 => p.eq.high_q = x
+        11 => p.comp.threshold_db = x, 12 => p.comp.ratio = x, 13 => p.comp.attack_ms = x, 14 => p.comp.release_ms = x, 15 => p.comp.makeup_db = x
+        17 => p.delay.time_ms = x, 18 => p.delay.feedback = x, 19 => p.delay.filter_hz = x, 20 => p.delay.mix = x
+        22 => p.reverb.size = x, 23 => p.reverb.damping = x, 24 => p.reverb.mix = x
+        26 => p.cut.hz = x, 28 => p.echo.right_ms = x, 32 => p.room.decay_s = x, 33 => p.room.pre_ms = x
+        _ => {}
+    }
+}
+
+pub fn SynthParams.get(p: SynthParams, param: u32) -> f32 {
+    match param {
+        2 => p.detune, 3 => p.spread, 4 => p.sub, 5 => p.level_db, 6 => p.cutoff_hz, 7 => p.resonance, 8 => p.filter_octaves
+        9 => p.amp.attack_ms, 10 => p.amp.decay_ms, 11 => p.amp.sustain, 12 => p.amp.release_ms
+        13 => p.filter.attack_ms, 14 => p.filter.decay_ms, 15 => p.filter.sustain, 16 => p.filter.release_ms
+        18 => p.semitones, 19 => p.fine, 20 => p.mix, 21 => p.width, 22 => p.width2, 23 => p.noise, 26 => p.key_track
+        29 => p.lfo_hz, 30 => p.lfo_pitch, 31 => p.lfo_octaves, 32 => p.lfo_amp, 33 => p.lfo_wheel
+        _ => 0.0
+    }
+}
+
+pub fn SynthParams.set(mut p: SynthParams, param: u32, x: f32) {
+    match param {
+        2 => p.detune = x, 3 => p.spread = x, 4 => p.sub = x, 5 => p.level_db = x, 6 => p.cutoff_hz = x, 7 => p.resonance = x, 8 => p.filter_octaves = x
+        9 => p.amp.attack_ms = x, 10 => p.amp.decay_ms = x, 11 => p.amp.sustain = x, 12 => p.amp.release_ms = x
+        13 => p.filter.attack_ms = x, 14 => p.filter.decay_ms = x, 15 => p.filter.sustain = x, 16 => p.filter.release_ms = x
+        18 => p.semitones = std.f32.round(x), 19 => p.fine = x, 20 => p.mix = x, 21 => p.width = x, 22 => p.width2 = x, 23 => p.noise = x, 26 => p.key_track = x
+        29 => p.lfo_hz = x, 30 => p.lfo_pitch = x, 31 => p.lfo_octaves = x, 32 => p.lfo_amp = x, 33 => p.lfo_wheel = x
+        _ => {}
+    }
+}
+
+/// The first word in which two sets of settings differ. Nothing if they are the same.
+pub fn SynthParams.changed(p: SynthParams, q: SynthParams) -> Option<u32> {
+    for i in DETUNE_IX..SYNTH_WORDS { if p.get(i) != q.get(i) { return .Some(i) } }
+    if p.wave != q.wave || p.unison != q.unison { return .Some(if p.wave != q.wave { 0 } else { 1 }) }
+    if p.wave2 != q.wave2 || p.voices != q.voices { return .Some(if p.wave2 != q.wave2 { 17 } else { 24 }) }
+    if p.filter_mode != q.filter_mode { return .Some(25) }
+    if p.lfo_shape != q.lfo_shape || p.lfo_sync != q.lfo_sync { return .Some(if p.lfo_shape != q.lfo_shape { 27 } else { 28 }) }
+    .None
+}

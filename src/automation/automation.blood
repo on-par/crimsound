@@ -1,0 +1,757 @@
+/// Automation: lanes of breakpoints that move a bus's settings, and recording them from its controls.
+/// Tracks, returns and the master all have lanes, and a `track` that may be any of them is a bus number.
+///
+/// Points are in ticks, so they follow the tempo. The engine gets each lane it should follow with its
+/// points in frames; a lane whose control is being held is left out, and then the control decides.
+namespace daw
+
+/// What moving a control does to its lane during playback. `Off` leaves the lanes alone and the controls
+/// free, `Read` follows the lane and writes nothing, `Touch` writes while the control is held, `Latch`
+/// from then until playback stops, and `Write` replaces every lane of the bus all along.
+@derive(Copy, Eq)
+pub enum AutoMode { Off, Read, Touch, Latch, Write }
+
+pub fn AutoMode.records(m: AutoMode) -> bool { m != .Off && m != .Read }
+
+/// `name` is for show. `hand` is where a plugin's control stands, which nothing else knows.
+pub struct AutoLane {
+    target: Target
+    name: str
+    points: Vec<AutoPoint> = []
+    hand: f32 = 0.0
+    /// The places of the selected points, ascending. Kept here so that they stay with the lane.
+    chosen: Vec<u64> = []
+    /// The control is in charge, not the points.
+    held: bool = false
+    /// Being recorded, into `pass`, from `pass_from` on; `pass_last` is how far it has come.
+    writing: bool = false
+    pass_from: u64 = 0
+    pass_last: u64 = 0
+    pass: Vec<AutoPoint> = []
+    /// Where the control stood before the pass.
+    before: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Touch { bus: u64, target: Target }
+
+/// In `State.point` only the lane counts, and `ix` is what was last taken hold of.
+@derive(Copy, Eq)
+pub struct PointRef { track: u64, lane: u64, ix: u64 }
+
+pub const MAX_AUTO_LANES: u64 = 24
+priv const MAX_POINTS: u64 = 50_000
+/// How far recorded points may stray from the line that replaces them.
+priv const THIN: f32 = 0.003
+/// After a touch the lane takes over again over 200 ms.
+priv const RETURN_FRAMES: u64 = 9600
+/// A control moved by keys, or by a plugin that never says so, counts as let go after this long.
+priv const LET_GO_MS: u64 = 500
+/// `Write` chosen during playback waits this long, for clicks that only pass it on the way to `Off`.
+priv const WRITE_WAIT_MS: u64 = 700
+
+/// Puts a point on the lane at `at` without changing its shape, and returns the point's place.
+priv fn cut_points(mut points: Vec<AutoPoint>, at: u64) -> u64 {
+    let i: u64 = 0
+    while i < points.len() && points[i].at < at { i += 1 }
+    if i < points.len() && points[i].at == at { return i }
+    let value = auto_at(points.view_of(), at, 0)
+    let curve: f32 = 0.0
+    if i > 0 && i < points.len() {
+        // Part of an exponential is one too, bent in proportion to its length.
+        let a = points[i - 1]
+        let part = ((at - a.at).to_f64() / (points[i].at - a.at).to_f64()).to_f32()
+        curve = a.curve * (1.0 - part)
+        points[i - 1].curve = a.curve * part
+    }
+    insert_point(mut points, i, AutoPoint { at, value, curve })
+    i
+}
+
+priv fn insert_point(mut points: Vec<AutoPoint>, i: u64, p: AutoPoint) {
+    let out = Vec.with_capacity<AutoPoint>(points.len() + 1)
+    for k in 0..i { out.push(points[k]) }
+    out.push(p)
+    for k in i..points.len() { out.push(points[k]) }
+    points = out
+}
+
+/// Drops recorded points that a line between their neighbours replaces well enough.
+priv fn thinned(points: Vec<AutoPoint>) -> Vec<AutoPoint> {
+    let out: Vec<AutoPoint> = []
+    let from: u64 = 0
+    while from < points.len() {
+        out.push(points[from])
+        let to = from + 1
+        while to + 1 < points.len() && to - from < 256 && straight(points, from, to + 1) { to += 1 }
+        from = to
+    }
+    out
+}
+
+priv fn straight(points: Vec<AutoPoint>, from: u64, to: u64) -> bool {
+    let a = points[from]
+    let b = points[to]
+    if b.at == a.at { return false }
+    for i in from + 1..to {
+        let t = ((points[i].at - a.at).to_f64() / (b.at - a.at).to_f64()).to_f32()
+        if (a.value + (b.value - a.value) * t - points[i].value).abs() > THIN { return false }
+    }
+    true
+}
+
+/// `stands` is where the control has been so far.
+priv fn AutoLane.begin_pass(mut l: AutoLane, at: u64, stands: f32) {
+    l.writing = true
+    l.held = true
+    l.pass.clear()
+    l.pass_from = at
+    l.pass_last = at
+    l.before = stands
+}
+
+/// Notes where the control stands at `at`.
+priv fn AutoLane.put(mut l: AutoLane, at: u64, value: f32) {
+    let now = std.num.max(at, l.pass_last)
+    let n = l.pass.len()
+    // A level that has been held ends here with a step, not with a slope from where it began.
+    let held = n > 1 && l.pass[n - 1].value != value && l.pass[n - 2].value == l.pass[n - 1].value
+    if n > 0 && l.pass[n - 1].at == now && !held { l.pass[n - 1].value = value }
+    else if n > 1 && l.pass[n - 1].value == value && l.pass[n - 2].value == value { l.pass[n - 1].at = now }
+    else { l.pass.push(AutoPoint { at: now, value }) }
+    l.pass_last = now
+}
+
+/// Replaces what the lane had with what the pass recorded.
+priv fn AutoLane.end_pass(mut l: AutoLane, glide: u64) {
+    l.points = l.with_pass(glide)
+    l.writing = false
+    l.held = false
+    l.pass.clear()
+    l.chosen.clear()
+}
+
+/// The lane's points as they are if the pass ends here. Outside of what it recorded nothing changes:
+/// over `glide` ticks after it, 0 for none, the lane returns to its old course, and a lane without
+/// points to where its control stood.
+pub fn AutoLane.with_pass(l: AutoLane, glide: u64) -> Vec<AutoPoint> {
+    let pass = thinned(l.pass)
+    let points = l.points.clone()
+    if pass.is_empty() { return points }
+    let from = pass[0].at
+    let last = pass[pass.len() - 1].at
+    if points.is_empty() { points.push(AutoPoint { at: from, value: l.before }) }
+    let _ = cut_points(mut points, from)
+    let _ = cut_points(mut points, last + glide)
+    let out: Vec<AutoPoint> = []
+    for p in points { if p.at < from { out.push(p) } }
+    let entry = auto_at(points.view_of(), from, 1)
+    if entry != pass[0].value { out.push(AutoPoint { at: from, value: entry }) }
+    out.append_copy(pass)
+    // Of points that share the end only the last counts from there on.
+    let after = [p for p in points if p.at >= last + glide]
+    while after.len() > 1 && after[1].at == last + glide { after.drop_front(1) }
+    if glide == 0 && !after.is_empty() && after[0].value == pass[pass.len() - 1].value { out[out.len() - 1].curve = after[0].curve; after.drop_front(1) }
+    out.append_copy(after)
+    out
+}
+
+priv fn Track.writes(t: Track) -> bool {
+    for l in t.autos { if l.writing { return true } }
+    false
+}
+
+priv fn State.has_bus(s: State, bus: u64) -> bool { bus < s.tracks.len() || (bus >= AUX_BUS && bus < AUX_BUS + s.auxes.len()) || bus == MASTER_BUS }
+
+pub fn Track.lane_of(t: Track, target: Target) -> Option<u64> {
+    for i in 0..t.autos.len() { if t.autos[i].target == target { return .Some(i) } }
+    .None
+}
+
+/// Where a control stands: on its lane while that is followed, else where it was put.
+pub fn State.shown(s: State, bus: u64, target: Target) -> f32 {
+    if s.strip(bus).lane_of(target) is .Some(ix) { return s.lane_shown(bus, ix) }
+    s.height(bus, target)
+}
+
+pub fn State.lane_shown(s: State, track: u64, ix: u64) -> f32 {
+    let t = s.strip(track)
+    let l = t.autos[ix]
+    if t.auto_mode != .Off && !l.held && !l.points.is_empty() { return auto_at(l.points.view_of(), s.ticks_at(s.engine.position), 0) }
+    if l.target.kind == PLUGIN { l.hand } else { s.height(track, l.target) }
+}
+
+/// What a control is called in an undo step.
+pub fn State.control_name(s: State, bus: u64, target: Target) -> str {
+    if s.has_bus(bus) { if s.strip(bus).lane_of(target) is .Some(ix) { return s.strip(bus).autos[ix].name.clone() } }
+    if target.kind == PLUGIN { "Plugin Parameter" } else { target_name(s, target) }
+}
+
+/// Passes the lanes a bus should follow on to the engine.
+pub fn sync_autos(s: State, track: u64) needs { Audio } {
+    let lanes: Vec<EngineLane> = []
+    let points: Vec<AutoPoint> = []
+    let t = s.strip(track)
+    for l in t.autos {
+        if t.auto_mode == .Off || l.held || l.points.is_empty() { continue }
+        lanes.push(EngineLane { kind: l.target.kind, slot: l.target.slot, param: l.target.param, first: points.len().to_u32(), count: l.points.len().to_u32() })
+        for p in l.points { points.push(AutoPoint { at: s.frames_of(p.at), ..p }) }
+    }
+    // The shim logs a failure, and the bus then keeps what it had.
+    let _ = Audio.set_autos(track.to_u32(), lanes.view_of(), points.view_of())
+}
+
+pub fn sync_all_autos(s: State) needs { Audio } { for bus in s.buses() { sync_autos(s, bus) } }
+
+/// The lane for a target, added if the bus has none. Nothing if the bus is full.
+pub fn ensure_lane(mut s: State, track: u64, target: Target) -> Option<u64> needs { Audio } {
+    if s.strip(track).lane_of(target) is .Some(ix) { return .Some(ix) }
+    if s.strip(track).autos.len() >= MAX_AUTO_LANES {
+        s.message = "$MAX_AUTO_LANES automation lanes per track is the limit"
+        return .None
+    }
+    let name = if target.kind == PLUGIN { plugin_target_name(s, track, target) } else { target_name(s, target) }
+    let hand = if target.kind == PLUGIN { Audio.plugin_param_get(track.to_u32(), target.slot, target.param) } else { 0.0 }
+    change_strip(mut s, track) { mut t => t.autos.push(AutoLane { target, name: name.clone(), hand }) }
+    .Some(s.strip(track).autos.len() - 1)
+}
+
+priv fn plugin_target_name(s: State, track: u64, target: Target) -> str needs { Audio } {
+    let t = s.strip(track)
+    let owner = if t.insert_in(target.slot.to_u64()) is .Some(ix) { t.inserts[ix].name.clone() } else { "Plugin" }
+    for i in 0..Audio.plugin_param_count(track.to_u32(), target.slot) {
+        let (id, name) = plugin_param(track, target.slot, i)
+        if id == target.param { return "$owner: $name" }
+    }
+    "$owner: parameter ${target.param}"
+}
+
+priv fn plugin_param(track: u64, slot: u32, ix: u32) -> (u32, str) needs { Audio } {
+    let id: u32 = 0
+    let bytes = Vec.filled<u8>(64, 0)
+    let n = Audio.plugin_param_text(track.to_u32(), slot, ix, mut id, mut bytes.items.slice_mut(0, 64))
+    if n <= 0 || n > 64 { return (id, "Parameter $id") }
+    (id, std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "Parameter $id")
+}
+
+/// The open list of what a new lane could drive.
+pub struct TargetPicker { track: u64, query: str = "", choices: Vec<TargetChoice> }
+pub struct TargetChoice { target: Target, name: str }
+
+pub fn open_targets(mut s: State, track: u64) needs { Audio } {
+    let choices = [TargetChoice { target: t, name: target_name(s, t) } for t in s.strip(track).targets()]
+    if track == MASTER_BUS { for param in [DRIVE_IX, CEILING_IX] { let t = Target { kind: LIMITER, param }; choices.push(TargetChoice { target: t, name: target_name(s, t) }) } }
+    for x in s.strip(track).inserts {
+        let slot = x.slot.to_u32()
+        for i in 0..Audio.plugin_param_count(track.to_u32(), slot) {
+            let (id, name) = plugin_param(track, slot, i)
+            choices.push(TargetChoice { target: Target { kind: PLUGIN, slot, param: id }, name: "${x.name}: $name" })
+        }
+    }
+    s.targets = .Some(TargetPicker { track, choices })
+}
+
+/// Unfolds a bus's lanes, with one for the volume if it has none yet, or folds them.
+pub fn toggle_auto(mut s: State, track: u64) needs { Audio } {
+    let on = !s.strip(track).show_auto
+    change_strip(mut s, track) { mut t => t.show_auto = on }
+    if on && s.strip(track).autos.is_empty() { let _ = ensure_lane(mut s, track, Target { kind: VOLUME }) }
+    if on && track >= AUX_BUS { s.message = "The lanes of ${s.strip(track).name} are below the tracks" }
+}
+
+pub fn add_lane(mut s: State, choice: u64) needs { Audio } {
+    let .Some(at) = std.mem.take(mut s.targets) else { return }
+    if choice >= at.choices.len() { return }
+    let _ = ensure_lane(mut s, at.track, at.choices[choice].target)
+    change_strip(mut s, at.track) { mut t => t.show_auto = true }
+}
+
+/// Takes a lane off the bus, with its points. Its control stays where the lane has it.
+pub fn remove_lane(mut s: State, track: u64, lane: u64) needs { Audio } {
+    release(mut s)
+    if lane >= s.strip(track).autos.len() { return }
+    let h = s.lane_shown(track, lane)
+    let target = s.strip(track).autos[lane].target
+    s.point = .None
+    s.hover = .None
+    s.drag = .Nothing
+    change_strip(mut s, track) { mut t => let _ = t.autos.remove(lane) ?? AutoLane { target, name: "" } }
+    sync_autos(s, track)
+    set_control(mut s, track, target, h)
+}
+
+/// Moves a control. Its lane lets go, and records it if the bus's mode says so.
+pub fn move_control(mut s: State, bus: u64, target: Target, height: f32) needs { Audio } {
+    // Where the playhead is by now: the last look at it may be older than what was last recorded.
+    let e = EngineStatus {}
+    Audio.poll(mut e)
+    s.engine.position = e.position
+    hold(mut s, bus, target)
+    let h = std.f32.clamp(height, 0.0, 1.0)
+    set_control(mut s, bus, target, h)
+    note_control(mut s, bus, target, h)
+}
+
+/// Moves two controls that one hand holds.
+pub fn move_pair(mut s: State, bus: u64, a: Target, height_a: f32, b: Target, height_b: f32) needs { Audio } {
+    let e = EngineStatus {}
+    Audio.poll(mut e)
+    s.engine.position = e.position
+    s.touched_ms = s.engine.now_ms
+    let (one, two) = (Touch { bus, target: a }, Touch { bus, target: b })
+    if s.touch != .Some(one) || s.touch2 != .Some(two) {
+        release(mut s)
+        s.touch = .Some(one)
+        s.touch2 = .Some(two)
+    }
+    for (target, height) in [(a, height_a), (b, height_b)] {
+        let h = std.f32.clamp(height, 0.0, 1.0)
+        grab(mut s, bus, target)
+        set_control(mut s, bus, target, h)
+        note_control(mut s, bus, target, h)
+    }
+}
+
+/// What a plugin's own editor did.
+pub fn read_plugin_edits(mut s: State) needs { Audio } {
+    let room: u64 = 64
+    let edits = Vec.filled<PluginEdit>(room, PluginEdit {})
+    let n = Audio.plugin_take_edits(mut edits.items.slice_mut(0, room))
+    for i in 0..n {
+        let e = edits[i]
+        let bus = e.bus.to_u64()
+        if !s.has_bus(bus) { continue }
+        let target = Target { kind: PLUGIN, slot: e.slot, param: e.param }
+        if e.phase == EDIT_END {
+            if s.touch == .Some(Touch { bus, target }) { release(mut s) }
+            continue
+        }
+        // A step of its own, apart from what was done before it in this window.
+        begin_gesture(mut s, .Control { bus, target })
+        hold(mut s, bus, target)
+        if s.strip(bus).lane_of(target) is .Some(ix) {
+            change_strip(mut s, bus) { mut t =>
+                t.autos[ix].hand = e.value
+                // Not changed yet, so this is where it stood.
+                if e.phase == EDIT_BEGIN && t.autos[ix].pass.is_empty() { t.autos[ix].before = e.value }
+            }
+        }
+        s.history.label = s.control_name(bus, target)
+        note_control(mut s, bus, target, e.value)
+    }
+}
+
+/// Marks a control as held, and starts recording it if it should be.
+priv fn hold(mut s: State, bus: u64, target: Target) needs { Audio } {
+    let now = Touch { bus, target }
+    s.touched_ms = s.engine.now_ms
+    if s.touch != .Some(now) || s.touch2.is_some() {
+        release(mut s)
+        s.touch = .Some(now)
+    }
+    grab(mut s, bus, target)
+}
+
+/// Takes a held control off its lane, or begins to record it there.
+priv fn grab(mut s: State, bus: u64, target: Target) needs { Audio } {
+    if s.strip(bus).auto_mode == .Off { return }
+    let writes = s.engine.playing != 0 && s.strip(bus).auto_mode.records()
+    let .Some(ix) = (if writes { ensure_lane(mut s, bus, target) } else { s.strip(bus).lane_of(target) }) else { return }
+    if writes && !s.strip(bus).autos[ix].writing {
+        let at = s.ticks_at(s.engine.position)
+        let stands = s.lane_shown(bus, ix)
+        change_strip(mut s, bus) { mut t => t.autos[ix].begin_pass(at, stands) }
+        sync_autos(s, bus)
+    } else if !s.strip(bus).autos[ix].held {
+        change_strip(mut s, bus) { mut t => t.autos[ix].held = true }
+        sync_autos(s, bus)
+    }
+}
+
+priv fn note_control(mut s: State, bus: u64, target: Target, h: f32) {
+    let at = s.ticks_at(s.engine.position)
+    let .Some(ix) = s.strip(bus).lane_of(target) else { return }
+    if s.strip(bus).autos[ix].writing { change_strip(mut s, bus) { mut t => t.autos[ix].put(at, h) } }
+}
+
+/// The held control was let go. In `Touch` mode that ends what it records.
+pub fn release(mut s: State) needs { Audio } {
+    let .Some(t) = std.mem.take(mut s.touch) else { return }
+    let_go(mut s, t)
+    if std.mem.take(mut s.touch2) is .Some(other) { let_go(mut s, other) }
+}
+
+priv fn let_go(mut s: State, held: Touch) needs { Audio } {
+    let bus = held.bus
+    if !s.has_bus(bus) { return }
+    let .Some(ix) = s.strip(bus).lane_of(held.target) else { return }
+    if s.strip(bus).autos[ix].writing {
+        if s.strip(bus).auto_mode != .Touch { return }
+        let at = s.ticks_at(s.engine.position)
+        let glide = std.num.max(s.ticks_at(RETURN_FRAMES), 1)
+        let h = s.lane_shown(bus, ix)
+        change_strip(mut s, bus) { mut t =>
+            if at >= t.autos[ix].pass_last { t.autos[ix].put(at, h) }
+            t.autos[ix].end_pass(glide)
+        }
+        name_pass(mut s, bus, ix)
+    }
+    change_strip(mut s, bus) { mut t => t.autos[ix].held = false }
+    sync_autos(s, bus)
+}
+
+/// Has a pass that has ended become an undo step, together with those that end with it.
+priv fn name_pass(mut s: State, bus: u64, lane: u64) {
+    let name = "Write ${s.strip(bus).autos[lane].name}"
+    s.history.label = if s.history.due && s.history.label.starts_with("Write ") && s.history.label != name { "Write Automation" } else { name }
+    s.history.due = true
+}
+
+pub fn State.writes_autos(s: State) -> bool {
+    for bus in s.buses() { if s.strip(bus).writes() { return true } }
+    false
+}
+
+/// Ends every recording pass where it has come to, and keeps what it recorded.
+pub fn finish_passes(mut s: State) needs { Audio } { for bus in s.buses() { finish_bus(mut s, bus) } }
+
+priv fn finish_bus(mut s: State, bus: u64) needs { Audio } {
+    if !s.strip(bus).writes() { return }
+    for ix in 0..s.strip(bus).autos.len() {
+        if !s.strip(bus).autos[ix].writing { continue }
+        change_strip(mut s, bus) { mut t => t.autos[ix].end_pass(0) }
+        name_pass(mut s, bus, ix)
+    }
+    sync_autos(s, bus)
+}
+
+/// Ends every pass and begins it anew at `at`, after the playhead has jumped. `end` is how far the
+/// passes really came.
+pub fn restart_passes(mut s: State, end: u64, at: u64) needs { Audio } {
+    for bus in s.buses() {
+        for k in 0..s.strip(bus).autos.len() {
+            if !s.strip(bus).autos[k].writing { continue }
+            let h = s.lane_shown(bus, k)
+            change_strip(mut s, bus) { mut t =>
+                t.autos[k].put(end, h)
+                t.autos[k].end_pass(0)
+                t.autos[k].begin_pass(at, h)
+                t.autos[k].put(at, h)
+            }
+        }
+    }
+}
+
+/// Follows the transport, given what the engine reported before.
+pub fn tick_autos(mut s: State, was: EngineStatus) needs { Audio } {
+    let playing = s.engine.playing != 0
+    if s.touch.is_some() && s.engine.mouse_down == 0 && s.engine.now_ms > s.touched_ms + LET_GO_MS { release(mut s) }
+    let at = s.ticks_at(s.engine.position)
+    if was.playing == 0 { s.write_ms = 0 }
+    if playing && s.engine.now_ms >= s.write_ms { start_writing(mut s, at) }
+    if !s.writes_autos() { return }
+    let last: u64 = 0
+    for bus in s.buses() { for l in s.strip(bus).autos { if l.writing { last = std.num.max(last, l.pass_last) } } }
+    if !playing {
+        // A stop may come with a return to the start; the passes then end where they were last seen.
+        if at >= last { note_all(mut s, at) }
+        finish_passes(mut s)
+        return
+    }
+    if at < last {
+        let from = s.ticks_at(s.bar_start(s.loop_from))
+        let to = s.ticks_at(s.bar_start(s.loop_to))
+        let looped = s.loop_on && last <= to && at >= from
+        restart_passes(mut s, if looped { to } else { last }, if looped { from } else { at })
+    }
+    // Further than it can have played: the playhead was moved.
+    let most = was.position + (s.engine.now_ms - std.num.min(was.now_ms, s.engine.now_ms)) * 48 + SAMPLE_RATE.to_u64() / 4
+    if at > last && was.playing != 0 && s.engine.position > most { restart_passes(mut s, last, at) }
+    note_all(mut s, at)
+}
+
+/// Records where every control being recorded stands, also those nobody moves.
+priv fn note_all(mut s: State, at: u64) {
+    for bus in s.buses() {
+        for k in 0..s.strip(bus).autos.len() {
+            if !s.strip(bus).autos[k].writing { continue }
+            let h = s.lane_shown(bus, k)
+            change_strip(mut s, bus) { mut t => t.autos[k].put(at, h) }
+        }
+    }
+}
+
+/// While playing in `Write` mode every lane records, beginning with where it stands. Called on every
+/// look at the engine, so that what the header says holds whatever happened in between.
+priv fn start_writing(mut s: State, at: u64) needs { Audio } {
+    for bus in s.buses() {
+        if s.strip(bus).auto_mode != .Write { continue }
+        let began = false
+        for k in 0..s.strip(bus).autos.len() {
+            if s.strip(bus).autos[k].writing { continue }
+            let h = s.lane_shown(bus, k)
+            let target = s.strip(bus).autos[k].target
+            set_control(mut s, bus, target, h)
+            change_strip(mut s, bus) { mut t =>
+                t.autos[k].begin_pass(at, h)
+                t.autos[k].put(at, h)
+            }
+            began = true
+        }
+        if began { sync_autos(s, bus) }
+    }
+}
+
+/// After undo during playback: what was written is gone, so nothing may go on writing over what is back.
+/// True if a bus was in `Write` mode, which is `Read` now.
+pub fn leave_write(mut s: State) -> bool {
+    let left = false
+    if s.engine.playing == 0 { return left }
+    for bus in s.buses() {
+        if s.strip(bus).auto_mode != .Write { continue }
+        change_strip(mut s, bus) { mut t => t.auto_mode = .Read }
+        left = true
+    }
+    left
+}
+
+pub fn next_mode(mut s: State, track: u64) needs { Audio } {
+    if s.touch is .Some(t) && t.bus == track { release(mut s) }
+    finish_bus(mut s, track)
+    let mode = match s.strip(track).auto_mode { .Read => AutoMode.Touch, .Touch => AutoMode.Latch, .Latch => AutoMode.Write, .Write => AutoMode.Off, .Off => AutoMode.Read }
+    let stand = [s.lane_shown(track, k) for k in 0..s.strip(track).autos.len()]
+    change_strip(mut s, track) { mut t => t.auto_mode = mode }
+    // Without its lanes a control stays where they had it, so that nothing jumps.
+    if mode == .Off { for k in 0..stand.len() { let target = s.strip(track).autos[k].target; set_control(mut s, track, target, stand[k]) } }
+    if mode == .Off || mode == .Read { sync_autos(s, track) }
+    s.write_ms = if s.engine.playing != 0 { s.engine.now_ms + WRITE_WAIT_MS } else { 0 }
+    s.message = match mode {
+        .Off => "Off: the lanes are kept but not followed"
+        .Read => "Read: controls follow their lanes"
+        .Touch => "Touch: a control writes while you hold it"
+        .Latch => "Latch: a control writes from the first touch until you stop"
+        .Write => "Write: every lane is overwritten while playing"
+    }
+}
+
+pub fn mode_text(mode: AutoMode) -> str { match mode { .Off => "Off", .Read => "Read", .Touch => "Touch", .Latch => "Latch", .Write => "Write" } }
+
+/// The height at a point of a lane's row, and the other way round.
+priv fn height_at(y: f32) -> f32 { std.f32.clamp(1.0 - (y - AUTO_PAD) / (AUTO_H - 2.0 * AUTO_PAD), 0.0, 1.0) }
+pub fn auto_y(height: f32) -> f32 { AUTO_PAD + (1.0 - height) * (AUTO_H - 2.0 * AUTO_PAD) }
+
+/// The topmost breakpoint within reach of a place in a lane's row.
+pub fn State.point_near(s: State, track: u64, lane: u64, x: f32, y: f32) -> Option<PointRef> {
+    let found: Option<PointRef> = .None
+    let points = s.strip(track).autos[lane].points.view_of()
+    for i in 0..points.len() {
+        let far = s.x_of(s.frames_of(points[i].at)) - x
+        if far > 7.0 { break }
+        if far > -7.0 && (auto_y(points[i].value) - y).abs() < 9.0 { found = .Some(PointRef { track, lane, ix: i }) }
+    }
+    found
+}
+
+/// The line under a place in a lane's row, by the point it starts from. `near` or not, it must be there.
+priv fn State.line_at(s: State, track: u64, lane: u64, p: Pointer, near: bool) -> Option<u64> {
+    let points = s.strip(track).autos[lane].points.view_of()
+    let at = s.ticks_at(s.frame_at(p.x))
+    let i: u64 = 0
+    while i < points.len() && points[i].at <= at { i += 1 }
+    if i == 0 || i == points.len() { return .None }
+    // A level line has nothing to bend.
+    if (points[i].value - points[i - 1].value).abs() < 0.005 { return .None }
+    if near && (auto_y(auto_at(points, at, 0)) - p.y).abs() > 5.0 { return .None }
+    .Some(i - 1)
+}
+
+/// True if a breakpoint is selected, and its selection the one that counts.
+pub fn State.point_chosen(s: State, track: u64, lane: u64, ix: u64) -> bool { s.point.is_some() && s.strip(track).autos[lane].chosen.contains(ix) }
+
+/// Editing a lane. A click adds a breakpoint, a double click on one deletes it. Dragging moves the
+/// selected ones, or with Option copies of them, bends the line it began on, or else draws a box that
+/// selects. An Option-click on a line makes it straight again. Shift lets go of the grid.
+pub fn auto_pointer(mut s: State, track: u64, lane: u64, p: Pointer) needs { Audio } {
+    if lane >= s.strip(track).autos.len() || s.strip(track).autos[lane].writing {
+        s.drag = .Nothing
+        return
+    }
+    match p.kind {
+        .Down => auto_down(mut s, track, lane, p)
+        .Move => auto_move(mut s, track, lane, p)
+        .Up => auto_up(mut s, track, lane)
+    }
+}
+
+priv fn choose(mut s: State, track: u64, lane: u64, chosen: Vec<u64>) { change_strip(mut s, track) { mut t => t.autos[lane].chosen = chosen.clone() } }
+
+priv fn choose_none(mut s: State) { for bus in s.buses() { change_strip(mut s, bus) { mut t => for l in mut t.autos { l.chosen.clear() } } } }
+
+priv fn put_points(mut s: State, track: u64, lane: u64, points: Vec<AutoPoint>) needs { Audio } {
+    change_strip(mut s, track) { mut t => t.autos[lane].points = points.clone() }
+    sync_autos(s, track)
+}
+
+priv fn auto_down(mut s: State, track: u64, lane: u64, p: Pointer) needs { Audio } {
+    if track < AUX_BUS { select_track(mut s, track) } else { s.focus = track }
+    let same = if s.point is .Some(was) { was.track == track && was.lane == lane } else { false }
+    let hit = s.point_near(track, lane, p.x, p.y)
+    let kept = if hit is .Some(at) { same && (p.shift || s.strip(track).autos[lane].chosen.contains(at.ix)) } else { false }
+    if !kept { choose_none(mut s) }
+    s.point = .Some(hit ?? PointRef { track, lane, ix: 0 })
+    s.hover = .None
+    s.drag = .Nothing
+    s.auto_base = s.strip(track).autos[lane].points.clone()
+    if hit is .Some(at) {
+        let i = at.ix
+        if p.clicks == 2 {
+            choose(mut s, track, lane, [i])
+            let _ = delete_selected_point(mut s)
+            return
+        }
+        let chosen = s.strip(track).autos[lane].chosen.clone()
+        if !chosen.contains(i) { chosen.push(i) }
+        chosen.sort()
+        choose(mut s, track, lane, chosen)
+        s.auto_picked = chosen
+        s.drag = .MovePoint { ix: i, from_x: p.x, from_y: p.y, sideways: false, upright: false, copy: p.opt, add: p.shift }
+        return
+    }
+    s.drag = if s.line_at(track, lane, p, !p.opt) is .Some(i) { .Bend { ix: i, from: s.auto_base[i].curve, press: p, moved: false } } else { .Lasso { press: p, x: p.x, y: p.y, moved: false } }
+}
+
+priv fn auto_move(mut s: State, track: u64, lane: u64, p: Pointer) needs { Audio } {
+    match s.drag {
+        .MovePoint { ix, from_x, from_y, sideways, upright, copy, add } => {
+            // Each way only once the pointer has clearly gone it, so that a drag along one keeps the other.
+            let across = sideways || (p.x - from_x).abs() > DRAG_START
+            let up = upright || (p.y - from_y).abs() > DRAG_START
+            s.drag = .MovePoint { ix, from_x, from_y, sideways: across, upright: up, copy, add }
+            // A pass may have replaced the lane in the meantime.
+            if (!across && !up) || s.strip(track).autos[lane].chosen.is_empty() || ix >= s.auto_base.len() { return }
+            let was = s.auto_base[ix].at
+            let want = s.ticks_at(s.frame_at(s.x_of(s.frames_of(was)) + p.x - from_x))
+            let to = if !across { was } else if p.shift { want } else { nearest(want.to_f64(), s.grid_ticks()) }
+            let rise = if up { (from_y - p.y) / (AUTO_H - 2.0 * AUTO_PAD) } else { 0.0 }
+            move_points(mut s, track, lane, to.to_i64() - was.to_i64(), rise, copy)
+        }
+        .Bend { ix, from, press, moved } => {
+            let points = s.strip(track).autos[lane].points.view_of()
+            if ix + 1 >= points.len() || (!moved && (press.y - p.y).abs() <= DRAG_START) { return }
+            let rises = points[ix + 1].value >= points[ix].value
+            let up = (press.y - p.y) / 36.0
+            let curve = std.f32.clamp(if rises { from - up } else { from + up }, -1.0, 1.0)
+            s.drag = .Bend { ix, from, press, moved: true }
+            s.history.label = "Bend Curve"
+            change_strip(mut s, track) { mut t => t.autos[lane].points[ix].curve = if curve.abs() < 0.04 { 0.0 } else { curve } }
+            sync_autos(s, track)
+        }
+        .Lasso { press, moved, .. } => {
+            if !moved && (press.x - p.x).abs() <= DRAG_START && (press.y - p.y).abs() <= DRAG_START { return }
+            s.drag = .Lasso { press, x: p.x, y: p.y, moved: true }
+            let points = s.strip(track).autos[lane].points.view_of()
+            let inside: Vec<u64> = []
+            for i in 0..points.len() {
+                let (x, y) = (s.x_of(s.frames_of(points[i].at)), auto_y(points[i].value))
+                if x >= std.f32.min(press.x, p.x) && x <= std.f32.max(press.x, p.x) && y >= std.f32.min(press.y, p.y) && y <= std.f32.max(press.y, p.y) { inside.push(i) }
+            }
+            choose(mut s, track, lane, inside)
+        }
+        _ => return
+    }
+}
+
+/// Puts the points picked when the drag began `by` ticks and `rise` heights from where they were then.
+priv fn move_points(mut s: State, track: u64, lane: u64, by: i64, rise: f32, copy: bool) needs { Audio } {
+    let base = s.auto_base.clone()
+    let picked = s.auto_picked.clone()
+    let least = -base[picked[0]].at.to_i64()
+    let most = (MAX_BARS * BAR_TICKS).to_i64() - base[picked[picked.len() - 1]].at.to_i64()
+    if !copy {
+        // None passes a neighbour that stays, so their order holds.
+        for k in 0..picked.len() {
+            let i = picked[k]
+            if i > 0 && (k == 0 || picked[k - 1] != i - 1) { least = std.num.max(least, base[i - 1].at.to_i64() - base[i].at.to_i64()) }
+            if i + 1 < base.len() && (k + 1 == picked.len() || picked[k + 1] != i + 1) { most = std.num.min(most, base[i + 1].at.to_i64() - base[i].at.to_i64()) }
+        }
+    }
+    let far = std.num.clamp(by, least, std.num.max(least, most))
+    let moved = [AutoPoint { at: (base[i].at.to_i64() + far).to_u64(), value: std.f32.clamp(base[i].value + rise, 0.0, 1.0), curve: base[i].curve } for i in picked]
+    if !copy {
+        for k in 0..picked.len() { base[picked[k]] = moved[k] }
+        s.history.label = if picked.len() > 1 { "Move Points" } else { "Move Point" }
+        put_points(mut s, track, lane, base)
+        return
+    }
+    // Copies replace what lies between the first and the last of them.
+    let (from, to) = (moved[0].at, moved[moved.len() - 1].at)
+    let out = [p for p in base if p.at <= from]
+    let first = out.len()
+    out.append_copy(moved)
+    for p in base { if p.at >= to && p.at > from { out.push(p) } }
+    if out.len() > MAX_POINTS {
+        s.message = "This lane is full"
+        return
+    }
+    s.history.label = if picked.len() > 1 { "Copy Points" } else { "Copy Point" }
+    if s.drag is .MovePoint { ix, .. } { for k in 0..picked.len() { if picked[k] == ix { s.point = .Some(PointRef { track, lane, ix: first + k }) } } }
+    put_points(mut s, track, lane, out)
+    choose(mut s, track, lane, [first + k for k in 0..moved.len()])
+}
+
+priv fn auto_up(mut s: State, track: u64, lane: u64) needs { Audio } {
+    let drag = s.drag
+    s.drag = .Nothing
+    match drag {
+        // A plain click on one of several selects that one alone.
+        .MovePoint { ix, sideways, upright, add, .. } => if !sideways && !upright && !add && ix < s.strip(track).autos[lane].points.len() { choose(mut s, track, lane, [ix]) }
+        .Bend { ix, press, moved, .. } => {
+            if moved || ix >= s.strip(track).autos[lane].points.len() { return }
+            if !press.opt {
+                add_point(mut s, track, lane, press)
+                return
+            }
+            s.history.label = "Straighten Curve"
+            change_strip(mut s, track) { mut t => t.autos[lane].points[ix].curve = 0.0 }
+            sync_autos(s, track)
+        }
+        .Lasso { press, moved, .. } => if !moved && !press.opt { add_point(mut s, track, lane, press) }
+        _ => {}
+    }
+}
+
+priv fn add_point(mut s: State, track: u64, lane: u64, p: Pointer) needs { Audio } {
+    if s.strip(track).autos[lane].points.len() >= MAX_POINTS {
+        s.message = "This lane is full"
+        return
+    }
+    let at = s.ticks_at(s.frame_at(p.x))
+    let points = s.strip(track).autos[lane].points.clone()
+    let i = cut_points(mut points, if p.shift { at } else { nearest(at.to_f64(), s.grid_ticks()) })
+    points[i].value = height_at(p.y)
+    s.history.label = "Add Point"
+    put_points(mut s, track, lane, points)
+    choose(mut s, track, lane, [i])
+    s.point = .Some(PointRef { track, lane, ix: i })
+}
+
+/// Deletes the selected breakpoints. False if the last click was not in a lane. After one there it is
+/// true even without any, so that a key meant for a point never deletes a clip.
+pub fn delete_selected_point(mut s: State) -> bool needs { Audio } {
+    if s.point.is_none() { return false }
+    s.drag = .Nothing
+    s.hover = .None
+    for bus in s.buses() {
+        for lane in 0..s.strip(bus).autos.len() {
+            if s.strip(bus).autos[lane].writing { continue }
+            let chosen = s.strip(bus).autos[lane].chosen.clone()
+            if chosen.is_empty() { continue }
+            let points = s.strip(bus).autos[lane].points.clone()
+            let left = [points[i] for i in 0..points.len() if !chosen.contains(i)]
+            s.history.label = if chosen.len() > 1 { "Delete Points" } else { "Delete Point" }
+            put_points(mut s, bus, lane, left)
+        }
+    }
+    choose_none(mut s)
+    true
+}

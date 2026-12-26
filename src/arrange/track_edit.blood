@@ -1,0 +1,227 @@
+/// Operations on whole tracks: deleting, duplicating, moving and renaming them.
+///
+/// The engine and the plugin host know a track by its place, so whatever changes the order hands the
+/// running plugins over to their new places and tells the engine about every track again. `Track.uid`
+/// is how undo finds a track that has moved.
+namespace daw
+
+/// A track's name while it is typed.
+pub struct Rename { track: u64, text: str }
+
+/// In an order of tracks: one that is new.
+priv const FRESH: u64 = std.u64.MAX
+
+/// Gives every track without a number of its own one that no track has had.
+pub fn number_tracks(mut s: State) {
+    for t in s.tracks { s.next_uid = std.num.max(s.next_uid, t.uid + 1) }
+    let seen: Vec<u64> = []
+    for t in mut s.tracks {
+        if t.uid == 0 || seen.contains(t.uid) {
+            t.uid = s.next_uid
+            s.next_uid += 1
+        }
+        seen.push(t.uid)
+    }
+}
+
+/// Hands running plugins over to their tracks' new places; `from[i]` is where track `i` was, or
+/// `FRESH`. The plugins of tracks that are not in it are stopped.
+pub fn hand_plugins(mut s: State, from: Vec<u64>) needs { Audio } {
+    // No lane may meet the wrong plugin on the way: `sync_engine` puts them back.
+    for i in 0..MAX_TRACKS { if i < s.tracks.len() { hush_lanes(mut s, i) } else { let _ = Audio.set_autos(i.to_u32(), [], []) } }
+    let places = Vec.filled<u32>(MAX_TRACKS, std.u32.MAX)
+    for i in 0..from.len() { if from[i] != FRESH { places[i] = from[i].to_u32() } }
+    Audio.plugin_order(places.view_of())
+}
+
+/// False, and says why, while tracks have to stay as they are.
+priv fn ready(mut s: State) -> bool needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 {
+        s.message = "Stop recording before changing tracks"
+        return false
+    }
+    cancel_arrivals(mut s)
+    flush_inserts(mut s)
+    commit(mut s)
+    audition(mut s, .None)
+    s.drag = .Nothing
+    s.point = .None
+    s.picker = .None
+    s.carry = .None
+    s.targets = .None
+    // So that undo and copies have the plugins as they are now.
+    collect_states(mut s)
+    rebase(mut s)
+    true
+}
+
+/// Puts the tracks in a new order, given by their old places. `fresh` takes the place marked `FRESH`,
+/// and a track left out goes with its clips.
+priv fn reorder(mut s: State, order: Vec<u64>, move fresh: Track) needs { Audio, std.sys.Stdio } {
+    let old = std.mem.take(mut s.tracks)
+    let now = Vec.filled<Option<u64>>(old.len(), .None)
+    for i in 0..order.len() {
+        if order[i] == FRESH {
+            s.tracks.push(std.mem.replace(mut fresh, Track { name: "" }))
+            continue
+        }
+        now[order[i]] = .Some(i)
+        s.tracks.push(std.mem.replace(mut old[order[i]], Track { name: "" }))
+    }
+    let gone = s.clips.len() + s.midi_clips.len()
+    s.clips = [c.clone() for c in s.clips if now[c.track].is_some()]
+    s.midi_clips = [c.clone() for c in s.midi_clips if now[c.track].is_some()]
+    if gone != s.clips.len() + s.midi_clips.len() { select_clip(mut s, .None) }
+    for c in mut s.clips { c.track = now[c.track] ?? 0 }
+    for c in mut s.midi_clips { c.track = now[c.track] ?? 0 }
+    s.board = Board {}
+    let last = s.tracks.len() - 1
+    if s.focus < AUX_BUS { s.focus = now[s.focus] ?? std.num.min(s.focus, last) }
+    s.selected_track = now[s.selected_track] ?? std.num.min(s.selected_track, last)
+    s.first_strip = std.num.min(s.first_strip, s.tracks.len().saturating_sub(s.strips_shown()))
+    hand_plugins(mut s, order)
+    number_tracks(mut s)
+    // At once, as starting a plugin takes a while, and until then the others would play their old tracks.
+    sync_engine(s)
+    for i in 0..order.len() {
+        for k in 0..s.tracks[i].inserts.len() {
+            if order[i] == FRESH { mark_insert(mut s, i, k) }
+            // Those still starting were given up.
+            if order[i] == FRESH || s.tracks[i].inserts[k].status == PLUGIN_LOADING { s.tracks[i].inserts[k].status = start_insert(i, s.tracks[i].inserts[k]) }
+        }
+    }
+    sync_engine(s)
+    select_track(mut s, s.selected_track)
+}
+
+pub fn delete_track(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    if s.tracks.len() < 2 {
+        s.message = "A session keeps at least one track"
+        return
+    }
+    if !ready(mut s) { return }
+    let name = s.tracks[track].name.clone()
+    reorder(mut s, [i for i in 0..s.tracks.len() if i != track], Track { name: "" })
+    s.message = "Deleted $name"
+}
+
+/// "Name copy", then "Name copy 2" and so on, also for a copy of a copy.
+priv fn copy_name(s: State, of: str) -> str {
+    let stem = of.clone()
+    for i in 1..of.len() { if of.is_char_boundary(i) && of[i..of.len()].starts_with(" copy") { stem = of[0..i].clone(); break } }
+    let name = "$stem copy"
+    let n: u64 = 1
+    while ![t.kind for t in s.tracks if t.name == name].is_empty() {
+        n += 1
+        name = "$stem copy $n"
+    }
+    name
+}
+
+/// Puts a copy of a track, clips and plugins included, right after it.
+pub fn duplicate_track(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    if s.tracks.len() >= MAX_TRACKS {
+        s.message = "$MAX_TRACKS tracks is the limit"
+        return
+    }
+    if !ready(mut s) { return }
+    let t = s.tracks[track]
+    let copy = Track {
+        name: copy_name(s, t.name), kind: t.kind, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, fx: t.fx
+        sends: t.sends.clone(), synth: t.synth
+        inserts: [Insert { slot: x.slot, id: x.id.clone(), name: x.name.clone(), bypass: x.bypass, state: x.state.clone() } for x in t.inserts]
+        autos: [AutoLane { target: a.target, name: a.name.clone(), points: a.points.clone(), hand: a.hand } for a in t.autos]
+        auto_mode: t.auto_mode, show_auto: t.show_auto, show_takes: t.show_takes
+        midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: t.monitor
+    }
+    let order: Vec<u64> = []
+    for i in 0..s.tracks.len() {
+        order.push(i)
+        if i == track { order.push(FRESH) }
+    }
+    s.selected_track = track
+    reorder(mut s, order, copy)
+    for i in 0..s.clips.len() {
+        if s.clips[i].track != track { continue }
+        let c = s.clips[i].clone()
+        c.track = track + 1
+        s.clips.push(c)
+    }
+    for i in 0..s.midi_clips.len() {
+        if s.midi_clips[i].track != track { continue }
+        let c = s.midi_clips[i].clone()
+        c.track = track + 1
+        s.midi_clips.push(c)
+    }
+    sync_tracks(s, [track + 1])
+    select_track(mut s, track + 1)
+    s.message = "Duplicated ${s.tracks[track].name}"
+}
+
+/// Moves a track to place `to`, and the ones between make room.
+pub fn move_track(mut s: State, track: u64, to: i64) needs { Audio, std.sys.Stdio } {
+    let place = std.num.clamp(to, 0, s.tracks.len().to_i64() - 1).to_u64()
+    if place == track || !ready(mut s) { return }
+    let order = [i for i in 0..s.tracks.len() if i != track]
+    let all: Vec<u64> = []
+    for i in 0..place { all.push(order[i]) }
+    all.push(track)
+    for i in place..order.len() { all.push(order[i]) }
+    s.selected_track = track
+    s.focus = track
+    reorder(mut s, all, Track { name: "" })
+    s.message = "${s.tracks[place].name} is now track ${place + 1}"
+}
+
+/// A track's header: a click selects the track, a double click on its name renames it, and dragging
+/// moves the track to where a line shows.
+pub fn head_pointer(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys.Stdio } {
+    match p.kind {
+        .Down => {
+            s.drag = .Nothing
+            s.point = .None
+            select_track(mut s, track)
+            if p.clicks == 2 && p.y < NAME_H { begin_rename(mut s, track) } else { s.drag = .Head { track, from_y: p.y, gap: .None } }
+        }
+        .Move => {
+            let .Head { track, from_y, gap } = s.drag else { return }
+            if gap.is_none() && (p.y - from_y).abs() <= DRAG_START { return }
+            s.drag = .Head { track, from_y, gap: .Some(gap_at(s, s.track_top(track) + p.y)) }
+        }
+        .Up => if std.mem.replace(mut s.drag, .Nothing) is .Head { track, gap, .. } && gap is .Some(g) {
+            // The gap counts the track itself, which leaves its place first.
+            move_track(mut s, track, (if g > track { g - 1 } else { g }).to_i64())
+        }
+    }
+}
+
+/// The gap between tracks that is nearest to a height below the first track's top.
+priv fn gap_at(s: State, y: f32) -> u64 {
+    let top: f32 = 0.0
+    for i in 0..s.tracks.len() {
+        if y < top + s.track_h(i) * 0.5 { return i }
+        top += s.track_h(i)
+    }
+    s.tracks.len()
+}
+
+pub fn begin_rename(mut s: State, track: u64) {
+    s.drag = .Nothing
+    s.rename = .Some(Rename { track, text: s.tracks[track].name.clone() })
+}
+
+/// Ends typing a name, and gives it to the track if `keep` is on and there is one.
+pub fn end_rename(mut s: State, keep: bool) {
+    let .Some(r) = std.mem.take(mut s.rename) else { return }
+    let name = r.text.trim()
+    if keep && name.len() > 0 && r.track < s.tracks.len() { s.tracks[r.track].name = name.clone() }
+}
+
+/// Selecting a track also shows it in the inspector, the rack and the mixer.
+pub fn select_track(mut s: State, track: u64) {
+    s.selected_track = track
+    s.focus = track
+    let shown = s.strips_shown()
+    reveal_track(mut s, track)
+    if track < s.first_strip { s.first_strip = track } else if track >= s.first_strip + shown { s.first_strip = track + 1 - shown }
+}

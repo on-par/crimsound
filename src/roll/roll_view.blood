@@ -1,0 +1,434 @@
+/// The piano roll, which takes the mixer's place: keyboard, notes, and velocities or controllers of one
+/// clip.
+namespace daw
+
+/// Notes and their stalks are coloured by velocity, from soft to hard.
+pub fn velocity_color(velocity: u32) -> ui.Color {
+    let v = velocity.to_f32()
+    if v < 64.0 { return ui.Color.over_srgb(rgb(0x7c6bb0), rgb(0xc084fc), v / 64.0) }
+    if v < 112.0 { return ui.Color.over_srgb(rgb(0xc084fc), rgb(0xe53935), (v - 64.0) / 48.0) }
+    ui.Color.over_srgb(rgb(0xe53935), rgb(0xf87171), (v - 112.0) / 15.0)
+}
+
+pub fn draw_roll(s: State, mut v: ui.View<Msg>) {
+    let grid_h = s.dock_height() - ROLL_CHROME
+    let w = s.roll_width()
+    v.col("roll", ui.Box { h: .Fixed { pt: s.dock_height() }, gap: 1.0, style: v.style(filled(LINE)) }) { mut v =>
+        draw_roll_bar(s, mut v)
+        let .Some(ix) = s.roll_clip() else {
+            draw_no_clip(s, mut v)
+            return
+        }
+        let c = s.midi_clips[ix]
+        v.row("scale", ui.Box { h: .Fixed { pt: ROLL_SCALE_H } }) { mut v =>
+            v.rect("corner", ui.Box { w: .Fixed { pt: KEY_W }, h: .Fill, style: v.style(filled(PANEL)) })
+            draw_scale(s, c, w, mut v)
+        }
+        v.stack("middle", ui.Box { h: .Fixed { pt: grid_h } }) { mut v =>
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                draw_keyboard(s, grid_h, mut v)
+                draw_grid(s, c, ix, w, grid_h, mut v)
+            }
+            if s.roll.menu != .Closed { draw_menu(s, w, grid_h, mut v) }
+        }
+        v.row("lanes", ui.Box { h: .Fixed { pt: VELOCITY_H } }) { mut v =>
+            draw_lane_picker(s.roll.lane, mut v)
+            draw_roll_lane(s, c, ix, w, mut v)
+        }
+    }
+}
+
+/// What the track's instrument is set to, in one line.
+priv fn instrument_line(t: Track) -> str {
+    if t.insert_in(INSTRUMENT_SLOT) is .Some(ix) { return t.inserts[ix].name.clone() }
+    let p = t.synth
+    let waves = wave_name(p.wave)
+    if p.mix > 0.0 { waves.push("/${wave_name(p.wave2)}") }
+    if p.sub > 0.0 { waves.push("/Sub") }
+    if p.noise > 0.0 { waves.push("/Noise") }
+    let text = "CrimSound Poly16 · ${p.voices} Voices · $waves · Cutoff ${percent(CUTOFF_HZ.ratio(p.cutoff_hz))} · Res ${percent(p.resonance)}"
+    if p.filter_octaves != 0.0 { text.push(" · Env") }
+    text
+}
+
+priv fn wave_name(wave: u32) -> str { match wave { 0 => "Saw", 1 => "Square", 2 => "Triangle", _ => "Sine" } }
+
+priv fn percent(share: f32) -> str { "${std.f32.round(share * 100.0).to_u32()}%" }
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn draw_roll_bar(s: State, mut v: ui.View<Msg>) {
+    let r = s.roll
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("tools", ui.Box { h: .Fixed { pt: ROLL_BAR_H }, gap: 4.0, align: .Center, style: st }) { mut v =>
+        v.col("names", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            let clip = s.roll_clip()
+            let track = if clip is .Some(ix) { s.midi_clips[ix].track } else { s.selected_track }
+            let title = if clip.is_some() { "PIANO ROLL · ${two_digits(track + 1)} ${s.tracks[track].name}" } else { "PIANO ROLL" }
+            v.text_box("title", title, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+            if clip.is_some() { v.text_box("synth", instrument_line(s.tracks[track]), .Fill, .Fixed { pt: 12.0 }, v.style(ink(9.0, ui.FACE_MEDIUM, FAINT, .Left))) }
+        }
+        small_chip(mut v, "draw", "Draw", r.tool == .Draw, LIT, 38.0, 20.0, .Roll(.Tool { tool: .Draw }))
+        small_chip(mut v, "select", "Select", r.tool == .Select, LIT, 42.0, 20.0, .Roll(.Tool { tool: .Select }))
+        space_by(mut v, "g1", 2.0)
+        let grid = grid_name(s.grid())
+        small_chip(mut v, "grid", if r.snap == 0 { "Grid Auto $grid" } else { "Grid $grid" }, r.menu == .Grid, LIT, 88.0, 20.0, .Roll(.Menu { menu: .Grid }))
+        small_chip(mut v, "quantize", "Quantize $grid", false, LIT, 88.0, 20.0, .Roll(.Quantize))
+        let scale = if r.scale == 0 { "Scale Lock Off" } else { "Scale Lock ${key_name(r.root)} ${scale_short(r.scale)}" }
+        small_chip(mut v, "scale", scale, r.scale > 0, AMBER, 106.0, 20.0, .Roll(.Menu { menu: .Scale }))
+        space_by(mut v, "g2", 2.0)
+        small_chip(mut v, "mute", "Mute", false, LIT, 36.0, 20.0, .Roll(.MuteNotes))
+        small_chip(mut v, "follow", "Follow", r.follow && !r.away, GREEN, 44.0, 20.0, .Roll(.Follow))
+        small_chip(mut v, "view", "View", r.menu == .View, LIT, 36.0, 20.0, .Roll(.Menu { menu: .View }))
+        small_chip(mut v, "close", "Mixer", false, LIT, 40.0, 20.0, .Roll(.Toggle))
+    }
+}
+
+priv const MENU_W: f32 = 372.0
+priv const MENU_ROW: f32 = 20.0
+
+/// The open panel, at the right over the notes. Presses beside its buttons end here.
+priv fn draw_menu(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let place = v.style(ui.Style { pad: ui.Insets { left: KEY_W + w - MENU_W - 10.0, top: 6.0 } })
+    v.col("place", ui.Box { style: place }) { mut v =>
+        let rows: f32 = match s.roll.menu { .Grid => 5.0, .Scale => 3.0, _ => 3.0 }
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.all(10.0) })
+        v.col("menu", ui.Box { w: .Fixed { pt: MENU_W }, h: .Fixed { pt: std.f32.min(20.0 + rows * (MENU_ROW + 5.0) - 5.0, h - 8.0) }, gap: 5.0, style: st }) { mut v =>
+            match s.roll.menu {
+                .Grid => draw_grid_menu(s, mut v)
+                .Scale => draw_scale_menu(s.roll, mut v)
+                _ => draw_view_menu(s, mut v)
+            }
+        }
+        v.on_input { move ev => match ev.kind { .Down { .. } | .Wheel { .. } => .Take, _ => .Pass } }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: MENU_ROW }, gap: 4.0, align: .Center }) { mut v =>
+        if label != "" { v.text_box("label", label, .Fixed { pt: 44.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left))) }
+        body(mut v)
+    }
+}
+
+priv fn draw_grid_menu(s: State, mut v: ui.View<Msg>) {
+    let r = s.roll
+    for kind in 0..3u64 {
+        menu_row(mut v, match kind { 0 => "straight", 1 => "triplets", _ => "dotted" }, match kind { 0 => "Straight", 1 => "Triplet", _ => "Dotted" }) { mut v =>
+            for ix in kind * 7..kind * 7 + 7 {
+                let ticks = grid_ticks(ix)
+                small_chip(mut v, "g$ix", grid_name(ticks), r.snap == ticks, LIT, 39.0, 18.0, .Roll(.Snap { ticks }))
+            }
+        }
+    }
+    menu_row(mut v, "auto", "") { mut v =>
+        small_chip(mut v, "auto", "Follow the zoom", r.snap == 0, LIT, 100.0, 18.0, .Roll(.Snap { ticks: 0 }))
+        v.text("hint", "Shift moves and draws without the grid", v.style(ink(10.0, ui.FACE_REGULAR, FAINT, .Left)))
+    }
+    menu_row(mut v, "how", "Quantize") { mut v =>
+        value_bar(mut v, "strength", "Quantize strength", "Strength", percent(r.strength), Bar { ratio: r.strength, home: 1.0, w: 110.0 }) { x => Msg.Roll(.QuantizeBy { strength: std.f32.round(x * 100.0) / 100.0, swing: r.swing }) }
+        value_bar(mut v, "swing", "Quantize swing", "Swing", percent(r.swing), Bar { ratio: r.swing, w: 110.0 }) { x => Msg.Roll(.QuantizeBy { strength: r.strength, swing: std.f32.round(x * 100.0) / 100.0 }) }
+        small_chip(mut v, "apply", "Apply", false, LIT, 64.0, 18.0, .Roll(.Quantize))
+    }
+}
+
+priv fn draw_scale_menu(r: Roll, mut v: ui.View<Msg>) {
+    menu_row(mut v, "roots", "") { mut v =>
+        for root in 0..12u32 { small_chip(mut v, "r$root", key_name(root), r.root == root, LIT, 25.0, 18.0, .Roll(.Scale { root, scale: r.scale })) }
+    }
+    for half in 0..2u32 {
+        menu_row(mut v, if half == 0 { "first" } else { "second" }, "") { mut v =>
+            for scale in half * 4..half * 4 + 4 { small_chip(mut v, "s$scale", if scale == 0 { "Off (chromatic)" } else { scale_name(scale) }, r.scale == scale, AMBER, 85.0, 18.0, .Roll(.Scale { root: r.root, scale })) }
+        }
+    }
+}
+
+priv fn draw_view_menu(s: State, mut v: ui.View<Msg>) {
+    let (x, y) = (s.roll_width() * 0.5, (s.dock_height() - ROLL_CHROME) * 0.5)
+    let page = s.roll_width() * 0.5
+    menu_row(mut v, "zoom", "Zoom") { mut v =>
+        small_chip(mut v, "out", "Time -", false, LIT, 46.0, 18.0, .Roll(.Zoom { x: 0.7, y: 1.0, at_x: x, at_y: y }))
+        small_chip(mut v, "in", "Time +", false, LIT, 46.0, 18.0, .Roll(.Zoom { x: 1.4, y: 1.0, at_x: x, at_y: y }))
+        small_chip(mut v, "low", "Keys -", false, LIT, 46.0, 18.0, .Roll(.Zoom { x: 1.0, y: 0.8, at_x: x, at_y: y }))
+        small_chip(mut v, "high", "Keys +", false, LIT, 46.0, 18.0, .Roll(.Zoom { x: 1.0, y: 1.25, at_x: x, at_y: y }))
+        small_chip(mut v, "fit", "Fit clip", false, LIT, 60.0, 18.0, .Roll(.Fit))
+    }
+    menu_row(mut v, "scroll", "Scroll") { mut v =>
+        small_chip(mut v, "left", "<", false, LIT, 46.0, 18.0, .Roll(.Scroll { dx: -page, dy: 0.0 }))
+        small_chip(mut v, "right", ">", false, LIT, 46.0, 18.0, .Roll(.Scroll { dx: page, dy: 0.0 }))
+        small_chip(mut v, "down", "Oct -", false, LIT, 46.0, 18.0, .Roll(.Scroll { dx: 0.0, dy: 12.0 * s.roll.row }))
+        small_chip(mut v, "up", "Oct +", false, LIT, 46.0, 18.0, .Roll(.Scroll { dx: 0.0, dy: -12.0 * s.roll.row }))
+    }
+    menu_row(mut v, "notes", "Notes") { mut v =>
+        small_chip(mut v, "all", "Select all", false, LIT, 96.0, 18.0, .SelectAllNotes)
+        small_chip(mut v, "delete", "Delete", false, LIT, 96.0, 18.0, .Delete)
+    }
+}
+
+priv fn draw_no_clip(s: State, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center, style: v.style(filled(BG)) }) { mut v =>
+        let midi = s.tracks[s.selected_track].is_midi()
+        let hint = if midi { "Select a MIDI clip, or add one at the playhead" } else { "Select a MIDI clip or a MIDI track" }
+        v.text("hint", hint, v.style(ink(13.0, ui.FACE_REGULAR, MUTED, .Center)))
+        if midi { chip(mut v, "new", "+ MIDI Clip", false, LIT, 90.0, .Arrange(.NewClip)) }
+    }
+}
+
+/// Every multiple of `least`, or of the first power of two times it whose lines stay `gap` apart.
+priv fn draw_multiples(s: State, least: u64, gap: f32, color: u32, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let step = least
+    while (step.to_f32() / PPQ.to_f32()) * s.roll.per_beat < gap { step *= 2 }
+    let tick = s.roll.view.to_u64() / step * step
+    while s.roll_x(tick) < w {
+        fill(mut v, s.roll_x(tick), 0.0, 1.0, h, rgb(color))
+        tick += step
+    }
+}
+
+/// Vertical lines for the grid, beats and bars, as long as they stay apart.
+priv fn draw_lines(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    draw_multiples(s, s.grid(), 7.0, 0x20242b, w, h, mut v)
+    if s.roll.per_beat >= 10.0 { draw_multiples(s, PPQ, 7.0, 0x2a2e36, w, h, mut v) }
+    draw_multiples(s, BAR_TICKS, 7.0, 0x3a404a, w, h, mut v)
+}
+
+/// Darkens what the clip does not play, before and after its region.
+priv fn draw_outside(s: State, c: MidiClip, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let (from, to) = c.region()
+    let left = std.f32.clamp(s.roll_x(from), 0.0, w)
+    let right = std.f32.clamp(s.roll_x(to), 0.0, w)
+    let shade = rgb(0x000000).with_alpha(0.38)
+    fill(mut v, 0.0, 0.0, left, h, shade)
+    fill(mut v, right, 0.0, w - right, h, shade)
+    if right < w { fill(mut v, right, 0.0, 1.0, h, rgb(AMBER)) }
+}
+
+priv fn draw_playhead(s: State, c: MidiClip, h: f32, mut v: ui.View<Msg>) {
+    if c.content_at(s.ticks_at(s.playhead)) is .Some(at) { fill(mut v, s.roll_x(at), 0.0, 1.5, h, rgb(CRIMSON)) }
+}
+
+/// Bars and beats of the clip; dragging moves the playhead within it.
+priv fn draw_scale(s: State, c: MidiClip, w: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { clip_children: true, ..filled(PANEL) })
+    v.stack("ruler", ui.Box { h: .Fill, style: st }) { mut v =>
+        let step = if s.roll.per_beat >= 40.0 { PPQ } else { BAR_TICKS }
+        while (step.to_f32() / PPQ.to_f32()) * s.roll.per_beat < 34.0 { step *= 2 }
+        let tick = s.roll.view.to_u64() / step * step
+        while s.roll_x(tick) < w {
+            let x = s.roll_x(tick)
+            let beat = tick / PPQ % BEATS_PER_BAR
+            fill(mut v, x, if beat == 0 { 0.0 } else { 10.0 }, 1.0, ROLL_SCALE_H, rgb(0x4b515c))
+            write_at(mut v, if beat == 0 { "${tick / BAR_TICKS + 1}" } else { "${tick / BAR_TICKS + 1}.${beat + 1}" }, x + 4.0, 3.0, 40.0, 10.0, rgb(if beat == 0 { TEXT } else { MUTED }))
+            tick += step
+        }
+        draw_outside(s, c, w, ROLL_SCALE_H, mut v)
+        draw_playhead(s, c, ROLL_SCALE_H, mut v)
+        v.on_drag { ev =>
+            if ev.kind is .Cancel | .End { return .None }
+            let (from, to) = c.region()
+            let at = std.f64.clamp(s.roll_tick(ev.x - ev.rect.x), from.to_f64(), (to - 1).to_f64()).to_u64()
+            // The first repeat that starts inside the clip.
+            let along = if at >= c.offset { at - c.offset } else { at + c.loop_len - c.offset }
+            .Some(.Transport(.Seek { frame: s.frames_of(c.start + std.num.min(along, c.len - 1)) }))
+        }
+    }
+    v.on_input { move ev => if wheel_of(ev, ev.x, 0.0) is .Some(msg) { .Send(msg) } else { .Pass } }
+}
+
+priv fn black(pitch: u32) -> bool { match pitch % 12 { 1 | 3 | 6 | 8 | 10 => true, _ => false } }
+
+/// The top edge of a pitch's row.
+priv fn row_y(s: State, pitch: u32) -> f32 { (s.roll.top - pitch.to_f32() - 1.0) * s.roll.row }
+
+/// The pitches in view, as the lowest and the one after the highest.
+priv fn rows_shown(s: State) -> (u32, u32) {
+    let low = std.f32.max(std.f32.floor(s.roll.top - s.roll_rows()), 0.0)
+    let high = std.f32.min(std.f32.ceil(s.roll.top), 128.0)
+    (low.to_u32(), high.to_u32())
+}
+
+/// What the wheel or two fingers do: scroll, with Command zoom in time and with Option in pitch.
+priv fn wheel_of(ev: ui.InputEvent, x: f32, y: f32) -> Option<Msg> {
+    let .Wheel { dx, dy, .. } = ev.kind else { return .None }
+    if !ev.mods.cmd && !ev.mods.opt { return .Some(.Roll(.Scroll { dx, dy })) }
+    let by = std.f32.pow(2.0, std.f32.clamp(-(if dy != 0.0 { dy } else { dx }) / 160.0, -1.0, 1.0))
+    .Some(.Roll(.Zoom { x: if ev.mods.cmd { by } else { 1.0 }, y: if ev.mods.opt { by } else { 1.0 }, at_x: x, at_y: y }))
+}
+
+/// Pressing and sliding over the keys plays them.
+priv fn draw_keyboard(s: State, h: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { clip_children: true, ..filled(0xd6d6da) })
+    let row = s.roll.row
+    v.stack("keys", ui.Box { w: .Fixed { pt: KEY_W }, h: .Fill, style: st }) { mut v =>
+        let (low, high) = rows_shown(s)
+        for p in low..high {
+            let y = row_y(s, p)
+            let down = if s.audition is .Some(a) { a.pitch == p } else { false }
+            if down { fill(mut v, 0.0, y, KEY_W, row, rgb(CRIMSON)) }
+            else if black(p) { fill(mut v, 0.0, y, KEY_W * 0.62, row, rgb(0x1b1e24)) }
+            if p % 12 == 0 || p % 12 == 5 { fill(mut v, 0.0, y + row - 1.0, KEY_W, 1.0, rgb(0x9aa0aa)) }
+            if p % 12 == 0 || (!black(p) && row >= 11.0) {
+                let size = std.f32.clamp(row - 3.0, 8.0, 10.0)
+                write_at(mut v, "${key_name(p)}${p.to_i32() / 12 - 1}", 0.0, y + (row - size - 5.0) * 0.5, KEY_W - 5.0, size, rgb(if down { 0xffffff } else if p % 12 == 0 { 0x111317 } else { 0x6e7480 }), .Right)
+            }
+        }
+        v.on_drag { ev =>
+            if ev.kind is .Cancel | .End { return .Some(.Roll(.PianoKey { pitch: .None })) }
+            let pitch = std.f32.clamp(std.f32.floor(s.roll.top - (ev.y - ev.rect.y) / row), 0.0, 127.0).to_u32()
+            .Some(.Roll(.PianoKey { pitch: .Some(pitch) }))
+        }
+    }
+    v.on_input { move ev => if wheel_of(ev, 0.0, ev.y) is .Some(msg) { .Send(msg) } else { .Pass } }
+}
+
+/// Turns raw input into the pointer events a lane or the piano roll understands. Moves only count
+/// while something is dragged.
+pub fn pointer_of(s: State, ev: ui.InputEvent) -> Option<Pointer> {
+    match ev.kind {
+        .Down { button, clicks } => if button == .Left { .Some(Pointer { kind: .Down, x: ev.x, y: ev.y, clicks, shift: ev.mods.shift, opt: ev.mods.opt }) } else { .None }
+        .Move => if s.drag is .Nothing { .None } else { .Some(Pointer { kind: .Move, x: ev.x, y: ev.y, shift: ev.mods.shift, opt: ev.mods.opt }) }
+        .Up { .. } | .Cancel => .Some(Pointer { kind: .Up, x: ev.x, y: ev.y })
+        _ => .None
+    }
+}
+
+/// The rows, those outside the scale darker.
+priv fn draw_rows(s: State, w: f32, mut v: ui.View<Msg>) {
+    let r = s.roll
+    let (low, high) = rows_shown(s)
+    for p in low..high {
+        let y = row_y(s, p)
+        if !r.in_scale(p) { fill(mut v, 0.0, y, w, r.row, rgb(0x0c0d10)) } else if r.scale == 0 && black(p) { fill(mut v, 0.0, y, w, r.row, rgb(0x121419)) }
+        let first = if r.scale == 0 { p % 12 == 0 } else { p % 12 == r.root }
+        fill(mut v, 0.0, y + r.row - 1.0, w, 1.0, rgb(if first { 0x2f343d } else { 0x1d2026 }))
+    }
+}
+
+priv fn draw_grid(s: State, c: MidiClip, ix: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { clip_children: true, ..filled(0x181b21) })
+    let row = s.roll.row
+    v.stack("grid", ui.Box { h: .Fill, style: st }) { mut v =>
+        draw_rows(s, w, mut v)
+        draw_lines(s, w, h, mut v)
+        for i in c.notes_between(s.roll_tick(0.0).to_u64(), s.roll_tick(w).to_u64() + 1) {
+            let n = c.notes[i]
+            let y = row_y(s, n.pitch)
+            let x0 = std.f32.max(s.roll_x(n.start), -8.0)
+            let x1 = std.f32.min(s.roll_x(n.start + n.len), w + 8.0)
+            if y <= -row || y >= h || x1 <= x0 { continue }
+            let body = velocity_color(n.velocity).with_alpha(if n.mute { 0.28 } else { 1.0 })
+            let edge = if n.selected { rgb(0xffffff) } else { rgb(0x0a0b0d) }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, y + 0.5, std.f32.max(x1 - x0 - 0.5, 3.0), row - 1.0), fill: body, radius: 2.5, border_w: if n.selected { 1.5 } else { 1.0 }, border_color: edge })
+        }
+        draw_outside(s, c, w, h, mut v)
+        if s.drag is .Marquee { from, pitch, to, to_pitch } {
+            let x0 = std.f32.max(s.roll_x(std.f64.min(from, to).to_u64()), -4.0)
+            let x1 = std.f32.min(s.roll_x(std.f64.max(from, to).to_u64()), w + 4.0)
+            let y0 = (s.roll.top - std.f32.max(pitch, to_pitch)) * row
+            let y1 = (s.roll.top - std.f32.min(pitch, to_pitch)) * row
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, y0, std.f32.max(x1 - x0, 0.0), y1 - y0), fill: rgb(LIT).with_alpha(0.18), border_w: 1.0, border_color: rgb(LIT) })
+        }
+        draw_playhead(s, c, h, mut v)
+    }
+    v.on_input { move ev =>
+        if wheel_of(ev, ev.x, ev.y) is .Some(msg) { return .Send(msg) }
+        if pointer_of(s, ev) is .Some(p) { .Send(.Roll(.Grid { p })) } else { .Pass }
+    }
+}
+
+/// Chooses what the lane shows.
+priv fn draw_lane_picker(lane: RollLane, mut v: ui.View<Msg>) {
+    let cap = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(3.0, 3.0) })
+    v.col("cap", ui.Box { w: .Fixed { pt: KEY_W }, h: .Fill, gap: 3.0, style: cap }) { mut v =>
+        small_chip(mut v, "velocity", "Velocity", lane == .Velocity, LIT, 58.0, 18.0, .Roll(.Lane { lane: .Velocity }))
+        v.row("one", ui.Box { h: .Fixed { pt: 18.0 }, gap: 2.0 }) { mut v =>
+            small_chip(mut v, "sustain", "Pedal", lane == .Sustain, LIT, 28.0, 18.0, .Roll(.Lane { lane: .Sustain }))
+            small_chip(mut v, "wheel", "Mod", lane == .Wheel, LIT, 28.0, 18.0, .Roll(.Lane { lane: .Wheel }))
+        }
+        v.row("two", ui.Box { h: .Fixed { pt: 18.0 }, gap: 2.0 }) { mut v =>
+            small_chip(mut v, "bend", "Bend", lane == .Bend, LIT, 28.0, 18.0, .Roll(.Lane { lane: .Bend }))
+            small_chip(mut v, "pressure", "Press", lane == .Pressure, LIT, 28.0, 18.0, .Roll(.Lane { lane: .Pressure }))
+        }
+    }
+}
+
+priv fn draw_roll_lane(s: State, c: MidiClip, ix: u64, w: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { clip_children: true, ..filled(WELL) })
+    v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
+        draw_lines(s, w, VELOCITY_H, mut v)
+        if s.roll.lane == .Velocity { draw_stalks(s, c, ix, w, mut v) } else { draw_controls_of(s, c, w, mut v) }
+        draw_outside(s, c, w, VELOCITY_H, mut v)
+        draw_playhead(s, c, VELOCITY_H, mut v)
+    }
+    v.on_input { move ev =>
+        if wheel_of(ev, ev.x, 0.0) is .Some(msg) { return .Send(msg) }
+        if pointer_of(s, ev) is .Some(p) { .Send(.Roll(.Velocity { p })) } else { .Pass }
+    }
+}
+
+priv fn draw_stalks(s: State, c: MidiClip, ix: u64, w: f32, mut v: ui.View<Msg>) {
+    let (lo, hi) = stalks_between(s, ix, -6.0, w + 6.0)
+    // Selected notes last, so they stay visible within a chord.
+    for selected in [false, true] {
+        for i in lo..hi {
+            let n = c.notes[i]
+            if n.selected != selected { continue }
+            let x = s.roll_x(n.start)
+            let y = lane_y(n.velocity.to_f32() / 127.0)
+            let color = velocity_color(n.velocity).with_alpha(if n.mute { 0.28 } else { 1.0 })
+            fill(mut v, x, y, 3.0, VELOCITY_H - 3.0 - y, color)
+            fill(mut v, x - 2.0, y - 1.5, 7.0, 4.0, if selected { rgb(0xffffff) } else { color }, 1.5)
+        }
+    }
+}
+
+/// The lane's controllers: each holds until the next.
+priv fn draw_controls_of(s: State, c: MidiClip, w: f32, mut v: ui.View<Msg>) {
+    let lane = s.roll.lane
+    let color = rgb(track_color(c.track))
+    let home = lane_y(if lane == .Bend { 0.5 } else { 0.0 })
+    fill(mut v, 0.0, home, w, 1.0, rgb(0x3a404a))
+    let (_, to) = c.region()
+    let i = c.control_from(s.roll_tick(-6.0).to_u64())
+    // What is set where the view begins.
+    let k = i
+    let y = home
+    while k > 0 {
+        k -= 1
+        if lane.holds(c.controls[k]) {
+            y = lane_y(lane.height(c.controls[k]))
+            break
+        }
+    }
+    let x: f32 = 0.0
+    let drawn: f32 = -100.0
+    let any = y != home
+    let points: Vec<(f32, f32)> = []
+    while i < c.controls.len() && s.roll_x(c.controls[i].at) < w + 6.0 {
+        let e = c.controls[i]
+        i += 1
+        if !lane.holds(e) { continue }
+        any = true
+        let at = s.roll_x(e.at)
+        let now = lane_y(lane.height(e))
+        level(mut v, x, at, y, home, color)
+        fill(mut v, at, std.f32.min(y, now), 1.5, (now - y).abs() + 1.5, color)
+        x = at
+        y = now
+        // Recorded ones can be too close for a dot each.
+        if at - drawn >= 5.0 {
+            points.push((at, now))
+            drawn = at
+        }
+    }
+    if any { level(mut v, x, std.f32.min(s.roll_x(to), w), y, home, color) } else { write_at(mut v, "Click or drag to draw", 10.0, VELOCITY_H * 0.5 - 8.0, 200.0, 10.0, rgb(FAINT)) }
+    for q in points {
+        fill(mut v, q.0 - 3.5, q.1 - 3.5, 8.0, 8.0, rgb(LINE), 4.0)
+        fill(mut v, q.0 - 2.5, q.1 - 2.5, 6.0, 6.0, rgb(0xffffff), 3.0)
+    }
+}
+
+priv fn level(mut v: ui.View<Msg>, x0: f32, x1: f32, y: f32, home: f32, color: ui.Color) {
+    fill(mut v, x0, std.f32.min(y, home), x1 - x0, (home - y).abs(), color.with_alpha(0.14))
+    fill(mut v, x0, y, x1 - x0, 1.5, color)
+}

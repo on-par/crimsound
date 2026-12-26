@@ -1,0 +1,145 @@
+/// Editing the rack by its pictures, turning knobs, and racks as older projects have them.
+namespace daw
+
+/// The EQ's nodes from left to right: the high-pass, low shelf, mid bell and high shelf.
+pub const NODES: u64 = 4
+pub fn node_hz(node: u64) -> u32 { match node { 0 => CUT_IX, 1 => 1, 2 => 4, _ => 7 } }
+priv fn node_db(node: u64) -> u32 { node_hz(node) + 1 }
+priv fn node_q(node: u64) -> u32 { node_hz(node) + 2 }
+
+/// `grab_x` and `grab_y` are how far from the node's middle it is held, `last_y` where the pointer was.
+@derive(Copy)
+pub struct CurveDrag { bus: u64, node: u64, grab_x: f32, grab_y: f32, last_y: f32 }
+
+/// How near a node counts as on it, and how far up doubles as the whole range of a Q.
+priv const REACH: f32 = 11.0
+priv const Q_TRAVEL: f32 = 90.0
+
+/// The plot spans 20 Hz to 20 kHz, and 18 dB either way with a little room.
+pub fn plot_hz(x: f32) -> f32 { 20.0 * std.f32.pow(1000.0, x) }
+pub fn plot_x(hz: f32) -> f32 { std.f32.ln(hz / 20.0) / std.f32.ln(1000.0) }
+pub fn plot_y(height: f32, h: f32) -> f32 { h - 3.0 - std.f32.clamp(height, 0.0, 1.0) * (h - 6.0) }
+
+/// The rack as it sounds now, on its lanes where those are followed.
+pub fn State.shown_fx(s: State, bus: u64) -> FxParams {
+    let fx = s.strip(bus).fx
+    for a in s.strip(bus).autos {
+        if a.target.kind == FX { fx.set(a.target.param, fx_range(a.target.param).at(s.shown(bus, a.target))) }
+    }
+    fx
+}
+
+/// Where a node is drawn. The high-pass has no gain and stays on the middle line.
+pub fn node_at(fx: FxParams, node: u64, w: f32, h: f32) -> (f32, f32) {
+    let height = if node == 0 { 0.5 } else { EQ_DB.ratio(fx.get(node_db(node))) }
+    (plot_x(fx.get(node_hz(node))) * w, plot_y(height, h))
+}
+
+/// The node closest to a place, and how far it is.
+priv fn FxParams.nearest_node(fx: FxParams, x: f32, y: f32, w: f32, h: f32) -> (u64, f32) {
+    let best: u64 = 0
+    let least: f32 = 100000.0
+    for i in 0..NODES {
+        let (nx, ny) = node_at(fx, i, w, h)
+        let far = std.f32.sqrt((nx - x) * (nx - x) + (ny - y) * (ny - y))
+        if far < least {
+            least = far
+            best = i
+        }
+    }
+    (best, least)
+}
+
+/// What the wheel does over the curve: it turns the Q of the nearest band.
+pub fn wheel_msg(fx: FxParams, bus: u64, x: f32, y: f32, dy: f32, w: f32, h: f32) -> Option<Msg> {
+    let (node, _) = fx.nearest_node(x, y, w, h)
+    if node == 0 || dy == 0.0 { return .None }
+    .Some(.Rack(.CurveWidth { bus, param: node_q(node), by: std.f32.clamp(-dy * 0.005, -0.1, 0.1) }))
+}
+
+pub fn curve_width(mut s: State, bus: u64, param: u32, by: f32) needs { Audio } {
+    let target = Target.fx(param)
+    let h = s.shown(bus, target)
+    move_control(mut s, bus, target, h + by)
+}
+
+/// Dragging a node of the EQ's curve sets its frequency and gain, with Shift its Q. A double click
+/// flattens a band, and switches the high-pass on or off.
+pub fn curve_pointer(mut s: State, bus: u64, p: Pointer, w: f32, h: f32) needs { Audio } {
+    match p.kind {
+        .Down => {
+            s.curve = .None
+            let fx = s.shown_fx(bus)
+            let (node, far) = fx.nearest_node(p.x, p.y, w, h)
+            if far > REACH { return }
+            if p.clicks == 2 {
+                if node == 0 { set_slope(mut s, bus, if fx.cut.slope == 0 { 1 } else { 0 }) } else { move_control(mut s, bus, Target.fx(node_db(node)), 0.5) }
+                return
+            }
+            let (x, y) = node_at(fx, node, w, h)
+            s.curve = .Some(CurveDrag { bus, node, grab_x: p.x - x, grab_y: p.y - y, last_y: p.y })
+        }
+        .Move => {
+            let .Some(d) = s.curve else { return }
+            if d.bus != bus { return }
+            if p.shift && d.node != 0 {
+                curve_width(mut s, bus, node_q(d.node), (d.last_y - p.y) / Q_TRAVEL)
+                // The node stays where it is, also once Shift is let go.
+                let (x, y) = node_at(s.shown_fx(bus), d.node, w, h)
+                s.curve = .Some(CurveDrag { grab_x: p.x - x, grab_y: p.y - y, last_y: p.y, ..d })
+                return
+            }
+            s.curve = .Some(CurveDrag { last_y: p.y, ..d })
+            let hz = Target.fx(node_hz(d.node))
+            let along = fx_range(hz.param).ratio(plot_hz(std.f32.clamp((p.x - d.grab_x) / w, 0.0, 1.0)))
+            if d.node == 0 {
+                if s.strip(bus).fx.cut.slope == 0 { set_slope(mut s, bus, 1) }
+                move_control(mut s, bus, hz, along)
+            } else {
+                move_pair(mut s, bus, hz, along, Target.fx(node_db(d.node)), (h - 3.0 - (p.y - d.grab_y)) / (h - 6.0))
+            }
+        }
+        .Up => {
+            s.curve = .None
+            release(mut s)
+        }
+    }
+}
+
+priv fn set_slope(mut s: State, bus: u64, slope: u32) needs { Audio } {
+    let fx = s.strip(bus).fx
+    fx.cut.slope = slope
+    set_fx(mut s, bus, fx)
+}
+
+/// Turns a control from where it stood when the drag began. A pan catches in the middle.
+pub fn turn_control(mut s: State, bus: u64, target: Target, begins: bool, by: f32) needs { Audio } {
+    if begins { s.turned = s.shown(bus, target) }
+    let h = std.f32.clamp(s.turned + by, 0.0, 1.0)
+    move_control(mut s, bus, target, if target.kind == PAN && (h - 0.5).abs() < 0.015 { 0.5 } else { h })
+}
+
+/// Points put between two of an old size lane, so that the decay it becomes takes the same course.
+priv const STEPS: u64 = 16
+
+/// Before the reverb had a decay in seconds its size set how long it rang, and all lines were as long
+/// as they now are at middle size. Its automation moves to the decay as well.
+pub fn Track.renew_rack(mut t: Track) {
+    t.fx.room.decay_s = old_decay(t.fx.reverb.size)
+    t.fx.reverb.size = 0.5
+    for a in mut t.autos {
+        if a.target != Target.fx(SIZE_IX) { continue }
+        a.target = Target.fx(DECAY_IX)
+        a.name = "Reverb Decay"
+        let old = std.mem.take(mut a.points)
+        for i in 0..old.len() {
+            a.points.push(AutoPoint { at: old[i].at, value: DECAY_S.ratio(old_decay(old[i].value)) })
+            if i + 1 == old.len() || old[i + 1].value == old[i].value { continue }
+            let span = old[i + 1].at - old[i].at
+            for k in 1..STEPS {
+                let at = old[i].at + span * k / STEPS
+                if at > a.points[a.points.len() - 1].at && at < old[i + 1].at { a.points.push(AutoPoint { at, value: DECAY_S.ratio(old_decay(auto_at(old.view_of(), at, 0))) }) }
+            }
+        }
+    }
+}

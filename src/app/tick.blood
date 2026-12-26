@@ -1,0 +1,117 @@
+/// What every tick reads from the engine: the transport, the meters and the diagnostics.
+namespace daw
+
+/// What is left after `ms` of something that keeps `share` of itself for every 33 ms, the time between
+/// two frames. Messages come more often than that while something is dragged.
+priv fn fading(share: f32, ms: u64) -> f32 { std.f32.pow(share, std.num.min(ms, 10000).to_f32() / 33.0) }
+
+/// Peaks jump up at once and fall back smoothly.
+priv fn falling(old: Levels, now: Levels, ms: u64) -> Levels {
+    let keep = fading(0.86, ms)
+    Levels {
+        peak_l: std.f32.max(now.peak_l, old.peak_l * keep)
+        peak_r: std.f32.max(now.peak_r, old.peak_r * keep)
+        rms_l: now.rms_l
+        rms_r: now.rms_r
+        reduction_db: std.f32.max(now.reduction_db, old.reduction_db * keep)
+    }
+}
+
+priv const HOLD_MS: u64 = 2000
+
+/// A white tick of the meters: up at once, there for two seconds, then down.
+priv fn hold_peak(mut hold: f32, mut held: u64, peak: f32, ms: u64) {
+    held += ms
+    if peak >= hold {
+        hold = peak
+        held = 0
+    } else if held > HOLD_MS { hold = std.f32.max(peak, hold * fading(0.92, std.num.min(ms, held - HOLD_MS))) }
+}
+
+pub fn Track.show_levels(mut t: Track, now: Levels, ms: u64) {
+    if std.f32.max(now.peak_l, now.peak_r) > 1.0 { t.clipped = true }
+    t.meter = falling(t.meter, now, ms)
+    // `meter` falls slowly itself, so what is held is what came in.
+    hold_peak(mut t.hold_l, mut t.held_l, now.peak_l, ms)
+    hold_peak(mut t.hold_r, mut t.held_r, now.peak_r, ms)
+}
+
+priv fn put_out_clips(mut s: State) {
+    for t in mut s.tracks { t.clipped = false }
+    for t in mut s.auxes { t.clipped = false }
+    s.master.clipped = false
+}
+
+priv fn levels_of(meter: u64) -> Levels needs { Audio } {
+    let l = Levels {}
+    Audio.take_levels(meter.to_u32(), mut l)
+    l
+}
+
+pub fn tick(mut s: State) needs { Audio } {
+    let was = s.engine
+    let e = EngineStatus {}
+    Audio.poll(mut e)
+    s.engine = e
+    let ms = if was.now_ms == 0 { 0 } else { e.now_ms.saturating_sub(was.now_ms) }
+    s.glide(was, ms)
+    if e.playing != 0 && was.playing == 0 { put_out_clips(mut s) }
+    if s.loudness_auto && e.playing != 0 && was.playing == 0 { Audio.reset_loudness() }
+    tick_autos(mut s, was)
+    read_plugin_edits(mut s)
+    settle(mut s)
+    read_midi_inputs(mut s)
+    read_inputs(mut s, was)
+    for i in 0..s.tracks.len() {
+        let now = levels_of(i)
+        if e.input_open != 0 && s.tracks[i].arm && !s.tracks[i].is_midi() {
+            let input = Levels {}
+            Audio.input_levels(s.tracks[i].input, flag(s.tracks[i].stereo), mut input)
+            now = Levels {
+                peak_l: std.f32.max(now.peak_l, input.peak_l), peak_r: std.f32.max(now.peak_r, input.peak_r)
+                rms_l: std.f32.max(now.rms_l, input.rms_l), rms_r: std.f32.max(now.rms_r, input.rms_r)
+                reduction_db: now.reduction_db
+            }
+        }
+        s.tracks[i].show_levels(now, ms)
+    }
+    for a in 0..s.auxes.len() { s.auxes[a].show_levels(levels_of(AUX_BUS + a), ms) }
+    s.master.show_levels(levels_of(MASTER_BUS), ms)
+    let readout = MasterReadout {}
+    Audio.take_master(mut readout)
+    readout.limiter_db = std.f32.max(readout.limiter_db, s.readout.limiter_db * fading(0.86, ms))
+    s.readout = readout
+    s.load = std.f32.max(e.load, s.load * fading(0.95, ms))
+    if s.show_hud { read_diag(mut s) }
+    if e.recording != 0 {
+        read_take(mut s)
+        if s.armed_midi().is_some() { read_midi_take(mut s) }
+    }
+}
+
+/// Moves the drawn playhead on by the time that has passed, and steers it towards the engine's, which
+/// jumps by a block. After a seek, a loop or a pause of the ticks it goes there at once.
+pub fn State.glide(mut s: State, was: EngineStatus, ms: u64) {
+    let at = s.engine.position
+    if s.engine.playing == 0 || was.playing == 0 || ms > 200 { s.playhead = at; return }
+    let next = s.playhead.to_i64() + (ms.to_f64() * SAMPLE_RATE / 1000.0).to_i64()
+    let off = at.to_i64() - next
+    let most = (s.engine.block * 2).to_i64() + (SAMPLE_RATE * 0.05).to_i64()
+    s.playhead = if off > most || off < -most { at } else { std.num.max(next + off / 8, 0).to_u64() }
+}
+
+pub fn read_diag(mut s: State) needs { Audio } {
+    let d = EngineDiag {}
+    Audio.diag(mut d)
+    s.diag = d
+}
+
+/// Ticks come with every frame of the display while something moves, and later if drawing one takes longer.
+pub fn State.keep_pace(mut s: State, ticked: bool) {
+    let now = s.engine.now_ms
+    if ticked {
+        if s.pace.steady { s.pace.longest_ms = std.num.max(s.pace.longest_ms, now.saturating_sub(s.pace.last_ms)) }
+        s.pace.last_ms = now
+    }
+    s.pace.steady = s.animates() && (ticked || s.pace.steady)
+}

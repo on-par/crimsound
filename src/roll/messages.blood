@@ -1,0 +1,82 @@
+/// Messages about the piano roll, and what they do.
+namespace daw
+
+pub enum RollMsg {
+    Toggle
+    Tool { tool: Tool }
+    Snap { ticks: u64 }
+    /// Wider by `x` and higher by `y`, around a point of the grid.
+    Zoom { x: f32, y: f32, at_x: f32, at_y: f32 }
+    /// Shows all of the clip.
+    Fit
+    Follow
+    Menu { menu: RollMenu }
+    Lane { lane: RollLane }
+    /// Keeps notes to a scale, by its number, on a root from 0 for C.
+    Scale { root: u32, scale: u32 }
+    /// Moves the starts of the selected notes, or else of all, to the grid.
+    Quantize
+    QuantizeBy { strength: f32, swing: f32 }
+    MuteNotes
+    /// Moves the selected notes.
+    Nudge { ticks: i64, rise: Rise }
+    /// In points.
+    Scroll { dx: f32, dy: f32 }
+    Grid { p: Pointer }
+    /// In the lane below the notes, whatever it shows.
+    Velocity { p: Pointer }
+    /// Holds a key of the piano roll's keyboard, or lets go.
+    PianoKey { pitch: Option<u32> }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn RollMsg.aside(m: RollMsg) -> bool {
+    match m {
+        .Tool { .. } | .Snap { .. } | .Zoom { .. } | .Fit | .Follow | .Menu { .. } | .Lane { .. } | .Scale { .. } | .QuantizeBy { .. } | .Scroll { .. } | .PianoKey { .. } => true
+        _ => false
+    }
+}
+
+/// The gesture a message is part of, if it comes in streams.
+pub fn RollMsg.gesture(m: RollMsg, _s: State) -> Option<Gesture> {
+    match m {
+        .Nudge { .. } => .Some(.Nudge)
+        .Grid { p } | .Velocity { p } => if p.kind == .Up { .None } else { .Some(.Pointer) }
+        _ => .None
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn RollMsg.step_name(m: RollMsg, s: State) -> Option<str> {
+    .Some(match m {
+        .Grid { .. } => "Edit Notes"
+        .Velocity { .. } => if s.roll.lane == .Velocity { "Velocity" } else { "Edit Controllers" }
+        .Nudge { .. } => "Move Notes"
+        .Quantize => "Quantize"
+        .MuteNotes => "Mute Notes"
+        _ => return .None
+    })
+}
+
+pub fn update_roll(mut s: State, move m: RollMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .Toggle => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None); lay_out(mut s) }
+        .Tool { tool } => s.roll.tool = tool
+        .Snap { ticks } => s.roll.snap = ticks
+        .Zoom { x, y, at_x, at_y } => zoom_roll(mut s, x, y, at_x, at_y)
+        .Fit => fit_roll(mut s)
+        .Follow => toggle_follow(mut s)
+        .Menu { menu } => s.roll.menu = if s.roll.menu == menu { .Closed } else { menu }
+        .Lane { lane } => s.roll.lane = lane
+        .Scale { root, scale } => { s.roll.root = root; s.roll.scale = scale }
+        .Quantize => quantize(mut s)
+        .QuantizeBy { strength, swing } => { s.roll.strength = strength; s.roll.swing = swing }
+        .MuteNotes => mute_notes(mut s)
+        .Nudge { ticks, rise } => nudge(mut s, ticks, rise)
+        .Scroll { dx, dy } => scroll_roll(mut s, dx, dy)
+        .Grid { p } => grid_pointer(mut s, p)
+        .Velocity { p } => velocity_pointer(mut s, p)
+        .PianoKey { pitch } => audition(mut s, pitch)
+    }
+}

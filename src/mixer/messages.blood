@@ -1,0 +1,109 @@
+/// Messages about faders, sends, the limiter and the meters, and what they do.
+namespace daw
+
+pub enum MixerMsg {
+    Mute { bus: u64 }
+    Solo { bus: u64 }
+    /// Moves a control to a height from 0 to 1.
+    Set { bus: u64, target: Target, height: f32 }
+    /// A drag that turns a control, by how much of its range from where it began.
+    Turn { bus: u64, target: Target, begins: bool, by: f32 }
+    /// A control was let go.
+    Release
+    SendPre { track: u64, aux: u64 }
+    Limiter { params: LimiterParams }
+    ResetLoudness
+    /// Puts out a strip's clip light.
+    ResetClip { bus: u64 }
+    AutoResetLoudness
+    /// Points the inspector and the rack at another bus.
+    Inspect { bus: u64 }
+    /// Pages the mixer by this many tracks.
+    PageMixer { by: i64 }
+}
+
+/// Changes one strip and passes its fader, pan, mute and solo on to the engine.
+pub fn edit_strip(mut s: State, bus: u64, change: (mut Track) -> ()) needs { Audio } {
+    change_strip(mut s, bus, change)
+    sync_strip(s.strip(bus), bus)
+}
+
+pub fn set_fx(mut s: State, bus: u64, fx: FxParams) needs { Audio } {
+    change_strip(mut s, bus) { mut t => t.fx = fx }
+    let status = sync_fx(fx, bus, s.bpm)
+    if status != 0 { s.message = "No memory for this delay or reverb (status $status)" }
+}
+
+/// Puts a control at a height, in the session and in the engine.
+pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { Audio } {
+    if target.kind == PLUGIN {
+        if s.strip(bus).lane_of(target) is .Some(ix) { change_strip(mut s, bus) { mut t => t.autos[ix].hand = height } }
+        Audio.plugin_param_set(bus.to_u32(), target.slot, target.param, height)
+        return
+    }
+    if target.kind == LIMITER {
+        let x = limiter_range(target.param).at(height)
+        if target.param == DRIVE_IX { s.limiter.drive_db = x } else { s.limiter.ceiling_db = x }
+        Audio.set_limiter(s.limiter)
+        return
+    }
+    change_strip(mut s, bus) { mut t => t.set_height(target, height) }
+    if target.kind == SEND { sync_send(s, bus, target.param.to_u64()) }
+    else if target.kind == FX {
+        let fx = s.strip(bus).fx
+        set_fx(mut s, bus, fx)
+    }
+    else if target.kind == SYNTH { Audio.midi_set_synth(bus.to_u32(), s.tracks[bus].synth) }
+    else { sync_strip(s.strip(bus), bus) }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn MixerMsg.aside(m: MixerMsg) -> bool {
+    match m {
+        .ResetLoudness | .ResetClip { .. } | .AutoResetLoudness | .PageMixer { .. } => true
+        _ => false
+    }
+}
+
+/// The gesture a message is part of, if it comes in streams.
+pub fn MixerMsg.gesture(m: MixerMsg, s: State) -> Option<Gesture> {
+    match m {
+        .Set { bus, target, .. } | .Turn { bus, target, .. } => .Some(.Control { bus, target })
+        // A switch is a step of its own, and so is each of the other settings.
+        .Limiter { params } => if params.on != s.limiter.on { .None } else { .Some(.Limiter { param: if params.release_ms != s.limiter.release_ms { 3 } else if params.lookahead_ms != s.limiter.lookahead_ms { 4 } else { s.open_param() } }) }
+        _ => .None
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn MixerMsg.step_name(m: MixerMsg, s: State) -> Option<str> {
+    .Some(match m {
+        .Set { bus, target, .. } | .Turn { bus, target, .. } => s.control_name(bus, target)
+        .Limiter { .. } => "Limiter"
+        .Mute { .. } => "Mute"
+        .Solo { .. } => "Solo"
+        .SendPre { .. } => "Send Tap"
+        _ => return .None
+    })
+}
+
+pub fn update_mixer(mut s: State, move m: MixerMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .Mute { bus } => edit_strip(mut s, bus) { mut t => t.mute = !t.mute }
+        .Solo { bus } => edit_strip(mut s, bus) { mut t => t.solo = !t.solo }
+        .Set { bus, target, height } => move_control(mut s, bus, target, height)
+        .Turn { bus, target, begins, by } => turn_control(mut s, bus, target, begins, by)
+        .Release => release(mut s)
+        .SendPre { track, aux } => { s.tracks[track].sends[aux].pre = !s.tracks[track].sends[aux].pre; sync_send(s, track, aux) }
+        .Limiter { params } => { s.limiter = params; Audio.set_limiter(params) }
+        .ResetLoudness => Audio.reset_loudness()
+        .ResetClip { bus } => change_strip(mut s, bus) { mut t => t.clipped = false }
+        .AutoResetLoudness => s.loudness_auto = !s.loudness_auto
+        .Inspect { bus } => s.focus = bus
+        .PageMixer { by } => {
+            let most = s.tracks.len().saturating_sub(s.strips_shown()).to_i64()
+            s.first_strip = std.num.clamp(s.first_strip.to_i64() + by, 0, most).to_u64()
+        }
+    }
+}

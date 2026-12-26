@@ -1,0 +1,108 @@
+namespace daw
+
+/// A sine at `hz`, `n` frames long.
+priv fn tone(hz: f64, gain: f32, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n { out.push(std.f64.sin(i.to_f64() * hz * 6.283185307179586 / SAMPLE_RATE).to_f32() * gain) }
+    out
+}
+
+priv fn peak_of(x: Vec<f32>, from: u64) -> f32 {
+    let most: f32 = 0.0
+    for i in from..x.len() { most = std.f32.max(most, x[i].abs()) }
+    most
+}
+
+test "a rack that is off passes audio through unchanged" {
+    let l = tone(440.0, 0.5, 512)
+    let r = tone(300.0, 0.25, 512)
+    let st = StripDsp {}
+    let space: Vec<f32> = []
+    let reduction = dsp_strip(mut st, FxParams {}.at_tempo(120.0), mut space, mut l, mut r)
+    assert reduction == 0.0
+    assert l == tone(440.0, 0.5, 512)
+    assert r == tone(300.0, 0.25, 512)
+}
+
+test "a strip silences audio that is not finite" {
+    let l = tone(440.0, 0.5, 64)
+    let r = tone(440.0, 0.5, 64)
+    l[10] = std.f32.log10(-1.0)
+    let st = StripDsp {}
+    let space: Vec<f32> = []
+    assert !std.f32.is_finite(dsp_strip(mut st, FxParams {}.at_tempo(120.0), mut space, mut l, mut r))
+    assert peak_of(l, 0) == 0.0 && peak_of(r, 0) == 0.0
+}
+
+test "the limiter holds its ceiling" {
+    let l = tone(997.0, 2.0, 48000)
+    let r = tone(997.0, 2.0, 48000)
+    let st = LimiterState {}
+    let reduction = run_limiter(mut st, LimiterParams { on: true, ceiling_db: -1.0, ..LimiterParams {} }, mut l, mut r)
+    assert reduction > 6.0
+    // Past the first milliseconds, where it still crossfades with the dry signal.
+    assert peak_of(l, 9600) <= std.f32.pow(10.0, -1.0 / 20.0)
+    assert peak_of(l, 9600) > 0.8
+}
+
+test "a full-scale sine on both sides is 0 LUFS" {
+    let l = tone(997.0, 1.0, 4800)
+    let tap = LoudnessTap {}
+    let stats = LoudnessStats {}
+    let block = LoudnessBlock {}
+    for _ in 0..40 {
+        // 997 Hz does not end on a whole cycle after 100 ms, which K-weighting barely notices.
+        if loudness_tap(mut tap, l, l, mut block) { loudness_add(mut stats, block) }
+    }
+    let now = Loudness {}
+    loudness_read(stats, mut now)
+    assert (now.integrated).abs() < 0.3
+}
+
+test "the synth sounds while a key is held and falls silent after" {
+    let st = SynthState {}
+    let p = SynthParams {}
+    let on: Vec<MidiEvent> = [MidiEvent { offset: 0, status: 0x90, a: 60, b: 100 }]
+    let off: Vec<MidiEvent> = [MidiEvent { offset: 0, status: 0x80, a: 60, b: 0 }]
+    let l = Vec.filled<f32>(4800, 0.0)
+    let r = Vec.filled<f32>(4800, 0.0)
+    assert synth_render(mut st, p, 120.0, -1.0, on, mut l, mut r)
+    assert peak_of(l, 0) > 0.01
+    assert synth_render(mut st, p, 120.0, -1.0, off, mut l, mut r)
+    // Ten seconds is past every release a new track's sound has.
+    for _ in 0..100 {
+        for i in 0..l.len() { l[i] = 0.0; r[i] = 0.0 }
+        assert synth_render(mut st, p, 120.0, -1.0, [], mut l, mut r)
+    }
+    assert peak_of(l, 0) == 0.0
+}
+
+test "an automation lane is flat outside its points and passes through them" {
+    let points: Vec<AutoPoint> = [AutoPoint { at: 100, value: 0.2 }, AutoPoint { at: 200, value: 0.8 }, AutoPoint { at: 200, value: 0.4 }]
+    assert auto_at([], 5, 0) == 0.0
+    assert auto_at(points, 0, 0) == 0.2
+    assert auto_at(points, 100, 0) == 0.2
+    assert (auto_at(points, 150, 0) - 0.5).abs() < 0.0001
+    // Where two share a place the later counts, or with `before` the earlier.
+    assert auto_at(points, 200, 0) == 0.4
+    assert auto_at(points, 200, 1) == 0.8
+    assert auto_at(points, 900, 0) == 0.4
+}
+
+test "every effect setting keeps what is put into its word" {
+    let fx = FxParams {}
+    for i in 0..FX_WORDS {
+        let was = fx.get(i)
+        fx.set(i, was + 1.0)
+        // Words of switches and whole numbers read as 0 and take nothing.
+        assert fx.get(i) == was + 1.0 || (was == 0.0 && fx.get(i) == 0.0)
+    }
+}
+
+test "a height goes to a setting and back" {
+    for i in 0..FX_WORDS {
+        for h in [0.0f32, 0.25, 0.5, 1.0] { assert (fx_range(i).ratio(auto_value(FX, i, h)) - h).abs() < 0.001 }
+    }
+    assert auto_value(VOLUME, 0, 0.0) == 0.0
+    assert auto_value(PAN, 0, 0.5) == 0.0
+}

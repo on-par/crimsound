@@ -1,0 +1,112 @@
+/// Opens the window and runs the app loop.
+namespace daw
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    shortcuts(s, mut v)
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("panels", ui.Box { h: .Fill, gap: 1.0, style: v.style(filled(LINE)) }) { mut v =>
+            draw_transport(s, mut v)
+            v.row("body", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                if s.show_inspector { draw_inspector(s, mut v) }
+                v.col("work", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                    draw_edit_bar(s, mut v)
+                    draw_arrange(s, mut v)
+                    if s.show_rack { draw_rack(s, mut v) }
+                    if s.roll.open { draw_roll(s, mut v) } else if s.show_mixer { draw_mixer(s, mut v) }
+                }
+            }
+            draw_status(s, mut v)
+        }
+        draw_splitters(s, mut v)
+        if s.show_hud { draw_hud(s, mut v) }
+        // A question about the project stands alone, or two dialogs would answer the same keys.
+        if s.ask.is_some() { draw_ask(s, mut v) } else {
+            draw_picker(s, mut v)
+            draw_targets(s, mut v)
+            draw_export(s, mut v)
+            draw_settings_panel(s, mut v)
+            draw_open_menu(s, mut v)
+        }
+    }
+}
+
+priv fn window() -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(WINDOW_W, WINDOW_H)
+            min: .Some(ui.app.Size.new(1200.0, 700.0))
+            toolbar: .Unified {}
+        }
+        capacity: 4096
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Audio } {
+        let status = Audio.init(engine_sizes())
+        defer Audio.shutdown()
+        if status == ERR_NO_MEMORY || status == ERR_LIMIT {
+            log("error", "app.start", "status=$status the mixer could not be set up")
+            return 1
+        }
+        log("info", "app.start", "status=$status audio engine ready")
+
+        Audio.app_setup()
+        let s = State.new()
+        s.plugins = scan_plugins()
+        sync_engine(s)
+        forget_history(mut s)
+        start_project(mut s)
+        update(mut s, .Resized { width: s.window_w, height: s.window_h })
+        let wake = Audio.app_wake_fd()
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened = false
+        let grip: Option<Pane> = .None
+        let moving = false
+        while r.next(
+            mut s,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, if s.placed_window { "${s.project_name()} - CrimSound" } else { "CrimSound" }, window())
+                sh.on_close(.Project(.Close))
+                sh.on_change { info => Msg.Resized { width: info.w, height: info.h } }
+                if wake >= 0 { sh.fd(wake, .Tick) }
+                // With the display while anything moves, otherwise just often enough to notice a lost device.
+                // A window that cannot be seen gets no frames, so a slow timer keeps the transport going.
+                if s.animates() { sh.every("frame", std.time.millis(if s.by_frame { 250 } else { 33 }), .Tick) } else { sh.every("idle", std.time.millis(500), .Tick) }
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds =>
+                let named = s.rename.is_some()
+                let shown = msg is .Tracks(.FocusName)
+                update(mut s, move msg)
+                if s.quits { cmds.quit() }
+                // Only a field that has been drawn can be given the keyboard.
+                if s.rename is .Some(r) { if shown { cmds.focus(rename_id(r.track)) } else if !named { cmds.after(std.time.millis(30), .Tracks(.FocusName)) } }
+            },
+        ) {
+            // The pointer shows which way a bar can be dragged.
+            if s.grip != grip {
+                grip = s.grip
+                Audio.app_cursor(r.window_handle(ui.app.MAIN), match grip { .None => 0, .Some(.Inspector) => 3, _ => 4 })
+            }
+            if s.placed_window && s.animates() != moving {
+                moving = !moving
+                s.by_frame = Audio.app_animate(if moving { 1 } else { 0 }) != 0
+            }
+            if !opened && r.is_open(ui.app.MAIN) {
+                opened = true
+                if s.settings.frame.w > 0.0 { Audio.app_set_frame(s.settings.frame) }
+                s.placed_window = true
+                log("info", "window.open", "status=0 ${WINDOW_W}x${WINDOW_H}")
+            }
+        }
+        wind_up(mut s)
+        if !opened {
+            log("error", "window.open", "status=2 no window could be opened")
+            return 2
+        }
+        log("info", "app.exit", "status=0")
+        0
+    }
+}

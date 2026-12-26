@@ -1,0 +1,404 @@
+/// Composing on the Mac from here: what is about to be said, the request that is on its way, and what the Mac last told
+/// of the conversation. Nothing of a conversation is kept here: the log on screen is the Mac's own.
+///
+/// It uses no service, so it can be tested. `compose_wire.blood` does what is left in `todo`, and `Remote` sends.
+namespace companion
+
+/// Where `host/speech.m` is with listening. As in `host/speech.h`.
+@derive(Copy, Eq)
+pub enum Talk { Idle, Asking, Listening, Ending, Done }
+
+pub const SPEECH_DENIED: i32 = 1
+pub const SPEECH_NO_MIC: i32 = 2
+pub const SPEECH_NO_MODEL: i32 = 3
+pub const SPEECH_NO_INPUT: i32 = 4
+pub const SPEECH_PERMITTED: i32 = 5
+
+pub enum TalkAct { Listen { terms: str }, Finish, Drop }
+
+/// The one request that is on its way. `req` is its name with the Mac, which runs no name twice.
+pub struct Pending {
+    req: str
+    text: str
+    /// The Mac it is for. No other one gets it.
+    mac: str
+    /// The message that asked for it last, when, and over which connection.
+    id: u64 = 0
+    sent_at: u64 = 0
+    link: u64 = 0
+    /// The Mac has it. From then on it is never sent again.
+    taken: bool = false
+    taken_at: u64 = 0
+    /// It is not wanted any more, and the Mac has yet to say that it knows.
+    cancels: bool = false
+}
+
+/// What else the Mac was asked for and has not answered.
+@derive(Copy, Eq)
+pub enum WordsAsk { Fresh, Pick }
+
+pub struct Compose {
+    now: u64 = 0
+    /// What will be sent.
+    draft: str = ""
+    /// The keyboard is on the field.
+    typing: bool = false
+    talk: Talk = .Idle
+    level: f32 = 0.0
+    /// What was in the field before it began to listen. What is heard goes behind it.
+    before: str = ""
+    /// Whether a finger is on the button, and whether lifting it ends the listening.
+    touched: bool = false
+    held: bool = false
+    held_at: u64 = 0
+    let_go_at: u64 = 0
+    /// Send it as soon as the last words are there.
+    send_after: bool = false
+    /// Why it cannot listen, until it can.
+    deaf: str = ""
+    pending: Option<Pending> = .None
+    /// A request the Mac refused, and so has not taken: its name counts for the same words only.
+    refused: Option<(str, str)> = .None
+    asks: Vec<(u64, WordsAsk)> = []
+    /// The last request when a new conversation was asked for: until there is another one, it is about to begin.
+    fresh_after: Option<str> = .None
+    note: str = ""
+    note_at: u64 = 0
+    /// This start of the app, by the clock and by chance, and how many requests it has made.
+    seed: str = ""
+    count: u64 = 0
+    todo: Vec<TalkAct> = []
+}
+
+/// The longest request, for the keyboard: in bytes.
+pub const WORDS_MOST: u32 = daw.MAX_REMOTE_WORDS.to_u32()
+
+/// Without an answer it asks again after so long. A request that was taken and is in no log for so long is over.
+priv const AGAIN_MS: u64 = 3000
+priv const COMPOSE_NOTE_MS: u64 = 6000
+/// A shorter touch than this is a tap, and it goes on listening until the next one.
+priv const TAP_MS: u64 = 400
+/// The most words a recognizer can be told to expect.
+priv const MOST_TERMS: u64 = 100
+
+pub enum ComposeMsg {
+    Type { text: str }
+    Clear
+    /// A finger on the button to talk.
+    Hold { kind: ui.DragKind }
+    /// The same button without a finger, as VoiceOver presses it.
+    Press
+    Send
+    Cancel
+    Fresh
+    Pick { req: str, version: u64 }
+    /// To where a Mac is chosen and paired.
+    FindMac
+    /// The keyboard goes away. `app.blood` sees to that.
+    DoneTyping
+}
+
+pub fn Compose.say(mut c: Compose, text: str) {
+    c.note = text.clone()
+    c.note_at = c.now
+}
+
+pub fn Compose.talks(c: Compose) -> bool { c.talk == .Asking || c.talk == .Listening || c.talk == .Ending }
+
+/// The Mac's side of it, while there is reason to believe it.
+pub fn Remote.composing(r: Remote) -> Option<daw.RemoteComposeState> {
+    if !r.live() { return .None }
+    let .Some(s) = r.state else { return .None }
+    .Some(s.compose.clone())
+}
+
+pub fn exchange_of(s: daw.RemoteComposeState, req: str) -> Option<daw.RemoteExchange> {
+    for e in s.log { if e.req == req { return .Some(e.clone()) } }
+    .None
+}
+
+pub fn is_at_work(e: daw.RemoteExchange) -> bool { e.stage == "asking" || e.stage == "again" }
+
+pub fn Compose.fresh(c: Compose, s: daw.RemoteComposeState) -> bool {
+    let .Some(after) = c.fresh_after else { return false }
+    let n = s.log.len()
+    after == if n == 0 { "" } else { s.log[n - 1].req.clone() }
+}
+
+/// The model's question, if what is sent next answers it.
+pub fn Compose.question(c: Compose, r: Remote) -> Option<str> {
+    let .Some(s) = r.composing() else { return .None }
+    let n = s.log.len()
+    if n == 0 || c.pending is .Some(_) || c.fresh(s) || s.log[n - 1].stage != "question" { return .None }
+    .Some(s.log[n - 1].reply.clone())
+}
+
+// What is missing
+
+/// Why nothing can be sent now. `find` if it helps to go to the Remote page.
+pub struct Missing { text: str, find: bool = false }
+
+pub fn missing(r: Remote) -> Option<Missing> {
+    if r.look_error != 0 { return .Some(Missing { text: look_text(r) }) }
+    if r.stranger_to != "" && r.goal == "" { return .Some(Missing { text: "${r.stranger_to} does not know this iPhone any more. Pair them again.", find: true }) }
+    if r.goal == "" {
+        if !r.paired.is_empty() {
+            return .Some(if r.by_itself { Missing { text: "${r.paired[0]} is not to be found. Open CrimSound there, on the same Wi-Fi as this iPhone." } } else { Missing { text: "This iPhone is not connected to a Mac.", find: true } })
+        }
+        return .Some(if r.macs.is_empty() { Missing { text: "No Mac found. Open CrimSound on your Mac, on the same Wi-Fi as this iPhone, and turn on \"Let paired devices control CrimSound\" in its settings.", find: true } }
+            else { Missing { text: "This iPhone is not paired with a Mac yet.", find: true } })
+    }
+    if r.quiet { return .Some(Missing { text: "No answer from ${r.goal}. Is it asleep, or is Wi-Fi off?" }) }
+    if !r.live() {
+        let there = r.stage != .Off || r.offers_control(r.goal)
+        return .Some(Missing { text: if there { "Connecting to ${r.goal}..." } else { "${r.goal} is not to be found. Open CrimSound there, on the same Wi-Fi as this iPhone. It connects by itself." } })
+    }
+    let .Some(s) = r.state else { return .None }
+    if !s.compose.on { return .Some(Missing { text: "Compose is off on ${r.goal}. Turn on \"Compose by talking or typing\" there, in Settings > Labs." }) }
+    if !s.compose.allowed { return .Some(Missing { text: "${r.goal} takes no requests from an iPhone. Turn on \"Compose from paired devices\" there, in Settings > Labs." }) }
+    if !s.compose.ready { return .Some(Missing { text: "${r.goal} has no AI to compose with: its program is missing, or nobody is signed in. Set it up there, in Compose's settings." }) }
+    if s.recording { return .Some(Missing { text: "${r.goal} is recording. Stop first." }) }
+    .None
+}
+
+/// Somebody else's request, which has to be over first.
+pub fn Compose.waits_for_other(c: Compose, r: Remote) -> bool {
+    let .Some(s) = r.composing() else { return false }
+    s.busy != "" && !(c.pending is .Some(p) && p.req == s.busy)
+}
+
+pub fn words_refusal(why: str) -> str {
+    match why {
+        "compose off" => "Compose is off on the Mac."
+        "not permitted" => "The Mac takes no requests from an iPhone. It is in Settings > Labs there."
+        "no model" => "The Mac has no AI to compose with. Set it up there."
+        "working" => "The Mac is still working on another request."
+        "recording" => "Not while the Mac records. Stop first."
+        "busy" => "The Mac is busy: someone is using it, it waits for an answer there, or it exports. Try again."
+        "too long" => "This is too long for one request."
+        "failed" => "The Mac could not do that."
+        _ => "The Mac did not understand that. It may have another version of CrimSound."
+    }
+}
+
+// Requests
+
+priv fn Compose.new_req(mut c: Compose) -> str {
+    c.count += 1
+    "ph-${c.seed}-${c.count}"
+}
+
+/// `text` on one line, and no longer than the Mac takes.
+priv fn one_request(text: str) -> str {
+    let line = std.text.trim(text.replace("\n", " "))
+    if line.len() <= daw.MAX_REMOTE_WORDS { line } else { std.text.trim(line[0..line.floor_char_boundary(daw.MAX_REMOTE_WORDS)]) }
+}
+
+priv fn Compose.send(mut c: Compose, mut r: Remote) {
+    if c.talks() {
+        c.send_after = true
+        c.todo.push(.Finish)
+        return
+    }
+    let text = one_request(c.draft)
+    if text == "" { c.say("Say or type what you want to hear first."); return }
+    if c.pending is .Some(_) { c.say("Wait until this request is done, or cancel it."); return }
+    if missing(r) is .Some(m) { c.say(m.text); return }
+    if c.waits_for_other(r) { c.say(words_refusal("working")); return }
+    let req = if c.refused is .Some((old, words)) && words == text { old.clone() } else { c.new_req() }
+    c.refused = .None
+    c.pending = .Some(Pending { req, text, mac: r.goal.clone() })
+    c.draft = ""
+    c.note = ""
+    c.follow(mut r)
+}
+
+/// The words go back into the field, before what was written there since.
+priv fn Compose.put_back(mut c: Compose, text: str) {
+    let mine = if c.talks() { c.before.clone() } else { c.draft.clone() }
+    let all = joined(text, mine)
+    if c.talks() { c.before = all } else { c.draft = all }
+}
+
+priv fn joined(a: str, b: str) -> str { if a == "" { b.clone() } else if b == "" { a.clone() } else { "$a $b" } }
+
+/// Sees to the request on its way. Runs after everything else, and at least twice a second.
+pub fn Compose.follow(mut c: Compose, mut r: Remote) {
+    let old: Option<Pending> = .None
+    std.mem.swap(mut old, mut c.pending)
+    let .Some(p) = move old else { return }
+    let .Some(s) = r.composing() else { c.pending = .Some(move p); return }
+    if r.goal != p.mac {
+        c.say(if p.taken { "${p.mac} goes on with the request it was given." } else { "It is not known whether ${p.mac} got this request. Look there before you send it again." })
+        if !p.taken { c.put_back(p.text) }
+        return
+    }
+    let known = exchange_of(s, p.req)
+    if known is .Some(e) {
+        if !is_at_work(e) { return }
+        p.taken = true
+        p.taken_at = c.now
+    }
+    // The connection is new, so what was said before says nothing of how long the log has lacked it.
+    if p.link != r.links && p.taken { p.taken_at = std.num.max(p.taken_at, c.now); p.link = r.links }
+    if known is .None && p.taken && !p.cancels && c.now >= p.taken_at + AGAIN_MS {
+        c.say("${p.mac} no longer knows this request. CrimSound may have been started again there. Your words are back in the field.")
+        c.put_back(p.text)
+        return
+    }
+    if (p.cancels || !p.taken) && (p.id == 0 || p.link != r.links || c.now >= p.sent_at + AGAIN_MS) {
+        p.id = r.ask_words(if p.cancels { .Cancel { req: p.req.clone() } } else { .Compose { req: p.req.clone(), text: p.text.clone() } })
+        p.sent_at = c.now
+        p.link = r.links
+    }
+    c.pending = .Some(move p)
+}
+
+/// What the Mac answered. Only the last message for a request counts: one before it may have been refused while this
+/// one was taken.
+priv fn Compose.answered(mut c: Compose, a: daw.RemoteAnswer) {
+    let old: Option<Pending> = .None
+    std.mem.swap(mut old, mut c.pending)
+    if move old is .Some(p) {
+        if p.id != a.id || a.id == 0 { c.pending = .Some(move p) } else {
+            if p.cancels {
+                p.cancels = false
+                // The Mac never got it, so it never will run.
+                if a.why == "failed" { c.put_back(p.text); return }
+                if a.why == "" { c.say("Cancelled."); return }
+                c.say(words_refusal(a.why))
+                p.taken = true
+                p.taken_at = c.now
+                c.pending = .Some(move p)
+            } else if a.why == "" {
+                p.taken = true
+                p.taken_at = c.now
+                c.pending = .Some(move p)
+            } else {
+                c.say(words_refusal(a.why))
+                if c.draft == "" && !c.talks() { c.refused = .Some((p.req.clone(), p.text.clone())) }
+                c.put_back(p.text)
+            }
+            return
+        }
+    }
+    let .Some(ix) = c.asks.find_index { x => x.0 == a.id } else { return }
+    let kind = c.asks[ix].1
+    c.asks.retain { x => x.0 != a.id }
+    if a.why == "" { return }
+    if kind == .Fresh { c.fresh_after = .None }
+    c.say(if kind == .Pick && a.why == "failed" { "The song has changed since these versions. Undo that first, or ask for them again." }
+        else if kind == .Pick && a.why == "value" { "The Mac no longer has this version. Ask for them again." }
+        else { words_refusal(a.why) })
+}
+
+/// Takes in what the Mac said since, and carries on.
+pub fn Compose.step(mut c: Compose, mut r: Remote) {
+    for a in std.mem.take(mut r.word_answers) { c.answered(a) }
+    if !r.live() { c.asks.clear() }
+    if c.note != "" && c.now >= c.note_at + COMPOSE_NOTE_MS { c.note = "" }
+    c.follow(mut r)
+}
+
+// Talking
+
+/// The words to expect: the tracks by their names first, as nobody else knows those.
+pub fn terms_for(r: Remote) -> str {
+    let all: Vec<str> = []
+    if r.state is .Some(s) { for t in s.tracks { if t.name != "" && !all.contains(t.name) { all.push(t.name.clone()) } } }
+    for t in daw.speech_terms() { if !all.contains(t) { all.push(t.clone()) } }
+    all.truncate(MOST_TERMS)
+    std.text.join(all, "\n")
+}
+
+priv fn Compose.listen(mut c: Compose, r: Remote) {
+    c.before = std.text.trim(c.draft)
+    c.deaf = ""
+    c.note = ""
+    c.send_after = false
+    c.talk = .Asking
+    c.todo.push(.Listen { terms: terms_for(r) })
+}
+
+priv fn Compose.hold(mut c: Compose, r: Remote, kind: ui.DragKind) {
+    match kind {
+        .Start => {
+            c.touched = true
+            // The second tap ends it, and what its finger does after that says nothing.
+            if c.talks() { c.held = false; c.todo.push(.Finish); return }
+            c.held = true
+            c.held_at = c.now
+            c.listen(r)
+        }
+        .Move => ()
+        .End | .Cancel => {
+            c.touched = false
+            c.let_go_at = c.now
+            if !c.held { return }
+            c.held = false
+            if c.now >= c.held_at + TAP_MS || kind == .Cancel { c.todo.push(.Finish) }
+        }
+    }
+}
+
+/// What `host/speech.m` has to say. `text` is everything heard since it began.
+pub fn Compose.hears(mut c: Compose, talk: Talk, why: i32, level: f32, text: str) {
+    c.level = if talk == .Listening { level } else { 0.0 }
+    if !c.talks() { return }
+    if talk == .Listening || talk == .Ending || talk == .Done { c.draft = joined(c.before, std.text.trim(text)) }
+    c.talk = if talk == .Done { .Idle } else { talk }
+    if c.talks() { return }
+    c.held = false
+    if why != 0 { c.deaf = deaf_text(why) } else if std.text.trim(text) == "" && !c.send_after { c.say("Nothing was understood. Hold the button while you talk, or tap it once and tap again at the end.") }
+}
+
+priv fn deaf_text(why: i32) -> str {
+    match why {
+        SPEECH_DENIED => "CrimSound may not recognize speech. Allow it in the iPhone's Settings, under CrimSound, or type."
+        SPEECH_NO_MIC => "CrimSound may not use the microphone. Allow it in the iPhone's Settings, under CrimSound, or type."
+        SPEECH_NO_MODEL => "This iPhone cannot turn English speech into text by itself, and CrimSound never sends sound away. Turn on Dictation with English in Settings > General > Keyboard, or type."
+        SPEECH_PERMITTED => "Thank you. Now hold the button and talk."
+        _ => "The microphone did not start. A call or another app may be using it. You can type."
+    }
+}
+
+/// Where fingers go. `DoneTyping` and `FindMac` are the app's.
+pub fn update_compose(mut c: Compose, mut r: Remote, move msg: ComposeMsg) {
+    match move msg {
+        // While it listens, the field shows what it hears.
+        .Type { text } => if !c.talks() { c.draft = text.clone(); c.note = "" }
+        .Clear => { if c.talks() { c.todo.push(.Drop); c.talk = .Idle }; c.draft = ""; c.send_after = false }
+        .Hold { kind } => c.hold(r, kind)
+        // A finger also presses, but that has been seen to.
+        .Press => if !c.touched && c.now != c.let_go_at { if c.talks() { c.todo.push(.Finish) } else { c.listen(r) } }
+        .Send => c.send(mut r)
+        .Cancel => c.cancel(mut r)
+        .Fresh => {
+            let .Some(s) = r.composing() else { return }
+            c.fresh_after = .Some(if s.log.is_empty() { "" } else { s.log[s.log.len() - 1].req.clone() })
+            c.asks.push((r.ask_words(.Fresh), .Fresh))
+        }
+        .Pick { req, version } => if r.live() { c.asks.push((r.ask_words(.Pick { req: req.clone(), version }), .Pick)) }
+        .FindMac | .DoneTyping => ()
+    }
+}
+
+priv fn Compose.cancel(mut c: Compose, mut r: Remote) {
+    let old: Option<Pending> = .None
+    std.mem.swap(mut old, mut c.pending)
+    let .Some(p) = move old else { return }
+    if p.id == 0 && !p.cancels { c.put_back(p.text); return }
+    if !p.cancels { p.cancels = true; p.id = 0 }
+    c.pending = .Some(move p)
+    c.follow(mut r)
+}
+
+/// The page is no longer on screen.
+pub fn Compose.left(mut c: Compose) { if c.talks() { c.todo.push(.Finish) } }
+
+/// After every event: what waited for the last words.
+pub fn Compose.settle(mut c: Compose, mut r: Remote) {
+    if !c.send_after || c.talks() { return }
+    c.send_after = false
+    if c.deaf == "" { c.send(mut r) }
+}

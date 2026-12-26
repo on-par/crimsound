@@ -18,22 +18,22 @@ pub fn take_pointer(mut s: State, track: u64, take: Option<u64>, p: Pointer) nee
                 let c = base.clone()
                 let to = content_at(s, clip, p.x)
                 c.choose(std.num.min(from, to), std.num.max(from, to), take)
-                s.clips[clip] = c
+                s.session.clips[clip] = c
                 sync_regions(s, track)
             }
             .Seam { clip, ix } => {
                 let .Some(base) = s.base else { return }
                 let c = base.clone()
                 c.move_seam(ix, content_at(s, clip, p.x))
-                s.clips[clip] = c
+                s.session.clips[clip] = c
                 sync_regions(s, track)
             }
             _ => {}
         }
         .Up => {
             if std.mem.replace(mut s.drag, .Nothing) is .Comp { clip, take, from, moved, .. } && !moved {
-                let (a, b) = s.clips[clip].segment(from)
-                s.clips[clip].choose(a, b, take)
+                let (a, b) = s.session.clips[clip].segment(from)
+                s.session.clips[clip].choose(a, b, take)
                 sync_regions(s, track)
             }
             s.base = .None
@@ -48,8 +48,8 @@ priv fn take_down(mut s: State, track: u64, take: Option<u64>, p: Pointer) needs
     let hit = clip_at(s, track, s.frame_at(p.x))
     let .Some(.Audio { ix }) = hit else { return }
     select_clip(mut s, hit)
-    s.base = .Some(s.clips[ix].clone())
-    let c = s.clips[ix]
+    s.base = .Some(s.session.clips[ix].clone())
+    let c = s.session.clips[ix]
     for k in 1..c.comp.len() {
         let at = c.comp[k].from
         if at <= c.offset || at >= c.offset + c.frames { continue }
@@ -64,7 +64,7 @@ priv fn take_down(mut s: State, track: u64, take: Option<u64>, p: Pointer) needs
     let from = content_at(s, ix, p.x)
     if t >= c.takes.len() || from < c.takes[t].at || from >= c.takes[t].at + c.takes[t].frames { return }
     if p.clicks == 2 {
-        s.clips[ix].choose(0, std.u64.MAX, t)
+        s.session.clips[ix].choose(0, std.u64.MAX, t)
         sync_regions(s, track)
         return
     }
@@ -73,10 +73,10 @@ priv fn take_down(mut s: State, track: u64, take: Option<u64>, p: Pointer) needs
 
 /// Uses all of a take: of the selected clip if it is on that track, else of every clip that has it.
 pub fn use_take(mut s: State, track: u64, take: u64) needs { Audio } {
-    let only: Option<u64> = if s.audio_clip() is .Some(ix) { if s.clips[ix].track == track { .Some(ix) } else { .None } } else { .None }
-    for i in 0..s.clips.len() {
-        if s.clips[i].track != track || take >= s.clips[i].takes.len() || (only is .Some(ix) && ix != i) { continue }
-        s.clips[i].choose(0, std.u64.MAX, take)
+    let only: Option<u64> = if s.audio_clip() is .Some(ix) { if s.session.clips[ix].track == track { .Some(ix) } else { .None } } else { .None }
+    for i in 0..s.session.clips.len() {
+        if s.session.clips[i].track != track || take >= s.session.clips[i].takes.len() || (only is .Some(ix) && ix != i) { continue }
+        s.session.clips[i].choose(0, std.u64.MAX, take)
         s.message = "Take ${take + 1} is used"
     }
     sync_regions(s, track)
@@ -84,7 +84,7 @@ pub fn use_take(mut s: State, track: u64, take: u64) needs { Audio } {
 
 /// The content frame of a clip at a point of the timeline, kept inside its window.
 priv fn content_at(s: State, ix: u64, x: f32) -> u64 {
-    let c = s.clips[ix]
+    let c = s.session.clips[ix]
     c.offset + std.num.clamp(s.frame_at(x), c.start, c.end()) - c.start
 }
 
@@ -111,7 +111,7 @@ pub fn flatten_clips(mut s: State) needs { Audio } {
     for clip in s.picked() {
         new.push(clip)
         let .Audio { ix } = clip else { continue }
-        if s.clips[ix].takes.len() < 2 { continue }
+        if s.session.clips[ix].takes.len() < 2 { continue }
         let .Some(parts) = s.flattened(ix) else {
             kept += 1
             continue
@@ -119,12 +119,12 @@ pub fn flatten_clips(mut s: State) needs { Audio } {
         if parts.is_empty() { continue }
         any = true
         for i in 0..parts.len() {
-            if i == 0 { s.clips[ix] = parts[0].clone() } else {
-                s.clips.push(parts[i].clone())
-                new.push(.Audio { ix: s.clips.len() - 1 })
+            if i == 0 { s.session.clips[ix] = parts[0].clone() } else {
+                s.session.clips.push(parts[i].clone())
+                new.push(.Audio { ix: s.session.clips.len() - 1 })
             }
         }
-        sync_regions(s, s.clips[ix].track)
+        sync_regions(s, s.session.clips[ix].track)
     }
     if any { select_clips(mut s, new) }
     s.message = if kept > 0 { "A take changes right at this clip's cut: move the change, then flatten" } else if any { "Takes flattened to clips" } else { "Select a clip with takes to flatten it" }
@@ -132,38 +132,38 @@ pub fn flatten_clips(mut s: State) needs { Audio } {
 
 /// Makes the selected clips of a track takes of one clip. It plays what was on top.
 pub fn pack_clips(mut s: State) needs { Audio } {
-    let from = [ix for ix in 0..s.clips.len() if s.picked().contains(.Audio { ix })]
-    let track = if from.is_empty() { 0 } else { s.clips[from[0]].track }
-    from = [ix for ix in from if s.clips[ix].track == track]
+    let from = [ix for ix in 0..s.session.clips.len() if s.picked().contains(.Audio { ix })]
+    let track = if from.is_empty() { 0 } else { s.session.clips[from[0]].track }
+    from = [ix for ix in from if s.session.clips[ix].track == track]
     if from.len() < 2 {
         s.message = "Select two or more audio clips on one track to pack them into takes"
         return
     }
-    from.sort_by { a, b => if s.clips[a].start != s.clips[b].start { s.clips[a].start.cmp(s.clips[b].start) } else { a.cmp(b) } }
+    from.sort_by { a, b => if s.session.clips[a].start != s.session.clips[b].start { s.session.clips[a].start.cmp(s.session.clips[b].start) } else { a.cmp(b) } }
     let last = from[0]
-    for ix in from { if s.clips[ix].end() > s.clips[last].end() { last = ix } }
-    let folder = s.clips[from[0]].clone()
+    for ix in from { if s.session.clips[ix].end() > s.session.clips[last].end() { last = ix } }
+    let folder = s.session.clips[from[0]].clone()
     folder.unmute()
     let fits = true
-    for ix in from { if ix != from[0] { fits = fits && folder.adopt(s.clips[ix]) } }
+    for ix in from { if ix != from[0] { fits = fits && folder.adopt(s.session.clips[ix]) } }
     if !fits {
         s.message = "A clip holds at most $MAX_TAKES takes"
         return
     }
     if last != from[0] {
-        folder.fade_out = s.clips[last].fade_out
-        folder.out_skip = s.clips[last].out_skip
-        folder.out_curve = s.clips[last].out_curve
+        folder.fade_out = s.session.clips[last].fade_out
+        folder.out_skip = s.session.clips[last].out_skip
+        folder.out_curve = s.session.clips[last].out_curve
         folder.fit_fades(folder.in_skip > 0, folder.out_skip > 0)
     }
     folder.link = 0
-    s.clips[from[0]] = folder
+    s.session.clips[from[0]] = folder
     // The clip's place once those that went into it are gone.
     let ix: u64 = 0
     for i in 0..from[0] { if !from.contains(i) { ix += 1 } }
-    s.clips = [s.clips[i].clone() for i in 0..s.clips.len() if i == from[0] || !from.contains(i)]
+    s.session.clips = [s.session.clips[i].clone() for i in 0..s.session.clips.len() if i == from[0] || !from.contains(i)]
     select_clip(mut s, .Some(.Audio { ix }))
-    s.tracks[track].show_takes = true
+    s.session.tracks[track].show_takes = true
     sync_regions(s, track)
-    s.message = "${from.len()} clips packed into ${s.clips[ix].takes.len()} takes"
+    s.message = "${from.len()} clips packed into ${s.session.clips[ix].takes.len()} takes"
 }

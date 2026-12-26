@@ -1,0 +1,158 @@
+/// Draws the timeline: ruler, track names, and lanes with clips and their notes.
+namespace companion
+
+priv const PANEL: u32 = 0x191c22
+priv const LANE: u32 = 0x14161b
+priv const LINE: u32 = 0x0a0b0d
+priv const BAR_LINE: u32 = 0x262b33
+priv const TEXT: u32 = 0xe6e8ec
+priv const MUTED: u32 = 0x9aa0aa
+priv const NOTE: u32 = 0xf2f4f8
+/// A clip's repeats are not drawn when they are narrower than this.
+priv const LEAST_ROUND: f32 = 4.0
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn filled(color: u32) -> ui.Style { ui.Style { bg: .Some(rgb(color)), pad: ui.Insets.zero() } }
+
+pub fn ink(size: f32, face: u8, color: u32) -> ui.Style {
+    ui.Style { font: ui.Font.aligned(size, face, .Left), color: .Some(rgb(color)), pad: ui.Insets.zero() }
+}
+
+/// The Mac app gives tracks the same colours.
+priv fn track_color(i: u64) -> u32 {
+    match i % 8 { 0 => 0xf59e0b, 1 => 0xe53935, 2 => 0xa78bfa, 3 => 0x22c55e, 4 => 0x38bdf8, 5 => 0xf472b6, 6 => 0xfb923c, _ => 0xf87171 }
+}
+
+priv fn fill(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: ui.Color, radius: f32 = 0.0) {
+    if w > 0.0 && h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: color, radius }) }
+}
+
+priv fn write_at(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, size: f32, color: u32) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y, w, size + 5.0), color: rgb(color), font: ui.Font.aligned(size, ui.FACE_MEDIUM, .Left) })
+}
+
+pub fn draw_timeline(t: Timeline, mut v: ui.View<Msg>) {
+    v.col("timeline", ui.Box { h: .Fill, style: v.style(filled(PANEL)) }) { mut v =>
+        draw_bar(t, mut v)
+        draw_ruler(t, mut v)
+        v.stack("view", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(LANE) }) }) { mut v =>
+            v.on_drag { ev => .Some(.Timeline(.Pan { kind: ev.kind, dx: ev.dx, dy: ev.dy })) }
+            let at = tracks_shown(t)
+            v.list("tracks", ui.Box { h: .Fill }, at) { mut v =>
+                for i in at.first..at.end {
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: LANE_H } }) { mut v =>
+                        draw_head(t.project.tracks[i], i, mut v)
+                        draw_lane(t, i, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_bar(t: Timeline, mut v: ui.View<Msg>) {
+    v.row("bar", ui.Box { h: .Fixed { pt: BAR_H }, gap: 10.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+        v.text("name", "CrimSound", v.style(ink(15.0, ui.FACE_SEMIBOLD, TEXT)))
+        let n = t.project.tracks.len()
+        v.text("about", "$n ${if n == 1 { "track" } else { "tracks" }}, ${std.f64.round(t.bpm() * 10.0) / 10.0} bpm", v.style(ink(12.0, ui.FACE_REGULAR, MUTED)))
+    }
+}
+
+priv fn tracks_shown(t: Timeline) -> ui.ListAt {
+    let n = t.project.tracks.len()
+    let first = std.num.min((t.top / LANE_H).to_u64(), n - 1)
+    let end = std.num.min(std.f32.ceil((t.top + t.lanes_h()) / LANE_H).to_u64(), n)
+    ui.ListAt { first, end: std.num.max(end, first + 1), anchor: first, top: first.to_f32() * LANE_H - t.top, sticky: .None, count: n }
+}
+
+/// Every so many bars, for lines that stand at least `gap` points apart.
+priv fn bar_step(t: Timeline, gap: f64) -> u64 {
+    let step: u64 = 1
+    while t.bar() * step.to_f64() * t.zoom < gap { step *= 2 }
+    step
+}
+
+priv fn draw_ruler(t: Timeline, mut v: ui.View<Msg>) {
+    v.row("ruler", ui.Box { h: .Fixed { pt: RULER_H } }) { mut v =>
+        v.spacer("corner", .Fixed { pt: HEAD_W }, .Fixed { pt: RULER_H })
+        v.stack("scale", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(PANEL) }) }) { mut v =>
+            let step = bar_step(t, 40.0)
+            let bar = (t.left / t.bar()).to_u64() / step * step
+            while t.x_of(bar.to_f64() * t.bar()) < t.lane_w() {
+                let x = t.x_of(bar.to_f64() * t.bar())
+                fill(mut v, x, 0.0, 1.0, RULER_H, rgb(0x4b515c))
+                write_at(mut v, "${bar + 1}", x + 4.0, 4.0, 40.0, 11.0, MUTED)
+                bar += step
+            }
+        }
+    }
+}
+
+priv fn draw_head(t: daw.TrackFile, i: u64, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets { left: 12.0, top: 10.0, right: 4.0, bottom: 4.0 } })
+    v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 5.0, style: st }) { mut v =>
+        fill(mut v, 0.0, 0.0, 4.0, LANE_H, rgb(track_color(i)))
+        fill(mut v, 0.0, LANE_H - 1.0, HEAD_W, 1.0, rgb(LINE))
+        v.text_box("name", t.name, .Fill, .Fixed { pt: 17.0 }, v.style(ink(13.0, ui.FACE_SEMIBOLD, TEXT)))
+        let kind = if t.kind == "midi" { "MIDI" } else { "Audio" }
+        v.text_box("kind", "$kind${if t.mute { ", muted" } else if t.solo { ", solo" } else { "" }}", .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_REGULAR, MUTED)))
+    }
+}
+
+priv fn draw_lane(t: Timeline, i: u64, mut v: ui.View<Msg>) {
+    v.stack("lane", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(LANE) }) }) { mut v =>
+        let step = bar_step(t, 20.0)
+        let bar = (t.left / t.bar()).to_u64() / step * step
+        while t.x_of(bar.to_f64() * t.bar()) < t.lane_w() {
+            fill(mut v, t.x_of(bar.to_f64() * t.bar()), 0.0, 1.0, LANE_H, rgb(BAR_LINE))
+            bar += step
+        }
+        fill(mut v, 0.0, LANE_H - 1.0, t.lane_w(), 1.0, rgb(LINE))
+        let look = v.style(ui.Style { opacity: if t.project.tracks[i].mute { 0.4 } else { 1.0 }, clip_children: true, pad: ui.Insets.zero() })
+        v.stack("clips", ui.Box { h: .Fill, style: look }) { mut v =>
+            for c in t.project.clips {
+                if c.track != i { continue }
+                let name = if c.takes.len() > 1 { "Comp of ${c.takes.len()} takes" } else { c.file.clone() }
+                draw_clip(t, frames_s(c.start), frames_s(c.start + c.frames), name, track_color(i), mut v)
+            }
+            for c in t.project.midi_clips { if c.track == i { draw_midi_clip(t, c, mut v) } }
+        }
+    }
+}
+
+/// Kept to just outside the lane, so that a long clip never makes an enormous rectangle. True if any of it shows.
+priv fn draw_clip(t: Timeline, from: f64, to: f64, name: str, color: u32, mut v: ui.View<Msg>) -> bool {
+    let x0 = std.f32.max(t.x_of(from), -8.0)
+    let x1 = std.f32.min(t.x_of(to), t.lane_w() + 8.0)
+    if x1 <= x0 { return false }
+    let body = ui.Color.over_srgb(rgb(LANE), rgb(color), 0.38)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, 3.0, x1 - x0, LANE_H - 7.0), fill: body, radius: 5.0, border_w: 1.0, border_color: rgb(color) })
+    if x1 - x0 > 30.0 { write_at(mut v, name, x0 + 7.0, 5.0, x1 - x0 - 12.0, 10.0, TEXT) }
+    true
+}
+
+/// Eight octaves from C1 share the height below the clip's name, as on the Mac.
+priv fn draw_midi_clip(t: Timeline, c: daw.MidiClipFile, mut v: ui.View<Msg>) {
+    let name = "${t.project.tracks[c.track].name}${if c.loop_len > 0 { " (loop)" } else { "" }}"
+    if !draw_clip(t, t.seconds(c.start), t.seconds(c.start + c.len), name, track_color(c.track), mut v) { return }
+    if c.loop_len > 0 {
+        let round = t.seconds(c.loop_len)
+        if (round * t.zoom).to_f32() < LEAST_ROUND { return }
+        let first = t.seconds(c.start + c.loop_len - c.offset)
+        let at = first + std.f64.max(std.f64.ceil((t.left - first) / round), 0.0) * round
+        while at < t.seconds(c.start + c.len) && t.x_of(at) < t.lane_w() {
+            fill(mut v, t.x_of(at), 4.0, 1.0, LANE_H - 9.0, rgb(LANE))
+            at += round
+        }
+    }
+    let per_tick = t.seconds(daw.PPQ) / daw.PPQ.to_f64()
+    let from = (t.left / per_tick).to_u64()
+    let to = ((t.left + t.lane_w().to_f64() / t.zoom) / per_tick).to_u64() + 1
+    for n in heard(c, from, to) {
+        let x0 = std.f32.max(t.x_of(t.seconds(n.start)), 0.0)
+        let x1 = std.f32.min(t.x_of(t.seconds(n.end)), t.lane_w())
+        let up = std.f32.clamp((n.pitch.to_f32() - 24.0) / 84.0, 0.0, 1.0)
+        fill(mut v, x0, 20.0 + (1.0 - up) * (LANE_H - 30.0), std.f32.max(x1 - x0 - 0.5, 1.5), 2.5, rgb(NOTE).with_alpha(if n.mute { 0.3 } else { 0.9 }), 1.0)
+    }
+}

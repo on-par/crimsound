@@ -7,7 +7,7 @@ need_blood = command -v blood >/dev/null || { echo "Blood not found: run make se
 # What `make compare` compares with.
 BASE ?= origin/main
 
-.PHONY: setup check test modules verify compare build remote-client run bundle app clean
+.PHONY: setup check test modules verify compare build remote-client run bundle app ios ios-device clean
 
 setup:
 	./scripts/setup.sh
@@ -44,6 +44,17 @@ bundle:
 
 app: bundle
 	open build/CrimSound.app
+
+xcode_ios = $(need_blood) && xcodebuild -quiet -project apps/ios/CrimSound.xcodeproj -scheme CrimSound -configuration Release -derivedDataPath build/ios
+
+# The iPhone app, for the simulator: build/ios/Build/Products/Release-iphonesimulator/CrimSound.app. These two need Xcode with
+# the iOS SDK, so `make verify` leaves them out.
+ios:
+	@$(xcode_ios) -destination 'generic/platform=iOS Simulator' build
+
+# That it builds for an iPhone too. It is not signed: to put it on yours, use Xcode, as the README says.
+ios-device:
+	@$(xcode_ios) -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 
 clean:
 	rm -rf build

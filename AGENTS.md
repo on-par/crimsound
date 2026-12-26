@@ -1,6 +1,6 @@
 # Working on CrimSound
 
-A macOS multitrack recorder and MIDI sequencer: a Blood UI over a CoreAudio engine in C. [README.md](README.md) says what the app does. This file says where things are and how several agents can change them at once.
+A macOS multitrack recorder and MIDI sequencer: a Blood UI over a CoreAudio engine in C, and an iPhone app that goes with it. [README.md](README.md) says what the app does. This file says where things are and how several agents can change them at once.
 
 ## Before you call it done
 
@@ -8,7 +8,7 @@ A macOS multitrack recorder and MIDI sequencer: a Blood UI over a CoreAudio engi
 make verify    # check, tests, module uses, build
 ```
 
-It must pass. It needs no window and no audio device. `make test` alone takes seconds. If a change should change nothing, as when files move, commit it and run this too:
+It must pass. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs `make verify` on every pull request too, but only while the repository is public (`.github/workflows/verify.yml`): a skipped check has checked nothing. If a change should change nothing, as when files move, commit it and run this too:
 
 ```sh
 make compare              # BASE=origin/main unless you name another commit
@@ -16,21 +16,23 @@ make compare              # BASE=origin/main unless you name another commit
 
 It builds, tests, bundles and starts the app as it was at `BASE` and as it is at `HEAD`, and fails if the files, tests, module uses, machine code, bundle or launch differ. It opens CrimSound's window a few times, with settings of its own. `NO_LAUNCH=1` leaves that out: then nothing checks how the app finds its icon and its project from the folder it starts in.
 
+`make verify` checks and tests the Blood code of the iPhone app, but does not build that app, which needs Xcode with the iOS SDK. After a change to `apps/ios`, `packages/session` or `packages/dsp`, run `make ios` and `make ios-device` too.
+
 What is drawn or heard has no tests: say so in the pull request, and say what you tried in the app (`make run`).
 
 ## Modules
 
-`apps/` holds the programs, each a Blood package: the Mac app, in `apps/mac`, and a test client for its remote control, in `apps/remote-client`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
+`apps/` holds the programs, each a Blood package: the Mac app in `apps/mac`, the iPhone app in `apps/ios`, and a test client for the Mac's remote control in `apps/remote-client`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
 
 A module is a folder. One stream of work should stay inside one or two of them.
 
 | Folder | What is in it | C code that goes with it, in `apps/mac/ffi` |
 |---|---|---|
 | `packages/dsp` | Effects, synth, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
-| `packages/session` | A project without an app: reading, checking and writing `project.json`, its limits, and the settings it stores by name or number. No service, no C, no UI | |
+| `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. No service, no C, no UI | |
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `output.c`, `delays.c`, `master.c`, `resample.c` |
-| `apps/mac/src/app` | `state` (the session), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
+| `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
 | `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing | `clips.c`, `stream.c` |
@@ -46,6 +48,8 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project | |
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
+| `apps/ios/src/app` | The iPhone app's state, and the functions UIKit calls | in `apps/ios/host`: `main.m`, `metal.m` |
+| `apps/ios/src/timeline` | Its timeline: tracks, clips, notes, scrolling and zoom | |
 
 `*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out.
 
@@ -60,7 +64,7 @@ A message goes into the feature's `messages.blood` and nowhere else:
 
 Views send it as `.Roll(.Zoom { ... })`.
 
-State goes into the feature's own struct, as `Roll` and `Export` do, not as another loose field of `State`.
+State goes into the feature's own struct, as `Roll` and `Export` do, not as another loose field of `State`. What a project saves of the music goes into `Session` in `packages/session`, which is `State.session`. What the engine knows of a source is in `State.loaded`, by its place in `Session.sources`, and a strip's meter in `State.meters`, by its bus number: whatever adds a source or moves tracks sees to both.
 
 A new feature is a new folder with a `messages.blood`, one line per `match` in `apps/mac/src/app/msg.blood` and `apps/mac/src/app/update.blood`, and a row in the table above.
 
@@ -71,7 +75,7 @@ Tests go beside the code as `*_tests.blood`.
 - Give each stream its own git worktree. The store (`.blood/`), `build/` and `projects/` are inside it, so builds do not disturb each other. Settings and recovery files in `~/Library/Application Support/CrimSound` are shared, so run one app at a time.
 - These files are shared by every feature. Make small additions, do not reorder or reformat, and merge changes to them early:
   - `apps/mac/src/app/state.blood`, `msg.blood`, `update.blood`, `commands.blood`
-  - `packages/session/project_file.blood`, the saved format, and `apps/mac/src/project/project.blood`, which fills it and reads it into the session
+  - `packages/session/project_file.blood`, the saved format, `session.blood`, what the app holds of it, and `session_file.blood`, which turns one into the other. `apps/mac/src/project/project.blood` adds what only the app has
   - `apps/mac/src/engine/audio.blood` with `apps/mac/ffi/daw_audio.h` and `internal.h`. A struct or function in both must change in both
   - `apps/mac/package.blood`: C files are one to a line, sorted
 - A change to one of those that is more than an addition is a stream of its own. Land it first.
@@ -79,9 +83,10 @@ Tests go beside the code as `*_tests.blood`.
 
 ## What Blood does that may surprise you
 
-- Everything is in the one namespace `daw`, across all folders and the package. There are no imports. A name can be declared once per package, `priv` or not, tests included.
+- The Mac app and `packages/` are in the one namespace `daw`, across all folders. There are no imports. A name can be declared once per package, `priv` or not, tests included. The iPhone app has a namespace of its own, `companion`, and writes `daw.read_project`.
 - `blood check` accepts a package that uses names its `package.blood` does not depend on. `scripts/check-modules.sh` is what refuses it.
 - Only the `@export`s of the program's own package are linked. That is why `apps/mac/src/engine/roots.blood` exists.
 - A `pub` method on another package's type cannot be called with a dot. Write a plain function.
+- Blood's UIKit host, `ui.ios.Surface` with `BloodViewController`, follows one finger. `View.on_drag` gets its moves in both directions, `v.scroll` only the vertical ones. `apps/ios/host/main.m` adds the pinch, as an event of its own.
 - The repository's root has no package, so there `blood build` needs the entry: `blood build daw.main`. `blood check` and `blood test` cover every app and package.
 - `blood guide list` has the language's documentation, offline. `blood map PATH --sig` prints what a file offers.

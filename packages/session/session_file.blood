@@ -1,0 +1,206 @@
+/// The session to and from the project file. What a project keeps of how an app edits it, such as its export
+/// settings, is not in the session: whoever writes a file for an existing project carries that over.
+namespace daw
+
+priv fn note_files(notes: Vec<Note>) -> Vec<NoteFile> { [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in notes] }
+
+priv fn notes_of(files: Vec<NoteFile>) -> Vec<Note> { [Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in files] }
+
+priv fn control_files(controls: Vec<Control>) -> Vec<ControlFile> { [ControlFile { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in controls] }
+
+priv fn controls_of(files: Vec<ControlFile>) -> Vec<Control> {
+    let out = [Control { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in files]
+    sort_controls(mut out)
+    out
+}
+
+priv fn insert_files(inserts: Vec<Insert>) -> Vec<InsertFile> {
+    [InsertFile { slot: x.slot, id: x.id.clone(), name: x.name.clone(), bypass: x.bypass, state: x.state.clone() } for x in inserts]
+}
+
+/// The inserts of a strip, not running yet.
+priv fn inserts_of(files: Vec<InsertFile>) -> Vec<Insert> {
+    [Insert { slot: x.slot, id: x.id.clone(), name: x.name.clone(), bypass: x.bypass, state: x.state.clone() } for x in files]
+}
+
+priv fn auto_files(autos: Vec<AutoLane>) -> Vec<AutoFile> {
+    let out: Vec<AutoFile> = []
+    for a in autos {
+        let points = [PointFile { at: p.at, value: p.value, curve: p.curve } for p in a.points]
+        out.push(AutoFile { kind: a.target.kind, slot: a.target.slot, param: a.target.param, name: a.name.clone(), hand: a.hand, points })
+    }
+    out
+}
+
+priv fn lanes_of(files: Vec<AutoFile>) -> Vec<AutoLane> {
+    let out: Vec<AutoLane> = []
+    for a in files {
+        let points = [AutoPoint { at: p.at, value: p.value, curve: p.curve } for p in a.points]
+        out.push(AutoLane { target: Target { kind: a.kind, slot: a.slot, param: a.param }, name: a.name.clone(), hand: std.f32.clamp(a.hand, 0.0, 1.0), points })
+    }
+    out
+}
+
+priv fn clip_file(sources: Vec<Source>, c: Clip) -> ClipFile {
+    let takes = [TakeFile { file: sources[t.source].file.clone(), src: t.src, frames: t.frames, at: t.at, gain_db: t.gain_db } for t in c.takes]
+    let comp = [SegFile { from: g.from, take: if g.take == SILENCE { -1 } else { g.take.to_i64() } } for g in c.comp]
+    ClipFile {
+        track: c.track, file: takes[0].file.clone(), start: c.start, frames: c.frames, offset: c.offset, gain_db: c.gain_db
+        fade_in: c.fade_in, fade_out: c.fade_out, in_curve: c.in_curve, out_curve: c.out_curve, cross_curve: c.cross_curve
+        in_skip: c.in_skip, out_skip: c.out_skip, link: c.link, takes, comp
+    }
+}
+
+/// A strip as the file has it, with the states of its plugins.
+pub fn track_file(t: Track) -> TrackFile {
+    let sends: Vec<SendFile> = []
+    for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
+    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: insert_files(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: auto_files(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor) }
+}
+
+/// The strip for a stored one, with exactly `auxes` sends whatever the file held.
+priv fn strip_of(t: TrackFile, auxes: u64) -> Track {
+    let sends = Vec.filled<Send>(auxes, Send {})
+    for a in 0..std.num.min(auxes, t.sends.len()) {
+        sends[a] = Send { db: std.f32.clamp(t.sends[a].db, DB_FLOOR, DB_TOP), pre: t.sends[a].pre }
+    }
+    let out = Track {
+        name: t.name.clone()
+        uid: t.uid
+        kind: if t.kind == "midi" { TrackKind.Midi } else { TrackKind.Audio }
+        synth: t.synth.clamped()
+        db: std.f32.clamp(t.db, DB_FLOOR, DB_TOP)
+        pan: std.f32.clamp(t.pan, -1.0, 1.0)
+        mute: t.mute
+        solo: t.solo
+        fx: t.fx.clamped()
+        sends
+        inserts: inserts_of(t.inserts)
+        autos: lanes_of(t.autos)
+        auto_mode: mode_named(t.auto_mode) ?? .Read
+        show_auto: t.show_auto
+        show_takes: t.show_takes
+        midi_from: t.midi_from.clone()
+        midi_channel: t.midi_channel
+        input: t.input
+        stereo: t.stereo
+        monitor: monitor_named(t.monitor) ?? .Off
+    }
+    if t.rack < RACK_FORM { out.renew_rack() }
+    out
+}
+
+/// The project file of a session, with defaults for what is not in it: `export`, `snap`, `record_offset_ms`,
+/// `loop_merge` and `roll`.
+pub fn project_of(s: Session) -> ProjectFile {
+    let midi_clips: Vec<MidiClipFile> = []
+    for c in s.midi_clips {
+        let takes = [MidiTakeFile { notes: note_files(t.notes), controls: control_files(t.controls) } for t in c.takes]
+        midi_clips.push(MidiClipFile { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: note_files(c.notes), controls: control_files(c.controls), takes, take: c.take })
+    }
+    ProjectFile {
+        version: PROJECT_VERSION
+        bpm: s.bpm
+        metronome: s.metronome
+        count_in: s.count_in
+        loop_on: s.loop_on
+        loop_from: s.loop_from
+        loop_to: s.loop_to
+        master_db: s.master.db
+        master_fx: s.master.fx
+        master_inserts: insert_files(s.master.inserts)
+        master_rack: RACK_FORM
+        loudness_auto: s.loudness_auto
+        master_pan: s.master.pan
+        master_autos: auto_files(s.master.autos)
+        master_auto_mode: mode_key(s.master.auto_mode)
+        master_show_auto: s.master.show_auto
+        limiter: s.limiter
+        auxes: [track_file(t) for t in s.auxes]
+        tracks: [track_file(t) for t in s.tracks]
+        clips: [clip_file(s.sources, c) for c in s.clips]
+        midi_clips
+    }
+}
+
+/// The session of a project that `read_project` has checked, for whoever does not open its audio: a file
+/// counts as long as its clips need it.
+pub fn session_of(p: ProjectFile) -> Session {
+    let s = Session { tracks: [], auxes: [], master: Track { name: "Master" } }
+    s.take_transport(p)
+    s.take_strips(p)
+    let from: Vec<Vec<u64>> = []
+    for c in p.clips {
+        let places: Vec<u64> = []
+        for (file, frames) in c.files() {
+            let ix = s.source_named(file) ?? s.sources.len()
+            if ix == s.sources.len() { s.sources.push(Source { file: file.clone(), frames }) }
+            s.sources[ix].frames = std.num.max(s.sources[ix].frames, frames)
+            places.push(ix)
+        }
+        from.push(places)
+    }
+    for i in 0..p.clips.len() { s.clips.push(clip_of(p.clips[i], p.version, s.sources, from[i])) }
+    for c in p.midi_clips { s.midi_clips.push(midi_clip_of(c)) }
+    s
+}
+
+/// The loop, the clicks and the loudness meter, which undo leaves alone.
+pub fn Session.take_transport(mut s: Session, p: ProjectFile) {
+    s.metronome = p.metronome
+    s.count_in = p.count_in
+    s.loop_on = p.loop_on
+    s.loop_from = p.loop_from
+    s.loop_to = std.num.max(p.loop_to, p.loop_from + 1)
+    s.loudness_auto = p.loudness_auto
+}
+
+/// The strips of a project, whose plugins are not running yet, its limiter and its tempo.
+pub fn Session.take_strips(mut s: Session, p: ProjectFile) {
+    s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
+    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), pan: std.f32.clamp(p.master_pan, -1.0, 1.0), fx: p.master_fx.clamped(), inserts: inserts_of(p.master_inserts), autos: lanes_of(p.master_autos), auto_mode: mode_named(p.master_auto_mode) ?? .Read, show_auto: p.master_show_auto }
+    if p.master_rack < RACK_FORM { s.master.renew_rack() }
+    s.limiter = p.limiter.clamped()
+    s.auxes = if p.auxes.is_empty() { default_auxes() } else { [strip_of(t, 0) for t in p.auxes] }
+    s.tracks = [strip_of(t, s.auxes.len()) for t in p.tracks]
+    number_tracks(mut s)
+}
+
+/// The files a clip needs, take by take, and how far into them it reaches.
+pub fn ClipFile.files(c: ClipFile) -> Vec<(str, u64)> {
+    if c.takes.is_empty() { [(c.file.clone(), c.frames)] } else { [(t.file.clone(), t.src + t.frames) for t in c.takes] }
+}
+
+/// The clip of a project of some version. `from` has the place in `sources` of each of its `files`.
+pub fn clip_of(c: ClipFile, version: u64, sources: Vec<Source>, from: Vec<u64>) -> Clip {
+    let takes: Vec<Take> = []
+    for i in 0..c.takes.len() {
+        let t = c.takes[i]
+        let most = sources[from[i]].frames
+        let src = std.num.min(t.src, most)
+        takes.push(Take { source: from[i], src, frames: std.num.min(t.frames, most - src), at: t.at, gain_db: std.f32.clamp(t.gain_db, -120.0, 120.0) })
+    }
+    let comp = [Seg { from: g.from, take: if g.take < 0 { SILENCE } else { g.take.to_u64() } } for g in c.comp]
+    let frames = c.frames
+    if takes.is_empty() {
+        let most = sources[from[0]].frames
+        // Before version 4 a clip was always as long as its file.
+        frames = if version >= 4 { std.num.min(c.frames, most) } else { most }
+        takes.push(Take { source: from[0], frames: most })
+        comp.push(Seg { from: 0, take: 0 })
+    }
+    let clip = Clip {
+        track: c.track, start: c.start, frames, offset: c.offset, gain_db: std.f32.clamp(c.gain_db, CLIP_DB_MIN, CLIP_DB_MAX)
+        fade_in: c.fade_in, fade_out: c.fade_out, in_curve: c.in_curve, out_curve: c.out_curve, cross_curve: c.cross_curve
+        in_skip: c.in_skip, out_skip: c.out_skip, link: c.link, takes, comp
+    }
+    clip.fit_fades(true, true)
+    clip
+}
+
+pub fn midi_clip_of(c: MidiClipFile) -> MidiClip {
+    let takes = [MidiTake { notes: notes_of(t.notes), controls: controls_of(t.controls) } for t in c.takes]
+    let clip = MidiClip { track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: notes_of(c.notes), controls: controls_of(c.controls), takes, take: c.take }
+    clip.tidy()
+    clip
+}

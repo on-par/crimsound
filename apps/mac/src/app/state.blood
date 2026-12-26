@@ -1,65 +1,15 @@
-/// The session: tracks, returns, clips, transport settings and what the engine last reported.
+/// The app's state: the session, how it is shown and edited, and what the engine last reported.
 namespace daw
 
-/// How much of a track feeds one aux return, tapped before or after the track's fader.
-@derive(Copy)
-pub struct Send { db: f32 = DB_FLOOR, pre: bool = false }
-
-/// What a track holds: takes, or notes for its instrument.
-@derive(Copy, Eq)
-pub enum TrackKind { Audio, Midi }
-
-/// A mixer strip. The aux returns and the master are strips too: they never arm and have no sends.
-pub struct Track {
-    name: str
-    /// Tells tracks apart whatever their order.
-    uid: u64 = 0
-    kind: TrackKind = .Audio
-    db: f32 = 0.0
-    pan: f32 = 0.0
-    mute: bool = false
-    solo: bool = false
-    arm: bool = false
-    /// What an audio track records: this channel of the input, from 0, or it and the next.
-    input: u32 = 0
-    stereo: bool = false
-    monitor: Monitor = .Off
-    fx: FxParams = FxParams {}
-    /// One per aux return, in the same order.
-    sends: Vec<Send> = []
-    /// The built-in instrument of a MIDI track, silent while a plugin is in `INSTRUMENT_SLOT`.
-    synth: SynthParams = SynthParams {}
-    /// What a MIDI track listens to: the CoreMIDI source of this name, or all, and a channel from 1, or all.
-    midi_from: str = ""
-    midi_channel: u32 = 0
-    /// Plugins that follow the rack, and a MIDI track's plugin instrument.
-    inserts: Vec<Insert> = []
-    autos: Vec<AutoLane> = []
-    auto_mode: AutoMode = .Read
-    /// Whether the track's automation and take lanes are unfolded.
-    show_auto: bool = false
-    show_takes: bool = false
-    meter: Levels = Levels {}
-    /// The meter's peaks, held for a while, and how long ago they were reached, in ms.
-    hold_l: f32 = 0.0
-    hold_r: f32 = 0.0
-    held_l: u64 = 0
-    held_r: u64 = 0
-    /// It has gone over 0 dBFS since the light was last put out.
-    clipped: bool = false
-}
-
+/// `session` is what a project saves of the music. The rest is the app's, though a project also keeps some
+/// of how it edits: `export`, `snap`, `roll`, `record.offset_ms` and `record.loop_merge`.
 pub struct State {
-    tracks: Vec<Track>
-    auxes: Vec<Track>
-    master: Track
-    sources: Vec<Source> = []
-    clips: Vec<Clip> = []
-    midi_clips: Vec<MidiClip> = []
-    limiter: LimiterParams = LimiterParams {}
+    session: Session
+    /// What the engine has of each of the session's sources, in the same order.
+    loaded: Vec<Loaded> = []
+    /// By bus number.
+    meters: Vec<StripMeter> = new_meters()
     readout: MasterReadout = MasterReadout {}
-    /// Whether the loudness meter starts afresh whenever playback does.
-    loudness_auto: bool = false
     export: Export = Export {}
     /// The bus in the inspector and the rack, and which panels are open. The piano roll takes the
     /// mixer's place.
@@ -80,8 +30,6 @@ pub struct State {
     tool: ArrangeTool = .Pointer
     snap: Snap = .Adaptive
     rename: Option<Rename> = .None
-    /// For the next track.
-    next_uid: u64 = 1
     /// For a MIDI track's rack: its effects instead of its instrument.
     show_fx: bool = false
     synth_page: SynthPage = .Sound
@@ -115,14 +63,6 @@ pub struct State {
     /// Musical typing, and the MIDI octave its A key plays in.
     typing: bool = false
     octave: u32 = 5
-    bpm: f32 = 120.0
-    metronome: bool = false
-    /// A bar of clicks before a take.
-    count_in: bool = false
-    loop_on: bool = false
-    /// Loop region in whole bars, end exclusive.
-    loop_from: u64 = 0
-    loop_to: u64 = 4
     /// Left edge of the arrange view in frames, its zoom in points per second, and its width.
     view_start: u64 = 0
     pps: f32 = 48.0
@@ -201,43 +141,12 @@ pub struct Pace {
     longest_ms: u64 = 0
 }
 
-pub fn State.new() -> State {
-    let tracks: Vec<Track> = []
-    let auxes = default_auxes()
-    for i in 1..=2u64 { tracks.push(new_track(.Audio, i, auxes.len())) }
-    tracks.push(new_track(.Midi, 1, auxes.len()))
-    let s = State { tracks, auxes, master: Track { name: "Master" }, message: "Ready" }
-    number_tracks(mut s)
-    s
-}
+pub fn State.new() -> State { State { session: Session.new(), message: "Ready" } }
 
-/// Adding a return here, up to `MAX_AUXES`, gives it a strip and every track a send to it.
-pub fn default_auxes() -> Vec<Track> {
-    let delay = DelayParams { on: true, mix: 1.0, ..DelayParams {} }
-    let reverb = ReverbParams { on: true, mix: 1.0, ..ReverbParams {} }
-    [
-        Track { name: "Aux 1 Delay", fx: FxParams { delay, ..FxParams {} } },
-        Track { name: "Aux 2 Reverb", fx: FxParams { reverb, ..FxParams {} } },
-    ]
-}
-
-pub fn new_track(kind: TrackKind, number: u64, auxes: u64) -> Track {
-    Track { name: "${if kind == .Midi { "MIDI" } else { "Audio" }} $number", kind, sends: Vec.filled<Send>(auxes, Send {}) }
-}
-
-/// The number for the next new track of a kind.
-pub fn State.next_number(s: State, kind: TrackKind) -> u64 {
-    let n: u64 = 1
-    for t in s.tracks { if t.kind == kind { n += 1 } }
-    n
-}
-
-pub fn State.strip(s: State, bus: u64) -> view Track from { s } {
-    if bus == MASTER_BUS { s.master } else if bus >= AUX_BUS { s.auxes[bus - AUX_BUS] } else { s.tracks[bus] }
-}
+pub fn State.strip(s: State, bus: u64) -> view Track from { s } { s.session.strip(bus) }
 
 pub fn change_strip(mut s: State, bus: u64, change: (mut Track) -> ()) {
-    if bus == MASTER_BUS { change(mut s.master) } else if bus >= AUX_BUS { change(mut s.auxes[bus - AUX_BUS]) } else { change(mut s.tracks[bus]) }
+    if bus == MASTER_BUS { change(mut s.session.master) } else if bus >= AUX_BUS { change(mut s.session.auxes[bus - AUX_BUS]) } else { change(mut s.session.tracks[bus]) }
 }
 
 /// A bus's place in the colour cycle, apart from the master.
@@ -245,7 +154,7 @@ pub fn bus_color(bus: u64) -> u32 {
     if bus == MASTER_BUS { TEXT } else if bus >= AUX_BUS { aux_color(bus - AUX_BUS) } else { track_color(bus) }
 }
 
-pub fn State.beat_frames(s: State) -> f64 { SAMPLE_RATE * 60.0 / s.bpm.to_f64() }
+pub fn State.beat_frames(s: State) -> f64 { s.session.beat_frames() }
 
 pub fn State.bar_frames(s: State) -> f64 { s.beat_frames() * BEATS_PER_BAR.to_f64() }
 
@@ -254,8 +163,8 @@ pub fn State.bar_start(s: State, bar: u64) -> u64 { std.f64.round(s.bar_frames()
 /// What the scrubber spans: at least 32 bars, and always past the last clip and the playhead.
 pub fn State.song_frames(s: State) -> u64 {
     let end = std.num.max(s.bar_start(32), s.engine.position)
-    for c in s.clips { end = std.num.max(end, c.end()) }
-    for c in s.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
+    for c in s.session.clips { end = std.num.max(end, c.end()) }
+    for c in s.session.midi_clips { end = std.num.max(end, s.frames_of(c.end())) }
     end
 }
 
@@ -272,23 +181,12 @@ pub fn State.frame_at(s: State, x: f32) -> u64 {
 
 /// True while something on screen moves between user actions.
 pub fn State.animates(s: State) -> bool {
-    if s.engine.playing != 0 || s.engine.recording != 0 || s.engine.input_open != 0 || s.export.running() || s.export.waits_ms > 0 || s.readout.limiter_db > 0.05 || s.touch.is_some() || s.history.open.is_some() || s.master.moves() { return true }
-    for t in s.tracks { if t.moves() { return true } }
-    for t in s.auxes { if t.moves() { return true } }
+    if s.engine.playing != 0 || s.engine.recording != 0 || s.engine.input_open != 0 || s.export.running() || s.export.waits_ms > 0 || s.readout.limiter_db > 0.05 || s.touch.is_some() || s.history.open.is_some() { return true }
+    for m in s.meters { if m.moves() { return true } }
     false
 }
 
-/// The numbers of every bus in use.
-pub fn State.buses(s: State) -> Vec<u64> {
-    let all: Vec<u64> = []
-    for i in 0..s.tracks.len() { all.push(i) }
-    for a in 0..s.auxes.len() { all.push(AUX_BUS + a) }
-    all.push(MASTER_BUS)
-    all
-}
-
-/// True while the strip's meters are above the bottom of their scales.
-priv fn Track.moves(t: Track) -> bool { t.hold_l > 0.003 || t.hold_r > 0.003 || t.meter.reduction_db > 0.05 }
+pub fn State.buses(s: State) -> Vec<u64> { s.session.buses() }
 
 /// Meters run from -48 to 0 dB.
 pub fn meter_ratio(db: f32) -> f32 { std.f32.clamp((db + 48.0) / 48.0, 0.0, 1.0) }
@@ -298,8 +196,6 @@ pub fn scale_of(gain: f32) -> f32 {
     if gain <= 0.001 { return 0.0 }
     meter_ratio(20.0 * std.f32.log10(gain))
 }
-
-pub fn db_ratio(db: f32) -> f32 { std.f32.clamp((db - DB_FLOOR) / (DB_TOP - DB_FLOOR), 0.0, 1.0) }
 
 pub fn db_text(db: f32) -> str { if db <= DB_FLOOR { "-inf" } else { std.text.fmt_f32_fixed(db, 1) } }
 

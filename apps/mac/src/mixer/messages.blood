@@ -30,7 +30,7 @@ pub fn edit_strip(mut s: State, bus: u64, change: (mut Track) -> ()) needs { Aud
 
 pub fn set_fx(mut s: State, bus: u64, fx: FxParams) needs { Audio } {
     change_strip(mut s, bus) { mut t => t.fx = fx }
-    let status = sync_fx(fx, bus, s.bpm)
+    let status = sync_fx(fx, bus, s.session.bpm)
     if status != 0 { s.message = "No memory for this delay or reverb (status $status)" }
 }
 
@@ -43,8 +43,8 @@ pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { 
     }
     if target.kind == LIMITER {
         let x = limiter_range(target.param).at(height)
-        if target.param == DRIVE_IX { s.limiter.drive_db = x } else { s.limiter.ceiling_db = x }
-        Audio.set_limiter(s.limiter)
+        if target.param == DRIVE_IX { s.session.limiter.drive_db = x } else { s.session.limiter.ceiling_db = x }
+        Audio.set_limiter(s.session.limiter)
         return
     }
     change_strip(mut s, bus) { mut t => t.set_height(target, height) }
@@ -53,7 +53,7 @@ pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { 
         let fx = s.strip(bus).fx
         set_fx(mut s, bus, fx)
     }
-    else if target.kind == SYNTH { Audio.midi_set_synth(bus.to_u32(), s.tracks[bus].synth) }
+    else if target.kind == SYNTH { Audio.midi_set_synth(bus.to_u32(), s.session.tracks[bus].synth) }
     else { sync_strip(s.strip(bus), bus) }
 }
 
@@ -70,7 +70,7 @@ pub fn MixerMsg.gesture(m: MixerMsg, s: State) -> Option<Gesture> {
     match m {
         .Set { bus, target, .. } | .Turn { bus, target, .. } => .Some(.Control { bus, target })
         // A switch is a step of its own, and so is each of the other settings.
-        .Limiter { params } => if params.on != s.limiter.on { .None } else { .Some(.Limiter { param: if params.release_ms != s.limiter.release_ms { 3 } else if params.lookahead_ms != s.limiter.lookahead_ms { 4 } else { s.open_param() } }) }
+        .Limiter { params } => if params.on != s.session.limiter.on { .None } else { .Some(.Limiter { param: if params.release_ms != s.session.limiter.release_ms { 3 } else if params.lookahead_ms != s.session.limiter.lookahead_ms { 4 } else { s.open_param() } }) }
         _ => .None
     }
 }
@@ -95,14 +95,14 @@ pub fn update_mixer(mut s: State, move m: MixerMsg) needs { Audio, std.sys.Fs, s
         .Set { bus, target, height } => move_control(mut s, bus, target, height)
         .Turn { bus, target, begins, by } => turn_control(mut s, bus, target, begins, by)
         .Release => release(mut s)
-        .SendPre { track, aux } => { s.tracks[track].sends[aux].pre = !s.tracks[track].sends[aux].pre; sync_send(s, track, aux) }
-        .Limiter { params } => { s.limiter = params; Audio.set_limiter(params) }
+        .SendPre { track, aux } => { s.session.tracks[track].sends[aux].pre = !s.session.tracks[track].sends[aux].pre; sync_send(s, track, aux) }
+        .Limiter { params } => { s.session.limiter = params; Audio.set_limiter(params) }
         .ResetLoudness => Audio.reset_loudness()
-        .ResetClip { bus } => change_strip(mut s, bus) { mut t => t.clipped = false }
-        .AutoResetLoudness => s.loudness_auto = !s.loudness_auto
+        .ResetClip { bus } => s.meters[bus].clipped = false
+        .AutoResetLoudness => s.session.loudness_auto = !s.session.loudness_auto
         .Inspect { bus } => s.focus = bus
         .PageMixer { by } => {
-            let most = s.tracks.len().saturating_sub(s.strips_shown()).to_i64()
+            let most = s.session.tracks.len().saturating_sub(s.strips_shown()).to_i64()
             s.first_strip = std.num.clamp(s.first_strip.to_i64() + by, 0, most).to_u64()
         }
     }

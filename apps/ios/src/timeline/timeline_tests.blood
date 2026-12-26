@@ -1,0 +1,73 @@
+namespace companion
+
+/// 120 bpm, so a bar takes two seconds. Two tracks, the second with a clip of two bars that repeats one.
+priv const SONG: str = r#"{"version":7,"bpm":120,"metronome":false,"loop_on":false,"loop_from":0,"loop_to":4,"master_db":0,
+"tracks":[{"name":"Voice","kind":"audio","db":0,"pan":0,"mute":false,"solo":false},{"name":"Keys","kind":"midi","db":0,"pan":0,"mute":false,"solo":false}],
+"clips":[{"track":0,"file":"voice.wav","start":0,"frames":1920000}],
+"midi_clips":[{"track":1,"start":3840,"len":7680,"offset":960,"loop_len":3840,"notes":[{"start":0,"len":480,"pitch":60,"velocity":90},{"start":3360,"len":960,"pitch":64,"velocity":90,"mute":true}]}]}"#
+
+priv fn song() -> Timeline fails { std.Malformed, std.json.Bad, daw.Newer } {
+    let t = Timeline { project: daw.read_project(SONG)? }
+    t.resize(HEAD_W + 320.0, BAR_H + RULER_H + 100.0)
+    t
+}
+
+test "a project opens at its beginning with eight bars in view" {
+    let t = song()?
+    assert t.left == 0.0 && t.top == 0.0
+    assert t.zoom == 20.0
+    assert t.end() == 40.0
+}
+
+test "a drag moves the project with the finger and stops at its ends" {
+    let t = song()?
+    update_timeline(mut t, .Pan { kind: .Start, dx: 0.0, dy: 0.0 })
+    update_timeline(mut t, .Pan { kind: .Move, dx: -100.0, dy: -30.0 })
+    assert t.left == 5.0 && t.top == 30.0
+    update_timeline(mut t, .Pan { kind: .Move, dx: -9000.0, dy: -9000.0 })
+    assert t.left == 26.0 && t.top == 68.0
+    update_timeline(mut t, .Pan { kind: .Move, dx: 9000.0, dy: 9000.0 })
+    assert t.left == 0.0 && t.top == 0.0
+}
+
+test "a pinch keeps the time that was between the fingers between them" {
+    let t = song()?
+    update_timeline(mut t, .Pinch { first: true, scale: 1.0, x: HEAD_W + 200.0 })
+    update_timeline(mut t, .Pinch { first: false, scale: 4.0, x: HEAD_W + 160.0 })
+    assert t.zoom == 80.0
+    assert t.x_of(10.0) == 160.0
+}
+
+test "a pinch zooms out no further than the whole project" {
+    let t = song()?
+    update_timeline(mut t, .Pinch { first: true, scale: 1.0, x: HEAD_W + 160.0 })
+    update_timeline(mut t, .Pinch { first: false, scale: 0.0, x: HEAD_W + 160.0 })
+    assert t.left == 0.0
+    assert t.x_of(t.end() + t.bar()) == 320.0
+}
+
+test "a repeating clip is heard from its offset, and its notes end with each round" {
+    let t = song()?
+    let notes = heard(t.project.midi_clips[0], 0, 20_000)
+    let starts = [n.start for n in notes]
+    let ends = [n.end for n in notes]
+    assert starts == [6240, 6720, 10080, 10560]
+    assert ends == [6720, 7200, 10560, 11040]
+    assert notes[0].mute && !notes[1].mute
+    assert heard(t.project.midi_clips[0], 7000, 7100).len() == 1
+}
+
+test "a project that is damaged or newer is refused with the reason" {
+    assert open_project("{").refused.contains("damaged")
+    assert open_project(r#"{"version":99}"#).refused.contains("version 99")
+    assert open_project(SONG).timeline is .Some(_)
+}
+
+test "a drag that a pinch takes over from ends after the pinch began, and does not end it" {
+    let t = song()?
+    update_timeline(mut t, .Pan { kind: .Start, dx: 0.0, dy: 0.0 })
+    update_timeline(mut t, .Pinch { first: true, scale: 1.0, x: HEAD_W })
+    update_timeline(mut t, .Pan { kind: .Cancel, dx: 50.0, dy: 0.0 })
+    update_timeline(mut t, .Pinch { first: false, scale: 2.0, x: HEAD_W })
+    assert t.zoom == 40.0
+}

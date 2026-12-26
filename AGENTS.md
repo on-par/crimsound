@@ -51,6 +51,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
 | `apps/ios/src/app` | The iPhone app's state, and the functions UIKit calls | in `apps/ios/host`: `main.m`, `metal.m` |
 | `apps/ios/src/timeline` | Its timeline: tracks, clips, notes, scrolling and zoom | |
+| `apps/ios/src/player` | Playing the project without a Mac: loading its audio, telling the engine what it is, the transport bar, the playhead, and which plugins are missed. `App.play_from` gives it another project | in `apps/ios/host`: `player.m`, the output on `AVAudioSession` and RemoteIO, and `absent.c`, what the engine asks for and an iPhone lacks. Xcode compiles these and `packages/engine/ffi` |
 
 `*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp`, `packages/engine` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out.
 

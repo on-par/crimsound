@@ -1,0 +1,22 @@
+// What plays a project on iPhone, besides the engine of packages/engine: the output in player.m, and in absent.c what
+// the engine asks a program for and an iPhone does not have.
+#pragma once
+#include "../../../packages/engine/ffi/daw_audio.h"
+
+#ifdef __OBJC__
+#import <Foundation/Foundation.h>
+
+// The project the app opens with. In the simulator the environment can name another folder.
+NSURL *player_project(void);
+
+// From now on `news` is called on the main thread when playback started without the app being asked, as after a call.
+void player_begin(void (^news)(void));
+#endif
+
+// What Blood calls, in ../src/player/engine.blood, besides the engine itself. All of it on the main thread.
+int32_t crimsound_player_play(void); // 0, or why there is no sound
+void crimsound_player_set_end(uint64_t frame);
+void crimsound_player_poll(DawStatus *out); // instead of daw_audio_poll
+// The folder of the project the app opens with, and in the simulator a file to export it to. Their lengths, 0 for none.
+int64_t crimsound_player_folder(uint8_t *out, size_t cap);
+int64_t crimsound_player_export(uint8_t *out, size_t cap);

@@ -25,13 +25,22 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 ## The iPhone app
 
-`apps/ios` is the beginning of a companion app. It shows the tracks, clips and notes of the example project in `apps/ios/example`, read only: drag to scroll, pinch to zoom. It needs iOS 17 or later.
+`apps/ios` is the beginning of a companion app. It shows the tracks, clips and notes of the example project in `apps/ios/example`, read only: drag to scroll, pinch to zoom. It plays them too, without a Mac, with the same engine as the Mac app, and goes on in the background. Tap or drag on the ruler to move the playhead. It needs iOS 17 or later.
+
+Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
 
 `make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
 
 ```sh
 xcrun simctl install booted build/ios/Build/Products/Release-iphonesimulator/CrimSound.app
 xcrun simctl launch booted com.onpar.crimsound.companion
+```
+
+In the simulator only, two variables help to compare it with the Mac app: `CRIMSOUND_PROJECT` is a project folder to open instead, and `CRIMSOUND_EXPORT` a WAV file to write its mix to, with the bit depth, tail and level of the project's export settings.
+
+```sh
+SIMCTL_CHILD_CRIMSOUND_PROJECT=/path/to/project SIMCTL_CHILD_CRIMSOUND_EXPORT=/path/to/mix.wav \
+    xcrun simctl launch booted com.onpar.crimsound.companion
 ```
 
 On an iPhone:

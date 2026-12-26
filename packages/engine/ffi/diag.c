@@ -29,6 +29,9 @@ static void on_malloc(uint32_t type, uintptr_t a, uintptr_t b, uintptr_t c, uint
 
 void diag_init(void) {
     atomic_store(&reset_at, AudioGetCurrentHostTime());
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    return; // apps for iPhone may not touch it
+#endif
     if (&malloc_logger == NULL) {
         daw_log("warn", "diag.init", 0, "libmalloc has no hook: allocations on the audio thread are not counted");
         return;
@@ -78,6 +81,9 @@ void daw_audio_diag_reset(void) {
     atomic_store(&longest_ns, 0);
     atomic_store(&most_load, 0);
     atomic_store(&reset_at, AudioGetCurrentHostTime());
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    return; // apps for iPhone may not touch it
+#endif
 }
 
 // Written through a volatile pointer: the compiler turns malloc and memset into calloc, whose pages are

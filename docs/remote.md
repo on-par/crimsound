@@ -7,11 +7,13 @@ A device on the local network can control CrimSound once it is paired. This is o
 | `packages/remote` | The messages, checked. Pure, and for both ends |
 | `apps/mac/ffi/remote.m` | Bonjour, TLS, keys, connections. Knows nothing of what the messages say |
 | `apps/mac/src/remote` | The settings page and the service. `remote_session.blood` alone turns commands into ordinary messages and the session into state |
+| `packages/remote-link` | The other end of the connection: finds Macs, pairs, keeps the keys. For the two below |
+| `apps/ios/src/remote` | The iPhone app's Remote page |
 | `apps/remote-client` | A client for the terminal |
 
 ## Who gets in
 
-Everything is encrypted and authenticated by TLS 1.2 from Network.framework, with a pre-shared key and a fresh key exchange (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`): a recording of the traffic stays unreadable even if a key gets out later. There is no cryptography of our own. Without a key the handshake fails, so no message is read or sent. Network.framework also offers suites without the fresh key exchange and cannot be told not to: whoever agrees on one of those is disconnected before the first message, and a device should do the same. Only devices on the local link can connect. Sessions are never resumed, or a forgotten device could come back.
+Everything is encrypted and authenticated by TLS 1.2 from Network.framework, with a pre-shared key and a fresh key exchange (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`): a recording of the traffic stays unreadable even if a key gets out later. There is no cryptography of our own. Without a key the handshake fails, so no message is read or sent. Network.framework also offers suites without the fresh key exchange and cannot be told not to: whoever agrees on one of those is disconnected before the first message, and `packages/remote-link` does the same. Only devices on the local link can connect. Sessions are never resumed, or a forgotten device could come back.
 
 **Pairing** has a Bonjour service and a port of its own, `_crimsound-pair._tcp`, which exist only while a code is on the screen: for two minutes, five connections or one device, whichever ends first. Closing the settings ends it too. The code is the key, with the identity `crimsound-pairing`. It is 80 random bits, in 16 letters, so that it cannot be found by trying even for someone who gets between the two. Case, spaces and dashes do not matter; O counts as 0, I and L as 1.
 
@@ -40,6 +42,7 @@ Each is its length in four bytes, the highest first, and then one JSON object in
 | `fader` | `track`, or 0 for the master, `db` | -60, which is silence, to 6 |
 | `pan` | `track`, `pan` | -1 to 1 |
 | `release` | | The fader or pan was let go |
+| `ping` | | Does nothing, and is answered even while the Mac is busy: whoever hears nothing can ask whether the Mac is still there |
 
 There is nothing else: no files, no projects, no plugins. The Mac's own rules hold, as if someone had clicked there.
 
@@ -48,6 +51,15 @@ There is nothing else: no files, no projects, no plugins. The Mac's own rules ho
 - `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`.
 - `meters`: `position`, and `meters` with `id` (0 for the master), `l` and `r`, about 15 times a second while they move. A device that is slow gets fewer, never old ones.
 - `answer`: `id`, and `why`, which is empty if the command was carried out, or `malformed`, `too long`, `version`, `unknown command`, `value`, `track`, `recording` (not during one), `busy` (the Mac asks something, or exports) or `failed`.
+
+## The iPhone's side
+
+- What is on the screen is the Mac's `state`, never what was asked for. While a finger holds a fader, an amber outline shows where the finger is, and the cap stays where the Mac has it. Commands of a drag go out one at a time, the next one after the answer, so that a slow network makes the fader coarser and not late. A refused command changes nothing and says why.
+- After 1.5 seconds without news it sends a `ping`. Without news for 2.5 seconds, it hides every control and says that there is no answer. After 8 it hangs up and connects again.
+- It connects by itself to a paired Mac, also after the network or the Mac was away, until **Leave**. When a Mac refuses its key three times in a row, it stops and says that it has to be paired again.
+- In the background iOS stops the app, so it hangs up before that and connects again afterwards. A take goes on without it.
+- It resolves the Mac's Bonjour name and connects to the address: a connection to the name itself goes on looking after TLS has failed, and never says that the key was refused.
+- Its keys are in the iPhone's keychain, for this device alone and only while it is unlocked, one for each Mac by its name.
 
 ## Trying it
 
@@ -60,4 +72,4 @@ build/remote-client knock     # what has to be refused
 build/remote-client forget
 ```
 
-`CRIMSOUND_REMOTE_LOCAL=1` in the app's environment keeps the service to this Mac and gives it a neutral name. `REMOTE_CLIENT=2` makes the client another device.
+`CRIMSOUND_REMOTE_LOCAL=1` in the app's environment keeps the service to this Mac and gives it a neutral name. `REMOTE_CLIENT=2` makes the client another device. The simulator shares the Mac's network, so the iPhone app finds the Mac there too.

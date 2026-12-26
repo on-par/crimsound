@@ -25,7 +25,10 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 ## The iPhone app
 
-`apps/ios` is the beginning of a companion app. It shows the tracks, clips and notes of the example project in `apps/ios/example`, read only: drag to scroll, pinch to zoom. It needs iOS 17 or later.
+`apps/ios` is the beginning of a companion app, for iOS 17 or later. It has two pages:
+
+- **Timeline** shows the tracks, clips and notes of the example project in `apps/ios/example`, read only: drag to scroll, pinch to zoom.
+- **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
 
 `make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
 
@@ -214,7 +217,7 @@ Drag the strip above the ruler to set the loop, and the ruler itself to move the
 
 The keys of paired devices are in your login keychain. After you replace CrimSound with another build, macOS may ask whether it may use them.
 
-There is no phone app yet. `make remote-client` builds a client for the terminal: see [docs/remote.md](docs/remote.md).
+The iPhone app has a page for this: see [The iPhone app](#the-iphone-app). `make remote-client` builds a client for the terminal: see [docs/remote.md](docs/remote.md).
 
 ## The code
 

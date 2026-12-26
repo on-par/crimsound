@@ -1,0 +1,48 @@
+/// Between the remote control's state and the connection in `packages/remote-link`.
+namespace companion
+
+/// Takes in all that is new: which Macs there are, what the connected one said, and how the connection is.
+pub fn Remote.listen(mut r: Remote, now: u64) needs { daw.RemoteWire } {
+    r.now = now
+    if !r.looking { return }
+    r.look_error = daw.RemoteWire.look_error()
+    r.macs = daw.found_macs()
+    r.paired = daw.paired_macs()
+    // Before the messages, or the last ones could be missed.
+    let status = daw.RemoteWire.state()
+    let room = Vec.filled<u8>(daw.MAX_REMOTE_NEWS, 0)
+    loop {
+        let n = daw.RemoteWire.next(mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
+        if n <= 0 { break }
+        r.hears(room.view_of()[0..n.to_u64()])
+    }
+    r.link_is(status)
+    r.step()
+}
+
+pub fn Remote.carry_out(mut r: Remote) needs { daw.RemoteWire } {
+    for act in std.mem.take(mut r.todo) {
+        match act {
+            .Look => {
+                let status = daw.RemoteWire.set_up(std.bytes.of_str("com.onpar.crimsound.remote"), daw.MAX_REMOTE_NEWS.to_u32())
+                if status != 0 { r.say("The keys of paired Macs cannot be read (status $status).") }
+                daw.RemoteWire.look(1)
+            }
+            .Connect { mac } => daw.RemoteWire.open(0, daw.WIRE_USE_KEY, std.bytes.of_str(mac), [])
+            .Pair { mac, code } => daw.RemoteWire.open(1, daw.WIRE_USE_CODE, std.bytes.of_str(mac), std.bytes.of_str(code))
+            .Send { text } => { let _ = daw.RemoteWire.send(std.bytes.of_str(text), 0) }
+            .Keep => {
+                let status = daw.RemoteWire.keep()
+                if status != 0 {
+                    r.leave()
+                    r.say("The key could not be kept (status $status), so this iPhone is not paired.")
+                }
+            }
+            .Forget { mac } => {
+                let status = daw.RemoteWire.forget(std.bytes.of_str(mac))
+                if status != 0 { r.say("The key could not be deleted (status $status).") }
+            }
+            .Close => daw.RemoteWire.close()
+        }
+    }
+}

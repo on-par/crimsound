@@ -23,6 +23,7 @@ void app_wake_ui(void); // window.m
 #define CONTROL_TYPE "_crimsound._tcp"
 #define PAIRING_TYPE "_crimsound-pair._tcp"
 #define PAIRING_ID "crimsound-pairing"
+#define SUITE ((tls_ciphersuite_t)TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256)
 #define KEYCHAIN_SERVICE @"dev.blood.daw.remote"
 // What the lasting id and key are derived for. A remote control has to use the same.
 #define ID_LABEL "EXPORTER-crimsound-remote-id"
@@ -167,11 +168,12 @@ static nw_parameters_t parameters(NSArray<NSData *> *idents, NSArray<NSData *> *
     nw_parameters_t p = nw_parameters_create_secure_tcp(^(nw_protocol_options_t options) {
         sec_protocol_options_t tls = nw_tls_copy_sec_protocol_options(options);
         for (NSUInteger i = 0; i < keys.count; i++) sec_protocol_options_add_pre_shared_key(tls, data_of(keys[i]), data_of(idents[i]));
-        // The one suite with a key both ends have, a fresh exchange and authenticated encryption. TLS 1.3 takes no such
-        // keys from Network.framework.
+        // The one suite with a key both ends have, a fresh exchange and authenticated encryption. It is only added to
+        // the system's own, which lack the fresh exchange, so `strong` looks at what was agreed on. TLS 1.3 takes no
+        // such keys from Network.framework.
         sec_protocol_options_set_min_tls_protocol_version(tls, tls_protocol_version_TLSv12);
         sec_protocol_options_set_max_tls_protocol_version(tls, tls_protocol_version_TLSv12);
-        sec_protocol_options_append_tls_ciphersuite(tls, (tls_ciphersuite_t)TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256);
+        sec_protocol_options_append_tls_ciphersuite(tls, SUITE);
         // Resuming would let a device back in that has been forgotten since.
         sec_protocol_options_set_tls_resumption_enabled(tls, false);
         sec_protocol_options_set_tls_tickets_enabled(tls, false);
@@ -183,8 +185,14 @@ static nw_parameters_t parameters(NSArray<NSData *> *idents, NSArray<NSData *> *
         nw_tcp_options_set_keepalive_interval(tcp, 5);
         nw_tcp_options_set_keepalive_count(tcp, 4);
     });
+    nw_parameters_set_local_only(p, true); // nobody from beyond this network
     if (only_here()) nw_parameters_set_required_interface_type(p, nw_interface_type_loopback);
     return p;
+}
+
+static bool strong(nw_connection_t conn) {
+    nw_protocol_metadata_t meta = nw_connection_copy_protocol_metadata(conn, nw_protocol_copy_tls_definition());
+    return meta && sec_protocol_metadata_get_negotiated_tls_ciphersuite(nw_tls_copy_sec_protocol_metadata(meta)) == SUITE;
 }
 
 static void count_clients(void) {
@@ -198,6 +206,7 @@ static void hang_up(RemoteLink *l) {
     nw_connection_t c = l->conn;
     l->conn = nil;
     [links removeObjectIdenticalTo:l];
+    if (l->ready && !l->pairing) daw_log("info", "remote.leave", 0, "a paired device is no longer connected");
     nw_connection_force_cancel(c);
     os_unfair_lock_lock(&gate);
     [inbox filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(RemoteNote *n, NSDictionary *b) { (void)b; return n->link != l; }]];
@@ -329,6 +338,11 @@ static void accept_link(nw_connection_t conn, bool to_pair) {
                 hang_up(l);
                 return;
             }
+            if (!strong(l->conn)) {
+                daw_log("warn", "remote.refuse", DAW_ERR_STATE, "a device without a fresh key exchange was turned away");
+                hang_up(l);
+                return;
+            }
             l->ready = true;
             if (!to_pair) tell(^(DawRemoteStatus *s) { s->joined++; });
             count_clients();
@@ -336,7 +350,6 @@ static void accept_link(nw_connection_t conn, bool to_pair) {
             receive(l);
         } else if (state == nw_connection_state_waiting || state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
             if (!l->ready) daw_log("warn", "remote.refuse", error ? nw_error_get_error_code(error) : 0, to_pair ? "a device without the code was turned away" : "a device that is not paired was turned away");
-            else if (!to_pair) daw_log("info", "remote.leave", error ? nw_error_get_error_code(error) : 0, "a device has left");
             hang_up(l);
             // With the last try the code is worth nothing any more.
             __block uint32_t left = 0;

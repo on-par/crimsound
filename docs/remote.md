@@ -11,7 +11,7 @@ A device on the local network can control CrimSound once it is paired. This is o
 
 ## Who gets in
 
-Everything is encrypted and authenticated by TLS 1.2 from Network.framework, with a pre-shared key and a fresh key exchange (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`): a recording of the traffic stays unreadable even if a key gets out later. There is no cryptography of our own. Without a key the handshake fails, so no message is read or sent. Sessions are never resumed, or a forgotten device could come back.
+Everything is encrypted and authenticated by TLS 1.2 from Network.framework, with a pre-shared key and a fresh key exchange (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`): a recording of the traffic stays unreadable even if a key gets out later. There is no cryptography of our own. Without a key the handshake fails, so no message is read or sent. Network.framework also offers suites without the fresh key exchange and cannot be told not to: whoever agrees on one of those is disconnected before the first message, and a device should do the same. Only devices on the local link can connect. Sessions are never resumed, or a forgotten device could come back.
 
 **Pairing** has a Bonjour service and a port of its own, `_crimsound-pair._tcp`, which exist only while a code is on the screen: for two minutes, five connections or one device, whichever ends first. Closing the settings ends it too. The code is the key, with the identity `crimsound-pairing`. It is 80 random bits, in 16 letters, so that it cannot be found by trying even for someone who gets between the two. Case, spaces and dashes do not matter; O counts as 0, I and L as 1.
 
@@ -56,7 +56,7 @@ make remote-client
 build/remote-client pair "0123 4567 89AB CDEF" "Terminal"
 build/remote-client run "play; slide 1 0 -20 2; wait 1; undo; stop"
 build/remote-client watch 30
-build/remote-client knock     # without being paired
+build/remote-client knock     # what has to be refused
 build/remote-client forget
 ```
 

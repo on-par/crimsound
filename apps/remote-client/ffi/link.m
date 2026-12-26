@@ -6,7 +6,8 @@
 #include <string.h>
 
 enum { FOUND_NOTHING = -1, REFUSED = -2, NO_KEY = -3, CLOSED = -4, FAILED = -5 };
-enum { USE_KEY, USE_CODE, USE_WRONG_KEY, USE_NO_TLS };
+enum { USE_KEY, USE_CODE, USE_WRONG_KEY, USE_NO_TLS, USE_WEAK_SUITE };
+#define SUITE ((tls_ciphersuite_t)TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256)
 
 static dispatch_queue_t queue;
 static nw_connection_t conn;
@@ -117,7 +118,7 @@ int32_t crc_open(uint32_t pairing, uint32_t use, const uint8_t *code, size_t cod
         inbox = [NSMutableArray array];
         longest = most;
         NSData *ident = text_data("crimsound-pairing"), *key = [NSData dataWithBytes:code length:code_len];
-        if (use == USE_KEY && !load_key(&ident, &key)) return NO_KEY;
+        if ((use == USE_KEY || use == USE_WEAK_SUITE) && !load_key(&ident, &key)) return NO_KEY;
         if (use == USE_WRONG_KEY) {
             NSMutableData *any = [NSMutableData dataWithLength:32];
             if (SecRandomCopyBytes(kSecRandomDefault, 32, any.mutableBytes) != 0) return FAILED;
@@ -131,13 +132,16 @@ int32_t crc_open(uint32_t pairing, uint32_t use, const uint8_t *code, size_t cod
             sec_protocol_options_add_pre_shared_key(o, data_of(key), data_of(ident));
             sec_protocol_options_set_min_tls_protocol_version(o, tls_protocol_version_TLSv12);
             sec_protocol_options_set_max_tls_protocol_version(o, tls_protocol_version_TLSv12);
-            sec_protocol_options_append_tls_ciphersuite(o, (tls_ciphersuite_t)TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256);
+            sec_protocol_options_append_tls_ciphersuite(o, use == USE_WEAK_SUITE ? (tls_ciphersuite_t)TLS_PSK_WITH_AES_128_GCM_SHA256 : SUITE);
         };
         conn = nw_connection_create(mac, nw_parameters_create_secure_tcp(use == USE_NO_TLS ? NW_PARAMETERS_DISABLE_PROTOCOL : tls, ^(nw_protocol_options_t tcp) { nw_tcp_options_set_no_delay(tcp, true); }));
         __unsafe_unretained nw_connection_t mine = conn;
         nw_connection_set_queue(conn, queue);
         nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
             if (state == nw_connection_state_ready) {
+                // The system's own suites have no fresh key exchange, and stay on offer.
+                nw_protocol_metadata_t meta = nw_connection_copy_protocol_metadata(mine, nw_protocol_copy_tls_definition());
+                if ((use == USE_KEY || use == USE_CODE) && (!meta || sec_protocol_metadata_get_negotiated_tls_ciphersuite(nw_tls_copy_sec_protocol_metadata(meta)) != SUITE)) return end(mine);
                 if (pairing) {
                     // Now: the Mac hangs up after its reply, and then there is no connection to ask.
                     new_ident = derived(mine, "EXPORTER-crimsound-remote-id", 16);

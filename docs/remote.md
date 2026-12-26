@@ -44,7 +44,7 @@ Each is its length in four bytes, the highest first, and then one JSON object in
 | `release` | | The fader or pan was let go |
 | `ping` | | Does nothing, and is answered even while the Mac is busy: whoever hears nothing can ask whether the Mac is still there |
 
-Requests in words are for Compose, and only `packages/remote/words.blood` reads them. The Mac refuses them until **Compose**, **Compose from paired devices** and the remote control are all on. This version of the app does not answer them yet: they are `unknown command`.
+Requests in words are for Compose, and only `packages/remote/words.blood` reads them. The Mac refuses all four until **Compose**, **Compose from paired devices** and the remote control are on: each request uses the person's AI plan or key.
 
 | `cmd` | Fields | |
 |---|---|---|
@@ -53,13 +53,17 @@ Requests in words are for Compose, and only `packages/remote/words.blood` reads 
 | `compose_new` | | A new conversation |
 | `compose_pick` | `req`, `version` | One of the versions a request offered, from 1 to 3 |
 
-`req` is the device's own name for a request: 8 to 32 of `a-z`, `0-9` and `-`, never used twice. The device may send a `compose` again with the same `req` until it has an answer or sees the `req` in the state's log: the Mac does not run it twice.
+`req` is the device's own name for a request: 8 to 32 of `a-z`, `0-9` and `-`, never used twice. It should not begin with `mac-`, as the names of the Mac's own requests in the log do. The device may send a `compose` again with the same `req` until it has an answer or sees the `req` in the state's log. The Mac does not run it twice: it answers as if it had just taken it, even if it would refuse a new one by then, and even if the log no longer has it. A request that was refused has not been taken, and may be sent again. All of this is in the Mac's memory: if the app quits, a request in flight is lost, the log is empty, and the device may send it again.
+
+What was asked for goes on when the connection is lost. After the next one the state says how it went. `compose_cancel` for a request that is over already is carried out, and changes nothing; for one the Mac never got it is `failed`. During a drag with the mouse at the Mac, a `compose` or `compose_pick` is `busy`.
 
 There is nothing else: no files, no projects, no plugins. The Mac's own rules hold, as if someone had clicked there.
 
 **From the Mac**, told apart by `news`:
 
-- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`. Also `compose`: `on`, `allowed` (devices may use it), `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200. The Mac does not fill it in yet.
+- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`. Also `compose`: `on`, `allowed` (devices may use it), `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200. Without the permission there is only `on`: no `who`, and nothing of the conversation.
+
+  A device gets the words of the conversation, also what was said at the Mac itself, and never how it was done: no plan, no notes, no model's name, no key, nothing of an account, no path. What a provider says when it fails may hold any of these, so a device gets `reply` in general words then, and the Mac's bar has the rest. `apps/mac/src/remote/remote_compose.blood` sees to that, and its tests prove it.
 - `meters`: `position`, and `meters` with `id` (0 for the master), `l` and `r`, about 15 times a second while they move. A device that is slow gets fewer, never old ones.
 - `answer`: `id`, and `why`, which is empty if the command was carried out, or `malformed`, `too long`, `version`, `unknown command`, `value`, `track`, `recording` (not during one), `busy` (the Mac asks something, or exports) or `failed`. For requests in words also `compose off`, `not permitted` (devices may not), `no model` (its program is missing, or nobody is signed in) or `working` (on the last one). There an empty `why` means taken, not done: what comes of it is in the state.
 
@@ -82,5 +86,13 @@ build/remote-client watch 30
 build/remote-client knock     # what has to be refused
 build/remote-client forget
 ```
+
+With **Compose** and **Compose from paired devices** on, and **No model** chosen so that nothing is spent, this shows one request done, one new track, and one undo that takes it back:
+
+```sh
+build/remote-client run "compose play Am F C G on strings; wait 2; compose-again; reconnect; compose-again; wait 2; undo; wait 1"
+```
+
+`compose-cancel`, `compose-new` and `pick 2` do what they say to the last request.
 
 `CRIMSOUND_REMOTE_LOCAL=1` in the app's environment keeps the service to this Mac and gives it a neutral name. `REMOTE_CLIENT=2` makes the client another device. The simulator shares the Mac's network, so the iPhone app finds the Mac there too.

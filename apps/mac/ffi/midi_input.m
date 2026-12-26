@@ -1,5 +1,5 @@
 // Live input: every CoreMIDI source, and the computer keyboard played as a piano.
-#include "internal.h"
+#include "mac.h"
 #import <Cocoa/Cocoa.h>
 #include <CoreAudio/HostTime.h>
 #include <CoreMIDI/CoreMIDI.h>

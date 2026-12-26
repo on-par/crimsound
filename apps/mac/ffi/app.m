@@ -1,5 +1,5 @@
 // What the UI needs of macOS besides its window: name, icon, folder chooser, Finder, and staying awake.
-#include "internal.h"
+#include "mac.h"
 #import <Cocoa/Cocoa.h>
 #include <string.h>
 

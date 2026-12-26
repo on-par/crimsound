@@ -1,4 +1,4 @@
-// Public C ABI of the CoreAudio shim, mirrored by `extern service daw.Audio` in src/audio.blood.
+// Public C ABI of the CoreAudio shim, mirrored by `extern service daw.Audio` in src/engine/audio.blood.
 // Every call is made from the UI thread. A non-zero int32_t result is an OSStatus or a DAW_ERR_*.
 #pragma once
 #include <stddef.h>
@@ -109,7 +109,7 @@ typedef struct {
     uint32_t first, count;
 } DawRegion;
 
-// What an automation lane drives. The numbers are those of `Target` in src/params.blood.
+// What an automation lane drives. The numbers are those of `Target` in packages/dsp/params.blood.
 enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN, DAW_AUTO_LIMITER };
 
 // `param` is a return, a word of the rack's or synth's settings, or a plugin's own parameter id.

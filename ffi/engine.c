@@ -368,7 +368,7 @@ void engine_interrupt(void) {
 
 int32_t daw_audio_init(const DawSizes *sizes) {
     if (sizes->tracks != DAW_MAX_TRACKS || sizes->returns != DAW_MAX_AUX) {
-        daw_log("error", "audio.init", DAW_ERR_LIMIT, "src/audio.blood and daw_audio.h disagree about bus numbers");
+        daw_log("error", "audio.init", DAW_ERR_LIMIT, "src/engine/audio.blood and daw_audio.h disagree about bus numbers");
         return DAW_ERR_LIMIT;
     }
     diag_init();

@@ -110,6 +110,7 @@ priv struct ProjectFile {
     clips: Vec<ClipFile>
     midi_clips: Vec<MidiClipFile> = []
     record_offset_ms: f32 = 0.0
+    /// Only read: it is one of the settings now.
     input_device: str = ""
     loop_merge: bool = false
     roll: RollFile = RollFile {}
@@ -345,7 +346,6 @@ priv fn ProjectFile.of(s: State) -> ProjectFile {
         clips: [ClipFile.of(s, c) for c in s.clips]
         midi_clips
         record_offset_ms: s.record_offset_ms
-        input_device: s.input_device.clone()
         loop_merge: s.loop_merge
         roll: RollFile { grid: s.roll.snap, strength: s.roll.strength, swing: s.roll.swing, root: s.roll.root, scale: s.roll.scale }
     }
@@ -564,6 +564,7 @@ priv fn Track.keep_levels(mut t: Track, was: Track) {
 priv fn take_strips(mut s: State, p: ProjectFile) {
     s.picker = .None
     s.targets = .None
+    s.menu = .None
     s.drag = .Nothing
     s.base = .None
     s.held.clear()
@@ -579,7 +580,12 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.limiter = p.limiter.clamped()
     s.record_offset_ms = std.f32.clamp(p.record_offset_ms, -OFFSET_MOST, OFFSET_MOST)
     s.loop_merge = p.loop_merge
-    s.input_device = p.input_device.clone()
+    if p.input_device != "" && !s.settings.input_set {
+        s.settings.input_device = p.input_device.clone()
+        s.settings.input_set = true
+        // Has `read_inputs` look at it.
+        s.input_setup = 0
+    }
     s.auxes = if p.auxes.is_empty() { default_auxes() } else { [t.strip(0) for t in p.auxes] }
     s.tracks = [t.strip(s.auxes.len()) for t in p.tracks]
     number_tracks(mut s)
@@ -644,12 +650,12 @@ priv fn source_of(mut s: State, file: str, frames: u64) -> u64 needs { Audio } {
 }
 
 pub fn add_source(mut s: State, move file: str, got: EngineClip) -> u64 needs { Audio } {
-    let peaks: Vec<f32> = []
+    let wave = Peaks { channels: std.num.clamp(got.channels, 1, 2).to_u64() }
     if got.id >= 0 {
         let n = (got.frames + PEAK_FRAMES - 1) / PEAK_FRAMES
-        peaks = Vec.filled<f32>(n, 0.0)
-        let _ = Audio.source_peaks(got.id, mut peaks.items.slice_mut(0, n))
+        wave.all = Vec.filled<f32>(n * wave.channels, 0.0)
+        let _ = Audio.source_peaks(got.id, mut wave.all.items.slice_mut(0, n * wave.channels))
     }
-    s.sources.push(Source { file, frames: got.frames, id: got.id, peaks })
+    s.sources.push(Source { file, frames: got.frames, id: got.id, wave })
     s.sources.len() - 1
 }

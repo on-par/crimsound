@@ -89,6 +89,7 @@ typedef struct {
     uint64_t start;
     uint64_t frames;
     int32_t id;
+    uint32_t channels; // of the source, 1 or 2
 } DawClip;
 
 enum { DAW_LINEAR, DAW_EQUAL_POWER };
@@ -337,8 +338,8 @@ uint64_t daw_plugin_take_edits(DawPluginEdit *out, size_t cap);
 int32_t daw_audio_set_autos(uint32_t bus, const DawLane *lanes, size_t lane_count, const DawPoint *points, size_t point_count);
 
 // The input devices, by index, and a number that changes whenever one comes or goes. Names are given as
-// daw_plugin_text gives texts, or -1. DAW_LIVE asks for the channels of the one that is chosen, 0 if it
-// is not connected.
+// daw_plugin_text gives texts, or -1. DAW_LIVE asks for the name and the channels of the one that is
+// chosen, -1 and 0 if it is not connected.
 uint32_t daw_audio_input_setup(void);
 int64_t daw_audio_input_name(uint32_t ix, uint8_t *out, size_t cap);
 uint32_t daw_audio_input_channels(uint32_t ix);
@@ -374,7 +375,8 @@ int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out
 void daw_audio_sources_clear(void);
 // Replaces what a track plays.
 int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count);
-// Both write one absolute peak per DAW_PEAK_FRAMES frames and return how many were written.
+// Both write a bin per DAW_PEAK_FRAMES frames, which is an absolute peak for each channel in turn, and
+// return how many bins were written. `cap` counts the floats.
 uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap);
 uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_t cap); // of a file of the take
 // Copies any audio file that the system can read into a 48 kHz float WAV.

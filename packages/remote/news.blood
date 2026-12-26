@@ -1,0 +1,77 @@
+/// What the Mac tells its remote controls: the transport and the tracks whenever they change, the playhead and the
+/// meters while they move, and an answer to every command.
+namespace daw
+
+/// The longest message from the Mac, in bytes. A session of 64 tracks with the longest names stays below it.
+pub const MAX_REMOTE_NEWS: u64 = 65536
+/// The longest name of a track or a project, in characters.
+pub const MAX_REMOTE_NAME: u64 = 60
+
+/// `id` is never 0. `kind` is "audio" or "midi".
+@derive(std.Json, Eq)
+pub struct RemoteTrack { id: u64, name: str, kind: str, db: f32, pan: f32, mute: bool, solo: bool, arm: bool }
+
+/// All of it, every time, so nothing has to be put together from pieces.
+@derive(std.Json, Eq)
+pub struct RemoteState {
+    v: u64 = REMOTE_VERSION
+    news: str = "state"
+    project: str = ""
+    playing: bool = false
+    recording: bool = false
+    bpm: f32 = 120.0
+    loop_on: bool = false
+    /// Whole bars from 0, the end exclusive.
+    loop_from: u64 = 0
+    loop_to: u64 = 0
+    /// What `undo` would take back, or empty.
+    undo: str = ""
+    master_db: f32 = 0.0
+    tracks: Vec<RemoteTrack> = []
+}
+
+/// Peaks of a track, or of the master as `REMOTE_MASTER`. 1 is 0 dBFS.
+@derive(std.Json, Eq)
+pub struct RemoteMeter { id: u64, l: f32, r: f32 }
+
+@derive(std.Json, Eq)
+pub struct RemoteMeters {
+    v: u64 = REMOTE_VERSION
+    news: str = "meters"
+    /// The playhead, in frames at 48 kHz.
+    position: u64 = 0
+    meters: Vec<RemoteMeter> = []
+}
+
+/// The answer to the command with this `id`. `why` is empty when it was carried out.
+@derive(std.Json, Eq)
+pub struct RemoteAnswer { v: u64 = REMOTE_VERSION, news: str = "answer", id: u64 = 0, why: str = "" }
+
+/// The Mac keeps the new device's key and lets it connect from now on.
+@derive(std.Json, Eq)
+pub struct RemotePaired { v: u64 = REMOTE_VERSION, news: str = "paired", id: u64 = 0 }
+
+pub enum RemoteNews { State(RemoteState), Meters(RemoteMeters), Answer(RemoteAnswer), Paired { id: u64 } }
+
+@derive(std.Json)
+priv struct AnyNews { v: u64 = 0, news: str = "" }
+
+/// Reads what the Mac sent. A kind this code does not know is refused as `.Unknown`, and can be skipped.
+pub fn read_remote_news(bytes: [u8]) -> RemoteNews fails { RemoteRefusal } {
+    if bytes.len() > MAX_REMOTE_NEWS { fail .TooLong }
+    let any = try { std.json.decode_bytes<AnyNews>(bytes)? } catch { std.json.Bad { .. } => fail .Malformed }
+    if any.v == 0 || any.v > REMOTE_VERSION { fail .Version }
+    let known = any.news == "state" || any.news == "meters" || any.news == "answer" || any.news == "paired"
+    if !known { fail .Unknown }
+    try {
+        match any.news {
+            "state" => .State(std.json.decode_bytes<RemoteState>(bytes)?)
+            "meters" => .Meters(std.json.decode_bytes<RemoteMeters>(bytes)?)
+            "answer" => .Answer(std.json.decode_bytes<RemoteAnswer>(bytes)?)
+            _ => .Paired { id: std.json.decode_bytes<RemotePaired>(bytes)?.id }
+        }
+    } catch { std.json.Bad { .. } => fail .Malformed }
+}
+
+/// A level or a setting as it is sent: more figures than anyone can see only make for more messages.
+pub fn remote_rounded(x: f32) -> f32 { std.f32.round(x * 1000.0) / 1000.0 }

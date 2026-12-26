@@ -1,0 +1,230 @@
+/// The test client's commands: pairing, sending what is typed or listed, and printing what the Mac says.
+namespace remote_client
+
+pub extern service Wire {
+    fn open(pairing: u32, use: u32, code: [u8], most: u32) -> i32 = "crc_open"
+    fn send(text: [u8], claim: u32) -> i32 = "crc_send"
+    fn next(ms: u32, mut out: [u8]) -> i64 = "crc_next"
+    fn keep() -> i32 = "crc_keep"
+    fn forget() -> i32 = "crc_forget"
+    fn now_ms() -> u64 = "crc_now_ms"
+}
+
+priv const USE_KEY: u32 = 0
+priv const USE_CODE: u32 = 1
+priv const USE_WRONG_KEY: u32 = 2
+priv const USE_NO_TLS: u32 = 3
+priv const USE_WEAK_SUITE: u32 = 4
+priv const NOTHING_FOUND: i32 = -1
+priv const REFUSED: i32 = -2
+priv const NO_KEY: i32 = -3
+
+priv const HELP: str = r#"remote-client: a remote control for tests. See docs/remote.md.
+
+  pair CODE [NAME]    pairs with the Mac that shows this code
+  run "STEP; ..."     connects, does one step after the other, and prints what the Mac says:
+                        play  stop  record  undo  release  locate SECONDS  loop on|off  loop on|off FROM TO  tempo BPM
+                        arm|mute|solo TRACK on|off   fader TRACK DB   pan TRACK -1..1
+                        slide TRACK FROM TO SECONDS  moves a fader, as a finger does
+                        wait SECONDS   raw TEXT  sends any text   claim BYTES  announces a message of that length
+                      TRACK is a track's place, from 1, or master
+  watch [SECONDS]     only listens
+  knock               tries what the Mac has to refuse: a key of its own, no encryption, and too weak an encryption
+  forget              deletes this client's key
+"#
+
+priv struct Link { next_id: u64 = 1, began: u64 = 0, state: daw.RemoteState = daw.RemoteState {}, known: bool = false, meters: u64 = 0, loudest: f32 = 0.0, position: u64 = 0, closed: bool = false }
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => () } }
+
+priv fn stamp(l: Link) -> str needs { Wire } { "${std.text.fmt_f64_fixed((Wire.now_ms() - l.began).to_f64() / 1000.0, 2)} s" }
+
+priv fn db(x: f32) -> str { if x <= daw.DB_FLOOR { "-inf" } else { std.text.fmt_f32_fixed(x, 1) } }
+
+/// Says what is different in a new state.
+priv fn show_state(mut l: Link, now: daw.RemoteState) needs { Wire, std.sys.Stdio } {
+    let at = stamp(l)
+    let was = l.state
+    if !l.known { say("$at  Mac: ${now.project}, ${now.tracks.len()} tracks, ${std.text.fmt_f32_fixed(now.bpm, 1)} BPM, master ${db(now.master_db)} dB") }
+    if l.known && now.playing != was.playing { say("$at  Mac: ${if now.playing { "playing" } else { "stopped" }}") }
+    if l.known && now.recording != was.recording { say("$at  Mac: ${if now.recording { "recording" } else { "recording ended" }}") }
+    if l.known && now.bpm != was.bpm { say("$at  Mac: ${std.text.fmt_f32_fixed(now.bpm, 1)} BPM") }
+    if l.known && now.master_db != was.master_db { say("$at  Mac: master ${db(now.master_db)} dB") }
+    if l.known && (now.loop_on != was.loop_on || now.loop_from != was.loop_from || now.loop_to != was.loop_to) { say("$at  Mac: loop ${if now.loop_on { "on" } else { "off" }}, bars ${now.loop_from} to ${now.loop_to}") }
+    if l.known && now.undo != was.undo { say("$at  Mac: can ${if now.undo == "" { "undo nothing" } else { now.undo }}") }
+    for i in 0..now.tracks.len() {
+        let t = now.tracks[i]
+        if l.known && i < was.tracks.len() && was.tracks[i] == t { continue }
+        say("$at  Mac: ${i + 1} ${t.name} (${t.kind}): ${db(t.db)} dB, pan ${std.text.fmt_f32_fixed(t.pan, 2)}${if t.mute { ", muted" } else { "" }}${if t.solo { ", solo" } else { "" }}${if t.arm { ", armed" } else { "" }}")
+    }
+}
+
+/// Reads what comes until `ms` have passed.
+priv fn listen(mut l: Link, ms: u64) needs { Wire, std.sys.Stdio } {
+    let until = Wire.now_ms() + ms
+    let room = Vec.filled<u8>(daw.MAX_REMOTE_NEWS, 0)
+    while !l.closed {
+        let now = Wire.now_ms()
+        let n = Wire.next((if until > now { until - now } else { 0 }).to_u32(), mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
+        if n == 0 { return }
+        if n < 0 {
+            say("${stamp(l)}  the Mac closed the connection")
+            l.closed = true
+            return
+        }
+        try {
+            match daw.read_remote_news(room.view_of()[0..n.to_u64()])? {
+                .State(s) => { show_state(mut l, s); l.state = s.clone(); l.known = true }
+                .Meters(m) => {
+                    l.meters += 1
+                    l.position = m.position
+                    for x in m.meters { l.loudest = std.f32.max(l.loudest, std.f32.max(x.l, x.r)) }
+                }
+                .Answer(a) => if a.why != "" { say("${stamp(l)}  refused #${a.id}: ${a.why}") }
+                .Paired { .. } => say("${stamp(l)}  paired")
+            }
+        } catch { why => say("${stamp(l)}  news that cannot be read: ${why.format()}") }
+    }
+}
+
+priv fn send(mut l: Link, command: daw.RemoteCommand) needs { Wire } {
+    if Wire.send(std.bytes.of_str(daw.write_remote_command(l.next_id, command)), 0) != 0 { l.closed = true }
+    l.next_id += 1
+}
+
+priv struct Unclear {}
+
+priv fn number(words: Vec<str>, ix: u64) -> f32 fails { Unclear } {
+    if ix >= words.len() { fail Unclear {} }
+    try { std.num.parse_f64(words[ix])?.to_f32() } catch { std.Malformed { .. } => fail Unclear {} }
+}
+
+priv fn track(l: Link, words: Vec<str>) -> u64 fails { Unclear } {
+    if words.len() > 1 && words[1] == "master" { return daw.REMOTE_MASTER }
+    let place = number(words, 1)?.to_u64()
+    // A place with no track goes out as it is, to see it refused.
+    if place > 0 && place <= l.state.tracks.len() { l.state.tracks[place - 1].id } else { 1_000_000 + place }
+}
+
+priv fn switched(words: Vec<str>, ix: u64) -> bool fails { Unclear } {
+    if ix < words.len() && words[ix] == "on" { true } else if ix < words.len() && words[ix] == "off" { false } else { fail Unclear {} }
+}
+
+/// Does one step, and says which.
+priv fn do_step(mut l: Link, step: str) needs { Wire, std.sys.Stdio } fails { Unclear } {
+    let words = [w.clone() for w in step.split(" ") if w != ""]
+    if words.is_empty() { return }
+    say("${stamp(l)}  > $step")
+    match words[0] {
+        "play" => send(mut l, .Play)
+        "stop" => send(mut l, .Stop)
+        "record" => send(mut l, .Record)
+        "undo" => send(mut l, .Undo)
+        "release" => send(mut l, .Release)
+        "locate" => send(mut l, .Locate { frame: (number(words, 1)?.to_f64() * daw.SAMPLE_RATE).to_u64() })
+        "loop" => {
+            let on = switched(words, 1)?
+            if words.len() > 2 { send(mut l, .LoopBars { on, from: number(words, 2)?.to_u64(), to: number(words, 3)?.to_u64() }) } else { send(mut l, .Loop { on }) }
+        }
+        "tempo" => send(mut l, .Tempo { bpm: number(words, 1)? })
+        "arm" => send(mut l, .Arm { track: track(l, words)?, on: switched(words, 2)? })
+        "mute" => send(mut l, .Mute { track: track(l, words)?, on: switched(words, 2)? })
+        "solo" => send(mut l, .Solo { track: track(l, words)?, on: switched(words, 2)? })
+        "fader" => send(mut l, .Fader { track: track(l, words)?, db: number(words, 2)? })
+        "pan" => send(mut l, .Pan { track: track(l, words)?, pan: number(words, 2)? })
+        "slide" => {
+            let at = track(l, words)?
+            let (from, to, seconds) = (number(words, 2)?, number(words, 3)?, number(words, 4)?)
+            let n = std.num.max((seconds * 30.0).to_u64(), 1)
+            for i in 0..=n {
+                send(mut l, .Fader { track: at, db: from + (to - from) * i.to_f32() / n.to_f32() })
+                listen(mut l, 33)
+            }
+            send(mut l, .Release)
+        }
+        "wait" => listen(mut l, (number(words, 1)? * 1000.0).to_u64())
+        "raw" => if Wire.send(std.bytes.of_str(step[4..step.len()].clone()), 0) != 0 { l.closed = true }
+        "claim" => if Wire.send([], number(words, 1)?.to_u32()) != 0 { l.closed = true }
+        _ => fail Unclear {}
+    }
+    listen(mut l, 120)
+}
+
+priv fn why_not(status: i32) -> str {
+    match status {
+        NOTHING_FOUND => "no Mac offers this on the network"
+        REFUSED => "the Mac refused the connection"
+        NO_KEY => "this client is not paired"
+        _ => "it failed (status $status)"
+    }
+}
+
+priv fn pair(code: str, name: str) -> u8 needs { Wire, std.sys.Stdio } {
+    let .Some(plain) = daw.pairing_code(code) else { say("that is no pairing code"); return 2 }
+    let status = Wire.open(1, USE_CODE, std.bytes.of_str(plain), daw.MAX_REMOTE_NEWS.to_u32())
+    if status != 0 { say("not paired: ${why_not(status)}"); return 1 }
+    let _ = Wire.send(std.bytes.of_str(daw.write_pair_request(1, name)), 0)
+    let room = Vec.filled<u8>(daw.MAX_REMOTE_NEWS, 0)
+    let n = Wire.next(10000, mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
+    if n <= 0 { say("not paired: the Mac did not answer"); return 1 }
+    let paired = try { daw.read_remote_news(room.view_of()[0..n.to_u64()])? is .Paired { .. } } catch { _ => false }
+    if !paired { say("not paired: the Mac refused the request"); return 1 }
+    let kept = Wire.keep()
+    if kept != 0 { say("not paired: the keychain refused the key (status $kept)"); return 1 }
+    say("paired as $name. The key is in the keychain")
+    0
+}
+
+priv fn connect() -> Option<Link> needs { Wire, std.sys.Stdio } {
+    let status = Wire.open(0, USE_KEY, [], daw.MAX_REMOTE_NEWS.to_u32())
+    if status != 0 { say("not connected: ${why_not(status)}"); return .None }
+    let l = Link { began: Wire.now_ms() }
+    say("connected, encrypted")
+    listen(mut l, 400)
+    .Some(l)
+}
+
+priv fn sum_up(l: Link) needs { std.sys.Stdio } {
+    say("received ${l.meters} meter readings, the loudest ${std.text.fmt_f32_fixed(l.loudest, 3)}, playhead at ${std.text.fmt_f64_fixed(l.position.to_f64() / daw.SAMPLE_RATE, 2)} s")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Wire } {
+        let args = std.os.args()
+        let what = if args.is_empty() { "" } else { args[0].clone() }
+        match what {
+            "pair" => if args.len() > 1 { pair(args[1], if args.len() > 2 { args[2] } else { "Test client" }) } else { say(HELP); 2 }
+            "run" => {
+                if args.len() < 2 { say(HELP); return 2 }
+                let .Some(l) = connect() else { return 1 }
+                for step in args[1].split(";") {
+                    if l.closed { break }
+                    try { do_step(mut l, std.text.trim(step))? } catch { Unclear {} => { say("not understood: $step"); return 2 } }
+                }
+                sum_up(l)
+                0
+            }
+            "watch" => {
+                let .Some(l) = connect() else { return 1 }
+                listen(mut l, if args.len() > 1 { ((number(args, 1) ?? 10.0) * 1000.0).to_u64() } else { 1000000000 })
+                sum_up(l)
+                0
+            }
+            "knock" => {
+                let named: Vec<(str, u32)> = [("a key of its own", USE_WRONG_KEY), ("no encryption", USE_NO_TLS), ("the key of a paired device, but without a fresh key exchange", USE_WEAK_SUITE)]
+                for (how, use) in named {
+                    let status = Wire.open(0, use, [], daw.MAX_REMOTE_NEWS.to_u32())
+                    if status != 0 { say("with $how: ${why_not(status)}"); continue }
+                    // The connection may open before the Mac can refuse. What counts is what it says.
+                    let _ = Wire.send(std.bytes.of_str(daw.write_remote_command(1, .Play)), 0)
+                    let room = Vec.filled<u8>(daw.MAX_REMOTE_NEWS, 0)
+                    let n = Wire.next(3000, mut room.items.slice_mut(0, daw.MAX_REMOTE_NEWS))
+                    say("with $how: ${if n > 0 { "$n BYTES RECEIVED" } else if n < 0 { "the Mac closed the connection and sent nothing" } else { "no answer" }}")
+                }
+                1
+            }
+            "forget" => { let status = Wire.forget(); say(if status == 0 { "the key is deleted" } else { "there was no key (status $status)" }); 0 }
+            _ => { say(HELP); 2 }
+        }
+    }
+}

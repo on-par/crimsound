@@ -1,0 +1,165 @@
+/// What a remote control may ask of the Mac. This list is all there is: whatever is not on it is refused here, before
+/// the app hears of it.
+///
+/// A message is one JSON object, such as `{"v":1,"id":7,"cmd":"fader","track":3,"db":-6}`. docs/remote.md describes
+/// them all.
+namespace daw
+
+/// Goes up when something that is already understood changes its meaning. New commands and new fields do not need it.
+pub const REMOTE_VERSION: u64 = 1
+/// The longest message to the Mac, in bytes.
+pub const MAX_REMOTE_COMMAND: u64 = 1024
+/// As a track: the master, which has a fader and nothing else here.
+pub const REMOTE_MASTER: u64 = 0
+/// No tempo is outside of this. The app's own limits are narrower.
+priv const TEMPO_MOST: f32 = 1000.0
+
+/// Switches say what they should be, not that they should change, so a command that arrives twice does no harm.
+/// Tracks go by the `id` that the Mac's state gives them, which stays the same when they are moved.
+@derive(Copy, Eq)
+pub enum RemoteCommand {
+    Play
+    Stop
+    /// Starts a take, or ends the one that runs.
+    Record
+    /// Frames at 48 kHz.
+    Locate { frame: u64 }
+    Loop { on: bool }
+    /// Whole bars from 0, the end exclusive.
+    LoopBars { on: bool, from: u64, to: u64 }
+    Tempo { bpm: f32 }
+    Arm { track: u64, on: bool }
+    Mute { track: u64, on: bool }
+    Solo { track: u64, on: bool }
+    /// `DB_FLOOR` is silence.
+    Fader { track: u64, db: f32 }
+    /// From -1, left, to 1.
+    Pan { track: u64, pan: f32 }
+    /// The fader or pan that was moved last has been let go.
+    Release
+    Undo
+}
+
+/// Why a message was not carried out. `format` is what the other end reads.
+@derive(Copy, Eq)
+pub enum RemoteRefusal {
+    /// It is no message, or a field is missing or of the wrong type.
+    Malformed
+    TooLong
+    /// It is of a newer version than this code, or of none.
+    Version
+    /// There is no such command.
+    Unknown
+    /// A number is out of range.
+    Value
+    /// There is no such track.
+    Track
+    /// Not during a recording.
+    Recording
+    /// The Mac waits for an answer to a question, or exports.
+    Busy
+    /// It was tried and nothing came of it: nothing to undo, or no input to record from.
+    Failed
+}
+
+pub fn RemoteRefusal.format(r: RemoteRefusal) -> str {
+    match r {
+        .Malformed => "malformed", .TooLong => "too long", .Version => "version", .Unknown => "unknown command", .Value => "value", .Track => "track"
+        .Recording => "recording", .Busy => "busy", .Failed => "failed"
+    }
+}
+
+/// A message to the Mac. `id` is the sender's own number for it, which comes back with the answer.
+@derive(Copy, Eq)
+pub struct RemoteRequest { id: u64, command: RemoteCommand }
+
+/// What cannot be carried out, and which message it was, or 0 if it does not say.
+@derive(Copy, Eq)
+pub struct RemoteRefused { id: u64, why: RemoteRefusal }
+
+/// Read first and alone: a newer version may have changed everything else.
+@derive(std.Json)
+priv struct AnyRemote { v: u64 = 0, id: u64 = 0 }
+
+/// Every field any command has. Which ones it needs is checked once it is known what it is.
+@derive(std.Json)
+priv struct RemoteLine {
+    v: u64
+    id: u64 = 0
+    cmd: str
+    track: Option<u64> = .None
+    on: Option<bool> = .None
+    frame: Option<u64> = .None
+    from: Option<u64> = .None
+    to: Option<u64> = .None
+    bpm: Option<f32> = .None
+    db: Option<f32> = .None
+    pan: Option<f32> = .None
+}
+
+/// Checks everything that can be checked without the session.
+pub fn read_remote_command(bytes: [u8]) -> RemoteRequest fails { RemoteRefused } {
+    if bytes.len() > MAX_REMOTE_COMMAND { fail RemoteRefused { id: 0, why: .TooLong } }
+    let any = remote_version(bytes)?
+    let line = try { std.json.decode_bytes<RemoteLine>(bytes)? } catch { std.json.Bad { .. } => fail RemoteRefused { id: any, why: .Malformed } }
+    let command = try { line.command()? } catch { why => fail RemoteRefused { id: any, why } }
+    RemoteRequest { id: any, command }
+}
+
+/// The message's `id`, if it is of a version that can be read.
+priv fn remote_version(bytes: [u8]) -> u64 fails { RemoteRefused } {
+    let any = try { std.json.decode_bytes<AnyRemote>(bytes)? } catch { std.json.Bad { .. } => fail RemoteRefused { id: 0, why: .Malformed } }
+    if any.v == 0 || any.v > REMOTE_VERSION { fail RemoteRefused { id: any.id, why: .Version } }
+    any.id
+}
+
+priv fn needed<T: std.Clone>(x: Option<T>) -> T fails { RemoteRefusal } { if x is .Some(v) { v.clone() } else { fail .Malformed } }
+
+/// Neither NaN nor infinity is within anything.
+priv fn within(x: f32, least: f32, most: f32) -> f32 fails { RemoteRefusal } { if x >= least && x <= most { x } else { fail .Value } }
+
+priv fn RemoteLine.command(l: RemoteLine) -> RemoteCommand fails { RemoteRefusal } {
+    match l.cmd {
+        "play" => .Play
+        "stop" => .Stop
+        "record" => .Record
+        "locate" => {
+            let frame = needed(l.frame)?
+            if frame > MAX_FRAMES { fail .Value }
+            .Locate { frame }
+        }
+        "loop" => {
+            let on = needed(l.on)?
+            if l.from is .None && l.to is .None { return .Loop { on } }
+            let (from, to) = (needed(l.from)?, needed(l.to)?)
+            if from >= to || to > MAX_BARS { fail .Value }
+            .LoopBars { on, from, to }
+        }
+        "tempo" => .Tempo { bpm: within(needed(l.bpm)?, 1.0, TEMPO_MOST)? }
+        "arm" => .Arm { track: needed(l.track)?, on: needed(l.on)? }
+        "mute" => .Mute { track: needed(l.track)?, on: needed(l.on)? }
+        "solo" => .Solo { track: needed(l.track)?, on: needed(l.on)? }
+        "fader" => .Fader { track: needed(l.track)?, db: within(needed(l.db)?, DB_FLOOR, DB_TOP)? }
+        "pan" => .Pan { track: needed(l.track)?, pan: within(needed(l.pan)?, -1.0, 1.0)? }
+        "release" => .Release
+        "undo" => .Undo
+        _ => fail .Unknown
+    }
+}
+
+/// The message for a command, as `read_remote_command` reads it.
+pub fn write_remote_command(id: u64, command: RemoteCommand) -> str {
+    let (cmd, fields) = match command {
+        .Play => ("play", ""), .Stop => ("stop", ""), .Record => ("record", ""), .Release => ("release", ""), .Undo => ("undo", "")
+        .Locate { frame } => ("locate", ",\"frame\":$frame")
+        .Loop { on } => ("loop", ",\"on\":$on")
+        .LoopBars { on, from, to } => ("loop", ",\"on\":$on,\"from\":$from,\"to\":$to")
+        .Tempo { bpm } => ("tempo", ",\"bpm\":${std.json.encode(bpm)}")
+        .Arm { track, on } => ("arm", ",\"track\":$track,\"on\":$on")
+        .Mute { track, on } => ("mute", ",\"track\":$track,\"on\":$on")
+        .Solo { track, on } => ("solo", ",\"track\":$track,\"on\":$on")
+        .Fader { track, db } => ("fader", ",\"track\":$track,\"db\":${std.json.encode(db)}")
+        .Pan { track, pan } => ("pan", ",\"track\":$track,\"pan\":${std.json.encode(pan)}")
+    }
+    "{\"v\":$REMOTE_VERSION,\"id\":$id,\"cmd\":\"$cmd\"$fields}"
+}

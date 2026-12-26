@@ -1,0 +1,90 @@
+/// The remote control in the settings: a switch, and a page with the pairing code and the paired devices.
+namespace daw
+
+priv const DEVICES_H: f32 = 4.0 * 26.0 + 8.0
+priv const DEVICE_ROW_H: f32 = 26.0
+
+/// A line of the settings panel.
+pub fn draw_remote_row(s: State, mut v: ui.View<Msg>) {
+    v.row("remote", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("label", "Let paired devices control CrimSound", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        chip(mut v, "devices", "Devices...", false, LIT, 72.0, .Remote(.ShowRemote { on: true }))
+        remote_switch(s, mut v)
+    }
+}
+
+priv fn remote_switch(s: State, mut v: ui.View<Msg>) {
+    let on = s.settings.remote_on
+    chip(mut v, "switch", if on { "On" } else { "Off" }, on, GREEN, 40.0, .Remote(.ToggleRemote))
+}
+
+/// What takes the place of the other settings.
+pub fn draw_remote_page(s: State, mut v: ui.View<Msg>) {
+    caption(mut v, "remote_cap", "REMOTE CONTROL")
+    v.row("remote", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+        v.text_box("label", "Let paired devices on the local network control CrimSound", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        remote_switch(s, mut v)
+    }
+    let (text, bad) = s.remote_status_text()
+    v.text_box("status", text, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, if bad { AMBER } else { MUTED }, .Left)))
+    if s.settings.remote_on {
+        caption(mut v, "pair_cap", "PAIRING")
+        draw_pairing(s, mut v)
+    }
+    caption(mut v, "devices_cap", "PAIRED DEVICES")
+    draw_devices(s, mut v)
+    v.row("foot", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+        chip(mut v, "back", "Back", false, LIT, 64.0, .Remote(.ShowRemote { on: false }))
+        v.space()
+        chip(mut v, "close", "Done", true, CRIMSON, 64.0, .Settings(.ToggleSettings))
+    }
+}
+
+/// How the service is, and whether that needs attention.
+priv fn State.remote_status_text(s: State) -> (str, bool) {
+    let r = s.remote.status
+    if !s.settings.remote_on { return ("Off: CrimSound is not on the network.", false) }
+    if r.status != 0 && r.state != REMOTE_FAILED { return (if r.status == ERR_LIMIT { "No more devices can be paired. Forget one first." } else { "The keychain or the network refused something (status ${r.status})." }, true) }
+    match r.state {
+        REMOTE_READY => (if r.clients == 0 { "On. No device is connected." } else if r.clients == 1 { "On. 1 device is connected." } else { "On. ${r.clients} devices are connected." }, false)
+        REMOTE_UNPAIRED => ("On. No device can connect until one is paired.", false)
+        REMOTE_FAILED => ("Devices cannot connect (status ${r.status}). Turn it off and on again.", true)
+        _ => ("Starting...", false)
+    }
+}
+
+priv fn draw_pairing(s: State, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, pad: ui.Insets.xy(12.0, 10.0) })
+    v.col("pairing", ui.Box { h: .Fixed { pt: 92.0 }, gap: 6.0, style: box }) { mut v =>
+        let shown = s.remote.code != ""
+        if shown {
+            v.text_box("code", code_groups(s.remote.code), .Fill, .Fixed { pt: 30.0 }, v.style(ink(24.0, ui.FACE_TABULAR_MONO, LCD_TEXT, .Center)))
+        } else {
+            v.text_box("code", "Pairing shows a code here. Type it on the device.", .Fill, .Fixed { pt: 30.0 }, v.style(ui.Style { pad: ui.Insets.xy(0.0, 8.0), ..ink(11.0, ui.FACE_REGULAR, MUTED, .Center) }))
+        }
+        v.row("below", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
+            let r = s.remote.status
+            let secs = (r.left_ms + 999) / 1000
+            let left = if !shown || r.pairing == 0 { "" } else { "Valid for ${secs / 60}:${if secs % 60 < 10 { "0" } else { "" }}${secs % 60} and ${r.tries} more ${if r.tries == 1 { "try" } else { "tries" }}, while it is on screen" }
+            v.text_box("left", left, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+            if shown { chip(mut v, "cancel", "Cancel", false, LIT, 64.0, .Remote(.CancelPairing)) } else { chip(mut v, "pair", "Pair a Device", true, CRIMSON, 100.0, .Remote(.PairDevice)) }
+        }
+    }
+}
+
+priv fn draw_devices(s: State, mut v: ui.View<Msg>) {
+    if !s.settings.remote_on || s.remote.devices.is_empty() {
+        v.text_box("none", if s.settings.remote_on { "None yet." } else { "Turn remote control on to see them." }, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, FAINT, .Left)))
+        return
+    }
+    let list = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, pad: ui.Insets.all(4.0) })
+    let n = s.remote.devices.len()
+    v.scroll("devices", ui.Box { h: .Fixed { pt: std.f32.min(n.to_f32() * DEVICE_ROW_H + 8.0, DEVICES_H) }, style: list }) { mut v =>
+        for i in 0..n {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: DEVICE_ROW_H }, gap: 6.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0) }) }) { mut v =>
+                v.text_box("name", s.remote.devices[i].name, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+                small_chip(mut v, "forget", "Forget", false, LIT, 50.0, 18.0, .Remote(.ForgetDevice { id: s.remote.devices[i].id.clone() }))
+            }
+        }
+    }
+}

@@ -1,372 +1,9 @@
 /// Turns messages into state changes and engine calls.
 namespace daw
 
-pub const BPM_MIN: f32 = 40.0
-pub const BPM_MAX: f32 = 240.0
-
-priv fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
-
-priv fn sync_strip(t: Track, bus: u64) needs { Audio } {
-    Audio.set_bus(bus.to_u32(), gain_of(t.db), t.pan, flag(t.mute), flag(t.solo))
-}
-
-priv fn sync_send(s: State, track: u64, aux: u64) needs { Audio } {
-    let send = s.tracks[track].sends[aux]
-    Audio.set_send(track.to_u32(), aux.to_u32(), gain_of(send.db), flag(send.pre))
-}
-
-/// Returns the status of giving the bus delay and reverb memory; without it those two stay silent.
-priv fn sync_fx(fx: FxParams, bus: u64, bpm: f32) -> i32 needs { Audio } {
-    let status = if fx.delay.on || fx.reverb.on { Audio.prepare_space(bus.to_u32()) } else { 0 }
-    Audio.set_fx(bus.to_u32(), fx.at_tempo(bpm))
-    status
-}
-
-priv fn sync_bus(t: Track, bus: u64, bpm: f32) needs { Audio, std.sys.Stdio } {
-    sync_strip(t, bus)
-    let status = sync_fx(t.fx, bus, bpm)
-    if status != 0 { log("warn", "fx.sync", "status=$status bus=$bus has no delay or reverb") }
-}
-
-/// Also what a MIDI track sounds with.
-priv fn sync_track(t: Track, track: u64, bpm: f32) needs { Audio, std.sys.Stdio } {
-    sync_bus(t, track, bpm)
-    let status = sync_instrument(t, track)
-    if status != 0 { log("warn", "instrument.sync", "status=$status track=$track has no instrument") }
-}
-
-priv fn sync_loop(s: State) needs { Audio } { Audio.set_loop(flag(s.loop_on), s.bar_start(s.loop_from), s.bar_start(s.loop_to)) }
-
-priv fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
-    Audio.set_tempo(s.bpm)
-    // Delays that follow it get their new times.
-    for bus in s.buses() { if s.strip(bus).fx.synced() { Audio.set_fx(bus.to_u32(), s.strip(bus).fx.at_tempo(s.bpm)) } }
-    sync_loop(s)
-    sync_all_notes(s)
-    // Clips keep their place in time, automation its place in the music.
-    sync_all_autos(s)
-}
-
-/// All of a bus but what plays on it. Its automation follows with the tempo, unless there is none.
-priv fn sync_whole_strip(s: State, unused: Track, bus: u64) needs { Audio, std.sys.Stdio } {
-    let used = if bus < AUX_BUS { bus < s.tracks.len() } else { bus == MASTER_BUS || bus - AUX_BUS < s.auxes.len() }
-    if !used { let _ = Audio.set_autos(bus.to_u32(), [], []) }
-    if bus >= AUX_BUS {
-        if used { sync_bus(s.strip(bus), bus, s.bpm) } else { sync_bus(unused, bus, s.bpm) }
-        return
-    }
-    sync_track(if used { s.tracks[bus] } else { unused }, bus, s.bpm)
-    for a in 0..MAX_AUXES {
-        if used && a < s.auxes.len() { sync_send(s, bus, a) } else { Audio.set_send(bus.to_u32(), a.to_u32(), 0.0, 0) }
-    }
-}
-
-/// The audio and the notes of a track, also of one that is not there any more.
-priv fn sync_track_clips(s: State, track: u64) needs { Audio, std.sys.Stdio } {
-    let used = track < s.tracks.len()
-    if used && s.tracks[track].is_midi() { sync_notes(s, track) } else { let _ = Audio.midi_set_notes(track.to_u32(), [], []) }
-    if used { sync_regions(s, track) } else { let _ = Audio.set_regions(track.to_u32(), [], []) }
-}
-
-/// Tells the engine only what has changed since `was`, so that what plays on is not disturbed.
-pub fn sync_changes(s: State, was: Parts) needs { Audio, std.sys.Stdio } {
-    let now = parts_of(s)
-    let unused = Track { name: "" }
-    for bus in 0..now.strips.len() {
-        if now.strips[bus] == was.strips[bus] { continue }
-        sync_whole_strip(s, unused, bus)
-        if now.strips[bus] != "" { sync_autos(s, bus) }
-    }
-    for i in 0..now.clips.len() { if now.clips[i] != was.clips[i] || (now.strips[i] == "") != (was.strips[i] == "") { sync_track_clips(s, i) } }
-    if s.limiter != was.limiter { Audio.set_limiter(s.limiter) }
-    if s.bpm != was.bpm { sync_tempo(s) }
-    sync_live(s)
-    // Its result is shown by `read_inputs`, if the input is needed.
-    let _ = sync_inputs(s)
-}
-
-pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
-    // Buses past the session's own must not keep a solo, a send or a rack from an earlier project.
-    let unused = Track { name: "" }
-    for i in 0..MAX_TRACKS {
-        sync_whole_strip(s, unused, i)
-        sync_track_clips(s, i)
-    }
-    for a in 0..MAX_AUXES { sync_whole_strip(s, unused, AUX_BUS + a) }
-    sync_bus(s.master, MASTER_BUS, s.bpm)
-    Audio.set_limiter(s.limiter)
-    Audio.set_metronome(flag(s.metronome))
-    Audio.set_count_in(flag(s.count_in))
-    sync_tempo(s)
-    sync_live(s)
-    // Its status shows up in the next tick.
-    let _ = sync_inputs(s)
-}
-
-/// What is left after `ms` of something that keeps `share` of itself for every 33 ms, the time between
-/// two frames. Messages come more often than that while something is dragged.
-priv fn fading(share: f32, ms: u64) -> f32 { std.f32.pow(share, std.num.min(ms, 10000).to_f32() / 33.0) }
-
-/// Peaks jump up at once and fall back smoothly.
-priv fn falling(old: Levels, now: Levels, ms: u64) -> Levels {
-    let keep = fading(0.86, ms)
-    Levels {
-        peak_l: std.f32.max(now.peak_l, old.peak_l * keep)
-        peak_r: std.f32.max(now.peak_r, old.peak_r * keep)
-        rms_l: now.rms_l
-        rms_r: now.rms_r
-        reduction_db: std.f32.max(now.reduction_db, old.reduction_db * keep)
-    }
-}
-
-priv const HOLD_MS: u64 = 2000
-
-/// A white tick of the meters: up at once, there for two seconds, then down.
-priv fn hold_peak(mut hold: f32, mut held: u64, peak: f32, ms: u64) {
-    held += ms
-    if peak >= hold {
-        hold = peak
-        held = 0
-    } else if held > HOLD_MS { hold = std.f32.max(peak, hold * fading(0.92, std.num.min(ms, held - HOLD_MS))) }
-}
-
-priv fn Track.show_levels(mut t: Track, now: Levels, ms: u64) {
-    if std.f32.max(now.peak_l, now.peak_r) > 1.0 { t.clipped = true }
-    t.meter = falling(t.meter, now, ms)
-    // `meter` falls slowly itself, so what is held is what came in.
-    hold_peak(mut t.hold_l, mut t.held_l, now.peak_l, ms)
-    hold_peak(mut t.hold_r, mut t.held_r, now.peak_r, ms)
-}
-
-priv fn put_out_clips(mut s: State) {
-    for t in mut s.tracks { t.clipped = false }
-    for t in mut s.auxes { t.clipped = false }
-    s.master.clipped = false
-}
-
-priv fn levels_of(meter: u64) -> Levels needs { Audio } {
-    let l = Levels {}
-    Audio.take_levels(meter.to_u32(), mut l)
-    l
-}
-
-priv fn tick(mut s: State) needs { Audio } {
-    let was = s.engine
-    let e = EngineStatus {}
-    Audio.poll(mut e)
-    s.engine = e
-    let ms = if was.now_ms == 0 { 0 } else { e.now_ms.saturating_sub(was.now_ms) }
-    s.glide(was, ms)
-    if e.playing != 0 && was.playing == 0 { put_out_clips(mut s) }
-    if s.loudness_auto && e.playing != 0 && was.playing == 0 { Audio.reset_loudness() }
-    tick_autos(mut s, was)
-    read_plugin_edits(mut s)
-    settle(mut s)
-    read_midi_inputs(mut s)
-    read_inputs(mut s, was)
-    for i in 0..s.tracks.len() {
-        let now = levels_of(i)
-        if e.input_open != 0 && s.tracks[i].arm && !s.tracks[i].is_midi() {
-            let input = Levels {}
-            Audio.input_levels(s.tracks[i].input, flag(s.tracks[i].stereo), mut input)
-            now = Levels {
-                peak_l: std.f32.max(now.peak_l, input.peak_l), peak_r: std.f32.max(now.peak_r, input.peak_r)
-                rms_l: std.f32.max(now.rms_l, input.rms_l), rms_r: std.f32.max(now.rms_r, input.rms_r)
-                reduction_db: now.reduction_db
-            }
-        }
-        s.tracks[i].show_levels(now, ms)
-    }
-    for a in 0..s.auxes.len() { s.auxes[a].show_levels(levels_of(AUX_BUS + a), ms) }
-    s.master.show_levels(levels_of(MASTER_BUS), ms)
-    let readout = MasterReadout {}
-    Audio.take_master(mut readout)
-    readout.limiter_db = std.f32.max(readout.limiter_db, s.readout.limiter_db * fading(0.86, ms))
-    s.readout = readout
-    s.load = std.f32.max(e.load, s.load * fading(0.95, ms))
-    if s.show_hud { read_diag(mut s) }
-    if e.recording != 0 {
-        read_take(mut s)
-        if s.armed_midi().is_some() { read_midi_take(mut s) }
-    }
-}
-
-/// Moves the drawn playhead on by the time that has passed, and steers it towards the engine's, which
-/// jumps by a block. After a seek, a loop or a pause of the ticks it goes there at once.
-priv fn State.glide(mut s: State, was: EngineStatus, ms: u64) {
-    let at = s.engine.position
-    if s.engine.playing == 0 || was.playing == 0 || ms > 200 { s.playhead = at; return }
-    let next = s.playhead.to_i64() + (ms.to_f64() * SAMPLE_RATE / 1000.0).to_i64()
-    let off = at.to_i64() - next
-    let most = (s.engine.block * 2).to_i64() + (SAMPLE_RATE * 0.05).to_i64()
-    s.playhead = if off > most || off < -most { at } else { std.num.max(next + off / 8, 0).to_u64() }
-}
-
-priv fn read_diag(mut s: State) needs { Audio } {
-    let d = EngineDiag {}
-    Audio.diag(mut d)
-    s.diag = d
-}
-
-/// Ticks come with every frame of the display while something moves, and later if drawing one takes longer.
-priv fn State.keep_pace(mut s: State, ticked: bool) {
-    let now = s.engine.now_ms
-    if ticked {
-        if s.pace.steady { s.pace.longest_ms = std.num.max(s.pace.longest_ms, now.saturating_sub(s.pace.last_ms)) }
-        s.pace.last_ms = now
-    }
-    s.pace.steady = s.animates() && (ticked || s.pace.steady)
-}
-
-pub fn seek(mut s: State, frame: u64) needs { Audio } {
-    if s.engine.recording != 0 { return }
-    Audio.seek(std.num.min(frame, s.last_place()))
-}
-
-/// Changes one strip and passes its fader, pan, mute and solo on to the engine.
-priv fn edit_strip(mut s: State, bus: u64, change: (mut Track) -> ()) needs { Audio } {
-    change_strip(mut s, bus, change)
-    sync_strip(s.strip(bus), bus)
-}
-
-pub fn set_fx(mut s: State, bus: u64, fx: FxParams) needs { Audio } {
-    change_strip(mut s, bus) { mut t => t.fx = fx }
-    let status = sync_fx(fx, bus, s.bpm)
-    if status != 0 { s.message = "No memory for this delay or reverb (status $status)" }
-}
-
-/// Puts a control at a height, in the session and in the engine.
-pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { Audio } {
-    if target.kind == PLUGIN {
-        if s.strip(bus).lane_of(target) is .Some(ix) { change_strip(mut s, bus) { mut t => t.autos[ix].hand = height } }
-        Audio.plugin_param_set(bus.to_u32(), target.slot, target.param, height)
-        return
-    }
-    if target.kind == LIMITER {
-        let x = limiter_range(target.param).at(height)
-        if target.param == DRIVE_IX { s.limiter.drive_db = x } else { s.limiter.ceiling_db = x }
-        Audio.set_limiter(s.limiter)
-        return
-    }
-    change_strip(mut s, bus) { mut t => t.set_height(target, height) }
-    if target.kind == SEND { sync_send(s, bus, target.param.to_u64()) }
-    else if target.kind == FX {
-        let fx = s.strip(bus).fx
-        set_fx(mut s, bus, fx)
-    }
-    else if target.kind == SYNTH { Audio.midi_set_synth(bus.to_u32(), s.tracks[bus].synth) }
-    else { sync_strip(s.strip(bus), bus) }
-}
-
-/// The gesture a message is part of, if it comes in streams.
-priv fn gesture_of(s: State, msg: Msg) -> Option<Gesture> {
-    match msg {
-        .Set { bus, target, .. } | .Turn { bus, target, .. } => .Some(.Control { bus, target })
-        .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => .Some(.Control { bus, target: Target.fx(param) })
-        .Bpm { .. } | .DragBpm { .. } => .Some(.Tempo)
-        // A switch is a step of its own, and so is each of the other settings.
-        .Limiter { params } => if params.on != s.limiter.on { .None } else { .Some(.Limiter { param: if params.release_ms != s.limiter.release_ms { 3 } else if params.lookahead_ms != s.limiter.lookahead_ms { 4 } else { s.open_param() } }) }
-        .ClipGain { .. } => .Some(.ClipGain)
-        .ClipFade { out, .. } => .Some(.ClipFade { out })
-        .RecordOffset { .. } => .Some(.RecordOffset)
-        .Synth { track, synth } => .Some(.Synth { track, param: s.tracks[track].synth.changed(synth) ?? s.open_param() })
-        .Nudge { .. } => .Some(.Nudge)
-        .Lane { p, .. } | .TakeLane { p, .. } | .Head { p, .. } | .Auto { p, .. } | .Grid { p } | .Velocity { p } | .Curve { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
-        _ => .None
-    }
-}
-
-/// The setting the open gesture moves, for a message that repeats what already is.
-priv fn State.open_param(s: State) -> u32 {
-    match s.history.open { .Some(.Limiter { param }) => param, .Some(.Synth { param, .. }) => param, _ => 0 }
-}
-
-/// What undo calls the change a message makes. Nothing if the message says too little: then whoever
-/// handles it sets the name, or it only ends what an earlier one began.
-priv fn step_name(s: State, msg: Msg) -> Option<str> {
-    let name = match msg {
-        .Set { bus, target, .. } => s.control_name(bus, target)
-        .Bpm { .. } | .DragBpm { .. } => "Tempo"
-        .Limiter { .. } => "Limiter"
-        .Fx { .. } => "Effect Switch"
-        .Synth { .. } | .SynthPreset { .. } | .UseSynth { .. } => "Instrument"
-        .Mute { .. } => "Mute", .Solo { .. } => "Solo", .SendPre { .. } => "Send Tap"
-        .AddTrack { .. } => "Add Track"
-        .NewClip => "Add Clip", .SplitClip => "Split Clip", .LoopClip => "Loop Clip", .DuplicateClip => "Duplicate Clip"
-        .ClipGain { .. } => "Clip Gain", .ClipFade { .. } => "Clip Fade", .ClipCurve { .. } => "Fade Curve", .Crossfade => "Crossfade"
-        .TogglePlay | .Stop | .Record => if s.engine.recording != 0 { "Record" } else { return .None }
-        .TakeLane { .. } | .UseTake { .. } => "Comp Takes", .Flatten => "Flatten Takes", .Pack => "Pack Takes", .PasteClips => "Paste Clips"
-        .MidiTake { .. } => "Choose Take", .MidiFrom { .. } | .MidiChannel { .. } => "MIDI Input", .TrackInput { .. } => "Audio Input", .Monitoring { .. } => "Monitoring", .RecordOffset { .. } => "Record Offset", .ToggleLoopMerge => "Loop Recording"
-        .Head { .. } | .MoveTrack { .. } => "Move Track", .DeleteTrack => "Delete Track", .CutClips => "Cut Clips", .DuplicateTrack => "Duplicate Track", .EndRename { .. } => "Rename Track"
-        .Turn { bus, target, .. } => s.control_name(bus, target)
-        .Rack { bus, param, .. } | .CurveWidth { bus, param, .. } => s.control_name(bus, Target.fx(param))
-        .Curve { .. } => "EQ Curve", .MoveInsert { .. } => "Move Plugin"
-        .Grid { .. } => "Edit Notes", .Velocity { .. } => if s.roll.lane == .Velocity { "Velocity" } else { "Edit Controllers" }
-        .Nudge { .. } => "Move Notes", .Quantize => "Quantize", .MuteNotes => "Mute Notes"
-        .NextAutoMode { .. } => "Automation Mode", .AddLane { .. } | .ToggleAuto { .. } => "Add Lane", .RemoveLane { .. } => "Remove Lane"
-        .AddInsert { .. } => "Add Plugin", .RemoveInsert { .. } => "Remove Plugin", .BypassInsert { .. } => "Bypass Plugin"
-        .Delete => if s.point.is_none() && s.roll.open && s.roll_clip() is .Some(ix) && s.midi_clips[ix].any_selected() { "Delete Notes" } else { "Delete Clip" }
-        .Lane { p, .. } => match p.kind {
-            .Down => "Add Clip"
-            .Move => if s.drag is .Clip { grip, .. } { match grip { .Body => "Move Clip", .Left | .Right => "Trim Clip", .FadeIn | .FadeOut => "Clip Fade" } } else { return .None }
-            .Up => return .None
-        }
-        _ => return .None
-    }
-    .Some(name)
-}
-
-/// True for messages that change nothing undo covers, or see to it themselves.
-priv fn aside(msg: Msg) -> bool {
-    match msg {
-        .Tick | .Resized { .. } | .Seek { .. } | .Scroll { .. } | .Zoom { .. } | .ZoomFit | .Wheel { .. } | .PickTool { .. } | .NextSnap | .CopyClips | .Import | .FocusName | .TypeName { .. } | .RollScroll { .. } | .RollZoom { .. } | .PianoKey { .. } | .TypeKey { .. } | .Panic => true
-        .RollTool { .. } | .RollSnap { .. } | .RollFit | .RollFollow | .RollMenu { .. } | .RollLane { .. } | .RollScale { .. } | .QuantizeBy { .. } => true
-        .ResetLoudness | .AutoResetLoudness | .ToggleInspector | .ToggleRack | .ToggleMixer | .PageMixer { .. } | .ShowSynth { .. } => true
-        .ResetClip { .. } | .ToggleHud | .ResetDiag | .ToggleCountIn => true
-        .OpenExport | .CloseExport | .SetExport { .. } | .Preset { .. } | .ChooseFolder | .StartExport | .CancelExport | .RevealExport => true
-        .CarryInsert { .. } | .HoverPoint { .. } | .HoverTip { .. } | .TitleBar { .. } | .SearchPlugins { .. } | .SearchTargets { .. } | .Undo | .Redo | .Save | .Load => true
-        .Do { .. } | .NewProject | .OpenProject { .. } | .ClearRecent | .SaveAs | .Close | .Answer { .. } | .ShowAbout => true
-        .OpenMenu { .. } | .StepMenu { .. } | .ScrollMenu { .. } | .CloseMenu | .ChooseInput { .. } | .NameInput { .. } | .ShowInput { .. } | .ShowInputs { .. } => true
-        .ToggleSettings | .RecordKey { .. } | .PressKey { .. } | .ChooseKey { .. } | .ResetKeys | .ToggleReopen | .ResetPanes | .SizePane { .. } | .Grip { .. } => true
-        _ => false
-    }
-}
-
-/// Selecting a track also shows it in the inspector, the rack and the mixer.
-pub fn select_track(mut s: State, track: u64) {
-    s.selected_track = track
-    s.focus = track
-    let shown = s.strips_shown()
-    reveal_track(mut s, track)
-    if track < s.first_strip { s.first_strip = track } else if track >= s.first_strip + shown { s.first_strip = track + 1 - shown }
-}
-
-priv fn lay_out(mut s: State) {
-    s.lane_w = lane_width(s.window_w, if s.show_inspector { s.inspector_w() } else { 0.0 })
-    clamp_roll(mut s)
-    clamp_lanes(mut s)
-}
-
-priv fn set_bpm(mut s: State, value: f32) needs { Audio, std.sys.Stdio } {
-    if s.engine.recording != 0 {
-        s.message = "Stop recording before changing the tempo"
-        return
-    }
-    s.bpm = std.f32.clamp(value, BPM_MIN, BPM_MAX)
-    sync_tempo(s)
-}
-
 /// While a bounce renders, the engine is its own: nothing may change what it plays.
 priv fn waits_for_export(s: State, msg: Msg) -> bool {
-    s.export.running() && match msg { .Tick | .Resized { .. } | .CancelExport => false, _ => true }
-}
-
-/// Pages the arrange view and the piano roll along with the playhead.
-priv fn follow(mut s: State) {
-    follow_roll(mut s)
-    if s.engine.playing == 0 { return }
-    let x = s.x_of(s.engine.position)
-    if x >= 0.0 && x <= s.lane_w { s.follows = true } else if s.follows { s.view_start = s.engine.position }
+    s.export.running() && match msg { .Tick | .Resized { .. } | .Export(.CancelExport) => false, _ => true }
 }
 
 pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -375,30 +12,30 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         return
     }
     if waits_for_export(s, msg) {
-        if msg is .Close { s.export.quits = true }
+        if msg is .Project(.Close) { s.export.quits = true }
         return
     }
     // Whatever is chosen from a list, or done instead, closes it.
-    if s.menu.is_some() && !match msg { .Tick | .StepMenu { .. } | .ScrollMenu { .. } | .HoverPoint { .. } | .HoverTip { .. } | .Grip { .. } => true, _ => false } { s.menu = .None }
+    if s.menu.is_some() && !match msg { .Tick | .Menu(.StepMenu { .. } | .ScrollMenu { .. }) | .Auto(.HoverPoint { .. }) | .Panels(.HoverTip { .. } | .Grip { .. }) => true, _ => false } { s.menu = .None }
     // Doing anything else gives a track the name typed so far.
-    if s.rename.is_some() && !match msg { .Tick | .Resized { .. } | .FocusName | .TypeName { .. } | .EndRename { .. } | .Wheel { .. } => true, .Head { p, .. } => p.kind == .Up, _ => false } {
+    if s.rename.is_some() && !match msg { .Tick | .Resized { .. } | .Tracks(.FocusName | .TypeName { .. } | .EndRename { .. }) | .Arrange(.Wheel { .. }) => true, .Tracks(.Head { p, .. }) => p.kind == .Up, _ => false } {
         end_rename(mut s, true)
         s.history.label = "Rename Track"
         commit(mut s)
     }
     let recording = s.engine.recording != 0
-    let gesture = gesture_of(s, msg)
-    let records = !aside(msg)
+    let gesture = msg.gesture(s)
+    let records = !msg.aside()
     let ticked = msg is .Tick
-    let ends = match msg { .Release => true, .Lane { .. } | .TakeLane { .. } | .Head { .. } | .Auto { .. } | .Grid { .. } | .Velocity { .. } | .Curve { .. } => gesture.is_none(), _ => false }
+    let ends = match msg { .Mixer(.Release) => true, .Arrange(.Lane { .. } | .TakeLane { .. }) | .Tracks(.Head { .. }) | .Auto(.Auto { .. }) | .Roll(.Grid { .. } | .Velocity { .. }) | .Rack(.Curve { .. }) => gesture.is_none(), _ => false }
     if records && !ends && s.history.open.is_some() && s.history.open != gesture {
         drop_roll_drag(mut s)
         commit(mut s)
     }
     // What a key or a button does in the middle of a drag may change the notes it holds.
-    let on_notes = match msg { .Grid { .. } | .Velocity { .. } => true, _ => false }
+    let on_notes = match msg { .Roll(.Grid { .. } | .Velocity { .. }) => true, _ => false }
     if records && !on_notes { drop_roll_drag(mut s) }
-    let named = if records { step_name(s, msg) ?? "" } else { "" }
+    let named = if records { msg.step_name(s) ?? "" } else { "" }
     if named != "" { s.history.label = named.clone() }
     match msg {
         .Tick => {}
@@ -407,218 +44,28 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
             s.window_h = height
             lay_out(mut s)
         }
-        .TogglePlay => {
-            if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { s.follows = true; Audio.play() }
-        }
-        .Stop => {
-            // A second Stop returns to the start, as in Logic.
-            if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { Audio.seek(0); s.view_start = 0 }
-        }
-        .Record => if recording { finish_take(mut s) } else { start_take(mut s) }
-        .Rewind => { seek(mut s, 0); if !recording { s.view_start = 0 } }
-        .ToggleLoop => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_on = !s.loop_on; sync_loop(s) }
-        .LoopBars { from, to } => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_from = from; s.loop_to = to; s.loop_on = true; sync_loop(s) }
-        .ToggleMetronome => { s.metronome = !s.metronome; Audio.set_metronome(flag(s.metronome)) }
-        .ToggleCountIn => {
-            s.count_in = !s.count_in
-            Audio.set_count_in(flag(s.count_in))
-            s.message = if s.count_in { "Count-in on: a bar of clicks before recording" } else { "Count-in off" }
-        }
-        .Bpm { value } => set_bpm(mut s, value)
-        .DragBpm { begins, by } => {
-            if begins { s.dragged_bpm = s.bpm }
-            set_bpm(mut s, std.f32.round(s.dragged_bpm + by))
-        }
-        .Seek { frame } => seek(mut s, frame)
         .Do { act } => {}
-        .NewProject => request(mut s, .New)
-        .OpenProject { dir } => if recording { s.message = "Stop recording first" } else if dir == "" { ask_project(s) } else { request(mut s, .Open { dir }) }
-        .ClearRecent => s.settings.recent.clear()
-        .Save => if recording { s.message = "Stop recording before saving" } else { save_project(mut s, false) }
-        .SaveAs => if recording { s.message = "Stop recording before saving" } else { ask_place(mut s) }
-        .Close => request(mut s, .Quit)
-        .Answer { reply } => answer(mut s, reply)
-        .ShowAbout => Audio.app_about()
-        .ToggleSettings => { s.show_settings = !s.show_settings; s.recording_key = .None; s.clash = .None }
-        .OpenMenu { kind, at } => open_menu(mut s, kind, at)
-        .StepMenu { by } => step_menu(mut s, by)
-        .ScrollMenu { by } => scroll_menu(mut s, by)
-        .CloseMenu => {}
-        .RecordKey { ix } => { s.recording_key = ix; if ix.is_some() { s.clash = .None } }
-        .PressKey { key } => if s.recording_key is .Some(ix) {
-            if is_reserved(key) || s.key_owner(key, ix).is_some() { s.clash = .Some((ix, key)) } else { choose_key(mut s, ix, key) }
-            s.recording_key = .None
-        }
-        .ChooseKey { ix, key } => { choose_key(mut s, ix, key); s.recording_key = .None; s.clash = .None }
-        .ResetKeys => { s.settings.keys.clear(); s.bindings = bindings_of(s.settings.keys); s.recording_key = .None; s.clash = .None }
-        .ToggleReopen => s.settings.reopen = !s.settings.reopen
-        .SizePane { pane, at } => { size_pane(mut s, pane, at); lay_out(mut s) }
-        .Grip { pane, held } => { s.grip = pane; s.gripped = held }
-        .ResetPanes => { s.settings.inspector_w = 0.0; s.settings.rack_h = 0.0; s.settings.dock_h = 0.0; lay_out(mut s) }
-        .Load => request(mut s, .Revert)
-        .AddTrack { kind } => {
-            if s.tracks.len() < MAX_TRACKS {
-                let track = s.tracks.len()
-                s.tracks.push(new_track(kind, s.next_number(kind), s.auxes.len()))
-                number_tracks(mut s)
-                select_track(mut s, track)
-                sync_track(s.tracks[track], track, s.bpm)
-                for a in 0..s.auxes.len() { sync_send(s, track, a) }
-                if kind == .Midi && !recording { arm_track(mut s, track, true) }
-            } else { s.message = "$MAX_TRACKS tracks is the limit" }
-        }
-        .SelectTrack { track } => select_track(mut s, track)
-        .Lane { track, p } => lane_pointer(mut s, track, p)
-        .NewClip => if s.tracks[s.selected_track].is_midi() { new_clip(mut s, s.selected_track, s.engine.position) } else { s.message = "Select a MIDI track to add a clip" }
-        .SplitClip => split_clips(mut s)
-        .LoopClip => loop_clip(mut s)
-        .DuplicateClip => duplicate_clips(mut s)
-        .CopyClips => copy_selection(mut s)
-        .CutClips => { copy_selection(mut s); delete_clips(mut s) }
-        .PasteClips => paste_clips(mut s)
-        .PickTool { tool } => s.tool = tool
-        .NextSnap => s.snap = next_snap(s.snap)
-        .Flatten => flatten_clips(mut s)
-        .Pack => pack_clips(mut s)
-        .ClipGain { db } => edit_clip(mut s) { mut c => c.gain_db = db }
-        .ClipFade { out, frames } => edit_clip(mut s) { mut c => c.set_fade(out, frames) }
-        .ClipCurve { edge } => edit_clip(mut s) { mut c =>
-            match edge {
-                .In => c.in_curve = EQUAL_POWER - c.in_curve
-                .Out => c.out_curve = EQUAL_POWER - c.out_curve
-                .Cross => c.cross_curve = EQUAL_POWER - c.cross_curve
-            }
-        }
-        .Crossfade => cycle_crossfade(mut s)
-        .ToggleTakes { track } => { s.tracks[track].show_takes = !s.tracks[track].show_takes; reveal_track(mut s, track) }
-        .ToggleAuto { track } => toggle_auto(mut s, track)
-        .TakeLane { track, take, p } => take_pointer(mut s, track, take, p)
-        .UseTake { track, take } => use_take(mut s, track, take)
-        .Head { track, p } => head_pointer(mut s, track, p)
-        .Import => Audio.app_choose_audio()
-        .DeleteTrack => delete_track(mut s, s.selected_track)
-        .DuplicateTrack => duplicate_track(mut s, s.selected_track)
-        .MoveTrack { by } => move_track(mut s, s.selected_track, s.selected_track.to_i64() + by)
-        .FocusName => {}
-        .BeginRename => { select_track(mut s, s.selected_track); begin_rename(mut s, s.selected_track) }
-        .TypeName { text } => if std.mem.take(mut s.rename) is .Some(r) { s.rename = .Some(Rename { track: r.track, text }) }
-        .EndRename { keep } => end_rename(mut s, keep)
-        .Auto { track, lane, p } => auto_pointer(mut s, track, lane, p)
-        .NextAutoMode { track } => next_mode(mut s, track)
-        .HoverPoint { at } => s.hover = at
-        .HoverTip { tip } => s.tip = tip
-        .TitleBar { twice } => Audio.app_title_bar(if twice { 1 } else { 0 })
-        .PickTarget { track } => open_targets(mut s, track)
-        .SearchTargets { query } => if std.mem.take(mut s.targets) is .Some(at) { s.targets = .Some(TargetPicker { query, ..at }) }
-        .AddLane { choice } => add_lane(mut s, choice)
-        .RemoveLane { track, lane } => remove_lane(mut s, track, lane)
         .Undo => step(mut s, false)
         .Redo => step(mut s, true)
         .Delete => if !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clips(mut s) }
-        .ToggleRoll => { s.roll.open = !s.roll.open; s.drag = .Nothing; audition(mut s, .None); lay_out(mut s) }
-        .ToggleMixer => {
-            s.show_mixer = s.roll.open || !s.show_mixer
-            s.roll.open = false
-            s.drag = .Nothing
-            audition(mut s, .None)
-            lay_out(mut s)
-        }
-        .RollTool { tool } => s.roll.tool = tool
-        .RollSnap { ticks } => s.roll.snap = ticks
-        .RollZoom { x, y, at_x, at_y } => zoom_roll(mut s, x, y, at_x, at_y)
-        .RollScroll { dx, dy } => scroll_roll(mut s, dx, dy)
-        .RollFit => fit_roll(mut s)
-        .RollFollow => toggle_follow(mut s)
-        .RollMenu { menu } => s.roll.menu = if s.roll.menu == menu { .Closed } else { menu }
-        .RollLane { lane } => s.roll.lane = lane
-        .RollScale { root, scale } => { s.roll.root = root; s.roll.scale = scale }
-        .Quantize => quantize(mut s)
-        .QuantizeBy { strength, swing } => { s.roll.strength = strength; s.roll.swing = swing }
-        .MuteNotes => mute_notes(mut s)
-        .Nudge { ticks, rise } => nudge(mut s, ticks, rise)
-        .Grid { p } => grid_pointer(mut s, p)
-        .Velocity { p } => velocity_pointer(mut s, p)
         .SelectAllNotes => if s.roll.open && s.roll_clip().is_some() { select_all_notes(mut s) } else { select_all_clips(mut s) }
-        .PianoKey { pitch } => audition(mut s, pitch)
-        .ToggleTyping => toggle_typing(mut s)
-        .MidiTake { take } => choose_midi_take(mut s, take)
-        .ToggleLoopMerge => {
-            s.loop_merge = !s.loop_merge
-            s.message = if s.loop_merge { "Recording notes over a loop adds each pass to the clip" } else { "Recording notes over a loop makes each pass a take" }
-        }
-        .MidiFrom { track, from } => { s.tracks[track].midi_from = from; sync_filter(s.tracks[track], track) }
-        .MidiChannel { track, channel } => { s.tracks[track].midi_channel = channel; sync_filter(s.tracks[track], track) }
-        .ChooseInput { name } => choose_input(mut s, name)
-        .NameInput { channel, stereo, name } => name_input(mut s, channel, stereo, name)
-        .ShowInput { channel, stereo, on } => show_input(mut s, channel, stereo, on)
-        .ShowInputs { stereo, on } => show_inputs(mut s, stereo, on)
-        .TrackInput { track, channel, stereo } => set_track_input(mut s, track, channel, stereo)
-        .Monitoring { track, monitor } => set_monitor(mut s, track, monitor)
-        .RecordOffset { ms } => s.record_offset_ms = std.f32.clamp(ms, -OFFSET_MOST, OFFSET_MOST)
-        .Panic => panic(mut s)
-        .TypeKey { ix } => type_key(mut s, ix)
-        .Octave { by } => {
-            s.octave = std.num.clamp(s.octave.to_i32() + by, 0, 9).to_u32()
-            s.message = "Musical typing plays from C${s.octave.to_i32() - 1}"
-        }
-        .Synth { track, synth } => { s.tracks[track].synth = synth; Audio.midi_set_synth(track.to_u32(), synth) }
-        .SynthPreset { track, preset: ix } => {
-            let synth = preset(ix)
-            s.tracks[track].synth = synth
-            Audio.midi_set_synth(track.to_u32(), synth)
-            s.message = "${s.tracks[track].name} plays ${preset_name(ix)}"
-        }
-        .ShowSynth { page } => s.synth_page = page
-        .UseSynth { track } => {
-            remove_insert(mut s, track, INSTRUMENT_SLOT)
-            let status = sync_instrument(s.tracks[track], track)
-            s.message = if status == 0 { "${s.tracks[track].name} plays CrimSound Poly16" } else { "No memory for a synth (status $status)" }
-        }
-        .ShowFx { on } => s.show_fx = on
-        .Arm { track } => if recording { s.message = "Stop recording before arming or disarming tracks" } else { arm_track(mut s, track, !s.tracks[track].arm) }
-        .Mute { bus } => edit_strip(mut s, bus) { mut t => t.mute = !t.mute }
-        .Solo { bus } => edit_strip(mut s, bus) { mut t => t.solo = !t.solo }
-        .Set { bus, target, height } => move_control(mut s, bus, target, height)
-        .Turn { bus, target, begins, by } => turn_control(mut s, bus, target, begins, by)
-        .Release => release(mut s)
-        .SendPre { track, aux } => { s.tracks[track].sends[aux].pre = !s.tracks[track].sends[aux].pre; sync_send(s, track, aux) }
-        .Fx { bus, fx } | .Rack { bus, fx, .. } => set_fx(mut s, bus, fx)
-        .Curve { bus, p, w, h } => curve_pointer(mut s, bus, p, w, h)
-        .CurveWidth { bus, param, by } => curve_width(mut s, bus, param, by)
-        .Limiter { params } => { s.limiter = params; Audio.set_limiter(params) }
-        .ResetLoudness => Audio.reset_loudness()
-        .ResetClip { bus } => change_strip(mut s, bus) { mut t => t.clipped = false }
-        .ToggleHud => { s.show_hud = !s.show_hud; read_diag(mut s) }
-        .ResetDiag => { Audio.diag_reset(); s.pace.longest_ms = 0; read_diag(mut s) }
-        .AutoResetLoudness => s.loudness_auto = !s.loudness_auto
-        .ToggleInspector => { s.show_inspector = !s.show_inspector; lay_out(mut s) }
-        .ToggleRack => { s.show_rack = !s.show_rack; lay_out(mut s) }
-        .Inspect { bus } => s.focus = bus
-        .PageMixer { by } => {
-            let most = s.tracks.len().saturating_sub(s.strips_shown()).to_i64()
-            s.first_strip = std.num.clamp(s.first_strip.to_i64() + by, 0, most).to_u64()
-        }
-        .OpenExport => open_export(mut s)
-        .CloseExport => { s.export.open = false; s.export.waits_ms = 0 }
-        .SetExport { settings } => s.export.settings = settings
-        .Preset { step } => step_preset(mut s, step)
-        .ChooseFolder => Audio.app_choose_folder()
-        .StartExport => start_export(mut s)
-        .CancelExport => cancel_export(mut s)
-        .RevealExport => reveal_export(s)
-        .PickPlugin { bus, slot } => s.picker = .Some(Picker { bus, slot })
-        .SearchPlugins { query } => if s.picker is .Some(at) { s.picker = .Some(Picker { bus: at.bus, slot: at.slot, query }) }
-        .ClosePicker => { s.picker = .None; s.targets = .None }
-        .AddInsert { plugin } => add_insert(mut s, plugin)
-        .RemoveInsert { bus, slot } => remove_insert(mut s, bus, slot)
-        .BypassInsert { bus, slot } => bypass_insert(mut s, bus, slot)
-        .CarryInsert { carry } => s.carry = carry
-        .MoveInsert { bus, slot, to_bus, to_slot } => move_insert(mut s, bus, slot, to_bus, to_slot)
-        .EditInsert { bus, slot } => edit_insert(mut s, bus, slot)
-        .Zoom { factor } => zoom_by(mut s, factor)
-        .ZoomFit => zoom_fit(mut s)
-        .Wheel { x, dx, dy, zoom } => wheel(mut s, x, dx, dy, zoom)
-        .Scroll { seconds } => scroll_by(mut s, (seconds * s.pps.to_f64()).to_f32())
+        .ShowAbout => Audio.app_about()
+        .Transport(m) => update_transport(mut s, m)
+        .Project(m) => update_project(mut s, m)
+        .Settings(m) => update_settings(mut s, m)
+        .Panels(m) => update_panels(mut s, m)
+        .Menu(m) => update_menu(mut s, m)
+        .Arrange(m) => update_arrange(mut s, m)
+        .Tracks(m) => update_tracks(mut s, m)
+        .Auto(m) => update_auto(mut s, m)
+        .Roll(m) => update_roll(mut s, m)
+        .Midi(m) => update_midi(mut s, m)
+        .Record(m) => update_record(mut s, m)
+        .Synth(m) => update_synth(mut s, m)
+        .Mixer(m) => update_mixer(mut s, m)
+        .Rack(m) => update_rack(mut s, m)
+        .Plugins(m) => update_plugins(mut s, m)
+        .Export(m) => update_export(mut s, m)
     }
     clamp_lanes(mut s)
     // What had to become a step first has used up the name.

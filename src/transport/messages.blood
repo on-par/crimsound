@@ -1,0 +1,89 @@
+/// Messages about playing, recording, the loop and the tempo, and what they do.
+namespace daw
+
+pub enum TransportMsg {
+    TogglePlay
+    Stop
+    Record
+    Rewind
+    ToggleLoop
+    ToggleMetronome
+    ToggleCountIn
+    Seek { frame: u64 }
+    LoopBars { from: u64, to: u64 }
+    Bpm { value: f32 }
+    /// A drag on the tempo, and by how many beats per minute it is from where it began.
+    DragBpm { begins: bool, by: f32 }
+}
+
+pub const BPM_MIN: f32 = 40.0
+pub const BPM_MAX: f32 = 240.0
+
+pub fn seek(mut s: State, frame: u64) needs { Audio } {
+    if s.engine.recording != 0 { return }
+    Audio.seek(std.num.min(frame, s.last_place()))
+}
+
+pub fn set_bpm(mut s: State, value: f32) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 {
+        s.message = "Stop recording before changing the tempo"
+        return
+    }
+    s.bpm = std.f32.clamp(value, BPM_MIN, BPM_MAX)
+    sync_tempo(s)
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn TransportMsg.aside(m: TransportMsg) -> bool {
+    match m {
+        .ToggleCountIn | .Seek { .. } => true
+        _ => false
+    }
+}
+
+/// The gesture a message is part of, if it comes in streams.
+pub fn TransportMsg.gesture(m: TransportMsg, _s: State) -> Option<Gesture> {
+    match m {
+        .Bpm { .. } | .DragBpm { .. } => .Some(.Tempo)
+        _ => .None
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn TransportMsg.step_name(m: TransportMsg, s: State) -> Option<str> {
+    .Some(match m {
+        .Bpm { .. } | .DragBpm { .. } => "Tempo"
+        .TogglePlay | .Stop | .Record => if s.engine.recording != 0 { "Record" } else { return .None }
+        _ => return .None
+    })
+}
+
+pub fn update_transport(mut s: State, move m: TransportMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let recording = s.engine.recording != 0
+    match m {
+        .TogglePlay => {
+            if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { s.follows = true; Audio.play() }
+        }
+        .Stop => {
+            // A second Stop returns to the start, as in Logic.
+            if recording { finish_take(mut s) } else if s.engine.playing != 0 { Audio.stop() } else { Audio.seek(0); s.view_start = 0 }
+        }
+        .Record => if recording { finish_take(mut s) } else { start_take(mut s) }
+        .Rewind => { seek(mut s, 0); if !recording { s.view_start = 0 } }
+        .ToggleLoop => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_on = !s.loop_on; sync_loop(s) }
+        .ToggleMetronome => { s.metronome = !s.metronome; Audio.set_metronome(flag(s.metronome)) }
+        .ToggleCountIn => {
+            s.count_in = !s.count_in
+            Audio.set_count_in(flag(s.count_in))
+            s.message = if s.count_in { "Count-in on: a bar of clicks before recording" } else { "Count-in off" }
+        }
+        .Seek { frame } => seek(mut s, frame)
+        .LoopBars { from, to } => if recording { s.message = "Stop recording before changing the loop" } else { s.loop_from = from; s.loop_to = to; s.loop_on = true; sync_loop(s) }
+        .Bpm { value } => set_bpm(mut s, value)
+        .DragBpm { begins, by } => {
+            if begins { s.dragged_bpm = s.bpm }
+            set_bpm(mut s, std.f32.round(s.dragged_bpm + by))
+        }
+    }
+}

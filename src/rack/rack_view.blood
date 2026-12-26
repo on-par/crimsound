@@ -59,8 +59,8 @@ priv fn draw_name(t: Track, bus: u64, show_fx: bool, mut v: ui.View<Msg>) {
         v.text_box("strip", t.name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
         v.space()
         if t.is_midi() {
-            small_chip(mut v, "instrument", "Instrument", !show_fx, LIT, NAME_W - 2.0 * PAD, 18.0, .ShowFx { on: false })
-            small_chip(mut v, "effects", "Effects", show_fx, LIT, NAME_W - 2.0 * PAD, 18.0, .ShowFx { on: true })
+            small_chip(mut v, "instrument", "Instrument", !show_fx, LIT, NAME_W - 2.0 * PAD, 18.0, .Rack(.ShowFx { on: false }))
+            small_chip(mut v, "effects", "Effects", show_fx, LIT, NAME_W - 2.0 * PAD, 18.0, .Rack(.ShowFx { on: true }))
         }
     }
 }
@@ -117,7 +117,7 @@ pub fn knob(s: State, bus: u64, target: Target, name: str, short: str, w: f32, r
 priv fn knob_high(s: State, bus: u64, target: Target, name: str, short: str, w: f32, h: f32, r: Range, home: f32, from: f32, mut v: ui.View<Msg>) {
     let at = s.shown(bus, target)
     let bar = Bar { ratio: at, home: r.ratio(home), from: r.ratio(from), w, h }
-    value_bar(mut v, name, name, short, target_text(target, at), bar) { h => Msg.Set { bus, target, height: h } }
+    value_bar(mut v, name, name, short, target_text(target, at), bar) { h => Msg.Mixer(.Set { bus, target, height: h }) }
 }
 
 /// A setting of the effects rack.
@@ -157,9 +157,9 @@ priv fn draw_eq_curve(s: State, fx: FxParams, bus: u64, w: f32, h: f32, mut v: u
     v.on_input { move ev =>
         let p = Pointer { kind: .Up, x: ev.x, y: ev.y, shift: ev.mods.shift, opt: ev.mods.opt }
         match ev.kind {
-            .Down { button, clicks } => if button == .Left { .Send(.Curve { bus, p: Pointer { kind: .Down, clicks, ..p }, w, h }) } else { .Pass }
-            .Move => if s.curve.is_some() { .Send(.Curve { bus, p: Pointer { kind: .Move, ..p }, w, h }) } else { .Pass }
-            .Up { .. } | .Cancel => .Send(.Curve { bus, p, w, h })
+            .Down { button, clicks } => if button == .Left { .Send(.Rack(.Curve { bus, p: Pointer { kind: .Down, clicks, ..p }, w, h })) } else { .Pass }
+            .Move => if s.curve.is_some() { .Send(.Rack(.Curve { bus, p: Pointer { kind: .Move, ..p }, w, h })) } else { .Pass }
+            .Up { .. } | .Cancel => .Send(.Rack(.Curve { bus, p, w, h }))
             .Wheel { dy, .. } => if wheel_msg(fx, bus, ev.x, ev.y, dy, w, h) is .Some(msg) { .Send(msg) } else { .Pass }
             _ => .Pass
         }
@@ -205,16 +205,16 @@ priv fn draw_cut(s: State, fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) 
     let target = Target.fx(CUT_IX)
     let at = s.shown(bus, target)
     let bar = Bar { ratio: at, home: CUT_HZ.ratio(CutParams {}.hz), w: std.f32.min(w, 110.0), h: HEAD_ROW, color: if fx.cut.slope > 0 { CRIMSON } else { FAINT } }
-    value_bar(mut v, "cut", "High-pass frequency", "HPF", target_text(target, at), bar) { h => Msg.Set { bus, target, height: h } }
+    value_bar(mut v, "cut", "High-pass frequency", "HPF", target_text(target, at), bar) { h => Msg.Mixer(.Set { bus, target, height: h }) }
     let label = match fx.cut.slope { 1 => "12 dB", 2 => "24 dB", _ => "Cut off" }
-    small_chip(mut v, "slope", label, fx.cut.slope > 0, GREEN, 40.0, HEAD_ROW, .Fx { bus, fx: FxParams { cut: CutParams { slope: (fx.cut.slope + 1) % 3, ..fx.cut }, ..fx } })
+    small_chip(mut v, "slope", label, fx.cut.slope > 0, GREEN, 40.0, HEAD_ROW, .Rack(.Fx { bus, fx: FxParams { cut: CutParams { slope: (fx.cut.slope + 1) % 3, ..fx.cut }, ..fx } }))
 }
 
 priv fn draw_eq(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let p = fx.eq
     let d = EqParams {}
     let m = s.metrics()
-    panel(mut v, "eq", "CrimSound EQ", p.on, 3.0, w, m, .Fx { bus, fx: FxParams { eq: EqParams { on: !p.on, ..p }, ..fx } }, |mut v| { draw_cut(s, fx, bus, w, mut v) }, |mut v, wide| { draw_eq_curve(s, shown, bus, wide, m.picture, mut v) }) { mut v =>
+    panel(mut v, "eq", "CrimSound EQ", p.on, 3.0, w, m, .Rack(.Fx { bus, fx: FxParams { eq: EqParams { on: !p.on, ..p }, ..fx } }), |mut v| { draw_cut(s, fx, bus, w, mut v) }, |mut v, wide| { draw_eq_curve(s, shown, bus, wide, m.picture, mut v) }) { mut v =>
         column(mut v, "low", w) { mut v =>
             fx_knob(s, bus, 1, w, d.low_hz, LOW_HZ.min, mut v)
             fx_knob(s, bus, 2, w, 0.0, 0.0, mut v)
@@ -237,7 +237,7 @@ priv fn draw_comp(s: State, fx: FxParams, shown: CompParams, reduction: f32, bus
     let p = fx.comp
     let d = CompParams {}
     let m = s.metrics()
-    panel(mut v, "comp", "CrimSound Comp", p.on, 2.0, w, m, .Fx { bus, fx: FxParams { comp: CompParams { on: !p.on, ..p }, ..fx } }, |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => plot(mut c, wide, m.picture, AMBER) { x => (shown.level_after(x * 60.0 - 60.0) + 60.0) / 72.0 } } }) { mut v =>
+    panel(mut v, "comp", "CrimSound Comp", p.on, 2.0, w, m, .Rack(.Fx { bus, fx: FxParams { comp: CompParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => plot(mut c, wide, m.picture, AMBER) { x => (shown.level_after(x * 60.0 - 60.0) + 60.0) / 72.0 } } }) { mut v =>
         column(mut v, "level", w) { mut v =>
             fx_knob(s, bus, 11, w, d.threshold_db, 0.0, mut v)
             fx_knob(s, bus, 12, w, d.ratio, 1.0, mut v)
@@ -286,14 +286,14 @@ priv fn draw_time(s: State, fx: FxParams, shown_ms: f32, bus: u64, right: bool, 
             let at = (sync - 1).to_f32() / (NOTES - 1).to_f32()
             value_bar(mut v, "note", name, short, note_name(sync), Bar { ratio: at, home: 0.8, w: bar_w, h, color }) { x =>
                 let n = 1 + std.f32.round(x * (NOTES - 1).to_f32()).to_u32()
-                Msg.Rack { bus, param: target.param, fx: fx.with_note(right && own, n) }
+                Msg.Rack(.Rack { bus, param: target.param, fx: fx.with_note(right && own, n) })
             }
         } else {
             let at = s.shown(bus, target)
-            value_bar(mut v, "ms", name, short, target_text(target, at), Bar { ratio: at, home: TIME_MS.ratio(DelayParams {}.time_ms), w: bar_w, h, color }) { x => Msg.Set { bus, target, height: x } }
+            value_bar(mut v, "ms", name, short, target_text(target, at), Bar { ratio: at, home: TIME_MS.ratio(DelayParams {}.time_ms), w: bar_w, h, color }) { x => Msg.Mixer(.Set { bus, target, height: x }) }
         }
         let next = if sync != 0 { 0 } else { nearest_note(shown_ms, s.bpm) }
-        small_chip(mut v, "sync", "\u{266a}", sync != 0, AMBER, 20.0, h, .Fx { bus, fx: fx.with_note(right && own, next) })
+        small_chip(mut v, "sync", "\u{266a}", sync != 0, AMBER, 20.0, h, .Rack(.Fx { bus, fx: fx.with_note(right && own, next) }))
         v.describe(0u8, if sync != 0 { "$name follows the tempo" } else { "$name in milliseconds" })
     }
 }
@@ -305,7 +305,7 @@ priv fn draw_delay(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mu
     let rack = shown.at_tempo(s.bpm)
     let left = if rack.left_ms > 0.0 { rack.left_ms } else { shown.delay.time_ms }
     let right = if !fx.echo.split { left } else if rack.right_ms > 0.0 { rack.right_ms } else { shown.echo.right_ms }
-    panel(mut v, "delay", "CrimSound Delay", p.on, 2.0, w, m, .Fx { bus, fx: FxParams { delay: DelayParams { on: !p.on, ..p }, ..fx } }, |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_echoes(shown.delay, left, right, mut c, wide, m.picture) } }) { mut v =>
+    panel(mut v, "delay", "CrimSound Delay", p.on, 2.0, w, m, .Rack(.Fx { bus, fx: FxParams { delay: DelayParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_echoes(shown.delay, left, right, mut c, wide, m.picture) } }) { mut v =>
         column(mut v, "line", w) { mut v =>
             draw_time(s, fx, left, bus, false, w, m.row, mut v)
             fx_knob(s, bus, FEEDBACK_IX, w, d.feedback, 0.0, mut v)
@@ -316,7 +316,7 @@ priv fn draw_delay(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mu
             fx_knob(s, bus, FILTER_IX, w, d.filter_hz, FILTER_HZ.min, mut v)
             // Taking the sides apart leaves the right one where it was.
             let apart = EchoParams { split: !fx.echo.split, right_ms: if fx.echo.split { fx.echo.right_ms } else { p.time_ms }, sync_l: fx.echo.sync_l, sync_r: if fx.echo.split { fx.echo.sync_r } else { fx.echo.sync_l } }
-            small_chip(mut v, "link", "Link L+R", !fx.echo.split, AMBER, w, m.row, .Fx { bus, fx: FxParams { echo: apart, ..fx } })
+            small_chip(mut v, "link", "Link L+R", !fx.echo.split, AMBER, w, m.row, .Rack(.Fx { bus, fx: FxParams { echo: apart, ..fx } }))
         }
     }
 }
@@ -325,7 +325,7 @@ priv fn draw_kinds(fx: FxParams, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) 
     v.row("kind", ui.Box { h: .Fixed { pt: h }, gap: 2.0 }) { mut v =>
         for kind in ROOM..PLATE + 1 {
             let name = match kind { HALL => "Hall", PLATE => "Plate", _ => "Room" }
-            small_chip(mut v, name, name, fx.room.kind == kind, LIT, (w - 4.0) / 3.0, h, .Fx { bus, fx: FxParams { room: RoomParams { kind, ..fx.room }, ..fx } })
+            small_chip(mut v, name, name, fx.room.kind == kind, LIT, (w - 4.0) / 3.0, h, .Rack(.Fx { bus, fx: FxParams { room: RoomParams { kind, ..fx.room }, ..fx } }))
         }
     }
 }
@@ -334,7 +334,7 @@ priv fn draw_reverb(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, m
     let p = fx.reverb
     let d = ReverbParams {}
     let m = s.metrics()
-    panel(mut v, "reverb", "CrimSound Reverb", p.on, 2.0, w, m, .Fx { bus, fx: FxParams { reverb: ReverbParams { on: !p.on, ..p }, ..fx } }, |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_decay(shown.room, mut c, wide, m.picture) } }) { mut v =>
+    panel(mut v, "reverb", "CrimSound Reverb", p.on, 2.0, w, m, .Rack(.Fx { bus, fx: FxParams { reverb: ReverbParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_decay(shown.room, mut c, wide, m.picture) } }) { mut v =>
         column(mut v, "room", w) { mut v =>
             draw_kinds(fx, bus, w, m.row, mut v)
             fx_knob(s, bus, SIZE_IX, w, d.size, 0.0, mut v)

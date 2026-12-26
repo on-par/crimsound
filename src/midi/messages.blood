@@ -1,0 +1,54 @@
+/// Messages about MIDI input, takes and musical typing, and what they do.
+namespace daw
+
+pub enum MidiMsg {
+    ToggleTyping
+    /// Chooses the take the selected MIDI clip plays.
+    MidiTake { take: u64 }
+    ToggleLoopMerge
+    /// Which MIDI source, by name or "" for all, and which channel, from 1 or 0 for all, a track hears.
+    MidiFrom { track: u64, from: str }
+    MidiChannel { track: u64, channel: u32 }
+    /// Silences everything.
+    Panic
+    TypeKey { ix: u64 }
+    Octave { by: i32 }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn MidiMsg.aside(m: MidiMsg) -> bool {
+    match m {
+        .Panic | .TypeKey { .. } => true
+        _ => false
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn MidiMsg.step_name(m: MidiMsg, _s: State) -> Option<str> {
+    .Some(match m {
+        .MidiTake { .. } => "Choose Take"
+        .MidiFrom { .. } | .MidiChannel { .. } => "MIDI Input"
+        .ToggleLoopMerge => "Loop Recording"
+        _ => return .None
+    })
+}
+
+pub fn update_midi(mut s: State, move m: MidiMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .ToggleTyping => toggle_typing(mut s)
+        .MidiTake { take } => choose_midi_take(mut s, take)
+        .ToggleLoopMerge => {
+            s.loop_merge = !s.loop_merge
+            s.message = if s.loop_merge { "Recording notes over a loop adds each pass to the clip" } else { "Recording notes over a loop makes each pass a take" }
+        }
+        .MidiFrom { track, from } => { s.tracks[track].midi_from = from; sync_filter(s.tracks[track], track) }
+        .MidiChannel { track, channel } => { s.tracks[track].midi_channel = channel; sync_filter(s.tracks[track], track) }
+        .Panic => panic(mut s)
+        .TypeKey { ix } => type_key(mut s, ix)
+        .Octave { by } => {
+            s.octave = std.num.clamp(s.octave.to_i32() + by, 0, 9).to_u32()
+            s.message = "Musical typing plays from C${s.octave.to_i32() - 1}"
+        }
+    }
+}

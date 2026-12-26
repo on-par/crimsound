@@ -1,0 +1,53 @@
+/// Messages about the instrument of a MIDI track, and what they do.
+namespace daw
+
+pub enum SynthMsg {
+    Synth { track: u64, synth: SynthParams }
+    SynthPreset { track: u64, preset: u64 }
+    ShowSynth { page: SynthPage }
+    /// Replaces a track's plugin instrument with the built-in synth.
+    UseSynth { track: u64 }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn SynthMsg.aside(m: SynthMsg) -> bool {
+    match m {
+        .ShowSynth { .. } => true
+        _ => false
+    }
+}
+
+/// The gesture a message is part of, if it comes in streams.
+pub fn SynthMsg.gesture(m: SynthMsg, s: State) -> Option<Gesture> {
+    match m {
+        .Synth { track, synth } => .Some(.Synth { track, param: s.tracks[track].synth.changed(synth) ?? s.open_param() })
+        _ => .None
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn SynthMsg.step_name(m: SynthMsg, _s: State) -> Option<str> {
+    .Some(match m {
+        .Synth { .. } | .SynthPreset { .. } | .UseSynth { .. } => "Instrument"
+        _ => return .None
+    })
+}
+
+pub fn update_synth(mut s: State, move m: SynthMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .Synth { track, synth } => { s.tracks[track].synth = synth; Audio.midi_set_synth(track.to_u32(), synth) }
+        .SynthPreset { track, preset: ix } => {
+            let synth = preset(ix)
+            s.tracks[track].synth = synth
+            Audio.midi_set_synth(track.to_u32(), synth)
+            s.message = "${s.tracks[track].name} plays ${preset_name(ix)}"
+        }
+        .ShowSynth { page } => s.synth_page = page
+        .UseSynth { track } => {
+            remove_insert(mut s, track, INSTRUMENT_SLOT)
+            let status = sync_instrument(s.tracks[track], track)
+            s.message = if status == 0 { "${s.tracks[track].name} plays CrimSound Poly16" } else { "No memory for a synth (status $status)" }
+        }
+    }
+}

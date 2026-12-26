@@ -1,0 +1,78 @@
+/// Messages about whole tracks, and what they do.
+namespace daw
+
+pub enum TracksMsg {
+    BeginRename
+    AddTrack { kind: TrackKind }
+    /// Asks for audio files to put on the selected track.
+    Import
+    /// Unfolds or folds a track's lanes.
+    ToggleTakes { track: u64 }
+    Head { track: u64, p: Pointer }
+    DeleteTrack
+    DuplicateTrack
+    /// Moves the selected track by this many places.
+    MoveTrack { by: i64 }
+    /// The field for the name is there now and can take the keyboard.
+    FocusName
+    TypeName { text: str }
+    EndRename { keep: bool }
+    SelectTrack { track: u64 }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn TracksMsg.aside(m: TracksMsg) -> bool {
+    match m {
+        .Import | .FocusName | .TypeName { .. } => true
+        _ => false
+    }
+}
+
+/// The gesture a message is part of, if it comes in streams.
+pub fn TracksMsg.gesture(m: TracksMsg, _s: State) -> Option<Gesture> {
+    match m {
+        .Head { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
+        _ => .None
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn TracksMsg.step_name(m: TracksMsg, _s: State) -> Option<str> {
+    .Some(match m {
+        .AddTrack { .. } => "Add Track"
+        .Head { .. } | .MoveTrack { .. } => "Move Track"
+        .DeleteTrack => "Delete Track"
+        .DuplicateTrack => "Duplicate Track"
+        .EndRename { .. } => "Rename Track"
+        _ => return .None
+    })
+}
+
+pub fn update_tracks(mut s: State, move m: TracksMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let recording = s.engine.recording != 0
+    match m {
+        .BeginRename => { select_track(mut s, s.selected_track); begin_rename(mut s, s.selected_track) }
+        .AddTrack { kind } => {
+            if s.tracks.len() < MAX_TRACKS {
+                let track = s.tracks.len()
+                s.tracks.push(new_track(kind, s.next_number(kind), s.auxes.len()))
+                number_tracks(mut s)
+                select_track(mut s, track)
+                sync_track(s.tracks[track], track, s.bpm)
+                for a in 0..s.auxes.len() { sync_send(s, track, a) }
+                if kind == .Midi && !recording { arm_track(mut s, track, true) }
+            } else { s.message = "$MAX_TRACKS tracks is the limit" }
+        }
+        .Import => Audio.app_choose_audio()
+        .ToggleTakes { track } => { s.tracks[track].show_takes = !s.tracks[track].show_takes; reveal_track(mut s, track) }
+        .Head { track, p } => head_pointer(mut s, track, p)
+        .DeleteTrack => delete_track(mut s, s.selected_track)
+        .DuplicateTrack => duplicate_track(mut s, s.selected_track)
+        .MoveTrack { by } => move_track(mut s, s.selected_track, s.selected_track.to_i64() + by)
+        .FocusName => {}
+        .TypeName { text } => if std.mem.take(mut s.rename) is .Some(r) { s.rename = .Some(Rename { track: r.track, text }) }
+        .EndRename { keep } => end_rename(mut s, keep)
+        .SelectTrack { track } => select_track(mut s, track)
+    }
+}

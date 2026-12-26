@@ -1,0 +1,101 @@
+/// Tells the engine what the session is: all of it, or only what has changed.
+namespace daw
+
+pub fn flag(on: bool) -> u32 { if on { 1 } else { 0 } }
+
+pub fn sync_strip(t: Track, bus: u64) needs { Audio } {
+    Audio.set_bus(bus.to_u32(), gain_of(t.db), t.pan, flag(t.mute), flag(t.solo))
+}
+
+pub fn sync_send(s: State, track: u64, aux: u64) needs { Audio } {
+    let send = s.tracks[track].sends[aux]
+    Audio.set_send(track.to_u32(), aux.to_u32(), gain_of(send.db), flag(send.pre))
+}
+
+/// Returns the status of giving the bus delay and reverb memory; without it those two stay silent.
+pub fn sync_fx(fx: FxParams, bus: u64, bpm: f32) -> i32 needs { Audio } {
+    let status = if fx.delay.on || fx.reverb.on { Audio.prepare_space(bus.to_u32()) } else { 0 }
+    Audio.set_fx(bus.to_u32(), fx.at_tempo(bpm))
+    status
+}
+
+priv fn sync_bus(t: Track, bus: u64, bpm: f32) needs { Audio, std.sys.Stdio } {
+    sync_strip(t, bus)
+    let status = sync_fx(t.fx, bus, bpm)
+    if status != 0 { log("warn", "fx.sync", "status=$status bus=$bus has no delay or reverb") }
+}
+
+/// Also what a MIDI track sounds with.
+pub fn sync_track(t: Track, track: u64, bpm: f32) needs { Audio, std.sys.Stdio } {
+    sync_bus(t, track, bpm)
+    let status = sync_instrument(t, track)
+    if status != 0 { log("warn", "instrument.sync", "status=$status track=$track has no instrument") }
+}
+
+pub fn sync_loop(s: State) needs { Audio } { Audio.set_loop(flag(s.loop_on), s.bar_start(s.loop_from), s.bar_start(s.loop_to)) }
+
+pub fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
+    Audio.set_tempo(s.bpm)
+    // Delays that follow it get their new times.
+    for bus in s.buses() { if s.strip(bus).fx.synced() { Audio.set_fx(bus.to_u32(), s.strip(bus).fx.at_tempo(s.bpm)) } }
+    sync_loop(s)
+    sync_all_notes(s)
+    // Clips keep their place in time, automation its place in the music.
+    sync_all_autos(s)
+}
+
+/// All of a bus but what plays on it. Its automation follows with the tempo, unless there is none.
+pub fn sync_whole_strip(s: State, unused: Track, bus: u64) needs { Audio, std.sys.Stdio } {
+    let used = if bus < AUX_BUS { bus < s.tracks.len() } else { bus == MASTER_BUS || bus - AUX_BUS < s.auxes.len() }
+    if !used { let _ = Audio.set_autos(bus.to_u32(), [], []) }
+    if bus >= AUX_BUS {
+        if used { sync_bus(s.strip(bus), bus, s.bpm) } else { sync_bus(unused, bus, s.bpm) }
+        return
+    }
+    sync_track(if used { s.tracks[bus] } else { unused }, bus, s.bpm)
+    for a in 0..MAX_AUXES {
+        if used && a < s.auxes.len() { sync_send(s, bus, a) } else { Audio.set_send(bus.to_u32(), a.to_u32(), 0.0, 0) }
+    }
+}
+
+/// The audio and the notes of a track, also of one that is not there any more.
+pub fn sync_track_clips(s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    let used = track < s.tracks.len()
+    if used && s.tracks[track].is_midi() { sync_notes(s, track) } else { let _ = Audio.midi_set_notes(track.to_u32(), [], []) }
+    if used { sync_regions(s, track) } else { let _ = Audio.set_regions(track.to_u32(), [], []) }
+}
+
+/// Tells the engine only what has changed since `was`, so that what plays on is not disturbed.
+pub fn sync_changes(s: State, was: Parts) needs { Audio, std.sys.Stdio } {
+    let now = parts_of(s)
+    let unused = Track { name: "" }
+    for bus in 0..now.strips.len() {
+        if now.strips[bus] == was.strips[bus] { continue }
+        sync_whole_strip(s, unused, bus)
+        if now.strips[bus] != "" { sync_autos(s, bus) }
+    }
+    for i in 0..now.clips.len() { if now.clips[i] != was.clips[i] || (now.strips[i] == "") != (was.strips[i] == "") { sync_track_clips(s, i) } }
+    if s.limiter != was.limiter { Audio.set_limiter(s.limiter) }
+    if s.bpm != was.bpm { sync_tempo(s) }
+    sync_live(s)
+    // Its result is shown by `read_inputs`, if the input is needed.
+    let _ = sync_inputs(s)
+}
+
+pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
+    // Buses past the session's own must not keep a solo, a send or a rack from an earlier project.
+    let unused = Track { name: "" }
+    for i in 0..MAX_TRACKS {
+        sync_whole_strip(s, unused, i)
+        sync_track_clips(s, i)
+    }
+    for a in 0..MAX_AUXES { sync_whole_strip(s, unused, AUX_BUS + a) }
+    sync_bus(s.master, MASTER_BUS, s.bpm)
+    Audio.set_limiter(s.limiter)
+    Audio.set_metronome(flag(s.metronome))
+    Audio.set_count_in(flag(s.count_in))
+    sync_tempo(s)
+    sync_live(s)
+    // Its status shows up in the next tick.
+    let _ = sync_inputs(s)
+}

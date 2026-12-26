@@ -6,7 +6,7 @@
 // atomic pointer. When the list changes, or the playhead jumps, the old sound fades out while the
 // new one fades in, so an edit made during playback does not click.
 #include "internal.h"
-#include <CoreAudio/HostTime.h>
+#include "host_time.h"
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>

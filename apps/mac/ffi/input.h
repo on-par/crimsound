@@ -1,7 +1,7 @@
 // The input, shared between the files that open it (input.m), record it (record.c) and let it be heard
 // (monitor.c).
 #pragma once
-#include "internal.h"
+#include "mac.h"
 #include <CoreAudio/CoreAudio.h>
 #include <math.h>
 

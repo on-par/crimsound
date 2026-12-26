@@ -11,7 +11,7 @@
 //
 // Connections live on `net`, the keychain on `safe`, because it may ask the user something and wait. What the UI
 // reads is behind `gate`. Nothing here is called on the audio thread. Neither keys nor codes nor names are logged.
-#include "internal.h"
+#include "mac.h"
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #import <Security/Security.h>

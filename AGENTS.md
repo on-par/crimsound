@@ -5,7 +5,7 @@ A macOS multitrack recorder and MIDI sequencer: a Blood UI over a CoreAudio engi
 ## Before you call it done
 
 ```sh
-make verify    # check, tests, module uses, build
+make verify    # check, tests, module uses, saving on the iPhone, build
 ```
 
 It must pass. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs `make verify` on every pull request too, but only while the repository is public (`.github/workflows/verify.yml`): a skipped check has checked nothing. If a change should change nothing, as when files move, commit it and run this too:
@@ -29,7 +29,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | Folder | What is in it | C code that goes with it, in `apps/mac/ffi` |
 |---|---|---|
 | `packages/dsp` | Effects, synth, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
-| `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. No service, no C, no UI | |
+| `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. `saving` has the rules that keep a save from losing anything. No service, no C, no UI | |
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `output.c`, `delays.c`, `master.c`, `resample.c` |
 | `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m`, `diag.c` |
@@ -49,6 +49,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/settings` | What belongs to the user, not to a project | |
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
 | `apps/ios/src/app` | The iPhone app's state, and the functions UIKit calls | in `apps/ios/host`: `main.m`, `metal.m` |
+| `apps/ios/src/files` | Its project folder: opening, saving, what to ask first, and which audio is there. It decides, and the C code beside it picks, reads and writes. `make test-ios-files` cuts saving off at every step | in `apps/ios/host`: `files.m`, `project_folder.m` |
 | `apps/ios/src/timeline` | Its timeline: tracks, clips, notes, scrolling and zoom | |
 
 `*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out.

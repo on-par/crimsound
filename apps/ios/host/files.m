@@ -301,6 +301,8 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
             self->_copy = folder;
             UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[folder] asCopy:NO];
             picker.delegate = self;
+            // Beside the project. It would begin inside, where the user was last.
+            picker.directoryURL = place.url.URLByDeletingLastPathComponent;
             [self show:picker];
         });
     }];

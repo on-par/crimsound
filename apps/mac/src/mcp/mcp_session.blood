@@ -1,0 +1,332 @@
+/// The one place where the MCP server meets the session: what a tool means as wishes at the door, and what it answers.
+/// Nothing here records, exports, opens, saves or touches a file or a plugin, and no tool can ask for it.
+namespace daw
+
+/// Why this tool may not be used now, or nothing. Looking is always possible.
+pub fn State.mcp_refuses(s: State, tool: McpTool) -> Option<str> {
+    let (reads, moves) = match tool { .GetProject | .GetNotes { .. } | .ListSettings { .. } | .BeginStep => (true, false), .Play | .Stop | .Locate { .. } => (false, true), _ => (false, false) }
+    if reads { return .None }
+    if s.shut() is .Some(why) { return .Some(refusal_said(why)) }
+    if !moves && s.writes_autos() { return .Some("Automation is being recorded. Nothing can be changed until playing stops.") }
+    .None
+}
+
+priv fn refusal_said(why: RemoteRefusal) -> str {
+    match why {
+        .Recording => "CrimSound is recording. Nothing can be changed, and nothing stopped, until the person ends the recording."
+        .Busy => "CrimSound is exporting, or waits for the person to answer a question in its window. Try again later."
+        .Failed => "There is nothing to undo."
+        .Track => "The track is not there any more."
+        _ => "CrimSound refused it: ${why.format()}."
+    }
+}
+
+// Which strip
+
+/// The bus of a strip by its name, or by its place as "#2".
+pub fn State.bus_named(s: State, name: str) -> u64 fails { BadCall } {
+    let said = name.trim()
+    if said.starts_with("#") {
+        let n = try { std.num.parse_u64(said[1..said.len()])? } catch { _ => 0 }
+        if n >= 1 && n <= s.session.tracks.len() { return n - 1 }
+        fail BadCall { why: "There is no track ${mcp_quote(said)}. There are ${s.session.tracks.len()} tracks." }
+    }
+    if same_name(said, "Master") { return MASTER_BUS }
+    let found = [i for i in 0..s.session.tracks.len() if s.session.tracks[i].name == said]
+    if found.is_empty() { found = [i for i in 0..s.session.tracks.len() if same_name(s.session.tracks[i].name, said)] }
+    if found.len() == 1 { return found[0] }
+    if found.len() > 1 {
+        let places: Vec<str> = ["#${i + 1}" for i in found]
+        fail BadCall { why: "Several tracks are called ${mcp_quote(said)}. Say which: ${std.text.join(places, ", ")}." }
+    }
+    for a in 0..s.session.auxes.len() { if same_name(s.session.auxes[a].name, said) { return AUX_BUS + a } }
+    let names: Vec<str> = []
+    for t in s.session.tracks { names.push(name_quoted(t.name)) }
+    fail BadCall { why: "There is no track ${mcp_quote(said)}. There are: ${std.text.join(names, ", ")}." }
+}
+
+priv fn State.midi_named(s: State, name: str) -> u64 fails { BadCall } {
+    let bus = s.bus_named(name)?
+    if bus >= AUX_BUS || !s.session.tracks[bus].is_midi() { fail BadCall { why: "${mcp_quote(name)} has no notes: it is not a MIDI track." } }
+    bus
+}
+
+/// While a strip records what its controls do, a tool that moves one would write over the automation.
+priv fn State.not_writing(s: State, bus: u64) fails { BadCall } {
+    if s.engine.playing != 0 && s.strip(bus).auto_mode.records() { fail BadCall { why: "This track records what its controls do while it plays. Stop playing first." } }
+}
+
+/// Whether automation decides where this control stands.
+priv fn State.follows(s: State, bus: u64, target: Target) -> bool {
+    let t = s.strip(bus)
+    let .Some(ix) = t.lane_of(target) else { return false }
+    t.auto_mode != .Off && !t.autos[ix].points.is_empty()
+}
+
+// Settings
+
+/// The switches and choices, which are no `Target`.
+@derive(Copy, Eq)
+pub enum Pick { Eq, Comp, Delay, Reverb, Slope, Split, SyncL, SyncR, Kind, Limiter }
+
+@derive(Copy)
+pub enum Knob { At { target: Target, range: Range }, Choice { pick: Pick } }
+
+pub struct KnobRow { name: str, knob: Knob }
+
+priv fn picks() -> Vec<(Pick, str)> {
+    [
+        (.Eq, "EQ"), (.Slope, "EQ HPF"), (.Comp, "Comp"), (.Delay, "Delay"), (.Split, "Delay Split"), (.SyncL, "Delay Sync"), (.SyncR, "Delay Sync R")
+        (.Reverb, "Reverb"), (.Kind, "Reverb Kind")
+    ]
+}
+
+/// Everything set_setting can set on a strip. A level and a pan are set_mixer's, and a plugin's settings its own.
+pub fn State.knobs(s: State, bus: u64) -> Vec<KnobRow> {
+    let t = s.strip(bus)
+    let own = t.insert_in(INSTRUMENT_SLOT).is_none()
+    let out: Vec<KnobRow> = []
+    for target in t.targets() {
+        if target.kind == VOLUME || target.kind == PAN || (target.kind == SYNTH && !own) { continue }
+        let range = if target.kind == SEND { Range { min: DB_FLOOR, max: DB_TOP } } else if target.kind == FX { fx_range(target.param) } else { synth_range(target.param) }
+        out.push(KnobRow { name: target_name(s, target), knob: .At { target, range } })
+    }
+    if t.is_midi() && own && t.synth.kit != 0 {
+        for d in 0..DRUM_KINDS {
+            for tuning in [false, true] {
+                let word = drum_word(d, tuning)
+                out.push(KnobRow { name: "${drum_kind_name(d)} ${if tuning { "Tuning" } else { "Level" }}", knob: .At { target: Target.synth(word), range: synth_range(word) } })
+            }
+        }
+    }
+    for (pick, name) in picks() { out.push(KnobRow { name: name.clone(), knob: .Choice { pick } }) }
+    if bus == MASTER_BUS {
+        out.push(KnobRow { name: "Limiter", knob: .Choice { pick: .Limiter } })
+        for param in [DRIVE_IX, CEILING_IX] { let target = Target { kind: LIMITER, param }; out.push(KnobRow { name: target_name(s, target), knob: .At { target, range: limiter_range(param) } }) }
+    }
+    out
+}
+
+priv fn unit_of(t: Target) -> str {
+    if t.kind == SEND || t.kind == LIMITER { return " dB" }
+    if t.kind == FX { return match t.param { 1 | 4 | 7 | 19 | 26 => " Hz", 2 | 5 | 8 | 11 | 15 => " dB", 12 => " to 1", 13 | 14 | 17 | 28 | 33 => " ms", 32 => " s", _ => "" } }
+    match t.param {
+        2 | 19 => " cents", 5 => " dB", 6 | 29 => " Hz", 8 | 31 => " octaves", 9 | 10 | 12 | 13 | 14 | 16 => " ms", 18 | 30 => " semitones"
+        _ => if t.param < DRUMS_IX { "" } else if (t.param - DRUMS_IX) % 2 == 1 { " semitones" } else { " dB" }
+    }
+}
+
+pub fn State.knob_stands(s: State, bus: u64, t: Target, r: Range) -> f32 { if t.kind == SEND { DB_FLOOR + s.height(bus, t) * (DB_TOP - DB_FLOOR) } else { r.at(s.height(bus, t)) } }
+
+pub fn choices(p: Pick) -> Vec<str> {
+    match p {
+        .Slope => ["off", "12 dB", "24 dB"]
+        .Kind => ["Room", "Hall", "Plate"]
+        .SyncL | .SyncR => [if i == 0 { "free" } else { note_name(i) } for i in 0..=NOTES]
+        _ => ["off", "on"]
+    }
+}
+
+pub fn State.chosen(s: State, bus: u64, p: Pick) -> u64 {
+    let fx = s.strip(bus).fx
+    let on = match p {
+        .Slope => return fx.cut.slope.to_u64(), .Kind => return fx.room.kind.to_u64(), .SyncL => return fx.echo.sync_l.to_u64(), .SyncR => return fx.echo.sync_r.to_u64()
+        .Eq => fx.eq.on, .Comp => fx.comp.on, .Delay => fx.delay.on, .Reverb => fx.reverb.on, .Split => fx.echo.split, .Limiter => s.session.limiter.on
+    }
+    if on { 1 } else { 0 }
+}
+
+priv fn State.choose_wish(s: State, bus: u64, p: Pick, n: u64) -> Wish {
+    if p == .Limiter { return .Limiter { params: LimiterParams { on: n == 1, ..s.session.limiter } } }
+    let fx = s.strip(bus).fx
+    match p {
+        .Eq => fx.eq.on = n == 1, .Comp => fx.comp.on = n == 1, .Delay => fx.delay.on = n == 1, .Reverb => fx.reverb.on = n == 1, .Split => fx.echo.split = n == 1
+        .Slope => fx.cut.slope = n.to_u32(), .Kind => fx.room.kind = n.to_u32(), .SyncL => fx.echo.sync_l = n.to_u32(), .SyncR => fx.echo.sync_r = n.to_u32()
+        .Limiter => {}
+    }
+    .Effects { bus, fx }
+}
+
+priv fn State.settings_said(s: State, bus: u64) -> str {
+    let out = "Settings of ${name_quoted(s.strip(bus).name)}:\n"
+    for k in s.knobs(bus) {
+        match k.knob {
+            .At { target, range } => {
+                let unit = unit_of(target)
+                out.push("${k.name}: ${mcp_number(s.knob_stands(bus, target, range).to_f64())}$unit, from ${mcp_number(range.min.to_f64())} to ${mcp_number(range.max.to_f64())}${if s.follows(bus, target) { ", moved by automation" } else { "" }}\n")
+            }
+            .Choice { pick } => {
+                let all = choices(pick)
+                out.push("${k.name}: ${all[std.num.min(s.chosen(bus, pick), all.len() - 1)]}, one of ${std.text.join(all, ", ")}\n")
+            }
+        }
+    }
+    if s.strip(bus).insert_in(INSTRUMENT_SLOT).is_some() { out.push("The instrument is a plugin, and its settings cannot be changed from here.\n") }
+    out
+}
+
+pub fn State.setting_wish(s: State, bus: u64, setting: str, value: McpValue) -> Wish fails { BadCall } {
+    for k in s.knobs(bus) {
+        if !same_name(k.name, setting) { continue }
+        match k.knob {
+            .At { target, range } => {
+                let .Number { x } = value else { fail BadCall { why: "${k.name} takes a number from ${mcp_number(range.min.to_f64())} to ${mcp_number(range.max.to_f64())}${unit_of(target)}." } }
+                let v = x.to_f32()
+                // Written so that what is no number at all is refused too.
+                if !(v >= range.min && v <= range.max) { fail BadCall { why: "${k.name} goes from ${mcp_number(range.min.to_f64())} to ${mcp_number(range.max.to_f64())}${unit_of(target)}." } }
+                s.not_writing(bus)?
+                return .Setting { bus, target, height: range.ratio(v) }
+            }
+            .Choice { pick } => {
+                let all = choices(pick)
+                if value is .Name { text } { for i in 0..all.len() { if same_name(all[i], text) { return s.choose_wish(bus, pick, i) } } }
+                fail BadCall { why: "${k.name} is one of ${std.text.join(all, ", ")}." }
+            }
+        }
+    }
+    fail BadCall { why: "${name_quoted(s.strip(bus).name)} has no setting ${mcp_quote(setting)}. list_settings has their names." }
+}
+
+// Wishes
+
+/// Refuses a plan of which a part would come to nothing, so that the model hears of it.
+priv fn State.check_mcp_plan(s: State, plan: Plan) fails { BadCall } {
+    for name in plan.remove {
+        let there = false
+        for t in s.session.tracks { there = there || same_name(t.name, name) }
+        if !there { fail BadCall { why: "There is no track ${mcp_quote(name)} to remove. Nothing was changed." } }
+    }
+    let gone: u64 = 0
+    let left: Vec<str> = []
+    for t in s.session.tracks {
+        let goes = false
+        for name in plan.remove { goes = goes || same_name(t.name, name) }
+        if goes { gone += 1 } else if t.is_midi() { left.push(t.name.clone()) }
+    }
+    if gone > 0 && gone == s.session.tracks.len() { fail BadCall { why: "The last track cannot be removed. Nothing was changed." } }
+    let made: u64 = 0
+    for p in plan.parts {
+        let known = false
+        for n in left { known = known || same_name(n, p.track) }
+        if known { continue }
+        if p.mode == "clear" { fail BadCall { why: "There is no MIDI track ${mcp_quote(p.track)} to clear. Nothing was changed." } }
+        left.push(p.track.clone())
+        made += 1
+    }
+    if s.session.tracks.len() - gone + made > MAX_TRACKS { fail BadCall { why: "A project has at most $MAX_TRACKS tracks. Nothing was changed." } }
+}
+
+/// What a tool that changes something asks for at the door. All of it is checked before any of it is done.
+pub fn State.mcp_wishes(s: State, tool: McpTool) -> Vec<Wish> fails { BadCall } {
+    let out: Vec<Wish> = []
+    match tool {
+        .GetProject | .GetNotes { .. } | .ListSettings { .. } | .BeginStep => {}
+        .WriteMusic { plan } => {
+            s.check_mcp_plan(plan)?
+            out.push(.Write { plan: plan.clone(), bar: .Some(s.bar_here()) })
+        }
+        .SetMixer { track, volume, pan, mute, solo } => {
+            let bus = s.bus_named(track)?
+            if bus >= AUX_BUS && (mute.is_some() || solo.is_some()) { fail BadCall { why: "Only tracks can be muted or soloed." } }
+            if bus == MASTER_BUS && pan.is_some() { fail BadCall { why: "The master has no pan." } }
+            if volume.is_some() || pan.is_some() { s.not_writing(bus)? }
+            let uid = if bus < AUX_BUS { s.session.tracks[bus].uid } else { REMOTE_MASTER }
+            let aux = bus >= AUX_BUS && bus != MASTER_BUS
+            if volume is .Some(db) {
+                if aux { out.push(.Setting { bus, target: Target { kind: VOLUME }, height: db_ratio(db) }) } else {
+                    out.push(.Control { command: .Fader { track: uid, db } })
+                    // Each is let go of, so that it is a step that can be joined with the one before.
+                    out.push(.Control { command: .Release })
+                }
+            }
+            if pan is .Some(at) {
+                if aux { out.push(.Setting { bus, target: Target { kind: PAN }, height: (at + 1.0) * 0.5 }) } else {
+                    out.push(.Control { command: .Pan { track: uid, pan: at } })
+                    out.push(.Control { command: .Release })
+                }
+            }
+            if mute is .Some(on) { out.push(.Control { command: .Mute { track: uid, on } }) }
+            if solo is .Some(on) { out.push(.Control { command: .Solo { track: uid, on } }) }
+        }
+        .SetSetting { track, setting, value } => out.push(s.setting_wish(s.bus_named(track)?, setting, value)?)
+        .WriteAutomation { track, pan, points } => {
+            let bus = s.bus_named(track)?
+            if bus == MASTER_BUS && pan { fail BadCall { why: "The master has no pan." } }
+            s.not_writing(bus)?
+            let target = Target { kind: if pan { PAN } else { VOLUME } }
+            if s.strip(bus).lane_of(target).is_none() && s.strip(bus).autos.len() >= MAX_AUTO_LANES { fail BadCall { why: "The track has $MAX_AUTO_LANES automation lanes already, which is the limit." } }
+            let line: Vec<AutoPoint> = []
+            for p in points { line.push(AutoPoint { at: ticks_said(p.bar, p.beat), value: if pan { (p.value.to_f32() + 1.0) * 0.5 } else { db_ratio(p.value.to_f32()) } }) }
+            out.push(.Lane { bus, target, points: line })
+        }
+        .Play => out.push(.Control { command: .Play })
+        .Stop => out.push(.Control { command: .Stop })
+        .Locate { bar, beat } => {
+            let frame = s.frames_of(ticks_said(bar.to_f64(), beat))
+            if frame > s.last_place() { fail BadCall { why: "That is beyond the end of what a project can hold." } }
+            out.push(.Control { command: .Locate { frame } })
+        }
+        .Loop { on, bars } => out.push(.Control { command: if bars is .Some(b) { RemoteCommand.LoopBars { on, from: b.0 - 1, to: b.1 } } else { RemoteCommand.Loop { on } } })
+        .Undo => out.push(.Control { command: .Undo })
+    }
+    out
+}
+
+/// A place in bars and beats from 1, in ticks.
+priv fn ticks_said(bar: f64, beat: f64) -> u64 { std.f64.round(((bar - 1.0) * BEATS_PER_BAR.to_f64() + beat - 1.0) * PPQ.to_f64()).to_u64() }
+
+/// The text of a tool that only looks. Nothing for the others.
+pub fn State.mcp_look(s: State, tool: McpTool) -> Option<str> fails { BadCall } {
+    match tool {
+        .GetProject => .Some("Project ${name_quoted(s.project_name())}. ${describe_project(s.session, Now { playing: s.engine.playing != 0, recording: s.engine.recording != 0, at: s.ticks_at(s.engine.position) })}")
+        .GetNotes { track, from, to } => {
+            let ix = s.midi_named(track)?
+            let last = to ?? std.num.max(last_bar(s.session, ix), from)
+            .Some(describe_notes(s.session, ix, from, last))
+        }
+        .ListSettings { track } => .Some(s.settings_said(s.bus_named(track)?))
+        _ => .None
+    }
+}
+
+/// Uses a tool, and says what came of it.
+pub fn run_mcp_tool(mut s: State, work: u64, tool: McpTool) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } fails { BadCall } {
+    if s.mcp_refuses(tool) is .Some(why) { fail BadCall { why } }
+    if s.mcp_look(tool)? is .Some(text) { return text }
+    let bar = s.bar_here()
+    let before = s.history.now_id
+    // An undo is no change of the program's own, and the transport is not undone.
+    let whose = if tool is .Undo { 0 } else { work }
+    for w in s.mcp_wishes(tool)? { if carry_out(mut s, whose, "AI Edit", w) is .Some(why) { fail BadCall { why: refusal_said(why) } } }
+    s.mcp_done(tool, bar, s.history.now_id != before)
+}
+
+priv fn State.mcp_done(s: State, tool: McpTool, bar: u64, changed: bool) -> str {
+    let same = "Nothing changed: it was like that already."
+    match tool {
+        .Undo => "${s.message}."
+        .Play => "Playing."
+        .Stop => "Stopped."
+        .Locate { .. } => "The playhead is at ${s.bar_text(s.engine.position)} (bar, beat, sixteenth)."
+        .Loop { .. } => if s.session.loop_on { "The loop is on: bars ${s.session.loop_from + 1}-${s.session.loop_to}." } else { "The loop is off." }
+        .WriteMusic { plan } => if changed { "Done: ${plan_changes(plan, bar)}." } else { same }
+        .SetMixer { track, volume, pan, .. } => {
+            let bus = try { s.bus_named(track)? } catch { BadCall { .. } => return "Done." }
+            let moved = (volume.is_some() && s.follows(bus, Target { kind: VOLUME })) || (pan.is_some() && s.follows(bus, Target { kind: PAN }))
+            "${if changed { "Done." } else { same }}${if moved { MOVED } else { "" }}"
+        }
+        .SetSetting { track, setting, .. } => {
+            let bus = try { s.bus_named(track)? } catch { BadCall { .. } => return "Done." }
+            let note = ""
+            for k in s.knobs(bus) { if same_name(k.name, setting) { if k.knob is .At { target, .. } { if s.follows(bus, target) { note = MOVED } } } }
+            "${if changed { "Done." } else { same }}$note"
+        }
+        .WriteAutomation { track, .. } => {
+            let bus = try { s.bus_named(track)? } catch { BadCall { .. } => return "Done." }
+            "${if changed { "Done." } else { same }}${if s.strip(bus).auto_mode == .Off { " But the track's automation is Off, so it is not heard until the person turns it to Read." } else { "" }}"
+        }
+        _ => "Done."
+    }
+}
+
+priv const MOVED: str = " But automation moves this control, so what is heard follows its lane. For a level or a pan use write_automation."

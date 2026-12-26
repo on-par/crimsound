@@ -1,0 +1,160 @@
+namespace daw
+
+/// Four tracks: two MIDI, one audio, and two of one name.
+priv fn mcp_state() -> State {
+    let s = State.new()
+    s.session.tracks.clear()
+    for name in ["Keys", "Bass", "Voice", "bass"] {
+        let t = new_track(if name == "Voice" { .Audio } else { .Midi }, 1, s.session.auxes.len())
+        t.name = name.clone()
+        s.session.tracks.push(t)
+    }
+    number_tracks(mut s.session)
+    s
+}
+
+priv fn tool_of(name: str, args: str) -> McpTool fails { BadCall } { read_mcp_tool(name, args)? }
+
+/// What a tool asks for, or why it was refused.
+priv fn asked_for(s: State, name: str, args: str) -> (Vec<Wish>, str) {
+    try { (s.mcp_wishes(tool_of(name, args)?)?, "") } catch { BadCall { why } => ([], why) }
+}
+
+priv fn commands_in(wishes: Vec<Wish>) -> Vec<RemoteCommand> {
+    let out: Vec<RemoteCommand> = []
+    for w in wishes { if w is .Control { command } { out.push(command) } }
+    out
+}
+
+test "a tool that names a track finds its uid, and lets go of every control" {
+    let s = mcp_state()
+    let uid = s.session.tracks[0].uid
+    let (wishes, why) = asked_for(s, "set_mixer", r#"{"track":"keys","volume":-6,"pan":0.5,"mute":true,"solo":false}"#)
+    assert why == "" && uid != 0
+    assert commands_in(wishes) == [.Fader { track: uid, db: -6.0 }, .Release, .Pan { track: uid, pan: 0.5 }, .Release, .Mute { track: uid, on: true }, .Solo { track: uid, on: false }]
+    let (master, _) = asked_for(s, "set_mixer", r#"{"track":"Master","volume":-3}"#)
+    assert commands_in(master) == [.Fader { track: REMOTE_MASTER, db: -3.0 }, .Release]
+}
+
+test "a track goes by its name or its place, and one that is not there is refused" {
+    let s = mcp_state()
+    assert s.bus_named("Bass")? == 1 && s.bus_named("bass")? == 3 && s.bus_named(" KEYS ")? == 0 && s.bus_named("#3")? == 2 && s.bus_named("master")? == MASTER_BUS
+    let refused: Vec<(str, str)> = [("Drums", "There is no track \"Drums\""), ("BASS", "#2, #4"), ("#0", "There is no track"), ("#5", "There are 4 tracks"), ("#x", "There is no track"), ("", "There is no track")]
+    for (name, part) in refused {
+        let why = try { let _ = s.bus_named(name)?; "" } catch { BadCall { why } => why }
+        assert why.contains(part)
+    }
+    assert asked_for(s, "set_mixer", r#"{"track":"Drums","mute":true}"#).1 != ""
+}
+
+test "no tool can record" {
+    let s = mcp_state()
+    let calls: Vec<(str, str)> = [
+        ("get_project", "{}"), ("get_notes", r#"{"track":"Keys"}"#), ("write_music", r#"{"tempo":90}"#), ("set_mixer", r#"{"track":"Keys","volume":0,"pan":0,"mute":true,"solo":true}"#)
+        ("list_settings", r#"{"track":"Keys"}"#), ("set_setting", r#"{"track":"Keys","setting":"Reverb","value":true}"#), ("write_automation", r#"{"track":"Keys","setting":"volume","points":[{"bar":1,"value":0}]}"#)
+        ("play", "{}"), ("stop", "{}"), ("locate", r#"{"bar":2}"#), ("loop", r#"{"on":true,"from_bar":1,"to_bar":4}"#), ("undo", "{}"), ("begin_step", "{}")
+    ]
+    // Every tool there is, so that a new one has to come here too.
+    assert [c.0.clone() for c in calls] == mcp_tool_names()
+    for (name, args) in calls {
+        let (wishes, why) = asked_for(s, name, args)
+        assert why == ""
+        for c in commands_in(wishes) { assert c != .Record }
+    }
+    for name in ["record", "export", "open", "save", "arm"] { assert asked_for(s, name, "{}").1.contains("Unknown tool") }
+}
+
+test "a bad plan gives the words back that say what is wrong with it" {
+    let s = mcp_state()
+    let bad = r#"{"parts":[{"track":"Keys","chords":"Xyz"}]}"#
+    let told = try { let _ = read_plan(bad)?; "" } catch { BadPlan { why } => why }
+    let (wishes, why) = asked_for(s, "write_music", bad)
+    assert told != "" && why == told && wishes.is_empty()
+}
+
+test "a plan of which a part would come to nothing is refused whole" {
+    let s = mcp_state()
+    assert asked_for(s, "write_music", r#"{"remove":["Drums"]}"#).1.contains("no track \"Drums\"")
+    assert asked_for(s, "write_music", r#"{"parts":[{"track":"Voice","mode":"clear","bar":1,"bars":2}]}"#).1.contains("no MIDI track")
+    assert asked_for(s, "write_music", r#"{"remove":["Keys","Bass","Voice"]}"#).1.contains("The last track")
+    while s.session.tracks.len() < MAX_TRACKS { s.session.tracks.push(new_track(.Midi, 9, s.session.auxes.len())) }
+    assert asked_for(s, "write_music", r#"{"parts":[{"track":"New","chords":"Am"}]}"#).1.contains("at most")
+    assert asked_for(s, "write_music", r#"{"parts":[{"track":"Keys","chords":"Am"}]}"#).1 == ""
+}
+
+test "get_notes tells the notes and chords of a track, and only of one that has notes" {
+    let s = mcp_state()
+    let _ = plan_session(mut s.session, read_plan(r#"{"parts":[{"track":"Keys","bar":1,"bars":2,"notes":"A3 0 4; C4 0 4; E4 0 4; F3 4 4; A3 4 4; C4 4 4"}]}"#)?, 0)
+    let text = s.mcp_look(tool_of("get_notes", r#"{"track":"Keys"}"#)?)? ?? ""
+    assert text.contains("bars 1-2") && text.contains("A3 0 4") && text.contains("F3 4 4") && text.contains("Am | F")
+    let why = try { let _ = s.mcp_look(tool_of("get_notes", r#"{"track":"Voice"}"#)?)?; "" } catch { BadCall { why } => why }
+    assert why.contains("not a MIDI track")
+    let project = s.mcp_look(.GetProject)? ?? ""
+    assert project.contains("\"Voice\": audio") && project.contains("Stopped")
+}
+
+test "a setting is taken in its own unit, and refused out of range or by a wrong name" {
+    let s = mcp_state()
+    let (wishes, _) = asked_for(s, "set_setting", r#"{"track":"Keys","setting":"comp ratio","value":4}"#)
+    assert wishes[0] is .Setting { bus: 0, target, height } && target == Target.fx(RATIO_IX) && (RATIO.at(height) - 4.0).abs() < 0.001
+    let (hall, _) = asked_for(s, "set_setting", r#"{"track":"Keys","setting":"Reverb Kind","value":"hall"}"#)
+    assert hall[0] is .Effects { bus: 0, fx } && fx.room.kind == HALL
+    let (on, _) = asked_for(s, "set_setting", r#"{"track":"Master","setting":"Limiter","value":true}"#)
+    assert on[0] is .Limiter { params } && params.on && params.ceiling_db == s.session.limiter.ceiling_db
+    assert asked_for(s, "set_setting", r#"{"track":"Keys","setting":"Comp Ratio","value":40}"#).1.contains("from 1 to 20")
+    assert asked_for(s, "set_setting", r#"{"track":"Keys","setting":"Comp Ratio","value":"much"}"#).1.contains("takes a number")
+    assert asked_for(s, "set_setting", r#"{"track":"Keys","setting":"Reverb Kind","value":"Cave"}"#).1.contains("Room, Hall, Plate")
+    assert asked_for(s, "set_setting", r#"{"track":"Keys","setting":"Limiter","value":true}"#).1.contains("no setting")
+    assert asked_for(s, "set_setting", r#"{"track":"Voice","setting":"Synth Cutoff","value":500}"#).1.contains("no setting")
+}
+
+test "every setting that is listed has a name of its own and can be set to what it stands at" {
+    let s = mcp_state()
+    s.session.tracks[1].synth.kit = 1
+    for bus in [0u64, 1, 2, AUX_BUS, MASTER_BUS] {
+        let names: Vec<str> = []
+        for k in s.knobs(bus) {
+            let low = std.text.lower(k.name)
+            assert !names.contains(low)
+            names.push(low)
+            let value = match k.knob { .At { target, range } => McpValue.Number { x: s.knob_stands(bus, target, range).to_f64() }, .Choice { pick } => McpValue.Name { text: choices(pick)[s.chosen(bus, pick)].clone() } }
+            let _ = s.setting_wish(bus, k.name, value)?
+        }
+        assert names.contains("kick tuning") == (bus == 1)
+        assert names.contains("limiter") == (bus == MASTER_BUS)
+    }
+}
+
+test "nothing changes during a recording or a question, but looking goes on" {
+    let s = mcp_state()
+    let tools: Vec<McpTool> = [.Play, .Stop, .Undo, .Locate { bar: 1, beat: 1.0 }, .Loop { on: true, bars: .None }, .SetMixer { track: "Keys", volume: .None, pan: .None, mute: .Some(true), solo: .None }, .WriteMusic { plan: Plan {} }]
+    for t in tools { assert s.mcp_refuses(t) == .None }
+    s.engine.recording = 1
+    for t in tools { assert (s.mcp_refuses(t) ?? "").contains("recording") }
+    s.engine.recording = 0
+    s.ask = .Some(.Notice { title: "", text: "" })
+    for t in tools { assert (s.mcp_refuses(t) ?? "").contains("question") }
+    assert s.mcp_refuses(.GetProject) == .None && s.mcp_refuses(.BeginStep) == .None
+}
+
+test "a track that records its controls is left alone while it plays" {
+    let s = mcp_state()
+    s.session.tracks[0].auto_mode = .Touch
+    let args = r#"{"track":"Keys","volume":-6}"#
+    assert asked_for(s, "set_mixer", args).1 == ""
+    s.engine.playing = 1
+    assert asked_for(s, "set_mixer", args).1.contains("Stop playing first")
+    s.session.tracks[0].auto_mode = .Read
+    assert asked_for(s, "set_mixer", args).1 == ""
+}
+
+test "bars and beats from 1 become ticks, frames and the loop's bars" {
+    let s = mcp_state()
+    let (lane, _) = asked_for(s, "write_automation", r#"{"track":"Keys","setting":"pan","points":[{"bar":1,"value":-1},{"bar":2,"beat":3,"value":1}]}"#)
+    assert lane[0] is .Lane { bus: 0, target, points } && target.kind == PAN && points[0].at == 0 && points[0].value == 0.0 && points[1].at == BAR_TICKS + 2 * PPQ && points[1].value == 1.0
+    let (loops, _) = asked_for(s, "loop", r#"{"on":true,"from_bar":3,"to_bar":6}"#)
+    assert commands_in(loops) == [.LoopBars { on: true, from: 2, to: 6 }]
+    let (goes, _) = asked_for(s, "locate", r#"{"bar":2}"#)
+    assert commands_in(goes) == [.Locate { frame: s.bar_start(1) }]
+    assert asked_for(s, "locate", r#"{"bar":100000}"#).1.contains("beyond")
+}

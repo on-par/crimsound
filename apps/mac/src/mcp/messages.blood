@@ -1,15 +1,43 @@
-/// Messages about the MCP server, and what they do. What an AI program asks for is not among them: it goes through the
-/// door in `apps/mac/src/compose/door.blood`.
+/// Messages about the MCP server, and what they do. What an AI program asks for goes through the door in
+/// `apps/mac/src/compose/door.blood`, which sends the messages a click would. Only for a lane's points there was none.
 namespace daw
 
 pub enum McpMsg {
     /// Its page in the settings.
     ShowPage { on: bool }
+    /// Something was typed into a field that is only there to be copied from.
+    Typed
+    /// Puts points on a lane, which the strip gets if it has none for this control.
+    Lane { bus: u64, target: Target, points: Vec<AutoPoint> }
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
-pub fn McpMsg.aside(_m: McpMsg) -> bool { true }
+pub fn McpMsg.aside(m: McpMsg) -> bool { match m { .Lane { .. } => false, _ => true } }
 
-pub fn update_mcp(mut s: State, move m: McpMsg) {
-    match m { .ShowPage { on } => s.mcp.page = on }
+pub fn update_mcp(mut s: State, move m: McpMsg) needs { Audio } {
+    match m {
+        .ShowPage { on } => { s.mcp.page = on; s.mcp.helper = "" }
+        .Typed => {}
+        .Lane { bus, target, points } => write_lane(mut s, bus, target, points)
+    }
+}
+
+priv fn write_lane(mut s: State, bus: u64, target: Target, points: Vec<AutoPoint>) needs { Audio } {
+    if points.is_empty() || s.writes_autos() { return }
+    let .Some(ix) = ensure_lane(mut s, bus, target) else { return }
+    let stands = s.lane_shown(bus, ix)
+    // The places of its points change, and one of them may be selected.
+    s.point = .None
+    s.hover = .None
+    s.drag = .Nothing
+    change_strip(mut s, bus) { mut t =>
+        if t.autos[ix].points.is_empty() { t.autos[ix].points = points.clone() } else {
+            t.autos[ix].begin_pass(points[0].at, stands)
+            for p in points { t.autos[ix].put(p.at, p.value) }
+            t.autos[ix].end_pass(0)
+        }
+        t.show_auto = true
+    }
+    sync_autos(s, bus)
+    s.history.label = "Write Automation"
 }

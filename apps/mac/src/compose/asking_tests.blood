@@ -1,0 +1,242 @@
+namespace daw
+
+priv const MINE: str = r#"{"id":"mine","name":"Mine","program":"mine","sign_in":"mine login","args":["ask","--now"],"model_args":["-m","{model}"],"env":["A=1"],"unset":["B"],"check":["who","am-i"],"tool_args":["tools"],"tool_env":["T={token}"]}"#
+
+/// Compose is on, and nothing has been looked at.
+priv fn asking_state() -> State { let s = State.new(); s.settings.compose_on = true; s }
+
+/// As a look would leave it.
+priv fn asking_looked(mut s: State, claude: SignIn, codex: SignIn, open: SignIn, copilot: SignIn) {
+    set_look(mut s, "claude-code", claude)
+    set_look(mut s, "codex", codex)
+    set_look(mut s, "opencode", open)
+    set_look(mut s, "copilot", copilot)
+    settle_sign_in(mut s)
+}
+
+/// A request that failed.
+priv fn asking_failed(mut s: State) {
+    open_exchange(mut s, .Bar, "", "chords")
+    say_trouble(mut s, "It did not answer.")
+    end_exchange(mut s, .Failed, s.history.now_id, "")
+}
+
+/// Reads the description on the page and agrees to it.
+priv fn asking_agreed(mut s: State, text: str) -> bool {
+    for p in s.compose.accounts.own.clone() { if p.text == text { s.compose.accounts.reading = .Some(p.clone()) } }
+    agree(mut s, text)
+}
+
+test "the first provider that is ready is used, until the person has chosen" {
+    let s = asking_state()
+    asking_looked(mut s, .No, .Yes, .Yes, .Unknown)
+    assert s.settings.compose_provider == "codex" && !s.settings.compose_chosen
+    let first = asking_state()
+    asking_looked(mut first, .Yes, .Yes, .No, .Unknown)
+    assert first.settings.compose_provider == "claude-code"
+    // One that cannot say is the last resort.
+    let last = asking_state()
+    asking_looked(mut last, .No, .Missing, .No, .Unknown)
+    assert last.settings.compose_provider == "copilot"
+    let none = asking_state()
+    asking_looked(mut none, .No, .Missing, .No, .Missing)
+    assert none.settings.compose_provider == "claude-code" && none.compose.accounts.sign_in == .No
+}
+
+test "a choice is never changed by a look" {
+    let s = asking_state()
+    s.settings.compose_chosen = true
+    asking_looked(mut s, .No, .Yes, .Yes, .Unknown)
+    assert s.settings.compose_provider == "claude-code" && s.found_provider().is_none()
+    // Settings from before there was a `compose_chosen`.
+    let old = asking_state()
+    old.settings.compose_provider = "opencode"
+    asking_looked(mut old, .Yes, .Yes, .No, .Unknown)
+    assert old.settings.compose_provider == "opencode"
+    // A service charges a key, so nobody is moved to one, and nothing changes while an answer is awaited.
+    let paid = asking_state()
+    set_look(mut paid, "openrouter", .Yes)
+    asking_looked(mut paid, .No, .No, .No, .Missing)
+    assert paid.settings.compose_provider == "claude-code"
+    let busy = asking_state()
+    busy.compose.asked = "chords"
+    asking_looked(mut busy, .No, .Yes, .No, .Missing)
+    assert busy.settings.compose_provider == "claude-code"
+}
+
+test "after a failure a ready provider is offered, and no setting changes" {
+    for chosen in [true, false] {
+        let s = asking_state()
+        s.settings.compose_chosen = chosen
+        asking_failed(mut s)
+        let before = std.json.encode(s.settings)
+        asking_looked(mut s, .No, .Missing, .Yes, .Unknown)
+        assert std.json.encode(s.settings) == before
+        let p = s.offered() ?? provider_named("offline")
+        assert p.id == "opencode" && s.compose.reply.contains("not signed in") && s.compose.trouble
+    }
+    // Not if it was something else that went wrong, and not without anything having gone wrong.
+    let well = asking_state()
+    asking_failed(mut well)
+    asking_looked(mut well, .Yes, .Yes, .Yes, .Yes)
+    assert well.offered().is_none() && well.compose.reply == "It did not answer."
+    let calm = asking_state()
+    calm.settings.compose_chosen = true
+    asking_looked(mut calm, .No, .Yes, .Yes, .Yes)
+    assert calm.offered().is_none()
+}
+
+test "a program of one's own that is not agreed to is never in what would be run" {
+    let s = asking_state()
+    take_programs(mut s, [("mine.json", MINE)])
+    let mine = s.compose.accounts.own[0].clone()
+    assert !s.may_run(mine) && !s.programs_to_check().contains("mine") && !s.can_try(mine) && s.cannot_ask(mine, "").contains("allow it")
+    // Not by any other way either: chosen, looked at, or offered.
+    s.settings.compose_provider = "mine"
+    set_look(mut s, "mine", .Yes)
+    assert !s.may_run(s.composer()) && !s.programs_to_check().contains("mine") && !s.can_try(mine)
+    set_look(mut s, "mine", .Waiting)
+    settle_sign_in(mut s)
+    s.settings.remote_on = true
+    s.settings.remote_compose = true
+    assert s.takes_request(.Device) == .Some(.NoModel)
+    s.settings.compose_provider = "claude-code"
+    asking_failed(mut s)
+    asking_looked(mut s, .No, .No, .No, .Missing)
+    assert s.offered().is_none()
+    // One cannot agree to what one has not been shown, nor to another text than that.
+    assert !agree(mut s, MINE) && s.settings.compose_agreed.is_empty()
+    s.compose.accounts.reading = .Some(mine.clone())
+    assert !agree(mut s, "$MINE ") && !agree(mut s, "") && s.settings.compose_agreed.is_empty()
+    assert agree(mut s, MINE) && s.settings.compose_agreed == [MINE]
+    assert s.may_run(mine) && s.programs_to_check().contains("mine") && s.cannot_ask(mine, "") == ""
+}
+
+test "a description that has changed is not agreed to" {
+    let s = asking_state()
+    take_programs(mut s, [("mine.json", MINE)])
+    assert asking_agreed(mut s, MINE)
+    let changed = MINE.replace("--now", "--later")
+    take_programs(mut s, [("mine.json", changed.clone())])
+    assert !s.may_run(s.compose.accounts.own[0]) && !s.programs_to_check().contains("mine")
+    // The provider as it was before the change may not run either, even where somebody still holds it.
+    assert !s.may_run(provider_of(read_program(MINE)?, MINE))
+    // Agreeing to the new one ends the agreement to the old one.
+    assert asking_agreed(mut s, changed) && s.settings.compose_agreed == [changed.clone()]
+    take_programs(mut s, [])
+    assert !s.may_run(provider_of(read_program(changed)?, changed))
+    // A single letter that means nothing counts too.
+    take_programs(mut s, [("mine.json", "$changed\n")])
+    assert !s.may_run(s.compose.accounts.own[0])
+}
+
+test "a description that changed while it was read is not what was agreed to" {
+    let s = asking_state()
+    take_programs(mut s, [("mine.json", MINE)])
+    s.compose.accounts.reading = .Some(s.compose.accounts.own[0].clone())
+    take_programs(mut s, [("mine.json", MINE.replace("--now", "--later"))])
+    assert !agree(mut s, MINE) && !agree(mut s, MINE.replace("--now", "--later")) && s.settings.compose_agreed.is_empty()
+}
+
+test "a program of one's own is never quietly replaced by another" {
+    let s = asking_state()
+    s.settings.compose_provider = "mine"
+    s.settings.compose_chosen = true
+    assert s.composer().id == "mine" && !s.may_run(s.composer()) && s.cannot_ask(s.composer(), "").contains("no description")
+    // Its name is known from what was agreed to, but it only runs once its file has been read.
+    s.settings.compose_agreed = [MINE]
+    assert s.composer().name == "Mine" && !s.may_run(s.composer())
+    take_programs(mut s, [("mine.json", MINE)])
+    assert s.may_run(s.composer())
+}
+
+test "files that are no description, or one there is already, are refused by name" {
+    let s = asking_state()
+    take_programs(mut s, [("a.json", MINE), ("b.json", MINE), ("c.json", MINE.replace("\"mine\"", "\"codex\"")), ("d.json", "")])
+    let bad = s.compose.accounts.refused
+    assert s.compose.accounts.own.len() == 1 && bad.len() == 3 && bad[0].file == "b.json" && bad[1].why.contains("Codex") && bad[2].file == "d.json"
+}
+
+test "the check asks the provider in use first once there is one, and none while nothing may run" {
+    let s = asking_state()
+    assert s.programs_to_check() == ["claude-code", "codex", "opencode"]
+    s.settings.compose_provider = "opencode"
+    assert s.programs_to_check() == ["opencode", "claude-code", "codex"]
+    set_look(mut s, "claude-code", .Missing)
+    assert s.programs_to_check() == ["opencode", "codex"]
+}
+
+test "all of a description is shown before it is agreed to" {
+    let long = std.text.join(Vec.filled<str>(300, "x"), "")
+    let text = MINE.replace("--now", "--now=$long")
+    let lines = consent_lines(read_program(text)?, "/opt/bin/mine")
+    let shown = ""
+    for l in lines { if !l.0 { assert l.1.len() <= CONSENT_LINE; shown.push(l.1.trim()) } }
+    for part in ["/opt/bin/mine", "\"ask\"", "\"--now=$long\"", "\"-m\"", "\"{model}\"", "\"A=1\"", "\"B\"", "\"who\"", "\"am-i\"", "\"tools\"", "\"T={token}\""] { assert shown.contains(part) }
+    assert consent_lines(read_program(MINE)?, "")[1].1.contains("not found")
+}
+
+priv fn asking_page(s: State, mut v: ui.View<Msg>) { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_compose(s, mut v); draw_compose_page(s, mut v) } }
+
+priv fn asking_drawn(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(8192, 900.0, 1000.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, asking_page)
+    w.node_count()
+}
+
+test "the page is drawn for every provider in every state, and for a description to agree to" {
+    let s = asking_state()
+    take_programs(mut s, [("a.json", MINE), ("b.json", "nonsense")])
+    let all: Vec<SignIn> = [.Unknown, .Checking, .Missing, .No, .Yes, .Waiting]
+    for p in s.all_providers() {
+        s.settings.compose_provider = p.id.clone()
+        for a in all {
+            s.compose.accounts.looks.clear()
+            for q in s.all_providers() { set_look(mut s, q.id, a) }
+            assert asking_drawn(s) > 40 && s.provider_words(p).0 != ""
+        }
+    }
+    assert s.provider_words(provider_named("copilot")).0.contains("Untried") && !s.provider_words(provider_named("codex")).0.contains("Untried")
+    s.settings.mcp_on = true
+    s.compose.accounts.trial = Trial { id: "codex", running: true }
+    s.compose.accounts.sign_in = .Checking
+    assert asking_drawn(s) > 40 && s.provider_words(provider_named("codex")).0 == "Trying..."
+    s.compose.accounts.trial = Trial { id: "codex", text: "Codex: no", bad: true }
+    s.compose.accounts.sign_in = .No
+    assert asking_drawn(s) > 40
+    s.settings.compose_provider = "claude-code"
+    asking_failed(mut s)
+    asking_looked(mut s, .No, .Yes, .No, .No)
+    assert s.offered().is_some() && asking_drawn(s) > 40
+    s.compose.accounts.reading = .Some(s.compose.accounts.own[0].clone())
+    assert asking_drawn(s) > 20
+}
+
+/// How high the settings are with this page, in a window that is as small as it can be.
+priv fn asking_height(s: State) -> f32 {
+    let w = ui.Scene.open<Msg>(8192, 1200.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_settings_panel)
+    if w.rect_of(ui.key("settings").child("center").child("middle").child("panel")) is .Some(r) { r.h } else { 0.0 }
+}
+
+test "the page fits into the smallest window, whoever composes" {
+    let s = asking_state()
+    s.settings.mcp_on = true
+    s.show_settings = true
+    s.compose.page = true
+    take_programs(mut s, [("a.json", MINE), ("b.json", "nonsense")])
+    s.compose.accounts.trial = Trial { id: "codex", text: "Codex: no", bad: true }
+    let tallest: f32 = 0.0
+    for p in s.all_providers() {
+        s.settings.compose_provider = p.id.clone()
+        set_look(mut s, p.id, .No)
+        let h = asking_height(s)
+        assert h > 200.0
+        tallest = std.f32.max(tallest, h)
+    }
+    s.compose.accounts.reading = .Some(s.compose.accounts.own[0].clone())
+    tallest = std.f32.max(tallest, asking_height(s))
+    assert tallest <= 700.0
+}

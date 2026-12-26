@@ -1,11 +1,12 @@
-/// The providers: who can be asked, how, and how to read what they say. To add one, add a row to `providers`; if it
-/// speaks a language of its own, a `Wire` with its arm in `ask_of` and `answer_of`.
+/// The providers: who can be asked, how, and how to read what they say. A program is a description, see `program.blood`.
+/// To add a service, add a row to `providers`; if it speaks a language of its own, a `Wire` with its arm in `ask_of`
+/// and `answer_of`.
 namespace daw
 
-/// How a provider is spoken to. The first four are programs the person has installed and signed in to themselves: the
-/// app starts them and never sees the account. The last two are web services that take a key.
+/// How a provider is spoken to. A program is one the person has installed and signed in to themselves: the app starts it
+/// and never sees the account. The other two are web services that take a key.
 @derive(Copy, Eq)
-pub enum Wire { Offline, ClaudeCode, Codex, OpenCode, Copilot, ChatApi, MessagesApi }
+pub enum Wire { Offline, Program, ChatApi, MessagesApi }
 
 pub struct Provider {
     /// What settings remember it by.
@@ -21,20 +22,26 @@ pub struct Provider {
     model: str = ""
     /// What pays for it.
     account: str
+    /// Someone has had a real answer from it.
+    tried: bool = false
+    /// Of a program, how to start and read it.
+    about: Option<ProgramFile> = .None
+    /// The person's own, from a file, whose whole text this is. It may only be started once they have agreed to that text.
+    own: bool = false
+    text: str = ""
 }
 
+/// The ones CrimSound knows by itself.
 pub fn providers() -> Vec<Provider> {
-    [
-        Provider { id: "claude-code", name: "Claude Code", wire: .ClaudeCode, program: "claude", sign_in: "claude", model: "sonnet", account: "Your Claude plan, through the Claude Code you signed in to" }
-        Provider { id: "codex", name: "Codex", wire: .Codex, program: "codex", sign_in: "codex login", account: "Your ChatGPT plan, through the Codex you signed in to" }
-        Provider { id: "opencode", name: "OpenCode", wire: .OpenCode, program: "opencode", sign_in: "opencode auth login", account: "OpenCode Go, or whatever your OpenCode is signed in to" }
-        Provider { id: "copilot", name: "GitHub Copilot", wire: .Copilot, program: "copilot", sign_in: "copilot login", account: "Your Copilot plan, through the Copilot CLI you signed in to" }
+    let all: Vec<Provider> = [provider_of(f, "") for f in built_in_programs()]
+    all.append_move([
         Provider { id: "openrouter", name: "OpenRouter", wire: .ChatApi, url: "https://openrouter.ai/api/v1/chat/completions", model: "openrouter/auto", account: "Your OpenRouter key" }
         Provider { id: "openai", name: "OpenAI key", wire: .ChatApi, url: "https://api.openai.com/v1/chat/completions", account: "Your OpenAI key" }
         Provider { id: "anthropic", name: "Anthropic key", wire: .MessagesApi, url: "https://api.anthropic.com/v1/messages", model: "claude-sonnet-5-6", account: "Your Anthropic key" }
         Provider { id: "custom", name: "Other", wire: .ChatApi, account: "Anything that speaks OpenAI's chat format, such as Ollama or LM Studio on this Mac" }
-        Provider { id: "offline", name: "No model", wire: .Offline, account: "Simple phrases only. Nothing leaves this Mac" }
-    ]
+        Provider { id: "offline", name: "No model", wire: .Offline, account: "Simple phrases only. Nothing leaves this Mac", tried: true }
+    ])
+    all
 }
 
 /// The one of an id, or the first.
@@ -62,35 +69,11 @@ priv struct ChatBody { model: str, messages: Vec<ChatMessage> }
 @derive(std.Json)
 priv struct MessagesBody { model: str, max_tokens: u64, system: str, messages: Vec<ChatMessage> }
 
-/// Programs get nothing to work with but the text: no tools, no files, none of the person's own instructions.
 pub fn ask_of(p: Provider, model: str, url: str, rules: str, request: str) -> AskCall {
     let model = if model.trim() != "" { model.trim() } else { p.model.clone() }
-    let both = "$rules\n\n$request"
     match p.wire {
         .Offline => .Nothing
-        .ClaudeCode => .Run {
-            program: p.program.clone()
-            args: ["-p", "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands", "--output-format", "json", "--model", model, "--system-prompt", rules.clone()]
-            env: []
-            // With a key in the environment it would charge that instead of the plan, and it will not start inside itself.
-            unset: ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"], input: request.clone()
-        }
-        .Codex => {
-            let args: Vec<str> = ["exec", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only", "-c", "approval_policy=\"never\"", "--json"]
-            if model != "" { args.push("-m"); args.push(model) }
-            args.push("-")
-            .Run { program: p.program.clone(), args, env: [], unset: ["OPENAI_API_KEY", "CODEX_API_KEY"], input: both }
-        }
-        .OpenCode => {
-            let args: Vec<str> = ["run", "--standalone", "--format", "json"]
-            if model != "" { args.push("--model"); args.push(model) }
-            .Run { program: p.program.clone(), args, env: ["OPENCODE_CONFIG_CONTENT={\"permission\":{\"*\":\"deny\"}}"], unset: [], input: both }
-        }
-        .Copilot => {
-            let args: Vec<str> = ["-s", "--available-tools=", "--no-custom-instructions", "--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"]
-            if model != "" { args.push("--model"); args.push(model) }
-            .Run { program: p.program.clone(), args, env: [], unset: [], input: both }
-        }
+        .Program => if p.about is .Some(f) { plan_call(f, model, rules, request) } else { .Nothing }
         .ChatApi => .Post {
             url: if p.url != "" { p.url.clone() } else { url.trim() }
             headers: ["Content-Type: application/json", "Authorization: Bearer {key}"]
@@ -106,16 +89,6 @@ pub fn ask_of(p: Provider, model: str, url: str, rules: str, request: str) -> As
 /// Why a provider gave no answer, in words for the person.
 pub struct NoAnswer { why: str }
 
-@derive(std.Json)
-priv struct ClaudeReply { result: str = "", is_error: bool = false }
-@derive(std.Json)
-priv struct CodexItem { r#type: str = "", text: str = "" }
-@derive(std.Json)
-priv struct CodexLine { r#type: str = "", item: Option<CodexItem> = .None, message: str = "" }
-@derive(std.Json)
-priv struct OpenCodePart { text: str = "" }
-@derive(std.Json)
-priv struct OpenCodeLine { r#type: str = "", part: Option<OpenCodePart> = .None }
 @derive(std.Json)
 priv struct ApiError { message: str = "" }
 @derive(std.Json)
@@ -138,20 +111,7 @@ pub fn answer_of(p: Provider, ok: bool, out: str, errors: str) -> str fails { No
     let trouble = "".clone()
     match p.wire {
         .Offline => {}
-        .ClaudeCode => if decoded<ClaudeReply>(out.trim()) is .Some(r) {
-            if r.is_error { trouble = r.result.clone() } else { text = r.result.clone() }
-        }
-        .Codex => for line in out.lines() {
-            let l = try { std.json.decode<CodexLine>(line)? } catch { _ => continue }
-            // The last message counts: those before it say what it is doing.
-            if l.item is .Some(i) && l.r#type == "item.completed" && i.r#type == "agent_message" { text = i.text.clone() }
-            if l.message != "" { trouble = l.message.clone() }
-        }
-        .OpenCode => for line in out.lines() {
-            let l = try { std.json.decode<OpenCodeLine>(line)? } catch { _ => continue }
-            if l.part is .Some(part) && l.r#type == "text" { text.push(part.text) }
-        }
-        .Copilot => { text = out.trim() }
+        .Program => if p.about is .Some(f) { let (said, why) = program_answer(f, out); text = said; trouble = why }
         .ChatApi => if decoded<ChatReply>(out) is .Some(r) {
             if r.error is .Some(e) { trouble = e.message.clone() } else if !r.choices.is_empty() { if r.choices[0].message.content is .Some(said) { text = said.clone() } }
         }
@@ -160,7 +120,9 @@ pub fn answer_of(p: Provider, ok: bool, out: str, errors: str) -> str fails { No
             for part in r.content { if part.r#type == "text" { text.push(part.text) } }
         }
     }
-    if text.trim() != "" && trouble == "" && (ok || p.wire != .Copilot) { return text.clone() }
+    // Where the text is all there is, one that ended badly has written something else.
+    let plain = if p.about is .Some(f) { f.answer == "text" } else { false }
+    if text.trim() != "" && trouble == "" && (ok || !plain) { return text.clone() }
     if trouble == "" { trouble = last_line(errors) }
     if trouble == "" && !ok { trouble = last_line(out) }
     if trouble == "" { trouble = "It gave no answer.".clone() }
@@ -175,20 +137,7 @@ priv fn last_line(text: str) -> str {
 }
 
 /// How to find out whether a program is signed in: what to run, or nothing if it cannot say.
-pub fn sign_in_check(p: Provider) -> Vec<str> {
-    match p.wire { .ClaudeCode => ["auth", "status"], .Codex => ["login", "status"], .OpenCode => ["auth", "list"], _ => [] }
-}
-
-@derive(std.Json)
-priv struct ClaudeStatus { loggedIn: bool = false }
+pub fn sign_in_check(p: Provider) -> Vec<str> { if p.about is .Some(f) { f.check.clone() } else { [] } }
 
 /// What came of it. Nothing of the account is kept but that there is one.
-pub fn signed_in(p: Provider, ok: bool, out: str) -> bool {
-    match p.wire {
-        .ClaudeCode => try { std.json.decode<ClaudeStatus>(out.trim())?.loggedIn } catch { _ => false }
-        // "Not logged in" ends badly.
-        .Codex => ok
-        .OpenCode => ok && !out.contains("0 credentials")
-        _ => ok
-    }
-}
+pub fn signed_in(p: Provider, ok: bool, out: str) -> bool { if p.about is .Some(f) { program_signed_in(f, ok, out) } else { ok } }

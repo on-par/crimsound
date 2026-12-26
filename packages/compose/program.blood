@@ -1,0 +1,283 @@
+/// Programs that can be asked, as descriptions: what to start, with which arguments, and where in what it writes the
+/// answer is. The built-in ones are such texts too, so there is one way to ask. A person's own are files, read here and
+/// refused with a reason; that nothing of them is started before the person has agreed is the app's to see to.
+namespace daw
+
+@derive(std.Json, Eq)
+pub struct ProgramFile {
+    id: str
+    name: str
+    /// A name to look for where programs are, or a whole path.
+    program: str
+    /// What to type in a terminal to sign in, and what pays for it: shown, never run.
+    sign_in: str = ""
+    account: str = ""
+    /// Used while the person names no model. Empty is the program's own choice.
+    model: str = ""
+    /// `{rules}`, `{request}`, `{both}` and `{model}` in them are replaced. `model_args` are added only with a model:
+    /// where one argument is just `{model_args}`, or else at the end.
+    args: Vec<str>
+    model_args: Vec<str> = []
+    /// What goes to its input: "request", "both" or "none".
+    input: str = "both"
+    env: Vec<str> = []
+    unset: Vec<str> = []
+    /// How to find the text: "text" (all of it, if the program ends well), "json" (one object) or "lines" (JSON objects,
+    /// one a line). `text_at` is the field, as "result" or "item.text". `where` are fields an object must have with a
+    /// value, as "type=item.completed", or must not, as "is_error!=true". `error_at` is a field that says what went
+    /// wrong; if it is the same as `text_at`, it does so in the objects that `where` leaves out. The last line with a
+    /// text counts, unless `joins`.
+    answer: str = "text"
+    text_at: str = ""
+    r#where: Vec<str> = []
+    error_at: str = ""
+    joins: bool = false
+    /// Whether it is signed in: its arguments, and what counts. It has to end well and not say `check_lacks`, or if
+    /// there is a `check_json_true`, only have true in that field. Without `check` it cannot say.
+    check: Vec<str> = []
+    check_json_true: str = ""
+    check_lacks: str = ""
+    /// With the app's MCP server these take the place of `args`, and `tool_env` is added to `env`. `{mcp_config}`,
+    /// `{helper}` and `{token}` are replaced in both. Empty: it writes plans only.
+    tool_args: Vec<str> = []
+    tool_env: Vec<str> = []
+    /// Someone has had a real answer from it.
+    tried: bool = false
+}
+
+/// As many arguments as the app's C code passes on (`MOST_ARGS` in ask.m).
+pub const PROGRAM_ARGS: u64 = 64
+/// The most of a description that is read, in bytes.
+pub const PROGRAM_TEXT: u64 = 16384
+
+/// Why a description is refused, in words for the person.
+pub struct BadProgram { why: str }
+
+/// Programs get nothing to work with but the text: no tools, no files, none of the person's own instructions.
+/// With a key in the environment Claude Code and Codex would charge that instead of the plan, and Claude Code will not
+/// start inside itself.
+priv fn program_texts() -> Vec<str> {
+    [
+        r#"{"id": "claude-code", "name": "Claude Code", "program": "claude", "sign_in": "claude", "model": "sonnet",
+"account": "Your Claude plan, through the Claude Code you signed in to",
+"args": ["-p", "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands", "--output-format", "json", "--model", "{model}", "--system-prompt", "{rules}"],
+"input": "request", "unset": ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+"answer": "json", "text_at": "result", "where": ["is_error!=true"], "error_at": "result",
+"check": ["auth", "status"], "check_json_true": "loggedIn", "tried": true}"#
+        r#"{"id": "codex", "name": "Codex", "program": "codex", "sign_in": "codex login",
+"account": "Your ChatGPT plan, through the Codex you signed in to",
+"args": ["exec", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules", "-s", "read-only", "-c", "approval_policy=\"never\"", "--json", "{model_args}", "-"],
+"model_args": ["-m", "{model}"], "unset": ["OPENAI_API_KEY", "CODEX_API_KEY"],
+"answer": "lines", "text_at": "item.text", "where": ["type=item.completed", "item.type=agent_message"], "error_at": "message",
+"check": ["login", "status"], "tried": true}"#
+        r#"{"id": "opencode", "name": "OpenCode", "program": "opencode", "sign_in": "opencode auth login",
+"account": "OpenCode Go, or whatever your OpenCode is signed in to",
+"args": ["run", "--standalone", "--format", "json"], "model_args": ["--model", "{model}"],
+"env": ["OPENCODE_CONFIG_CONTENT={\"permission\":{\"*\":\"deny\"}}"],
+"answer": "lines", "text_at": "part.text", "where": ["type=text"], "joins": true,
+"check": ["auth", "list"], "check_lacks": "0 credentials", "tried": true}"#
+        r#"{"id": "copilot", "name": "GitHub Copilot", "program": "copilot", "sign_in": "copilot login",
+"account": "Your Copilot plan, through the Copilot CLI you signed in to",
+"args": ["-s", "--available-tools=", "--no-custom-instructions", "--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"],
+"model_args": ["--model", "{model}"]}"#
+    ]
+}
+
+/// The programs CrimSound knows by itself.
+pub fn built_in_programs() -> Vec<ProgramFile> {
+    let out: Vec<ProgramFile> = []
+    for text in program_texts() { if decoded<ProgramFile>(text) is .Some(f) { out.push(f) } }
+    out
+}
+
+/// A description as the provider it stands for. `text` is the whole file of a person's own, and empty for a built-in.
+pub fn provider_of(f: ProgramFile, text: str) -> Provider {
+    Provider {
+        id: f.id.clone(), name: f.name.clone(), wire: .Program, program: f.program.clone(), sign_in: f.sign_in.clone(), model: f.model.clone()
+        account: f.account.clone(), tried: f.tried, about: .Some(f.clone()), own: text != "", text: text.clone()
+    }
+}
+
+// Reading a person's own
+
+/// A description from a person's own file. Everything it says is checked here, so that what the person is asked to agree
+/// to is all there is to it: no field that means nothing, no letter that cannot be seen.
+pub fn read_program(text: str) -> ProgramFile fails { BadProgram } {
+    if text.len() > PROGRAM_TEXT { fail BadProgram { why: "It is longer than $PROGRAM_TEXT bytes." } }
+    let whole = try { std.json.Value.parse(text)? } catch { bad => fail BadProgram { why: "It is not JSON: ${bad.format()}" } }
+    let known = try { std.json.Value.parse(std.json.encode(ProgramFile { id: "", name: "", program: "", args: [] }))? } catch { _ => std.json.Value.Null }
+    if whole is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if known.get_view(keys[i]).is_none() { fail BadProgram { why: "It has a field that means nothing here: ${std.text.fmt_quoted(keys[i])}." } }
+            for j in 0..i { if keys[i] == keys[j] { fail BadProgram { why: "It has \"${keys[i]}\" twice." } } }
+        }
+    } else { fail BadProgram { why: "It is not a JSON object." } }
+    for field in ["id", "name", "program", "args"] { if whole.get_view(field).is_none() { fail BadProgram { why: "It has no \"$field\"." } } }
+    let f = try { std.json.decode<ProgramFile>(text)? } catch { bad => fail BadProgram { why: "A field is not what it should be: ${bad.format()}" } }
+    f.check_it()?
+    f
+}
+
+priv fn ProgramFile.check_it(f: ProgramFile) fails { BadProgram } {
+    if f.id == "" || f.id.len() > 32 { fail BadProgram { why: "Its \"id\" must have 1 to 32 letters." } }
+    for i in 0..f.id.len() {
+        let b = f.id.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { fail BadProgram { why: "Its \"id\" may have small letters, digits and - only." } }
+    }
+    for p in providers() {
+        if p.id == f.id { fail BadProgram { why: "The id \"${f.id}\" belongs to ${p.name}." } }
+        if std.text.lower(p.name) == std.text.lower(f.name.trim()) { fail BadProgram { why: "The name \"${p.name}\" is taken." } }
+    }
+    if f.name.trim() == "" || f.name.len() > 40 { fail BadProgram { why: "Its \"name\" must have 1 to 40 letters." } }
+    if f.program == "" { fail BadProgram { why: "Its \"program\" is empty." } }
+    if f.program.contains("/") && !f.program.starts_with("/") { fail BadProgram { why: "Its \"program\" must be a name or a whole path that begins with /." } }
+    let more = f.model_args.len()
+    if f.args.len() + more > PROGRAM_ARGS || f.tool_args.len() + more > PROGRAM_ARGS || f.check.len() > PROGRAM_ARGS { fail BadProgram { why: "It has more than $PROGRAM_ARGS arguments." } }
+    if f.input != "request" && f.input != "both" && f.input != "none" { fail BadProgram { why: "Its \"input\" must be \"request\", \"both\" or \"none\"." } }
+    if f.input == "none" && !program_says(f.args, "{request}") && !program_says(f.args, "{both}") { fail BadProgram { why: "It would never be told the request: neither its input nor its arguments have it." } }
+    if f.answer != "text" && f.answer != "json" && f.answer != "lines" { fail BadProgram { why: "Its \"answer\" must be \"text\", \"json\" or \"lines\"." } }
+    if f.answer != "text" && f.text_at == "" { fail BadProgram { why: "It has no \"text_at\", which says where the text is." } }
+    for w in f.r#where { if program_term(w).is_none() { fail BadProgram { why: "In \"where\", ${std.text.fmt_quoted(w)} is not field=value or field!=value." } } }
+    for all in [f.env.clone(), f.tool_env.clone()] { for e in all { if !e.contains("=") || e.starts_with("=") { fail BadProgram { why: "In the environment, ${std.text.fmt_quoted(e)} is not NAME=value." } } } }
+    for name in f.unset { if name == "" || name.contains("=") { fail BadProgram { why: "In \"unset\", ${std.text.fmt_quoted(name)} is not a name." } } }
+    let texts: Vec<str> = [f.name.clone(), f.program.clone(), f.sign_in.clone(), f.account.clone(), f.model.clone(), f.text_at.clone(), f.error_at.clone(), f.check_json_true.clone(), f.check_lacks.clone()]
+    for all in [f.args.clone(), f.model_args.clone(), f.env.clone(), f.unset.clone(), f.r#where.clone(), f.check.clone(), f.tool_args.clone(), f.tool_env.clone()] { for t in all { texts.push(t.clone()) } }
+    for t in texts { if program_hides(t) { fail BadProgram { why: "It has a letter that cannot be seen, in ${std.text.fmt_quoted(t)[0..std.num.min(std.text.fmt_quoted(t).floor_char_boundary(60), 60)]}." } } }
+}
+
+priv fn program_says(all: Vec<str>, what: str) -> bool {
+    for a in all { if a.contains(what) { return true } }
+    false
+}
+
+/// Whether a text has something in it that a person asked to agree to it would not see: control codes, letters without
+/// a width, and those that turn the direction of the others.
+priv fn program_hides(text: str) -> bool {
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0xad || c == 0x61c || c == 0x180e || c == 0x3164 || c == 0xfeff { return true }
+        if (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0000 && c <= 0xe0fff) { return true }
+    }
+    false
+}
+
+// Asking
+
+/// What takes the place of the words in braces.
+priv struct ProgramWord { word: str, by: str }
+
+/// Goes over the text once: what is put in is not looked at again.
+priv fn program_filled(text: str, words: Vec<ProgramWord>) -> str {
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len() {
+        let hit: Option<u64> = .None
+        if text.byte(at) == 123 { for i in 0..words.len() { if text[at..text.len()].starts_with(words[i].word) { hit = .Some(i); break } } }
+        if hit is .Some(i) {
+            out.push(text[from..at])
+            out.push(words[i].by)
+            at += words[i].word.len()
+            from = at
+        } else { at += 1 }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn program_args(args: Vec<str>, model_args: Vec<str>, model: str, words: Vec<ProgramWord>) -> Vec<str> {
+    let more: Vec<str> = if model != "" { [program_filled(a, words) for a in model_args] } else { [] }
+    let out: Vec<str> = []
+    let placed = false
+    for a in args {
+        if a == "{model_args}" { if !placed { for m in more { out.push(m.clone()) } }; placed = true } else { out.push(program_filled(a, words)) }
+    }
+    if !placed { for m in more { out.push(m.clone()) } }
+    out
+}
+
+priv fn program_call(f: ProgramFile, args: Vec<str>, more_env: Vec<str>, model: str, rules: str, request: str, move words: Vec<ProgramWord>) -> AskCall {
+    let both = "$rules\n\n$request"
+    words.push(ProgramWord { word: "{rules}", by: rules.clone() })
+    words.push(ProgramWord { word: "{request}", by: request.clone() })
+    words.push(ProgramWord { word: "{both}", by: both.clone() })
+    words.push(ProgramWord { word: "{model}", by: model.clone() })
+    let env = f.env.clone()
+    for e in more_env { env.push(program_filled(e, words)) }
+    .Run {
+        program: f.program.clone(), args: program_args(args, f.model_args, model, words), env, unset: f.unset.clone()
+        input: if f.input == "request" { request.clone() } else if f.input == "both" { both } else { "" }
+    }
+}
+
+/// How to ask a program for a plan. `model` is the one to use, or empty for its own choice.
+pub fn plan_call(f: ProgramFile, model: str, rules: str, request: str) -> AskCall { program_call(f, f.args, [], model, rules, request, []) }
+
+/// What a program needs to reach the app's MCP server: the server as the JSON that programs take, the helper's path,
+/// and the token of the request.
+pub struct ToolSeat { mcp_config: str, helper: str, token: str }
+
+/// How to have a program work through the app's MCP server, or `.Nothing` if it cannot.
+pub fn tool_call(p: Provider, model: str, rules: str, request: str, seat: ToolSeat) -> AskCall {
+    let .Some(f) = p.about.clone() else { return .Nothing }
+    if f.tool_args.is_empty() { return .Nothing }
+    let words: Vec<ProgramWord> = [
+        ProgramWord { word: "{mcp_config}", by: seat.mcp_config.clone() }, ProgramWord { word: "{helper}", by: seat.helper.clone() }, ProgramWord { word: "{token}", by: seat.token.clone() }
+    ]
+    program_call(f, f.tool_args, f.tool_env, if model.trim() != "" { model.trim() } else { f.model.clone() }, rules, request, words)
+}
+
+// Reading what it said
+
+/// "field=value" or "field!=value" as the field, whether it must be so, and the value.
+priv fn program_term(text: str) -> Option<(str, bool, str)> {
+    let at = try { text.find("=")? } catch { _ => return .None }
+    let not = at > 0 && text.byte(at - 1) == 33
+    let end = if not { at - 1 } else { at }
+    if end == 0 { return .None }
+    .Some((text[0..end].clone(), !not, text[at + 1..text.len()].clone()))
+}
+
+/// The value of a field such as "item.text", as text.
+priv fn program_field(whole: std.json.Value, path: str) -> Option<str> {
+    let now = whole.clone()
+    for part in path.split(".") {
+        let next: std.json.Value = match now.get_view(part) { .Some(v) => v.to_owned(), .None => return .None }
+        now = next
+    }
+    match now {
+        .Str { value } => .Some(value.clone())
+        .Bool { value } => .Some(if value { "true" } else { "false" })
+        .Number { value } => .Some(value.text.clone())
+        _ => .None
+    }
+}
+
+/// The text of what a program wrote, and what it says went wrong. Either may be empty.
+priv fn program_answer(f: ProgramFile, out: str) -> (str, str) {
+    if f.answer == "text" { return (out.trim(), "") }
+    let text = ""
+    let trouble = ""
+    let parts: Vec<str> = if f.answer == "json" { [out.trim()] } else { out.lines() }
+    for part in parts {
+        let whole = try { std.json.Value.parse(part)? } catch { _ => continue }
+        if !whole.is_object() { continue }
+        let fits = true
+        for w in f.r#where { if program_term(w) is .Some(term) { if (program_field(whole, term.0) == .Some(term.2.clone())) != term.1 { fits = false } } }
+        if fits {
+            let said = program_field(whole, f.text_at) ?? ""
+            // The last one counts: those before it say what it is doing.
+            if f.joins { text.push(said) } else { text = said }
+        }
+        if f.error_at != "" && !(fits && f.error_at == f.text_at) { let why = program_field(whole, f.error_at) ?? ""; if why != "" { trouble = why } }
+    }
+    (text, trouble)
+}
+
+/// What came of the check. Nothing of the account is kept but that there is one.
+priv fn program_signed_in(f: ProgramFile, ok: bool, out: str) -> bool {
+    if f.check_json_true != "" {
+        let whole = try { std.json.Value.parse(out.trim())? } catch { _ => return false }
+        return program_field(whole, f.check_json_true) == .Some("true".clone())
+    }
+    ok && (f.check_lacks == "" || !out.contains(f.check_lacks))
+}

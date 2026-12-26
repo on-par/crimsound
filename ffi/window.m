@@ -3,6 +3,7 @@
 #include "internal.h"
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -48,6 +49,7 @@ static DawPlace place_of(NSView *view, NSPoint in_window) {
 @interface DropView : NSView
 @end
 @implementation DropView
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 - (NSView *)hitTest:(NSPoint)point {
     (void)point;
     return nil;
@@ -79,6 +81,15 @@ NSView *app_view(NSWindow *window) {
     return nil;
 }
 
+// Holds the UI's view, and ends presses that it has seen. Those near the window's top would go on to the
+// window, which moves with them and keeps the release from the button.
+@interface PressStop : NSView
+@end
+@implementation PressStop
+- (void)mouseDown:(NSEvent *)event { (void)event; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
 // Makes the app's window take files, once there is one.
 static void accept_drops(void) {
     static __weak NSView *over;
@@ -91,6 +102,9 @@ static void accept_drops(void) {
         [drop registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         [content addSubview:drop];
         over = drop;
+        // It is the UI package's, so it can only change its class, which adds no fields.
+        if ([content.superview isMemberOfClass:NSView.class]) object_setClass(content.superview, PressStop.class);
+        else daw_log("warn", "app.titlebar", 0, "buttons near the window's top may not take clicks");
         return;
     }
 }

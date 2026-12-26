@@ -179,6 +179,7 @@ void bounce_stop(void);      // cancels and waits, for shutdown
 // While any reason holds, neither App Nap nor idle sleep comes. Holding one twice is the same as once.
 typedef enum { AWAKE_BOUNCE = 1, AWAKE_TRANSPORT = 2 } Awake;
 void app_keep_awake(Awake why, bool on);
+void app_take_title_bar(void); // before the UI opens its window
 void app_take_files(void); // before the UI starts: projects opened from the Finder reach it
 void app_watch_power(void); // tells output.c when the computer goes to sleep and wakes up
 

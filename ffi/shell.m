@@ -221,6 +221,42 @@ void daw_app_set_frame(const DawFrame *f) {
 uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind); // of the UI package
 void daw_app_cursor(uint64_t window, uint32_t kind) { blood_ui_set_cursor(window, kind); }
 
+// The title bar
+
+static NSEvent *last_press;
+
+static BOOL stays_put(id self, SEL cmd) {
+    (void)self, (void)cmd;
+    return NO;
+}
+
+// Our own bar lies under the title bar. macOS would take each press there for a move of the window, and
+// the buttons would never hear of it. So the view keeps its presses, and says which of them were on nothing.
+void app_take_title_bar(void) {
+    Class shell = NSClassFromString(@"UiMetalView");
+    if (!shell || !class_addMethod(shell, @selector(mouseDownCanMoveWindow), (IMP)stays_put, "c@:")) daw_log("warn", "app.titlebar", 0, "buttons near the window's top may not take clicks");
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp handler:^NSEvent *(NSEvent *e) {
+        last_press = e.type == NSEventTypeLeftMouseDown && e.window && e.window == app_window() ? e : nil;
+        return e;
+    }];
+}
+
+void daw_app_title_bar(uint32_t twice) {
+    @autoreleasepool {
+        NSWindow *w = app_window();
+        if (!w) return;
+        if (twice) {
+            NSString *action = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
+            if ([action isEqualToString:@"Minimize"]) [w performMiniaturize:nil];
+            else if (![action isEqualToString:@"None"]) [w performZoom:nil];
+            return;
+        }
+        NSEvent *press = last_press; // gone if the button is up again already
+        if (!press || w.styleMask & NSWindowStyleMaskFullScreen) return;
+        [w performWindowDragWithEvent:press];
+    }
+}
+
 // Frames
 
 @interface FrameTicker : NSObject

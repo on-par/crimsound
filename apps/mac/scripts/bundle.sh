@@ -2,20 +2,21 @@
 # Builds build/CrimSound.app from build/crimsound, which it compiles first unless SKIP_BUILD is set.
 # BLOOD names another compiler command, LAME another folder with lib/libmp3lame.0.dylib.
 set -euo pipefail
-cd "${0:A:h}/.."
+cd "${0:A:h}/../../.." # the repository: Blood's store and build/ are there
+mac=apps/mac
 program=build/crimsound
 app=build/CrimSound.app
 new=build/CrimSound.new
 LAME=${LAME:-/opt/homebrew/opt/lame}
 
-[[ -n ${SKIP_BUILD:-} ]] || ${=BLOOD:-blood} build -o $program
+[[ -n ${SKIP_BUILD:-} ]] || ${=BLOOD:-blood} build daw.main -o $program
 [[ -x $program ]] || { echo "bundle: $program is missing" >&2; exit 1 }
 
 # Built beside its place, so that a failure leaves the last good one.
 rm -rf $new
 mkdir -p $new/Contents/{MacOS,Resources,Frameworks}
 cp $program $new/Contents/MacOS/CrimSound
-cp scripts/Info.plist $new/Contents/Info.plist
+cp $mac/scripts/Info.plist $new/Contents/Info.plist
 oldest=$(vtool -show-build $program | awk '$1 == "minos" { print $2; exit }')
 plutil -replace LSMinimumSystemVersion -string $oldest $new/Contents/Info.plist
 plutil -replace CFBundleVersion -string "$(git rev-list --count HEAD 2>/dev/null || echo 1)" $new/Contents/Info.plist
@@ -26,8 +27,8 @@ icons=build/CrimSound.iconset
 rm -rf $icons
 mkdir $icons
 for size in 16 32 128 256 512; do
-    sips -z $size $size assets/crimsound-icon-1024.png --out $icons/icon_${size}x$size.png >/dev/null
-    sips -z $((size * 2)) $((size * 2)) assets/crimsound-icon-1024.png --out $icons/icon_${size}x$size@2x.png >/dev/null
+    sips -z $size $size $mac/assets/crimsound-icon-1024.png --out $icons/icon_${size}x$size.png >/dev/null
+    sips -z $((size * 2)) $((size * 2)) $mac/assets/crimsound-icon-1024.png --out $icons/icon_${size}x$size@2x.png >/dev/null
 done
 iconutil -c icns $icons -o $new/Contents/Resources/CrimSound.icns
 rm -rf $icons
@@ -54,7 +55,7 @@ bring() { # bring LIBRARY: copies it with its licence and finds its own librarie
 }
 if [[ -f $LAME/lib/libmp3lame.0.dylib ]]; then
     bring $LAME/lib/libmp3lame.0.dylib
-    cp scripts/lgpl-notice.txt $notices/NOTICE.txt
+    cp $mac/scripts/lgpl-notice.txt $notices/NOTICE.txt
 else
     rmdir $frameworks
     echo "bundle: no $LAME/lib/libmp3lame.0.dylib, so this app exports no MP3 unless LAME is installed (brew install lame)"
@@ -62,7 +63,7 @@ fi
 
 # Ad hoc, the libraries first. Without the hardened runtime, which would refuse other makers' plugins.
 for file in $frameworks/*.dylib(N); do codesign --force --sign - $file; done
-codesign --force --sign - --entitlements scripts/CrimSound.entitlements $new
+codesign --force --sign - --entitlements $mac/scripts/CrimSound.entitlements $new
 codesign --verify --deep --strict $new
 
 rm -rf $app

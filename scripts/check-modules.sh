@@ -1,8 +1,8 @@
 #!/bin/zsh
-# Checks which modules use which. A module is a folder of src/ or packages/. Blood itself does not refuse
+# Checks which modules use which. A module is a folder of an app's src/ or of packages/. Blood itself does not refuse
 # a package that uses what its package.blood leaves out, so this does.
 #
-#   scripts/check-modules.sh           fails if a package uses the app, or a module uses one it did not before
+#   scripts/check-modules.sh           fails if a package uses an app, an app another app, or a module uses one it did not before
 #   scripts/check-modules.sh --write   accepts the uses there are now, in scripts/module-deps.txt
 set -euo pipefail
 export LC_ALL=C
@@ -11,13 +11,21 @@ path=($HOME/.blood/bin $path) # as in the Makefile
 list=scripts/module-deps.txt
 
 deps=$(blood map --deps --limit 100000) || { echo "modules: blood map failed (status $?)" >&2; exit 1 }
-now=$(print -r -- $deps | sed -nE 's/^((src|packages)[^ ]*) -> ((src|packages)[^ ]*) \([0-9]+\)$/\1 -> \3/p' | sort -u)
+now=$(print -r -- $deps | sed -nE 's/^((apps|packages)\/[^ ]*) -> ((apps|packages)\/[^ ]*) \([0-9]+\)$/\1 -> \3/p' | sort -u)
 [[ -n $now ]] || { echo "modules: blood map --deps listed no modules. Its output may have changed" >&2; exit 1 }
 
-upward=$(print -r -- $now | grep -E '^packages/[^ ]* -> src' || true)
+upward=$(print -r -- $now | grep -E '^packages/[^ ]* -> apps/' || true)
 if [[ -n $upward ]]; then
-    echo "modules: packages must not use the app:" >&2
+    echo "modules: packages must not use an app:" >&2
     print -r -- $upward | sed 's/^/  /' >&2
+    exit 1
+fi
+
+# The two apps are the first folders below apps/ on either side.
+across=$(print -r -- $now | awk '{ split($1, a, "/"); split($3, b, "/") } a[1] == "apps" && b[1] == "apps" && a[2] != b[2]')
+if [[ -n $across ]]; then
+    echo "modules: an app must not use another app. What both need belongs in packages/:" >&2
+    print -r -- $across | sed 's/^/  /' >&2
     exit 1
 fi
 

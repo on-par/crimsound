@@ -7,6 +7,7 @@ make setup                           # first time on a Mac: checks the build too
 make check                           # the Blood code only
 make test                            # its tests
 make verify                          # everything a change has to pass: check, tests, module uses and a build
+make compare                         # for a change that should change nothing: compares HEAD with origin/main
 make build                           # and the C code, into build/crimsound
 make run                             # builds and starts it; or make run PROJECT=path/to/project
 make bundle                          # builds build/CrimSound.app
@@ -16,9 +17,9 @@ make clean                           # removes build/
 
 On a new Mac, run `make setup` first, then `make run` or `make app`. It installs Blood 0.0.22 only if there is no Blood yet, tells you what else is missing and how to get it, and can be run again at any time.
 
-`make` looks for Blood in `~/.blood/bin` first, then on your `PATH`. To do without `make`: `blood build -o build/crimsound`, then `./build/crimsound path/to/project`.
+`make` looks for Blood in `~/.blood/bin` first, then on your `PATH`. To do without `make`: `blood build daw.main -o build/crimsound`, then `./build/crimsound path/to/project`.
 
-`scripts/bundle.sh` compiles the program and puts it into an app with its icon, signed ad hoc for this Mac (macOS 15 or later). If Homebrew has LAME (`brew install lame`), it goes into the app with its licences, so that MP3 export no longer needs Homebrew. Homebrew's build of LAME may ask for a newer macOS than the app does.
+`apps/mac/scripts/bundle.sh` compiles the program and puts it into an app with its icon, signed ad hoc for this Mac (macOS 15 or later). If Homebrew has LAME (`brew install lame`), it goes into the app with its licences, so that MP3 export no longer needs Homebrew. Homebrew's build of LAME may ask for a newer macOS than the app does.
 
 ## Projects
 

@@ -16,7 +16,7 @@ void daw_app_setup(void) {
             return;
         }
         NSString *beside = NSBundle.mainBundle.executablePath.stringByResolvingSymlinksInPath.stringByDeletingLastPathComponent;
-        NSArray<NSString *> *places = @[@"assets", [beside stringByAppendingPathComponent:@"../assets"]];
+        NSArray<NSString *> *places = @[@"apps/mac/assets", [beside stringByAppendingPathComponent:@"../apps/mac/assets"]];
         for (NSString *place in places) {
             NSImage *icon = [[NSImage alloc] initWithContentsOfFile:[place stringByAppendingPathComponent:@"crimsound-icon-1024.png"]];
             if (!icon) continue;
@@ -24,7 +24,7 @@ void daw_app_setup(void) {
             daw_log("info", "app.icon", 0, place.UTF8String);
             return;
         }
-        daw_log("warn", "app.icon", 0, "assets/crimsound-icon-1024.png was not found: the system's icon stays");
+        daw_log("warn", "app.icon", 0, "apps/mac/assets/crimsound-icon-1024.png was not found: the system's icon stays");
     }
 }
 

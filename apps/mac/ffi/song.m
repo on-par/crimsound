@@ -173,6 +173,8 @@ static NSScrollView *scroll(NSView *view, NSRect frame, BOOL horizontal) {
     return sc;
 }
 
+NSPopUpButton *vocals_voice_menu(NSRect frame); // vocals_voices.m
+
 static NSData *editSong(NSDictionary *sheet) {
     NSAlert *dialog = [NSAlert new];
     dialog.messageText = @"Lyrics & melody";
@@ -206,8 +208,10 @@ static NSData *editSong(NSDictionary *sheet) {
     NSTextField *hint = [NSTextField labelWithString:[sheet[@"vocals"] boolValue] ?
         @"Select words to sing, or place the cursor in a section. Long sections split into 30-second phrases." :
         @"Enable Local vocals in Settings → Labs to render a selection."];
-    hint.frame = NSMakeRect(0,410,840,20);
+    BOOL sings = [sheet[@"vocals"] boolValue];
+    hint.frame = NSMakeRect(0,410,sings ? 560 : 840,20);
     [panel addSubview:hint];
+    if (sings) [panel addSubview:vocals_voice_menu(NSMakeRect(566,406,276,26))];
     [grid reconcile];
     if (grid.words.count != initial.count) {
         NSAlert *fit = [NSAlert new];

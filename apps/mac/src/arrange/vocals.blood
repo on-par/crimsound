@@ -19,6 +19,8 @@ pub fn vocal_score(s: State, clip: MidiClip) -> str {
     score
 }
 
+/// Sings the selected melody, or converts the selected audio, in its place. With neither it asks for a file, for the
+/// playhead.
 pub fn render_vocal(mut s: State) needs { Audio } {
     if s.arrange.selected is .Some(.Midi { ix }) {
         let score = vocal_score(s, s.session.midi_clips[ix])
@@ -29,10 +31,23 @@ pub fn render_vocal(mut s: State) needs { Audio } {
         let c = s.session.midi_clips[ix]
         let at = s.frames_of(c.start)
         let name = sung_name(s, c.track)
-        Audio.app_vocal(vocal_job(mut s, name, [VocalPlace { at, sings: at }]), std.bytes.of_str(score))
+        Audio.app_vocal(vocal_job(mut s, name, .Some(c.track), [VocalPlace { at, sings: at }]), std.bytes.of_str(score), std.bytes.of_str(""))
+    } else if s.arrange.selected is .Some(.Audio { ix }) {
+        let c = s.session.clips[ix]
+        let runs = c.runs()
+        if runs.len() != 1 || c.frames > 30 * 48000 || c.frames < 9600 {
+            s.message = "Select an audio clip of one take, up to 30 seconds, to convert its voice"
+            return
+        }
+        let r = runs[0]
+        let t = c.takes[r.take]
+        let at = c.time_of(r.from)
+        let name = "${s.session.tracks[c.track].name} (converted)"
+        let file = s.audio_path(s.session.sources[t.source].file)
+        Audio.app_vocal(vocal_job(mut s, name, .Some(c.track), [VocalPlace { at, sings: at }]), std.bytes.of_str("${t.src + r.from - t.at} ${r.to - r.from}"), std.bytes.of_str(file))
     } else {
         let at = s.engine.position
-        Audio.app_vocal(vocal_job(mut s, "Vocal", [VocalPlace { at, sings: at }]), std.bytes.of_str(""))
+        Audio.app_vocal(vocal_job(mut s, "Vocal", .None, [VocalPlace { at, sings: at }]), std.bytes.of_str(""), std.bytes.of_str(""))
     }
 }
 
@@ -40,14 +55,15 @@ pub fn render_vocal(mut s: State) needs { Audio } {
 @derive(Copy)
 pub struct VocalPlace { at: u64, sings: u64 }
 
-/// What was asked of the singer: the track it is for, the place of each phrase, and the tempo it is sung to.
-pub struct VocalJob { id: u64, name: str, places: Vec<VocalPlace>, bpm: f32, tempos: Vec<TempoMark> }
+/// What was asked of the singer: the name of the track it is for, the `uid` of the one it was asked on or 0, the place of each phrase, and the tempo it is sung to.
+pub struct VocalJob { id: u64, name: str, below: u64, places: Vec<VocalPlace>, bpm: f32, tempos: Vec<TempoMark> }
 
-/// Notes a job and returns its number.
-pub fn vocal_job(mut s: State, name: str, places: Vec<VocalPlace>) -> u64 {
+/// Notes a job and returns its number. `track` is the one it was asked on.
+pub fn vocal_job(mut s: State, name: str, track: Option<u64>, places: Vec<VocalPlace>) -> u64 {
     s.arrange.last_vocal += 1
     let id = s.arrange.last_vocal
-    s.arrange.vocals.push(VocalJob { id, name: name.clone(), places: places.clone(), bpm: s.session.bpm, tempos: s.session.tempos.clone() })
+    let below = if track is .Some(t) { s.session.tracks[t].uid } else { 0 }
+    s.arrange.vocals.push(VocalJob { id, name: name.clone(), below, places: places.clone(), bpm: s.session.bpm, tempos: s.session.tempos.clone() })
     id
 }
 
@@ -119,7 +135,7 @@ priv fn place_vocal(mut s: State, id: u64, parts: Vec<(u64, str)>) needs { Audio
         return
     }
     let j = s.arrange.vocals[ix]
-    let job = VocalJob { id, name: j.name.clone(), places: j.places.clone(), bpm: j.bpm, tempos: j.tempos.clone() }
+    let job = VocalJob { id, name: j.name.clone(), below: j.below, places: j.places.clone(), bpm: j.bpm, tempos: j.tempos.clone() }
     // Those before it were given up: there is one render at a time.
     s.arrange.vocals.drop_front(ix + 1)
     commit(mut s)
@@ -136,7 +152,10 @@ priv fn place_vocal(mut s: State, id: u64, parts: Vec<(u64, str)>) needs { Audio
             s.message = "$MAX_TRACKS tracks is the limit, so the vocal stays in $RENDERS"
             return
         }
-        track = add_audio_track(mut s, name)
+        // Right below the melody, not at the end of the list.
+        let last = track - 1
+        for i in 0..s.session.tracks.len() { if job.below != 0 && s.session.tracks[i].uid == job.below { last = i } }
+        track = insert_audio_track(mut s, name, last)
     }
     for c in clips {
         let clip = c.clone()

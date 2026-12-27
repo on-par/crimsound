@@ -20,7 +20,9 @@ static NSString *choose(NSString *message, UTType *type, NSURL *folder) {
     return panel.runModal == NSModalResponseOK ? panel.URL.path : nil;
 }
 
-static void start_vocal(NSString *score) {
+static void start_vocal(NSString *score, NSArray *batch, NSUInteger index, NSURL *folder) {
+    NSString *preset = batch[index][@"words"];
+    if (batch) score = batch[index][@"score"];
     if (render) {
         NSAlert *busy = notice(@"Rendering a local vocal", @"The WAV will open in Finder when ready.");
         [busy addButtonWithTitle:@"Keep Rendering"];
@@ -39,7 +41,10 @@ static void start_vocal(NSString *score) {
     }
     NSString *lyrics = @"", *voice = @"", *wav = @"";
     BOOL convert = YES;
-    if (score.length) {
+    if (preset) {
+        lyrics = preset;
+        convert = NO;
+    } else if (score.length) {
         NSUInteger count = [score componentsSeparatedByString:@"\n"].count - 1;
         NSAlert *ask = notice(@"Sing the selected melody", [NSString stringWithFormat:
             @"Enter %lu English syllables separated by spaces. Use + to hold a vowel or leave blank for la.\n\nVocal: CHiAKi (DiffSinger). Credit as guide vocal if converted.", (unsigned long)count]);
@@ -62,7 +67,8 @@ static void start_vocal(NSString *score) {
         voice = choose(@"Choose a trusted RVC v2 ONNX voice you have permission to use.", [UTType typeWithFilenameExtension:@"onnx"], home);
         if (!voice) return;
     }
-    NSURL *dir = [home URLByAppendingPathComponent:[@"Renders/" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSURL *root = folder ?: [home URLByAppendingPathComponent:[@"Renders/" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSURL *dir = batch ? [root URLByAppendingPathComponent:[NSString stringWithFormat:@"%03lu - frame %@", (unsigned long)index+1, batch[index][@"frame"]]] : root;
     NSError *error = nil;
     if (![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&error]) {
         [[NSAlert alertWithError:error] runModal];
@@ -86,7 +92,12 @@ static void start_vocal(NSString *score) {
                 [notice(@"Vocal render failed", reason.length ? reason : @"Check the local voice installation.") runModal];
                 return;
             }
-            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[result]];
+            if (index + 1 < batch.count) {
+                start_vocal(nil, batch, index+1, root);
+                return;
+            }
+            if (batch.count > 1) [NSWorkspace.sharedWorkspace openURL:root];
+            else [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[result]];
         });
     };
     if (![render launchAndReturnError:&error]) {
@@ -97,5 +108,13 @@ static void start_vocal(NSString *score) {
 
 void daw_app_vocal(const uint8_t *bytes, size_t len) {
     NSString *score = len ? [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{ start_vocal(score); });
+    dispatch_async(dispatch_get_main_queue(), ^{ start_vocal(score, nil, 0, nil); });
+}
+
+void daw_app_sing_phrases(const uint8_t *bytes, size_t len) {
+    NSData *data = [NSData dataWithBytes:bytes length:len];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray *batch = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (batch.count) start_vocal(nil, batch, 0, nil);
+    });
 }

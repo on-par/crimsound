@@ -37,3 +37,12 @@ With explicit upload consent, [submit the solo file and voiceModelId](https://do
 [Kits’ terms](https://www.kits.ai/terms-of-service) grant personal and commercial use of custom-model output and assign ownership of the custom model to Kits. For local tools, RVC and OpenUtau use MIT licenses and [OpenVPI DiffSinger](https://github.com/openvpi/DiffSinger) uses Apache 2.0. Check weights, voicebank, vocoder and guide rights separately, including permission for conversion, commercial release and redistribution.
 
 For either route, import the result as a new take at the guide’s original start. Keep the guide, check sync at both ends and add effects after conversion.
+
+## Sing from the lyrics editor
+
+Enable **Local vocals** as well as [Songwriting](compose.md#songwriting-on-mac). Select the melody and open **Song > Lyrics…** in the Compose bar.
+
+- Type or paste plain text. Put headings such as `[Verse 1]` and `[Chorus]` on separate lines. Split a word such as `day-light` with a hyphen, or type a separate `+` to carry a vowel onto another note. Each unsplit word occupies one note.
+- Click a note to select its syllable. Drag up or down to change pitch, sideways to move on a quarter-beat grid, or drag the right edge to change duration. Shorten a note to leave a rest. Bar and beat numbers start at the clip edge. Text edits reuse existing notes in order and keep matching beginnings and endings where possible. If inserted syllables need more room, later notes move forward.
+- **Apply** updates the project. To hear the words, highlight a phrase or leave the cursor in a section and choose **Apply & Sing**. The first syllable must start a sound. This saves the edit to the open session and runs the local singer. Use File > Save to keep the project on disk.
+- Long selections render as separate WAVs in order, each up to 30 seconds or 128 notes. Holds stay with their syllable. A single syllable with all its holds must fit one render. Each note must last at least 50 ms. Finder shows the output. Press Space to audition. For placement, the folder name gives the starting project frame at 48 kHz, including up to a quarter beat of lead-in. Drag the desired WAVs into the project to keep them. The credit requirements above still apply.

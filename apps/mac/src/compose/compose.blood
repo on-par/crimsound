@@ -7,6 +7,12 @@
 namespace daw
 
 pub struct Compose {
+    song: bool = false
+    writing_song: bool = false
+    song_base: u64 = 0
+    song_dir: str = ""
+    song_target: Option<u64> = .None
+    editing_sheet: bool = false
     /// The settings panel shows its page.
     page: bool = false
     /// What is being typed, or heard, and whether the field has the keyboard.
@@ -70,6 +76,7 @@ pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.
     }
     if s.compose.foot != s.foot() { s.compose.foot = s.foot(); lay_out(mut s) }
     if !ticked { return }
+    if s.compose.editing_sheet { poll_lyrics(mut s) }
     watch_finished(mut s)
     if s.compose.listening { hear(mut s) }
     if s.compose.accounts.sign_in == .Checking { read_sign_in(mut s) }
@@ -125,6 +132,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     s.compose.wrote_from = .None
     s.compose.finished = .None
     // What can be done at once needs no model.
+    s.compose.writing_song = here && s.compose.song && s.lab(.Songwriting)
     let acts = read_acts(said)
     if !acts.is_empty() {
         if here { s.compose.text = "" }
@@ -139,6 +147,10 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     s.compose.spoken = spoken
     let p = s.composer()
     s.compose.bar = s.bar_here()
+    if s.compose.writing_song {
+        if p.wire == .Offline { fail_request(mut s, "Choose a Compose provider for songwriting, or open Lyrics to write by hand."); return }
+        if !prepare_song(mut s) { fail_request(mut s, "Select a single unlooped melody or deselect to start a new song."); return }
+    }
     if p.wire == .Offline {
         match read_phrase(said, s.compose.chords) {
             .Make { plan } => {
@@ -153,6 +165,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     if s.settings.compose_tools && s.lab(.Mcp) { find_helper(mut s) }
     // With tools it looks at the notes itself.
     s.compose.request = compose_request(s.session, at, s.compose.turns, said, !s.uses_tools(p))
+    if s.compose.writing_song { s.compose.request = "${s.compose.request}\n${song_context(s)}" }
     s.compose.again = false
     s.compose.asked = said.clone()
     let request = s.compose.request.clone()
@@ -183,7 +196,8 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         finish_tools(mut s, said, answer)
         return
     }
-    let plan = try { read_plan(answer)? } catch {
+    if s.compose.writing_song && !song_current(s) { fail_request(mut s, "The project changed. Send again to revise the latest melody."); return }
+    let plan = try { checked_reply(s, answer)? } catch {
         BadPlan { why } => {
             log("warn", "compose.plan", "status=1 provider=${p.id} seconds=$seconds again=${s.compose.again}")
             if !s.compose.again {

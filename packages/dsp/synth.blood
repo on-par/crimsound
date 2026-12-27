@@ -51,7 +51,7 @@ pub fn division_name(sync: u32) -> str {
 @repr(C) @derive(Copy, Eq, std.Json)
 pub struct Envelope { attack_ms: f32 = 4.0, decay_ms: f32 = 700.0, sustain: f32 = 0.7, release_ms: f32 = 350.0 }
 
-/// `wave` is saw, square, triangle, sine or a recording. `detune` is in cents at the outermost unison voices,
+/// `wave` is saw, square, triangle, sine, a recording or the flute. `detune` is in cents at the outermost unison voices,
 /// `spread` their stereo width, and `filter_octaves` how far the filter envelope opens the filter.
 /// `mix` goes from the first oscillator to the second, which is `semitones` (rounded) and `fine` cents
 /// away. `width` and `width2` are the pulse widths of squares, `voices` how many may sound at once.
@@ -102,7 +102,7 @@ priv fn Envelope.clamped(e: Envelope) -> Envelope {
 /// Pulls every setting into its range, for values read from a project file.
 pub fn SynthParams.clamped(p: SynthParams) -> SynthParams {
     SynthParams {
-        wave: std.num.min(p.wave, LAP_STEEL)
+        wave: std.num.min(p.wave, FLUTE)
         unison: std.num.clamp(p.unison, 1, MAX_UNISON.to_u32())
         detune: DETUNE.clamp(p.detune)
         spread: UNIT.clamp(p.spread)
@@ -158,6 +158,7 @@ priv struct Pole { a: f32 = 0.0, b: f32 = 0.0 }
 /// `force` slides to `velocity`, and `gain` is what the last step ended with, or below 0 before the first.
 @repr(C) @derive(Copy)
 pub struct Voice {
+    flute: Flute = Flute {}
     sample: Recording = Recording {}
     phase: [f32; 7] = [0.0; 7]
     phase2: [f32; 7] = [0.0; 7]
@@ -380,7 +381,7 @@ priv fn SynthState.place(mut st: SynthState, pitch: u32, limit: u64) -> u64 {
 /// A voice that still sounds keeps its phases, filters and envelope levels and slides to the new
 /// velocity, so it never clicks.
 priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: SynthParams) {
-    // A repeated sampled note needs a fresh attack. Fade its predecessor in a spare slot.
+    // A repeated instrument note needs a fresh attack. Fade its predecessor in a spare slot.
     if p.wave >= RECORDED {
         for j in 0..SLOTS { if st.voices[j].pitch == pitch { st.voices[j].cut() } }
     }
@@ -396,6 +397,7 @@ priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: Synt
             st.voices[i].phase2[u] = std.f32.fract(u.to_f32() * 0.381966 + 0.19)
         }
     }
+    if p.wave == FLUTE { st.voices[i].flute = Flute { variation: bipolar(st.voices[i].noise) } }
     st.voices[i].sample = Recording {}
     st.voices[i].order = st.played
     st.voices[i].pitch = pitch
@@ -690,7 +692,9 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], s: Step, from: u64, to: u6
     let y: [f32; 16] = [0.0; 16]
     let one = s.was.first != 0.0 || g.first != 0.0
     let two = s.was.second != 0.0 || g.second != 0.0
-    if p.wave >= RECORDED && one {
+    if p.wave == FLUTE && one {
+        play_flute(mut v, dt, s, n, mut x, mut y)
+    } else if p.wave >= RECORDED && one {
         if v.sample.wave != p.wave { v.sample = recording(bank, p.wave, v.pitch, v.strike) }
         let heard = play_recording(mut v.sample, bank, s, n, mut x, mut y)
         // A string that has died away gives its voice back, even with its key or the pedal down.
@@ -739,7 +743,7 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], s: Step, from: u64, to: u6
     let rise = (level - gain) * s.share
     v.gain = level
     let amp = p.amp
-    if p.wave >= RECORDED { amp.release *= 1.0 - v.sample.rings }
+    if p.wave >= RECORDED && p.wave <= LAP_STEEL { amp.release *= 1.0 - v.sample.rings }
     for i in 0..n {
         let _ = v.filter.next(p.filter)
         gain += rise

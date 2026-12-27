@@ -1,0 +1,234 @@
+/// Warping and pitch shifting in the app: finding a clip's tempo, what the menu and the keys do, and having the copies made
+/// that such clips play. `packages/session/shape.blood` says what a shape is, and `ffi/shape.c` makes the copies.
+namespace daw
+
+/// As `daw_shape_poll` returns them.
+pub const SHAPE_IDLE: i32 = 0
+pub const SHAPE_RUNNING: i32 = 1
+pub const SHAPE_DONE: i32 = 2
+
+/// The copies being made. All are places in `Session.sources`.
+pub struct Shaping {
+    now: Option<u64> = .None
+    /// Those that were tried, whatever came of it.
+    tried: Vec<u64> = []
+}
+
+/// The selected audio clips.
+priv fn State.picked_audio(s: State) -> Vec<u64> { [i for i in 0..s.session.clips.len() if s.picked().contains(.Audio { ix: i })] }
+
+/// Gives sources that shaping has added their place among what the engine has.
+pub fn fill_loaded(mut s: State) { while s.loaded.len() < s.session.sources.len() { s.loaded.push(Loaded { id: -1, wave: Peaks {} }) } }
+
+priv fn heard_again(mut s: State, tracks: Vec<u64>) needs { Audio } {
+    fill_loaded(mut s)
+    for t in tracks { sync_regions(s, t) }
+}
+
+/// The tempo and the first beat of a clip's recording, as far as they can be told. What was recorded here went by the
+/// song. A `first` below 0 says that no beat was found.
+priv fn State.beat_of(s: State, ix: u64) -> Beat {
+    let c = s.session.clips[ix]
+    let here = s.session.tempo_at(s.session.ticks_at(c.start)).to_f64()
+    let source = c.takes[0].source
+    let file = recording_of(s.session.sources[source].file)
+    let own = Beat { bpm: here, first: -1.0 }
+    if file.starts_with("take-") { return own }
+    let wave = s.loaded[source].wave
+    if wave.all.is_empty() { return own }
+    let peaks: Vec<f32> = []
+    for i in 0..wave.bins() {
+        let most: f32 = 0.0
+        for k in 0..wave.channels { most = std.f32.max(most, wave.all[i * wave.channels + k]) }
+        peaks.push(most)
+    }
+    let by = c.stretch.to_f64() / UNSTRETCHED.to_f64()
+    let rate = SAMPLE_RATE / PEAK_FRAMES.to_f64() * by
+    let .Some(b) = find_beat(peaks, rate, here) else { return own }
+    // A loop is cut to whole bars, which says it exactly.
+    let seconds = s.session.sources[source].frames.to_f64() / by / SAMPLE_RATE
+    let beats = seconds * b.bpm / 60.0
+    let whole = std.f64.round(beats / 4.0) * 4.0
+    if seconds < 40.0 && whole >= 4.0 && (beats - whole).abs() < 0.25 { b.bpm = whole * 60.0 / seconds }
+    b
+}
+
+/// Turns warping on for all selected audio clips, or off if the first has it. Turned on, a clip is moved by at most half a
+/// beat, so that its beats fall on the song's.
+pub fn toggle_warp(mut s: State) needs { Audio } {
+    let clips = s.picked_audio()
+    if clips.is_empty() { s.message = "Select an audio clip to warp it"; return }
+    let on = s.session.clips[clips[0]].warp <= 0.0
+    let tracks: Vec<u64> = []
+    let said: f64 = 0.0
+    for ix in clips {
+        if on && s.session.clips[ix].warp <= 0.0 {
+            let b = s.beat_of(ix)
+            said = b.bpm
+            s.session.clips[ix].warp = std.f32.clamp(b.bpm.to_f32(), WARP_MIN, WARP_MAX)
+            s.align_beat(ix, b)
+        } else if !on { s.session.clips[ix].warp = 0.0 }
+        fit_clip(mut s, ix)
+        tracks.push(s.session.clips[ix].track)
+    }
+    heard_again(mut s, tracks)
+    s.message = if !on { "The clip no longer follows the tempo" } else if clips.len() > 1 { "${clips.len()} clips follow the tempo" } else { "Warped from ${bpm_text(said.to_f32())} BPM: the clip follows the song's tempo. The Warp menu corrects a wrong guess" }
+}
+
+priv fn fit_clip(mut s: State, ix: u64) {
+    let c = s.session.clips[ix]
+    let shape = Shape { stretch: s.session.fitted(c), pitch: c.pitch }
+    s.session.reshape(ix, shape)
+}
+
+/// Moves a clip to where the first beat it shows falls on one of the song's.
+priv fn State.align_beat(mut s: State, ix: u64, b: Beat) {
+    let c = s.session.clips[ix]
+    if b.first < 0.0 { return }
+    let length = 60.0 / b.bpm
+    let first = b.first
+    // One that begins with its beat, within what can be told, lies where it was put.
+    if first < 0.025 || first > length - 0.025 { first = 0.0 }
+    let runs = c.runs()
+    if runs.is_empty() { return }
+    let t = c.takes[runs[0].take]
+    let from = (t.src + runs[0].from - t.at).to_f64() / SAMPLE_RATE * UNSTRETCHED.to_f64() / c.stretch.to_f64()
+    // In beats, from the clip's start to the first beat in it.
+    let wait = (first - from) / length
+    wait -= std.f64.floor(wait)
+    if wait < 0.02 || wait > 0.98 { return }
+    let at = s.session.ticks_exact(c.start) / PPQ.to_f64()
+    let to = std.f64.round(at + wait) - wait
+    if to < 0.0 { to += 1.0 }
+    s.session.clips[ix].start = std.f64.round(frames_over(s.session.bpm, s.session.tempos.view_of(), to * PPQ.to_f64())).to_u64()
+}
+
+/// Says at what tempo the selected clips were recorded, and warps them from it.
+pub fn set_warp(mut s: State, bpm: f32) needs { Audio } {
+    let tracks: Vec<u64> = []
+    for ix in s.picked_audio() {
+        s.session.clips[ix].warp = std.f32.clamp(bpm, WARP_MIN, WARP_MAX)
+        fit_clip(mut s, ix)
+        tracks.push(s.session.clips[ix].track)
+    }
+    heard_again(mut s, tracks)
+    s.message = "Recorded at ${bpm_text(std.f32.clamp(bpm, WARP_MIN, WARP_MAX))} BPM"
+}
+
+/// Transposes the selected clips.
+pub fn set_pitch(mut s: State, by: bool, semitones: i32) needs { Audio } {
+    let clips = s.picked_audio()
+    if clips.is_empty() { s.message = "Select an audio clip to transpose it"; return }
+    let tracks: Vec<u64> = []
+    for ix in clips {
+        let c = s.session.clips[ix]
+        let to = std.num.clamp(if by { c.pitch + semitones } else { semitones }, -PITCH_MOST, PITCH_MOST)
+        let (stretch, track) = (c.stretch, c.track)
+        s.session.reshape(ix, Shape { stretch, pitch: to })
+        tracks.push(track)
+    }
+    heard_again(mut s, tracks)
+    s.message = "Clip pitch: ${pitch_text(s.session.clips[clips[0]].pitch)}"
+}
+
+pub fn pitch_text(semitones: i32) -> str { "${if semitones > 0 { "+" } else { "" }}$semitones st" }
+
+/// With as many decimals as it needs.
+pub fn bpm_text(bpm: f32) -> str {
+    let one = std.f32.round(bpm * 10.0) / 10.0
+    std.text.fmt_f32_fixed(bpm, if (bpm - one).abs() > 0.004 { 2 } else { 1 })
+}
+
+/// After clips were moved or copied: under another tempo they need another length.
+pub fn refit_clips(mut s: State) needs { Audio } {
+    if s.session.tempos.is_empty() { return }
+    let touched = s.session.refit()
+    heard_again(mut s, touched)
+}
+
+/// After the tempo has changed from `bpm` and `tempos`.
+pub fn warp_to_tempo(mut s: State, bpm: f32, tempos: Vec<TempoMark>) needs { Audio } {
+    let touched = s.session.follow_tempo(bpm, tempos)
+    heard_again(mut s, touched)
+}
+
+/// What the menu of the Warp button offers for the selected clip.
+pub fn State.warp_rows(s: State) -> Vec<MenuRow> {
+    let .Some(ix) = s.audio_clip() else { return [] }
+    let c = s.session.clips[ix]
+    let here = s.session.tempo_at(s.session.ticks_at(c.start))
+    let on = c.warp > 0.0
+    let rows: Vec<MenuRow> = [MenuRow { text: "Follow the tempo", picked: on, msg: .Arrange(.ToggleWarp) }]
+    let now = if on { c.warp } else { here }
+    let recorded = c.frames.to_f64() / SAMPLE_RATE * UNSTRETCHED.to_f64() / c.stretch.to_f64()
+    rows.push(MenuRow { text: "Recorded at the song's tempo", picked: on && c.warp == here, msg: .Arrange(.WarpFrom { bpm: here }), rule: true, note: bpm_text(here) })
+    rows.push(MenuRow { text: "Half as fast", picked: false, msg: .Arrange(.WarpFrom { bpm: now * 0.5 }), note: bpm_text(now * 0.5), off: now * 0.5 < WARP_MIN })
+    rows.push(MenuRow { text: "Twice as fast", picked: false, msg: .Arrange(.WarpFrom { bpm: now * 2.0 }), note: bpm_text(now * 2.0), off: now * 2.0 > WARP_MAX })
+    for by in [1.0f32, -1.0, 0.1, -0.1] { rows.push(MenuRow { text: "${if by > 0.0 { "+" } else { "" }}${std.text.fmt_f32_fixed(by, 1)} BPM", picked: false, msg: .Arrange(.WarpFrom { bpm: now + by }), rule: by == 1.0, note: bpm_text(now + by) }) }
+    // The clip as it is cut, whatever its tempo is called.
+    let first = true
+    for bars in [1u64, 2, 4, 8, 16] {
+        let bpm = (bars * BEATS_PER_BAR).to_f64() * 60.0 / recorded
+        if bpm < 50.0 || bpm > 220.0 { continue }
+        rows.push(MenuRow { text: "The clip is $bars bar${if bars > 1 { "s" } else { "" }}", picked: on && (bpm - c.warp.to_f64()).abs() < 0.01, msg: .Arrange(.WarpFrom { bpm: bpm.to_f32() }), rule: first, note: bpm_text(bpm.to_f32()) })
+        first = false
+    }
+    rows
+}
+
+/// Whether a clip plays a copy that is still to be made.
+pub fn State.shapes_wait(s: State) -> bool { s.arrange.shaping.now.is_some() || s.next_shape().is_some() }
+
+priv fn State.next_shape(s: State) -> Option<u64> {
+    for c in s.session.clips { for t in c.takes { if s.loaded[t.source].id < 0 && !s.arrange.shaping.tried.contains(t.source) { return .Some(t.source) } } }
+    .None
+}
+
+/// Has the copies made that clips lack, one after the other, and gives them to the engine. During a gesture it waits, as
+/// every step of it would need others.
+pub fn poll_shapes(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let status = Audio.shape_poll()
+    if status == SHAPE_RUNNING { return }
+    if std.mem.take(mut s.arrange.shaping.now) is .Some(ix) {
+        if status == SHAPE_DONE { load_shape(mut s, ix) } else { s.message = "The clip could not be warped or transposed (status $status)" }
+    }
+    if s.engine.recording != 0 || s.export.running() || s.history.open.is_some() { return }
+    let .Some(ix) = s.next_shape() else { return }
+    s.arrange.shaping.tried.push(ix)
+    let name = s.session.sources[ix].file.clone()
+    let path = s.audio_path(name)
+    let there = std.sys.Fs.exists(path) ?? false
+    let .Some(c) = copied_from(name) else {
+        if there { load_shape(mut s, ix) }
+        return
+    }
+    if there { load_shape(mut s, ix); return }
+    let started = Audio.shape_start(std.bytes.of_str(s.audio_path(c.file)), std.bytes.of_str(path), s.session.sources[ix].frames, c.shape.stretch.to_f64() / UNSTRETCHED.to_f64(), c.shape.pitch.to_f64())
+    if started == 0 { s.arrange.shaping.now = .Some(ix) } else {
+        log("error", "shape.start", "status=$started $name")
+        s.message = "The clip could not be warped or transposed (status $started)"
+    }
+}
+
+/// Gives the engine a source that had no audio until now.
+priv fn load_shape(mut s: State, ix: u64) needs { Audio, std.sys.Stdio } {
+    let got = EngineClip {}
+    let status = Audio.source_load(std.bytes.of_str(s.audio_path(s.session.sources[ix].file)), mut got)
+    if status != 0 || got.id < 0 {
+        log("error", "shape.load", "status=$status ${s.session.sources[ix].file}")
+        return
+    }
+    s.loaded[ix] = loaded_of(got)
+    s.session.sources[ix].frames = got.frames
+    let tracks: Vec<u64> = []
+    for c in mut s.session.clips {
+        for t in mut c.takes {
+            if t.source != ix { continue }
+            // Its length was only reckoned.
+            t.src = std.num.min(t.src, got.frames)
+            t.frames = std.num.min(t.frames, got.frames - t.src)
+            if !tracks.contains(c.track) { tracks.push(c.track) }
+        }
+    }
+    for t in tracks { sync_regions(s, t) }
+}

@@ -1,0 +1,157 @@
+/// Clips that follow the tempo, or are transposed: warping and pitch shifting.
+///
+/// Such a clip plays a copy of its file that lasts as long and sounds as high as it should. The copy's name says what it was
+/// made from and how, so that it can be made again, and whoever only plays a project needs to know nothing of this.
+/// All times in the clip are in the copy's frames.
+namespace daw
+
+/// Lasting as long as recorded, in millionths.
+pub const UNSTRETCHED: u64 = 1_000_000
+pub const STRETCH_MIN: u64 = 250_000
+pub const STRETCH_MAX: u64 = 4_000_000
+/// Semitones, either way.
+pub const PITCH_MOST: i32 = 24
+/// The tempo a recording may have had. Wider than a project's, as one may be counted at half or twice its speed.
+pub const WARP_MIN: f32 = 20.0
+pub const WARP_MAX: f32 = 480.0
+
+/// How much longer than its recording something lasts, in millionths, and by how many semitones it is higher.
+@derive(Copy, Eq)
+pub struct Shape { stretch: u64 = UNSTRETCHED, pitch: i32 = 0 }
+
+pub fn Shape.plain(x: Shape) -> bool { x.stretch == UNSTRETCHED && x.pitch == 0 }
+
+/// A copy: the recording, and how it was shaped.
+pub struct Copied { file: str, shape: Shape }
+
+/// The name of a recording's copy.
+pub fn shaped_name(file: str, shape: Shape) -> str { if shape.plain() { file.clone() } else { "$file~${shape.stretch}~${shape.pitch}.wav" } }
+
+/// What a file is a copy of, or nothing if it is a recording.
+pub fn copied_from(name: str) -> Option<Copied> {
+    try {
+        let rest = std.text.strip_suffix(name, ".wav")?
+        let b = std.text.rfind(rest, "~")?
+        let a = std.text.rfind(rest[0..b].clone(), "~")?
+        let shape = Shape { stretch: std.text.parse_u64(rest[a + 1..b].clone())?, pitch: std.text.parse_i64(rest[b + 1..rest.len()].clone())?.to_i32() }
+        if a == 0 || shape.stretch < STRETCH_MIN || shape.stretch > STRETCH_MAX || shape.pitch.abs() > PITCH_MOST { return .None }
+        .Some(Copied { file: rest[0..a].clone(), shape })
+    } catch { _ => .None }
+}
+
+/// The recording that a file is, or is a copy of.
+pub fn recording_of(name: str) -> str { if copied_from(name) is .Some(c) { c.file.clone() } else { name.clone() } }
+
+pub fn Clip.shape(c: Clip) -> Shape { Shape { stretch: c.stretch, pitch: c.pitch } }
+
+/// Whether two clips are shaped alike, so that takes of one can go into the other.
+pub fn Clip.shaped_as(c: Clip, o: Clip) -> bool { c.shape() == o.shape() && c.warp == o.warp }
+
+priv fn scaled(at: u64, by: f64) -> u64 { std.f64.round(at.to_f64() * by).to_u64() }
+
+/// The source for a recording in a shape. A new one has no audio yet: that is up to the app.
+priv fn Session.shaped_source(mut s: Session, source: u64, shape: Shape) -> u64 {
+    let now = copied_from(s.sources[source].file)
+    let was = if now is .Some(c) { c.shape } else { Shape {} }
+    if was == shape { return source }
+    let file = recording_of(s.sources[source].file)
+    let name = shaped_name(file, shape)
+    if s.source_named(name) is .Some(ix) { return ix }
+    let frames = s.sources[source].frames
+    let whole = if s.source_named(file) is .Some(ix) { s.sources[ix].frames } else { scaled(frames, UNSTRETCHED.to_f64() / was.stretch.to_f64()) }
+    s.sources.push(Source { file: name, frames: scaled(whole, shape.stretch.to_f64() / UNSTRETCHED.to_f64()) })
+    s.sources.len() - 1
+}
+
+/// Gives a clip another shape. Its start stays, and all that is in it keeps its place in the sound.
+pub fn Session.reshape(mut s: Session, ix: u64, shape: Shape) {
+    let c = s.clips[ix].clone()
+    if c.shape() == shape { return }
+    let by = shape.stretch.to_f64() / c.stretch.to_f64()
+    for t in mut c.takes {
+        t.source = s.shaped_source(t.source, shape)
+        let end = scaled(t.at + t.frames, by)
+        t.at = scaled(t.at, by)
+        let most = s.sources[t.source].frames
+        t.src = std.num.min(scaled(t.src, by), most)
+        t.frames = std.num.min(end - t.at, most - t.src)
+    }
+    let comp: Vec<Seg> = []
+    for g in c.comp {
+        let from = scaled(g.from, by)
+        // Two changes that have fallen together are the later one.
+        if !comp.is_empty() && comp[comp.len() - 1].from == from { let _ = comp.pop() ?? g }
+        comp.push(Seg { from, take: g.take })
+    }
+    c.comp = comp
+    let end = scaled(c.offset + c.frames, by)
+    c.offset = scaled(c.offset, by)
+    c.frames = std.num.max(end - c.offset, 1)
+    c.fade_in = scaled(c.fade_in, by)
+    c.fade_out = scaled(c.fade_out, by)
+    c.in_skip = std.num.min(scaled(c.in_skip, by), c.fade_in)
+    c.out_skip = std.num.min(scaled(c.out_skip, by), c.fade_out)
+    c.stretch = shape.stretch
+    c.pitch = shape.pitch
+    s.clips[ix] = c
+}
+
+/// How long a warped clip has to last for its beats to fall on the song's. If the tempo changes under it, both its ends
+/// are right.
+pub fn Session.fitted(s: Session, c: Clip) -> u64 {
+    if c.warp <= 0.0 { return UNSTRETCHED }
+    let recorded = c.frames.to_f64() * UNSTRETCHED.to_f64() / c.stretch.to_f64()
+    let from = s.ticks_exact(c.start)
+    let to = from + recorded / beat_at_bpm(c.warp) * PPQ.to_f64()
+    let steady = s.tempo_mark(std.f64.round(from).to_u64()) == s.tempo_mark(std.f64.floor(to).to_u64())
+    let by = if steady { c.warp.to_f64() / s.tempo_at(std.f64.round(from).to_u64()).to_f64() } else { (frames_over(s.bpm, s.tempos.view_of(), to) - c.start.to_f64()) / recorded }
+    std.num.clamp(std.f64.round(by * UNSTRETCHED.to_f64()).to_u64(), STRETCH_MIN, STRETCH_MAX)
+}
+
+/// Makes every warped clip fit the tempo where it lies now. Returns the tracks of those that changed.
+pub fn Session.refit(mut s: Session) -> Vec<u64> {
+    let touched: Vec<u64> = []
+    for ix in 0..s.clips.len() {
+        let c = s.clips[ix]
+        if c.warp <= 0.0 { continue }
+        let track = c.track
+        let shape = Shape { stretch: s.fitted(c), pitch: c.pitch }
+        if shape == c.shape() { continue }
+        s.reshape(ix, shape)
+        if !touched.contains(track) { touched.push(track) }
+    }
+    touched
+}
+
+/// Call after the tempo has changed, with what it was: warped clips keep their place in the music, all others theirs in
+/// time. Returns the tracks whose clips changed.
+pub fn Session.follow_tempo(mut s: Session, bpm: f32, tempos: Vec<TempoMark>) -> Vec<u64> {
+    if s.bpm == bpm && s.tempos == tempos { return [] }
+    let warped = [i for i in 0..s.clips.len() if s.clips[i].warp > 0.0]
+    if warped.is_empty() { return [] }
+    warped.sort_by { a, b => if s.clips[a].start != s.clips[b].start { s.clips[a].start.cmp(s.clips[b].start) } else { a.cmp(b) } }
+    // The clip that each was cut from and still lies behind: they have to go on meeting to the frame.
+    let behind: Vec<Option<u64>> = []
+    for k in 0..warped.len() {
+        let b = s.clips[warped[k]]
+        let found: Option<u64> = .None
+        for j in 0..k {
+            let a = s.clips[warped[j]]
+            if a.link > 0 && a.link == b.link && a.track == b.track && a.start < b.start && a.start + b.offset == b.start + a.offset { found = .Some(warped[j]) }
+        }
+        behind.push(found)
+    }
+    let touched: Vec<u64> = []
+    for k in 0..warped.len() {
+        let ix = warped[k]
+        let ticks = ticks_over(bpm, tempos.view_of(), s.clips[ix].start.to_f64())
+        s.clips[ix].start = std.f64.round(frames_over(s.bpm, s.tempos.view_of(), ticks)).to_u64()
+        s.reshape(ix, Shape { stretch: s.fitted(s.clips[ix]), pitch: s.clips[ix].pitch })
+        if behind[k] is .Some(a) {
+            let (offset, start) = (s.clips[a].offset, s.clips[a].start)
+            if s.clips[a].stretch == s.clips[ix].stretch { s.clips[ix].start = start + s.clips[ix].offset - offset }
+        }
+        if !touched.contains(s.clips[ix].track) { touched.push(s.clips[ix].track) }
+    }
+    touched
+}

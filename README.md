@@ -101,6 +101,7 @@ Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a
 | Cmd+A | Select all clips, or all notes with the piano roll open |
 | Backspace, Delete | Delete the selected breakpoints or notes, or else the selected clips |
 | Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
+| Option+W, Option+Up, Option+Down | Warp the selected audio clips to the tempo; transpose them by a semitone |
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
 | Cmd+G, Shift+Cmd+G, Option+Cmd+G | Group the selected tracks, ungroup, fold or unfold the group |
 | Cmd+K | Musical typing on or off |
@@ -143,6 +144,10 @@ With the pointer, drag a clip to move it, or either edge to trim it; nothing in 
 The two handles at the top of a selected audio clip set its fades, and the bar under the transport has its gain (from silence to +24 dB), fades and their curves (linear or equal power). Two clips that overlap crossfade over the overlap; **Crossfade** gives the selected clip and the one that follows it an overlap of 10, 50 or 200 ms, or none.
 
 Recording over an audio clip adds a take to it, and recording with the loop on adds one per round. **Takes** unfolds them under the **COMP** row, which shows what is heard: swipe over a take to hear it there, click it to switch the stretch between two changes to it, drag a change to move it, and click a take's name to use all of it. Where the comp changes takes it crossfades over 10 ms. **Flatten** replaces the clip by plain clips that sound the same, **Pack** turns the selected overlapping clips of a track into takes of one clip.
+
+**Warp** makes an audio clip follow the tempo of the song: play the song faster or slower, and the clip lasts as long as it should, at the same pitch, with its beats on the song's. Choose **Follow the tempo** in the **Warp** menu of the bar under the transport, or press Option+W. CrimSound listens for the tempo of an imported file, and moves the clip by at most half a beat so that its first beat falls on one of the song's; a recording made here is taken to be in the song's tempo. If the guess is wrong, the same menu halves or doubles it, changes it by 1 or 0.1 BPM, or takes it from the number of bars the clip is long. Vocals made with **Render Local Vocal...** are warped from the start. All other clips stay as they are when the tempo changes.
+
+**Pitch** beside it transposes the clip by up to 24 semitones either way, and its length stays; Option+Up and Option+Down go by one. Both work on all selected audio clips. The sound is worked out in the background each time you let go, and the clip is silent for that moment. The result is a file beside the recording, which itself is never changed; those no longer used stay in the project's `audio` folder. A clip is stretched evenly from end to end: a player who drifts goes on drifting, and where the tempo changes in the middle of a clip only its two ends are exact, so split the clip there. Takes recorded over a warped or transposed clip become clips of their own.
 
 **Import...** puts audio files (WAV, AIFF, MP3, M4A, FLAC) on the selected track at the playhead, and files dropped on a lane land where you drop them. They are copied into the project as 48 kHz WAV.
 

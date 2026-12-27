@@ -219,6 +219,8 @@ The light at the top of a meter comes on above 0 dBFS and stays on until it is c
 
 The master plays to the device chosen under **Output** in its mixer strip, in the inspector with the master selected, or in **CrimSound > Settings > Audio**, once for all projects. A device with more than two outputs is listed once for every pair, such as 3/4. "System default" follows the system. If the chosen device is not connected, CrimSound says so and plays through the system's default until it is back. The output cannot be changed during a recording.
 
+**Settings > Audio > Buffer size** says how many samples the output device takes at a time, from 32 to 2048 as far as it can, and how much later you hear what you play. A small buffer answers sooner, a large one leaves more time for plugins: if it crackles, choose a larger one. **The device's own** leaves it as it is.
+
 When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
 
 Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations, lost input and lost events should all stay at 0.
@@ -254,6 +256,8 @@ The loudness panel shows momentary, short-term and integrated loudness (ITU-R BS
 **Export** writes the mix, stems or both as WAV, FLAC or MP3. **Project** runs from the start to the last clip or breakpoint, whichever is later, **Loop** over the loop, and **Selected clips** from the first of them to the end of the last, with everything that sounds there. The tail **Until silent** ends once every file has stayed below -90 dBFS for 1 s, and for longer than the longest gap between two echoes of the racks' delays or the tail a plugin asks for (10 s of it at most); 30 s is the limit.
 
 **Normalize > Loudness** brings the mix to -14, -16 or -23 LUFS or a value of your own. The export is measured first. If its peaks would go above the **Highest peak**, a limiter holds them, driven until the loudness is right. It needs the full mix; stems all get one plain gain, and less of it where one would go over that peak.
+
+**Sample rate** writes the files at 44.1, 48, 88.2 or 96 kHz (MP3: 44.1 or 48). A project itself always runs at 48 kHz and is converted as it is written, before the dither. The loudness and peaks shown are those before that, and peaks can come out a trace higher.
 
 **Dither** adds the noise that keeps quiet sounds clean when they are rounded to 16 or 24 bits. **Shaped** moves that noise to where the ear hears less of it: only for the last step, not for a file that will be worked on.
 

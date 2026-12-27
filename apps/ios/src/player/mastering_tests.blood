@@ -9,11 +9,18 @@ priv extern service Compared {
 
 priv const SECONDS_6: u64 = 288000
 
+priv extern service Pitched { fn sine(path: [u8], hz: f32, frames: u32) -> i32 = "crimsound_test_sine" }
+
 /// One track of six seconds of noise.
 priv fn noise_bench(dir: str) -> Bench needs { Engine, Lab } {
-    let b = bench(dir)
     let path = "$dir/long.wav"
     assert Lab.noise(std.bytes.of_str(path), 5, SECONDS_6.to_u32()) == 0
+    long_bench(dir, path)
+}
+
+/// One track with six seconds of a file.
+priv fn long_bench(dir: str, path: str) -> Bench needs { Engine, Lab } {
+    let b = bench(dir)
     let clip = daw.EngineClip {}
     assert Engine.source_load(std.bytes.of_str(path), mut clip) == 0
     b.ids[0] = clip.id
@@ -180,5 +187,39 @@ test "a file's loudness is measured beside everything else" {
         state = 0
         while state == 0 { state = Compared.file_measured(mut out) }
         assert state < 0
+    }
+}
+
+test "an export at another sample rate is as long, as loud and at the same pitch, and at 48 kHz as it always was" {
+    provide { std.sys.Host, Engine, Lab, Pitched } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let path = "${dir.path()}/tone.wav"
+        assert Pitched.sine(std.bytes.of_str(path), 1000.0, SECONDS_6.to_u32()) == 0
+        let b = long_bench(dir.path(), path)
+        sync_engine(b.session, b.ids)
+        let plain = written(b, [daw.MASTER_BUS], daw.BounceSpec { from: 0, to: SECONDS_6, tail: daw.TAIL_NONE }).1[0].clone()
+        let out = "${dir.path()}/rate.wav"
+        for rate in [44100u32, 48000, 88200, 96000] {
+            Engine.bounce_clear()
+            assert Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str(out)) == 0
+            assert Engine.bounce_start(daw.BounceSpec { from: 0, to: SECONDS_6, tail: daw.TAIL_NONE, rate }) == 0
+            assert Lab.bounced() == 0
+            let heard = Vec.filled<f32>(600000, 9.0)
+            assert Lab.read(std.bytes.of_str(out), mut heard.items.slice_mut(0, 600000)) == (rate * 6).to_i64()
+            if rate == 48000 { for i in 0..SECONDS_6 { assert heard[i] == plain[i] } }
+            // It is the same sine, at every place away from the ends.
+            let worst: f64 = 0.0
+            for i in 1000..rate.to_u64() * 6 - 1000 {
+                let want = 0.5 * std.f64.sin(std.f64.TAU * 1000.0 * (i.to_f64() / rate.to_f64() + 1.0 / 48000.0))
+                worst = std.f64.max(worst, (heard[i].to_f64() - want).abs())
+            }
+            assert worst < 0.0001
+        }
+        // The last is no rate of an MP3, and the first of nothing.
+        Engine.bounce_clear()
+        assert Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str(out)) == 0
+        assert Engine.bounce_start(daw.BounceSpec { from: 0, to: SECONDS_6, rate: 22050 }) != 0
     }
 }

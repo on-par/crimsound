@@ -247,6 +247,7 @@ typedef struct {
     float gap_seconds; // the longest silence the racks' delays may leave between two echoes
     uint32_t live_plugins; // for plugins that misbehave offline: they are told it is real time
     float target_lufs; // for DAW_NORMALIZE_LOUDNESS, which needs the full mix first: a limiter keeps it under target_db
+    uint32_t rate;     // of the files: 44100, 48000, 88200 or 96000, for MP3 one of the first two
 } DawBounceSpec;
 
 typedef struct {
@@ -254,7 +255,7 @@ typedef struct {
     int32_t status;
     float progress;    // 0 to 1
     uint32_t files;
-    uint64_t frames;   // the length of each file
+    uint64_t frames;   // the length of each file, at DAW_SAMPLE_RATE
     float speed;       // seconds of audio per second of work
     float gain_db;     // what normalizing added
     float momentary, short_term, integrated, true_peak, sample_peak, correlation; // of the first file, as written

@@ -167,6 +167,17 @@ static int16_t level_next(void *ctx) { return (int16_t)lrintf(*(float *)ctx * 32
 // A mono WAV file at 48 kHz whose every sample is `level`.
 int32_t crimsound_test_tone(const uint8_t *path, size_t path_len, float level, uint32_t frames) { return write_wav(path, path_len, frames, level_next, &level); }
 
+static int16_t sine_next(void *ctx) {
+    double *turn = ctx; // where it is, and how far a frame takes it
+    turn[0] += turn[1];
+    return (int16_t)lrint(sin(2 * M_PI * turn[0]) * 0.5 * 32767);
+}
+
+int32_t crimsound_test_sine(const uint8_t *path, size_t path_len, float hz, uint32_t frames) {
+    double turn[2] = {0, (double)hz / DAW_SAMPLE_RATE};
+    return write_wav(path, path_len, frames, sine_next, turn);
+}
+
 static int16_t noise_next(void *ctx) {
     uint32_t *seed = ctx;
     *seed = *seed * 1664525u + 1013904223u;

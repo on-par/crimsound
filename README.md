@@ -229,9 +229,11 @@ The master plays to the device chosen under **Output** in its mixer strip, in th
 
 **Settings > Audio > Buffer size** says how many samples the output device takes at a time, from 32 to 2048 as far as it can, and how much later you hear what you play. A small buffer answers sooner, a large one leaves more time for plugins: if it crackles, choose a larger one. **The device's own** leaves it as it is.
 
+**Cores for the mix** below it says how many of the Mac's cores work out the tracks beside each other. **Automatic** takes the fast ones, and small songs stay on one. An export then takes all cores, and it is the same to the last bit however many there are.
+
 When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
 
-Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations, lost input and lost events should all stay at 0.
+Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, the longest gap between two frames of the interface, and how busy each thread that works on the mix is now. Overloads, late files, allocations, lost input and lost events should all stay at 0.
 
 Drag along the strip above the ruler to set the loop, and the ruler itself to move the playhead. Drag an edge of the loop to move only that edge, or its middle to move all of it. With Shift held, a drag draws a new loop, also over the old one. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
 

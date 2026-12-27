@@ -268,3 +268,6 @@ void crimsound_test_clicks(uint64_t from, float *out, size_t cap) {
     float r[512];
     for (size_t i = 0; i < cap; i += 512) engine_add_click(from + i, 1, out + i, (memset(r, 0, sizeof r), r), (uint32_t)(cap - i < 512 ? cap - i : 512));
 }
+
+// Those on the audio thread and its helpers so far.
+uint32_t crimsound_test_allocations(void) { return diag_total(DIAG_ALLOCATIONS); }

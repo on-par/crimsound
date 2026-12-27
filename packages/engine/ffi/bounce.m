@@ -373,7 +373,9 @@ static int32_t commit(void) {
 static void *work(void *ctx) {
     (void)ctx;
     uint64_t begun = AudioGetCurrentHostTime(), frames = 0;
+    pool_begin_offline();
     int32_t st = render_range(&frames);
+    pool_end_offline();
     float gain = 0;
     for (uint32_t i = 0; i < file_count; i++) daw_loudness_end(files[i]->tap, files[i]->stats);
     Loudness l;

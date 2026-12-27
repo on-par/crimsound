@@ -153,6 +153,8 @@ Double-click a track's name to rename it, and drag its header to another place. 
 
 Click a header to select its track. Cmd-click adds or takes away one, Shift-click selects all up to there. Mute, solo, dragging and grouping then act on all of them.
 
+Right-click, two-finger click or Control-click a header or a strip in the mixer for a menu of what applies to that track or [group](#groups): rename, duplicate, move, mute, solo, arm, its group, input, monitoring, automation and takes, or for a group ungroup and fold. The click selects the track, so the inspector and the rack show the rest of its settings. On one of several selected tracks, the menu has what acts on all of them.
+
 ### Groups
 
 **Track > Group Tracks** (Cmd+G) puts the selected tracks, audio and MIDI alike, into a group with a strip of its own: fader, pan, mute, solo, meter, rack, plugins, sends and automation. Compress the group and you compress the sum of its tracks, while each keeps its own notes, clips and effects.

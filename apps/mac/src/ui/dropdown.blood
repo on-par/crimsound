@@ -1,23 +1,27 @@
-/// Lists that drop down from a button: the project's inputs and what else has more choices than room.
+/// Lists that drop down from a button: the project's inputs and what else has more choices than room. A right click opens
+/// one where the pointer is.
 ///
 /// The open one is drawn over the whole window, so neither a panel nor a dialog cuts it off.
 namespace daw
 
 /// What is being chosen.
 @derive(Copy, Eq)
-pub enum MenuKind { Output, Device, TrackInput { track: u64 }, MidiFrom { track: u64 }, MidiChannel { track: u64 }, TrackGroup { track: u64 } }
+pub enum MenuKind { Output, Device, TrackInput { track: u64 }, MidiFrom { track: u64 }, MidiChannel { track: u64 }, TrackGroup { track: u64 }, TrackMonitor { track: u64 }, Strip { bus: u64 } }
 
-/// The open list: the place in the window of the button it belongs to, and the row the arrow keys are on.
+/// The open list: the place in the window of the button it belongs to, or the point that was clicked, and the row the arrow keys are on.
 /// `top` is how far it is scrolled down, in points.
 @derive(Copy)
 pub struct Menu { kind: MenuKind, at: ui.Rect, row: u64, top: f32 = 0.0 }
 
-/// `rule` draws a line above the row.
-pub struct MenuRow { text: str, picked: bool, msg: Msg, rule: bool = false }
+/// `rule` draws a line above the row, and `note` stands at its right. One that is `off` is grey and does nothing.
+pub struct MenuRow { text: str, picked: bool, msg: Msg, rule: bool = false, note: str = "", off: bool = false }
 
 priv const LIST_ROW_H: f32 = 22.0
 priv const LIST_PAD: f32 = 4.0
 priv const LIST_W: f32 = 200.0
+/// With notes at the right, and how much of it they get.
+priv const STRIP_LIST_W: f32 = 250.0
+priv const NOTE_W: f32 = 90.0
 /// What stays free between a list and the window's edge.
 priv const LIST_EDGE: f32 = 8.0
 
@@ -69,6 +73,8 @@ pub fn State.menu_rows(s: State, kind: MenuKind) -> Vec<MenuRow> {
             for g in 0..s.session.groups.len() { if s.session.groups[g].uid != 0 { rows.push(MenuRow { text: s.session.groups[g].name.clone(), picked: own == .Some(g), msg: .Tracks(.PutInGroup { track, group: .Some(g) }) }) } }
             rows.push(MenuRow { text: "New group", picked: false, msg: .Tracks(.Group), rule: true })
         }
+        .TrackMonitor { track } => rows = s.monitor_rows(track)
+        .Strip { bus } => rows = s.strip_rows(bus)
         .MidiChannel { track } => {
             for c in 0..17u32 { rows.push(MenuRow { text: if c == 0 { "All channels" } else { "Channel $c" }, picked: s.session.tracks[track].midi_channel == c, msg: .Midi(.MidiChannel { track, channel: c }) }) }
         }
@@ -79,7 +85,8 @@ pub fn State.menu_rows(s: State, kind: MenuKind) -> Vec<MenuRow> {
 pub fn open_menu(mut s: State, kind: MenuKind, at: ui.Rect) {
     let row: u64 = 0
     let rows = s.menu_rows(kind)
-    for i in 0..rows.len() { if rows[i].picked { row = i } }
+    // What is ticked in the menu of a strip is no choice among its rows.
+    if !(kind is .Strip { .. }) { for i in 0..rows.len() { if rows[i].picked { row = i } } }
     s.menu = .Some(Menu { kind, at, row })
     step_menu(mut s, 0)
 }
@@ -89,6 +96,11 @@ priv fn State.menu_place(s: State, m: Menu, rows: u64) -> (f32, f32, f32) {
     let below = s.window_h - m.at.y - m.at.h - LIST_EDGE
     let above = m.at.y - LIST_EDGE
     let all = rows.to_f32() * LIST_ROW_H
+    if m.at.h == 0.0 {
+        // At a point it may lie beside the pointer, as macOS has it.
+        let h = std.f32.min(all + 2.0 * LIST_PAD, s.window_h - 2.0 * LIST_EDGE)
+        return (std.f32.max(std.f32.min(m.at.y, s.window_h - LIST_EDGE - h), LIST_EDGE), h, all + 2.0 * LIST_PAD - h)
+    }
     let down = all + 2.0 * LIST_PAD <= below || below >= above
     let h = std.f32.min(all + 2.0 * LIST_PAD, if down { below } else { above })
     (if down { m.at.y + m.at.h + 2.0 } else { m.at.y - h - 2.0 }, h, std.f32.max(all + 2.0 * LIST_PAD - h, 0.0))
@@ -97,9 +109,12 @@ priv fn State.menu_place(s: State, m: Menu, rows: u64) -> (f32, f32, f32) {
 /// Moves on by some rows, from the last to the first and back, and scrolls to where that is.
 pub fn step_menu(mut s: State, by: i64) {
     let .Some(m) = s.menu else { return }
-    let n = s.menu_rows(m.kind).len()
+    let rows = s.menu_rows(m.kind)
+    let n = rows.len()
     // A device that went away may have taken rows along.
     let row = ((std.num.min(m.row, n - 1).to_i64() + by + n.to_i64()) % n.to_i64()).to_u64()
+    // Past those that are off, but not round for ever.
+    for _ in 0..n { if rows[row].off { row = if by < 0 { (row + n - 1) % n } else { (row + 1) % n } } }
     let (_, h, _) = s.menu_place(m, n)
     let y = row.to_f32() * LIST_ROW_H
     s.menu = .Some(Menu { row, top: std.f32.max(std.f32.min(m.top, y), y + LIST_ROW_H + 2.0 * LIST_PAD - h), ..m })
@@ -131,21 +146,27 @@ pub fn dropdown(s: State, mut v: ui.View<Msg>, key: str, label: str, text: str, 
     }
 }
 
+/// What a right click opens there, for `on_input`.
+pub fn right_click(ev: ui.InputEvent, kind: MenuKind) -> Option<Msg> {
+    if ev.kind is .Down { button, .. } && button == .Right { .Some(.Menu(.OpenMenu { kind, at: ui.Rect.new(ev.rect.x + ev.x, ev.rect.y + ev.y, 0.0, 0.0) })) } else { .None }
+}
+
 /// The open list, below its button, or above it where there is more room.
 pub fn draw_open_menu(s: State, mut v: ui.View<Msg>) {
     let .Some(m) = s.menu else { return }
     let rows = s.menu_rows(m.kind)
     let (y, h, most) = s.menu_place(m, rows.len())
-    let w = std.f32.max(m.at.w, LIST_W)
+    let w = std.f32.max(m.at.w, if m.kind is .Strip { .. } { STRIP_LIST_W } else { LIST_W })
     let x = std.f32.max(std.f32.min(m.at.x, s.window_w - w - LIST_EDGE), 0.0)
     let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
     v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Menu(.CloseMenu))
         v.key(ui.KeyIn.Up, ui.Mods {}, .Menu(.StepMenu { by: -1 }))
         v.key(ui.KeyIn.Down, ui.Mods {}, .Menu(.StepMenu { by: 1 }))
-        if m.row < rows.len() { v.key(ui.KeyIn.Enter, ui.Mods {}, rows[m.row].msg.clone()) }
+        if m.row < rows.len() && !rows[m.row].off { v.key(ui.KeyIn.Enter, ui.Mods {}, rows[m.row].msg.clone()) }
         v.rect("beside", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) })
         v.on_click(.Menu(.CloseMenu))
+        v.on_input { move ev => if ev.kind is .Down { button, .. } && button == .Right { .Send(.Menu(.CloseMenu)) } else { .Pass } }
         v.decorative()
         v.col("place", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: x, top: y } }) }) { mut v =>
             let frame = v.style(ui.Style { overlay: true, blocks_input: true, clip_children: true, bg: .Some(rgb(PANEL_HI)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.4, pad: ui.Insets.all(LIST_PAD) })
@@ -160,18 +181,20 @@ pub fn draw_open_menu(s: State, mut v: ui.View<Msg>) {
                     fill(mut v, w - 6.0, LIST_PAD + room * first.to_f32() / all, 3.0, room * (last - first).to_f32() / all, rgb(FAINT), 1.5)
                 }
             }
-            v.on_input { move ev => match ev.kind { .Wheel { dy, precise, .. } => .Send(.Menu(.ScrollMenu { by: if precise { dy } else { dy * LIST_ROW_H } })), _ => .Pass } }
+            v.on_input { move ev => match ev.kind { .Wheel { dy, precise, .. } => .Send(.Menu(.ScrollMenu { by: if precise { dy } else { dy * LIST_ROW_H } })), .Down { button, .. } => if button == .Right { .Take } else { .Pass }, _ => .Pass } }
         }
     }
 }
 
 priv fn draw_menu_row(r: MenuRow, i: u64, aimed: bool, w: f32, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { bg: .Some(if aimed { rgb(PRESSED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(PRESSED)), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0) })
+    let st = v.style(ui.Style { bg: .Some(if aimed { rgb(PRESSED) } else { ui.Color.clear() }), hover_bg: .Some(if r.off { ui.Color.clear() } else { rgb(PRESSED) }), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0) })
+    let color = if r.off { FAINT } else { TEXT }
     v.row_ix(i, ui.Box { h: .Fixed { pt: LIST_ROW_H }, gap: 5.0, align: .Center, style: st }) { mut v =>
-        v.on_click(r.msg.clone())
-        v.describe(if r.picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        if !r.off { v.on_click(r.msg.clone()) }
+        v.describe(if r.off { ui.DISABLED } else if r.picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         if r.rule { fill(mut v, 0.0, 0.0, w, 1.0, rgb(EDGE)) }
         v.text_box("mark", if r.picked { "✓" } else { "" }, .Fixed { pt: 11.0 }, .Fixed { pt: 15.0 }, v.style(ink(10.0, ui.FACE_SEMIBOLD, GREEN, .Left)))
-        v.text_box("text", r.text, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        v.text_box("text", r.text, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, color, .Left)))
+        if r.note != "" { v.text_box("note", r.note, .Fixed { pt: NOTE_W }, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, if r.off { FAINT } else { MUTED }, .Right))) }
     }
 }

@@ -44,6 +44,8 @@ typedef struct {
 int32_t daw_app_wake_fd(void);
 // How far fingers were spread since the last call, and where. False if they were not.
 uint32_t daw_app_take_pinch(DawPinch *out);
+// From now on the views of the window hear of right clicks, and of clicks with Control as if they were right ones.
+void daw_app_take_right_clicks(uint64_t window);
 void daw_app_lyric_open(const uint8_t *data, size_t len);
 int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
 void daw_app_sing_phrases(const uint8_t *data, size_t len);

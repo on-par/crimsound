@@ -1,0 +1,71 @@
+/// What a right click on a track or a group offers, in its header or its strip in the mixer: the commands of the Track
+/// menu that apply to it, and its settings.
+namespace daw
+
+/// Makes a track or a group what the commands are about. A track among several that are selected keeps the others.
+pub fn choose_strip(mut s: State, bus: u64) {
+    if is_group(bus) { select_group(mut s, bus - GROUP_BUS); return }
+    let all = s.with_chosen(bus)
+    if all.len() == 1 { select_track(mut s, bus); return }
+    s.selected_track = bus
+    s.arrange.beside = [i for i in all if i != bus]
+    s.focus = bus
+}
+
+priv fn monitor_text(m: Monitor) -> str { match m { .Off => "Off", .Auto => "Auto", .On => "On" } }
+
+/// When a track's input is heard.
+pub fn State.monitor_rows(s: State, track: u64) -> Vec<MenuRow> {
+    [MenuRow { text: monitor_text(m), picked: s.session.tracks[track].monitor == m, msg: .Record(.Monitoring { track, monitor: m }) } for m in [Monitor.Off, Monitor.Auto, Monitor.On]]
+}
+
+/// A command as a row, with its key.
+priv fn State.command_row(s: State, act: Act, rule: bool = false) -> MenuRow {
+    let ix = place_of(act)
+    MenuRow { text: s.menu_title(ix), picked: s.ticked(act), msg: s.message_for(act), rule, note: key_sign(s.bindings[ix].key), off: !s.applies(act) }
+}
+
+/// A row that opens another list in the place of this one, and says what is chosen there.
+priv fn State.list_row(s: State, text: str, now: str, kind: MenuKind, rule: bool = false) -> MenuRow {
+    let at = if s.menu is .Some(m) { m.at } else { ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    MenuRow { text: text.clone(), picked: false, msg: .Menu(.OpenMenu { kind, at }), rule, note: "$now ›" }
+}
+
+/// The rows for a strip that `choose_strip` has chosen. With several tracks they are those that act on all of them.
+pub fn State.strip_rows(s: State, bus: u64) -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = []
+    let t = s.strip(bus)
+    if is_group(bus) {
+        for act in [Act.RenameTrack, Act.TrackUp, Act.TrackDown, Act.Ungroup] { rows.push(s.command_row(act)) }
+        rows.push(s.command_row(.Mute, true))
+        rows.push(s.command_row(.Solo))
+        rows.push(s.command_row(.Fold, true))
+        rows.push(s.command_row(.Automation))
+    } else {
+        let several = !s.arrange.beside.is_empty()
+        if !several { for act in [Act.RenameTrack, Act.DuplicateTrack, Act.TrackUp, Act.TrackDown] { rows.push(s.command_row(act)) } }
+        rows.push(s.command_row(.Mute, !several))
+        rows.push(s.command_row(.Solo))
+        if !several { rows.push(s.command_row(.Arm)) }
+        let apart = !([i for i in s.chosen_tracks() if s.session.tracks[i].group != t.group].is_empty())
+        let home = if apart { "Mixed" } else if t.group is .Some(g) { s.session.groups[g].name.clone() } else { "None" }
+        rows.push(MenuRow { off: s.engine.recording != 0, ..s.list_row("Group", home, .TrackGroup { track: bus }, true) })
+        if several { rows.push(s.command_row(.DeleteTrack, true)); return rows }
+        if t.group.is_some() { rows.push(MenuRow { text: "Straight to Master", picked: t.direct, msg: .Tracks(.Direct { track: bus, on: !t.direct }) }) }
+        if t.is_midi() {
+            rows.push(s.list_row("MIDI Input", if t.midi_from == "" { "All" } else { t.midi_from.clone() }, .MidiFrom { track: bus }))
+            rows.push(s.list_row("MIDI Channel", if t.midi_channel == 0 { "All" } else { "${t.midi_channel}" }, .MidiChannel { track: bus }))
+        } else {
+            rows.push(s.list_row("Input", s.input_label(t.input, t.stereo), .TrackInput { track: bus }))
+            rows.push(s.list_row("Monitor", monitor_text(t.monitor), .TrackMonitor { track: bus }))
+        }
+        rows.push(s.command_row(.Automation, true))
+        if !t.is_midi() { rows.push(s.command_row(.Takes)) }
+    }
+    // It is in both already; all that may be missing is the panel.
+    if !s.show_inspector { rows.push(MenuRow { text: "Show in Inspector", picked: false, msg: .Panels(.ToggleInspector), rule: true }) }
+    if !s.show_rack { rows.push(MenuRow { text: "Show Effects", picked: false, msg: .Panels(.ToggleRack), rule: s.show_inspector }) }
+    // Last, and never the row that Return would take at once.
+    rows.push(s.command_row(.DeleteTrack, true))
+    rows
+}

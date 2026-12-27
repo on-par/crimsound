@@ -1,0 +1,103 @@
+/// The strip above the ruler: where the pointer takes hold of the loop, and what dragging does to it.
+namespace daw
+
+/// What a press on the strip takes hold of. `New` is a loop drawn from there.
+@derive(Copy, Eq)
+pub enum LoopGrip { New, Left, Right, Body }
+
+/// How near an edge is taken hold of, on either side of it.
+pub const LOOP_REACH: f32 = 8.0
+
+/// What is under `x` with the loop drawn from `x0` to `x1`. Inside a short loop each edge has a third of
+/// it, so that the middle stays; outside, an edge always has all of its reach.
+pub fn loop_grip(x0: f32, x1: f32, x: f32) -> LoopGrip {
+    if x < x0 - LOOP_REACH || x > x1 + LOOP_REACH { return .New }
+    let inside = std.f32.min(LOOP_REACH, (x1 - x0) / 3.0)
+    if x <= x0 + inside { .Left } else if x >= x1 - inside { .Right } else { .Body }
+}
+
+/// The same for the loop as it is. With `draws`, which Shift means, a new one is drawn anywhere.
+pub fn State.loop_grip_at(s: State, x: f32, draws: bool) -> LoopGrip {
+    if draws { return .New }
+    loop_grip(s.x_of(s.bar_start(s.session.loop_from)), s.x_of(s.bar_start(s.session.loop_to)), x)
+}
+
+/// What is being dragged, or else what is under the pointer.
+pub fn State.loop_held(s: State) -> Option<LoopGrip> { if s.drag is .Loop { grip, .. } { .Some(grip) } else { s.arrange.loop_hover } }
+
+/// Takes a pointer event on the strip. Returns the bars the loop should have now, or nothing if it stays.
+pub fn loop_pointer(mut s: State, p: Pointer) -> Option<(u64, u64)> {
+    match p.kind {
+        .Down => {
+            s.drag = .Loop { grip: s.loop_grip_at(p.x, p.shift), at: s.session.ticks_exact(s.frame_at(p.x)), from_x: p.x, from: s.session.loop_from, to: s.session.loop_to, moved: false }
+            .None
+        }
+        .Move => {
+            let .Loop { grip, at, from_x, from, to, moved } = s.drag else { return .None }
+            if !moved && (p.x - from_x).abs() <= DRAG_START { return .None }
+            s.drag = .Loop { grip, at, from_x, from, to, moved: true }
+            let bars = dragged_loop(grip, from, to, at, s.session.ticks_exact(s.frame_at(p.x)), s.ticks_at(s.last_place()) / BAR_TICKS)
+            if s.session.loop_on && bars == (s.session.loop_from, s.session.loop_to) { .None } else { .Some(bars) }
+        }
+        .Up => {
+            s.drag = .Nothing
+            let inside = p.x >= 0.0 && p.x < s.arrange.lane_w && p.y >= 0.0 && p.y < LOOP_H
+            s.arrange.loop_hover = if inside { .Some(s.loop_grip_at(p.x, p.shift)) } else { .None }
+            .None
+        }
+    }
+}
+
+/// The loop that was at bars `from` to `to` after a drag from one place to another, both in ticks. An edge
+/// stops a bar before the other one, which stays where it is, and nothing goes beyond bar `last`.
+pub fn dragged_loop(grip: LoopGrip, from: u64, to: u64, at: f64, now: f64, last: u64) -> (u64, u64) {
+    let bar = BAR_TICKS.to_f64()
+    match grip {
+        .New => {
+            let first = (std.f64.min(at, now) / bar).to_u64()
+            (first, std.num.max(std.f64.ceil(std.f64.max(at, now) / bar).to_u64(), first + 1))
+        }
+        .Left => (std.num.min(moved_bar(from, now - at), to.saturating_sub(1)), to)
+        .Right => (from, std.num.max(std.num.min(moved_bar(to, now - at), last), from + 1))
+        .Body => {
+            let len = to - from
+            let first = std.num.min(moved_bar(from, now - at), last.saturating_sub(len))
+            (first, first + len)
+        }
+    }
+}
+
+/// The bar line nearest to where one goes that is moved `by` ticks.
+priv fn moved_bar(bar: u64, by: f64) -> u64 { nearest((bar * BAR_TICKS).to_f64() + by, BAR_TICKS) / BAR_TICKS }
+
+/// The loop, a line inside each edge to take hold of, and what is under the pointer in white.
+pub fn draw_loop(s: State, mut v: ui.View<Msg>) {
+    // Bounded to just outside the view, as clips are.
+    let from = std.f32.max(s.x_of(s.bar_start(s.session.loop_from)), -8.0)
+    let to = std.f32.min(s.x_of(s.bar_start(s.session.loop_to)), s.arrange.lane_w + 8.0)
+    if to <= from { return }
+    let held = s.loop_held()
+    let color = rgb(if s.session.loop_on { AMBER } else { 0x4b515c })
+    fill(mut v, from, 1.0, to - from, LOOP_H - 2.0, if held == .Some(.Body) { ui.Color.over_srgb(color, rgb(0xffffff), 0.25) } else { color }, 3.0)
+    if to - from >= 14.0 {
+        fill(mut v, from + 3.0, 4.0, 1.5, LOOP_H - 8.0, rgb(WELL).with_alpha(0.7))
+        fill(mut v, to - 4.5, 4.0, 1.5, LOOP_H - 8.0, rgb(WELL).with_alpha(0.7))
+    }
+    if held == .Some(.Left) { fill(mut v, from - 1.0, 0.0, 3.0, LOOP_H, rgb(0xffffff), 1.0) }
+    if held == .Some(.Right) { fill(mut v, to - 2.0, 0.0, 3.0, LOOP_H, rgb(0xffffff), 1.0) }
+}
+
+/// What hears the pointer on the strip. The clear surface is needed: an empty box is never hit.
+pub fn draw_loop_hit(s: State, mut v: ui.View<Msg>) {
+    v.col("loop", ui.Box { h: .Fixed { pt: LOOP_H } }) { mut v =>
+        v.rect("surface", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) })
+        v.on_input { move ev => loop_reply(s, ev) }
+    }
+}
+
+priv fn loop_reply(s: State, ev: ui.InputEvent) -> ui.Reply<Msg> {
+    if pointer_of(s, ev) is .Some(p) { return .Send(.Arrange(.LoopStrip { p })) }
+    let under: Option<LoopGrip> = match ev.kind { .Move => .Some(s.loop_grip_at(ev.x, ev.mods.shift)), .Leave => .None, _ => return .Pass }
+    // Only when it changes, as with breakpoints.
+    if under == s.arrange.loop_hover { .Pass } else { .Send(.Arrange(.HoverLoop { grip: under })) }
+}

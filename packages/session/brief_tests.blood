@@ -1,0 +1,47 @@
+namespace daw
+
+priv fn many(text: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(text) }
+    out
+}
+
+test "a lock is touched by whatever changes the track, and by nothing else" {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, s.auxes.len()), new_track(.Midi, 2, s.auxes.len()), new_track(.Audio, 1, s.auxes.len())]
+    number_tracks(mut s)
+    for i in [0u64, 2] { s.tracks[i].locked = true }
+    s.sources = [Source { file: "take-1.wav", frames: 96000 }]
+    s.midi_clips = [MidiClip { track: 0, start: 0, len: 960, notes: [Note { start: 0, len: 240, pitch: 60, velocity: 90 }] }]
+    s.clips = [Clip.of(2, 48000, 0, 0, 48000)]
+    for k in 0u64..9 {
+        let n = s.clone()
+        let touches = match k {
+            0 => { n.tracks[1].db = -3.0; false }
+            1 => { n.tracks[0].db = -3.0; true }
+            2 => { n.midi_clips[0].notes[0].pitch = 61; true }
+            3 => { n.midi_clips.clear(); true }
+            4 => { n.clips[0].start = 0; true }
+            // With another tempo, audio begins at another frame.
+            5 => { n.bpm = 90.0; n.clips[0].start = 64000; false }
+            6 => { let _ = n.add_return("Hall", FxParams {}); false }
+            7 => { n.tracks = [s.tracks[1].clone(), s.tracks[2].clone()]; true }
+            _ => { n.tracks[0].show_auto = true; false }
+        }
+        assert locked_touched(s, n).is_some() == touches
+    }
+}
+
+test "a brief, its rules and locks are saved, and cut to their sizes" {
+    let s = Session.new()
+    s.brief = "A sad song in D minor"
+    s.rules = ["Never change the drums"]
+    s.tracks[0].locked = true
+    let back = session_of(read_project(write_project(project_of(s)))?)
+    assert back.brief == s.brief && back.rules == s.rules && back.tracks[0].locked
+    let p = project_of(s)
+    p.brief = many("é", MAX_BRIEF)
+    p.rules = [many("x", MAX_RULE * 2) for _ in 0..MAX_RULES * 2]
+    let cut = session_of(p)
+    assert cut.brief.len() <= MAX_BRIEF && cut.rules.len() == MAX_RULES && cut.rules[0].len() == MAX_RULE
+}

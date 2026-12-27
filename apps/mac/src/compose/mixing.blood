@@ -127,8 +127,8 @@ priv fn State.place_of(s: State, uid: u64) -> Option<u64> {
     .None
 }
 
-/// Whether a fader is not this mix's to move: it was moved since the last one, or it follows automation.
-priv fn holds_fader(t: Track, anew: bool) -> bool { t.lane_of(Target { kind: VOLUME }).is_some() || (!anew && if t.mixed is .Some(db) { std.f32.abs(db - t.db) > 0.05 } else { false }) }
+/// Whether a fader is not this mix's to move: its track is locked, it was moved since the last one, or it follows automation.
+priv fn holds_fader(t: Track, anew: bool) -> bool { t.locked || t.lane_of(Target { kind: VOLUME }).is_some() || (!anew && if t.mixed is .Some(db) { std.f32.abs(db - t.db) > 0.05 } else { false }) }
 
 /// Puts the drums and the backing vocals into groups, those that are in none.
 priv fn group_parts(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -137,7 +137,7 @@ priv fn group_parts(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         for uid in s.compose.mixing.tracks {
             let .Some(i) = s.place_of(uid) else { continue }
             let r = role_of(s.session, i)
-            if s.session.tracks[i].group.is_none() && if drums { is_drum_role(r) } else { r == .Backing } { these.push(i) }
+            if s.session.tracks[i].group.is_none() && !s.session.tracks[i].locked && if drums { is_drum_role(r) } else { r == .Backing } { these.push(i) }
         }
         // One track needs no group.
         if these.len() > 1 { let _ = carry_out(mut s, s.compose.mixing.work, "Rough Mix", .Tracks { edit: .Group { these, name: name.clone() } }) }
@@ -165,7 +165,7 @@ priv fn mix_round(mut s: State, heard: Vec<SoundReport>) needs { Audio, std.sys.
     s.compose.mixing.held = held.clone()
     let shaped = false
     if m.round == 1 {
-        let fresh = [s.session.tracks[i].mixed.is_none() for i in places]
+        let fresh = [s.session.tracks[i].mixed.is_none() && !s.session.tracks[i].locked for i in places]
         for x in fresh { shaped = shaped || x }
         shape_tracks(mut next, places, roles, fresh)
     }
@@ -186,7 +186,7 @@ priv fn mix_round(mut s: State, heard: Vec<SoundReport>) needs { Audio, std.sys.
         let i = places[k]
         if !held[k] { next.tracks[i].db = std.f32.round(faders[k] * 20.0) / 20.0 }
         // What was moved by hand keeps the old mark, and so stays that person's in the next mix too.
-        if !held[k] || next.tracks[i].mixed.is_none() { next.tracks[i].mixed = .Some(next.tracks[i].db) }
+        if !next.tracks[i].locked && (!held[k] || next.tracks[i].mixed.is_none()) { next.tracks[i].mixed = .Some(next.tracks[i].db) }
     }
     if carry_out(mut s, m.work, "Rough Mix", .Session { next, name: "Rough Mix", said: "" }) is .Some(_) { end_mix(mut s, "The mix could not be changed.", true); return }
     if listen_on(mut s) is .Some(why) { end_mix(mut s, why, true) }
@@ -245,7 +245,7 @@ priv fn finish_mix(mut s: State, loud: f32, peak: f32) needs { Audio, std.sys.Fs
         let .Some(i) = s.place_of(m.tracks[k]) else { continue }
         let t = s.session.tracks[i]
         let done = if i < c.was.tracks.len() { mix_done(c.was.tracks[i], t, s.session.auxes) } else { "" }
-        let why = if t.lane_of(Target { kind: VOLUME }).is_some() { "its level is automated and was left" } else if m.held[k] { "left at ${mix_db(t.db)}, where it was put since the last rough mix" } else { "" }
+        let why = if t.locked { "locked, and left as it is" } else if t.lane_of(Target { kind: VOLUME }).is_some() { "its level is automated and was left" } else if m.held[k] { "left at ${mix_db(t.db)}, where it was put since the last rough mix" } else { "" }
         if done == "" && why == "" { continue }
         lines.push(CheckFinding { bus: .Some(i), text: "${t.name} (${role_name(role_of(s.session, i))}): ${both(done, why)}." })
     }

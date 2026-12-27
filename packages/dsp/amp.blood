@@ -1,0 +1,561 @@
+/// A guitar amp: an overdrive pedal, three tube stages, the tone controls between them, a power stage, a cabinet and a
+/// spring reverb. All voices are the same circuit with other values, so changing from one to another glides like a knob.
+///
+/// What distorts runs at four times the sample rate. A stage gives the mean of its curve between two samples instead of
+/// the curve at each (antiderivative antialiasing), which for `x / sqrt(1 + x x)` is a closed form without a special case.
+/// Together they keep the harmonics that do not fit below the sample rate from folding back. The filters that change the
+/// rate are recursive ones of low delay: the sound comes out about 5 frames late, too little to count as latency.
+///
+/// Like all that `dsp_strip` calls, this runs on the audio thread. The spring's lines are at the end of the strip's `space`,
+/// and without that memory the amp plays with no spring.
+namespace daw
+
+/// The tone controls' parts, in ohms and farads: a slope resistor, three pots and three capacitors.
+@repr(C) @derive(Copy, Eq)
+priv struct ToneParts { slope: f32 = 0.0, treble: f32 = 0.0, bass: f32 = 0.0, mid: f32 = 0.0, c1: f32 = 0.0, c2: f32 = 0.0, c3: f32 = 0.0 }
+
+/// A tube stage: its gain, how far off the middle of its curve it idles, and the filters after it.
+@repr(C) @derive(Copy, Eq)
+priv struct TubeStage { gain: f32 = 0.0, bias: f32 = 0.0, low_hz: f32 = 0.0, high_hz: f32 = 0.0 }
+
+@repr(C) @derive(Copy, Eq)
+priv struct Bump { hz: f32 = 0.0, db: f32 = 0.0, q: f32 = 0.0 }
+
+/// A closed box with a microphone before it: where it begins, four bumps, and where the cone gives up.
+@repr(C) @derive(Copy, Eq)
+priv struct Cabinet { low: Bump = Bump {}, bumps: [Bump; 4] = [Bump {}; 4], top_hz: f32 = 0.0, top_q: f32 = 0.0, end_hz: f32 = 0.0, share: f32 = 0.0 }
+
+/// What the amp is set to, in terms of its parts. All of it glides.
+@repr(C) @derive(Copy, Eq)
+priv struct AmpSet {
+    drive: f32 = 0.0
+    drive_hz: f32 = 0.0
+    tight_hz: f32 = 0.0
+    bright: f32 = 0.0
+    stages: [TubeStage; 3] = [TubeStage {}; 3]
+    tone: ToneParts = ToneParts {}
+    bass: f32 = 0.0
+    mid: f32 = 0.0
+    treble: f32 = 0.0
+    presence_db: f32 = 0.0
+    power: f32 = 0.0
+    sag: f32 = 0.0
+    level: f32 = 0.0
+    spring: f32 = 0.0
+    cab: Cabinet = Cabinet {}
+}
+
+/// `x / sqrt(1 + x x)` between the last sample and this one.
+@repr(C) @derive(Copy)
+priv struct Tube { x: f32 = 0.0, root: f32 = 0.0 }
+
+/// One step from a rate to twice that rate, or back: two chains of allpass filters.
+@repr(C) @derive(Copy)
+priv struct Halver { x: [f32; 8] = [0.0f32; 8], y: [f32; 8] = [0.0f32; 8] }
+
+/// One side's sound on its way through the amp.
+@repr(C) @derive(Copy)
+priv struct AmpSide {
+    up: Halver = Halver {}
+    up2: Halver = Halver {}
+    down: Halver = Halver {}
+    down2: Halver = Halver {}
+    pedal: Tube = Tube {}
+    tubes: [Tube; 3] = [Tube {}; 3]
+    power: Tube = Tube {}
+    pedal_low: f32 = 0.0
+    pedal_high: f32 = 0.0
+    tight: f32 = 0.0
+    bright: f32 = 0.0
+    low: [f32; 3] = [0.0f32; 3]
+    high: [f32; 3] = [0.0f32; 3]
+    tone: [f64; 3] = [0.0f64; 3]
+    presence: Svf = Svf {}
+    end: f32 = 0.0
+    load: f32 = 0.0
+    cab: [Svf; 7] = [Svf {}; 7]
+}
+
+/// The filters for an `AmpSet`.
+@repr(C) @derive(Copy)
+priv struct AmpFilters {
+    pedal_high: f32 = 0.0
+    tight: f32 = 0.0
+    low: [f32; 3] = [0.0f32; 3]
+    high: [f32; 3] = [0.0f32; 3]
+    rest: [f32; 3] = [0.0f32; 3]
+    tone_b: [f64; 4] = [0.0f64; 4]
+    tone_a: [f64; 3] = [0.0f64; 3]
+    presence: Coefs = Coefs {}
+    cab: [Coefs; 7] = [Coefs {}; 7]
+}
+
+/// Gains that move with every frame: the pedal, the stages, the power stage, the level, the cabinet's share and the spring.
+@repr(C) @derive(Copy)
+priv struct AmpGains { drive: f32 = 0.0, bright: f32 = 0.0, stages: [f32; 3] = [0.0f32; 3], power: f32 = 0.0, level: f32 = 0.0, cab: f32 = 0.0, spring: f32 = 0.0 }
+
+/// All zero is an amp that has not been heard.
+@repr(C) @derive(Copy)
+pub struct AmpState {
+    mix: f32 = 0.0
+    /// Whether `now` and all that follows from it are set.
+    warm: bool = false
+    /// Whether the right side has a sound of its own. As long as it has not, only the left one is worked out.
+    apart: bool = false
+    /// For how many frames the two sides have been the same again, and for how many nothing has come out.
+    alike: u32 = 0
+    quiet: u32 = 0
+    /// Steps until `now` has arrived at `want`.
+    moving: u32 = 0
+    want: AmpSet = AmpSet {}
+    now: AmpSet = AmpSet {}
+    filters: AmpFilters = AmpFilters {}
+    gains: AmpGains = AmpGains {}
+    left: AmpSide = AmpSide {}
+    right: AmpSide = AmpSide {}
+    spring: SpringState = SpringState {}
+}
+
+/// Four times the engine's rate.
+priv const FAST_RATE: f32 = 192000.0
+/// Settings move once per this many frames, and arrive after so many steps.
+priv const AMP_STEP: u64 = 32
+priv const AMP_STEPS: u32 = 300
+/// No more than this goes in: 18 dB over full scale.
+priv const AMP_MOST: f32 = 8.0
+/// What counts as silence, going in and coming out.
+priv const AMP_HUSH: f32 = 0.0000000001
+priv const AMP_QUIET: f32 = 0.0000001
+priv const AMP_REST: u32 = 24000
+
+/// The coefficients of the allpass chains, 107 and 76 dB (Valenzuela and Constantinides, 1983).
+priv const HALF_WIDE: [f32; 8] = [0.035832788, 0.134090142, 0.272040143, 0.424324871, 0.572057197, 0.706292142, 0.827124762, 0.941503094]
+priv const HALF_SHORT: [f32; 4] = [0.070765949, 0.257853079, 0.513167575, 0.817317354]
+
+@inline
+priv fn half_step(mut s: Halver, k: u64, c: f32, x: f32) -> f32 {
+    let y = (x - s.y[k]) * c + s.x[k]
+    s.x[k] = x
+    s.y[k] = y
+    y
+}
+
+/// Both halves of the outer filter, and of the inner one, which has less to keep apart.
+@inline
+priv fn halves_wide(mut s: Halver, x: f32, y: f32) -> (f32, f32) {
+    let a = x
+    let b = y
+    for k in 0..4u64 {
+        a = half_step(mut s, k * 2, HALF_WIDE[k * 2], a)
+        b = half_step(mut s, k * 2 + 1, HALF_WIDE[k * 2 + 1], b)
+    }
+    (a, b)
+}
+
+@inline
+priv fn halves_short(mut s: Halver, x: f32, y: f32) -> (f32, f32) {
+    let a = x
+    let b = y
+    for k in 0..2u64 {
+        a = half_step(mut s, k * 2, HALF_SHORT[k * 2], a)
+        b = half_step(mut s, k * 2 + 1, HALF_SHORT[k * 2 + 1], b)
+    }
+    (a, b)
+}
+
+@inline
+priv fn Tube.bend(mut t: Tube, x: f32) -> f32 {
+    let root = std.f32.sqrt(1.0 + x * x)
+    let y = (x + t.x) / (root + t.root)
+    t.x = x
+    t.root = root
+    y
+}
+
+priv fn tube_rest(bias: f32) -> f32 { bias / std.f32.sqrt(1.0 + bias * bias) }
+/// A tube that has long been idling.
+priv fn idle(bias: f32) -> Tube { Tube { x: bias, root: std.f32.sqrt(1.0 + bias * bias) } }
+
+/// The values of a voice. `from_db` and `to_db` are the gain knob's ends, `trims` what makes the voice as loud as what goes
+/// in, in dB, at the start, middle and end of that knob and in each of them at those of the master, and
+/// `pedal_db` what the pedal adds at its most.
+@derive(Copy)
+priv struct AmpVoice { tight_hz: f32, bright: f32, stages: [TubeStage; 3], from_db: f32, to_db: f32, tone: ToneParts, presence_db: f32, power_db: f32, sag: f32, trims: [[f32; 3]; 3], pedal_db: f32 }
+
+priv fn amp_voice(voice: u32) -> AmpVoice {
+    match voice {
+        AMP_CHIME => AmpVoice {
+            tight_hz: 70.0, bright: 0.9
+            stages: [TubeStage { gain: 2.4, bias: 0.25, low_hz: 60.0, high_hz: 14000.0 }, TubeStage { gain: 1.0, bias: -0.35, low_hz: 50.0, high_hz: 12000.0 }, TubeStage { gain: 1.4, bias: 0.2, low_hz: 40.0, high_hz: 15000.0 }]
+            from_db: -8.0, to_db: 28.0
+            tone: ToneParts { slope: 100000.0, treble: 1000000.0, bass: 1000000.0, mid: 10000.0, c1: 0.00000000005, c2: 0.000000022, c3: 0.000000022 }
+            presence_db: 6.0, power_db: 10.0, sag: 0.5, trims: [[1.4, -7.4, -14.3], [-11.4, -17.2, -20.3], [-15.8, -20.3, -22.2]], pedal_db: -6.8
+        }
+        AMP_CRUNCH => AmpVoice {
+            tight_hz: 90.0, bright: 0.5
+            stages: [TubeStage { gain: 4.0, bias: 0.3, low_hz: 90.0, high_hz: 11000.0 }, TubeStage { gain: 1.0, bias: -0.4, low_hz: 70.0, high_hz: 9000.0 }, TubeStage { gain: 2.8, bias: 0.25, low_hz: 40.0, high_hz: 11000.0 }]
+            from_db: -14.0, to_db: 28.0
+            tone: ToneParts { slope: 33000.0, treble: 220000.0, bass: 1000000.0, mid: 25000.0, c1: 0.00000000047, c2: 0.000000022, c3: 0.000000022 }
+            presence_db: 7.0, power_db: 8.0, sag: 0.25, trims: [[-3.9, -11.7, -16.8], [-14.8, -19.3, -20.9], [-17.2, -20.7, -21.6]], pedal_db: -4.0
+        }
+        AMP_LEAD => AmpVoice {
+            tight_hz: 130.0, bright: 0.35
+            stages: [TubeStage { gain: 6.0, bias: 0.3, low_hz: 150.0, high_hz: 9000.0 }, TubeStage { gain: 1.0, bias: -0.45, low_hz: 110.0, high_hz: 7500.0 }, TubeStage { gain: 6.0, bias: 0.3, low_hz: 40.0, high_hz: 8500.0 }]
+            from_db: -6.0, to_db: 32.0
+            tone: ToneParts { slope: 47000.0, treble: 250000.0, bass: 1000000.0, mid: 25000.0, c1: 0.00000000047, c2: 0.00000002, c3: 0.00000002 }
+            presence_db: 6.0, power_db: 5.0, sag: 0.12, trims: [[-10.5, -16.7, -19.8], [-15.3, -20.0, -21.4], [-16.1, -20.4, -21.4]], pedal_db: -2.2
+        }
+        AMP_BASS => AmpVoice {
+            tight_hz: 20.0, bright: 0.2
+            stages: [TubeStage { gain: 1.8, bias: 0.3, low_hz: 12.0, high_hz: 9000.0 }, TubeStage { gain: 1.0, bias: -0.3, low_hz: 12.0, high_hz: 7000.0 }, TubeStage { gain: 1.2, bias: 0.2, low_hz: 12.0, high_hz: 9000.0 }]
+            from_db: -12.0, to_db: 24.0
+            tone: ToneParts { slope: 56000.0, treble: 250000.0, bass: 1000000.0, mid: 25000.0, c1: 0.00000000025, c2: 0.00000002, c3: 0.00000002 }
+            presence_db: 5.0, power_db: 6.0, sag: 0.3, trims: [[7.6, -1.9, -10.0], [-7.2, -14.2, -18.1], [-13.0, -18.4, -20.6]], pedal_db: -7.0
+        }
+        _ => AmpVoice {
+            tight_hz: 35.0, bright: 0.45
+            stages: [TubeStage { gain: 1.6, bias: 0.2, low_hz: 25.0, high_hz: 16000.0 }, TubeStage { gain: 1.0, bias: -0.25, low_hz: 25.0, high_hz: 14000.0 }, TubeStage { gain: 1.0, bias: 0.15, low_hz: 25.0, high_hz: 16000.0 }]
+            from_db: -14.0, to_db: 22.0
+            tone: ToneParts { slope: 100000.0, treble: 250000.0, bass: 250000.0, mid: 10000.0, c1: 0.00000000012, c2: 0.0000001, c3: 0.000000047 }
+            presence_db: 6.0, power_db: 10.0, sag: 0.4, trims: [[16.6, 6.8, -2.5], [-0.2, -8.7, -15.0], [-9.8, -16.3, -19.8]], pedal_db: -11.5
+        }
+    }
+}
+
+/// Made up from what is known of such boxes, not measured from any. Without a cabinet the values are those of an open one,
+/// which its share of 0 keeps from being heard.
+priv fn cabinet(cab: u32) -> Cabinet {
+    match cab {
+        CAB_2X12 => Cabinet { low: Bump { hz: 85.0, q: 0.9 }, bumps: [Bump { hz: 125.0, db: 3.0, q: 1.2 }, Bump { hz: 430.0, db: -3.5, q: 0.9 }, Bump { hz: 2500.0, db: 4.5, q: 1.1 }, Bump { hz: 4300.0, db: 3.5, q: 3.0 }], top_hz: 5600.0, top_q: 0.95, end_hz: 7600.0, share: 1.0 }
+        CAB_4X12 => Cabinet { low: Bump { hz: 78.0, q: 1.1 }, bumps: [Bump { hz: 115.0, db: 4.5, q: 1.4 }, Bump { hz: 400.0, db: -4.5, q: 0.8 }, Bump { hz: 2300.0, db: 3.5, q: 1.2 }, Bump { hz: 3700.0, db: 3.0, q: 2.5 }], top_hz: 4900.0, top_q: 1.0, end_hz: 6600.0, share: 1.0 }
+        CAB_BASS => Cabinet { low: Bump { hz: 42.0, q: 0.9 }, bumps: [Bump { hz: 85.0, db: 3.5, q: 1.0 }, Bump { hz: 500.0, db: -3.0, q: 0.8 }, Bump { hz: 1700.0, db: 4.0, q: 1.2 }, Bump { hz: 3000.0, db: 2.0, q: 2.0 }], top_hz: 4200.0, top_q: 0.8, end_hz: 6000.0, share: 1.0 }
+        _ => Cabinet { low: Bump { hz: 95.0, q: 0.75 }, bumps: [Bump { hz: 150.0, db: 2.0, q: 1.0 }, Bump { hz: 550.0, db: -2.5, q: 0.8 }, Bump { hz: 2900.0, db: 3.5, q: 1.0 }, Bump { hz: 4600.0, db: 2.5, q: 3.0 }], top_hz: 5900.0, top_q: 0.85, end_hz: 8500.0, share: if cab == CAB_OFF { 0.0 } else { 1.0 } }
+    }
+}
+
+priv fn db_gain(db: f32) -> f32 { std.f32.exp(db * LN_PER_DB) }
+
+/// The curve that has these heights at 0, a half and 1.
+priv fn through(at: [f32; 3], x: f32) -> f32 {
+    let bow = 2.0 * (at[0] + at[2] - 2.0 * at[1])
+    at[0] + (at[2] - at[0] - bow) * x + bow * x * x
+}
+
+/// The parts for what the panel shows.
+priv fn AmpParams.parts(p: AmpParams) -> AmpSet {
+    let v = amp_voice(p.voice)
+    let stages = v.stages
+    stages[1].gain *= db_gain(v.from_db + (v.to_db - v.from_db) * p.gain)
+    let trim = through([through(v.trims[0], p.master), through(v.trims[1], p.master), through(v.trims[2], p.master)], p.gain) + v.pedal_db * p.drive
+    let power = v.power_db - 8.0 + 20.0 * p.master
+    AmpSet {
+        // A pedal has its first effect within a few degrees of its knob.
+        drive: if p.drive <= 0.0 { 0.0 } else { db_gain(48.0 * p.drive) * std.f32.min(p.drive * 10.0, 1.0) }
+        drive_hz: 20000.0 * std.f32.pow(0.2, std.f32.min(p.drive * 3.0, 1.0))
+        tight_hz: v.tight_hz, bright: v.bright * (1.0 - 0.6 * p.gain)
+        stages
+        tone: v.tone
+        // The pots' ends let a little through, or all three at 0 would be silence. A bass pot turns by ratio.
+        bass: std.f32.exp((p.bass - 1.0) * 3.4), mid: 0.03 + 0.97 * p.mid, treble: 0.03 + 0.94 * p.treble
+        presence_db: v.presence_db * (2.0 * p.presence - 0.7)
+        power: db_gain(power), sag: v.sag
+        level: db_gain(trim + p.level_db)
+        spring: p.spring * p.spring
+        cab: cabinet(p.cab)
+    }
+}
+
+/// Settings to begin from.
+pub const AMP_STARTS: u64 = 5
+
+pub fn amp_start_name(ix: u64) -> str { match ix { 0 => "Clean", 1 => "Edge of Breakup", 2 => "Crunch", 3 => "Lead", _ => "Bass" } }
+
+pub fn amp_start(ix: u64) -> AmpParams {
+    match ix {
+        0 => AmpParams { on: true, gain: 0.3, treble: 0.55, master: 0.35, spring: 0.3 }
+        1 => AmpParams { on: true, voice: AMP_CHIME, cab: CAB_2X12, gain: 0.35, spring: 0.2 }
+        2 => AmpParams { on: true, voice: AMP_CRUNCH, cab: CAB_4X12, gain: 0.45, mid: 0.6, treble: 0.55 }
+        3 => AmpParams { on: true, voice: AMP_LEAD, cab: CAB_4X12, drive: 0.15, gain: 0.6, bass: 0.45, mid: 0.65, spring: 0.15 }
+        _ => AmpParams { on: true, voice: AMP_BASS, cab: CAB_BASS, bass: 0.6, treble: 0.4 }
+    }
+}
+
+/// The cabinet that a voice usually comes with.
+pub fn own_cab(voice: u32) -> u32 { match voice { AMP_CHIME => CAB_2X12, AMP_CRUNCH | AMP_LEAD => CAB_4X12, AMP_BASS => CAB_BASS, _ => CAB_1X12 } }
+
+/// Changes the voice, and the cabinet with it unless another than the voice's own was chosen.
+pub fn AmpParams.voiced(p: AmpParams, voice: u32) -> AmpParams { AmpParams { voice, cab: if p.cab == own_cab(p.voice) { own_cab(voice) } else { p.cab }, ..p } }
+
+/// What the tone controls, the presence and the cabinet do together to `n` frequencies from 20 Hz to 20 kHz, in dB. For
+/// the UI, which draws it: this allocates.
+pub fn AmpParams.response(p: AmpParams, n: u64) -> Vec<f32> {
+    let set = p.parts()
+    let f = set.filters()
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let hz = 20.0 * std.f32.pow(1000.0, i.to_f32() / (n - 1).to_f32())
+        let db = f.tone_db(hz) + raised_db(f.presence, hz / 4.0)
+        if set.cab.share > 0.0 { for k in 0..7u64 { db += raised_db(f.cab[k], hz) } }
+        out.push(db)
+    }
+    out
+}
+
+/// The tone controls' part of it.
+priv fn AmpFilters.tone_db(f: AmpFilters, hz: f32) -> f32 {
+    let w = std.f64.TAU * hz.to_f64() / FAST_RATE.to_f64()
+    let over = (0.0f64, 0.0f64)
+    let under = (1.0f64, 0.0f64)
+    for k in 0..4u64 {
+        let turn = w * k.to_f64()
+        over = (over.0 + f.tone_b[k] * std.f64.cos(turn), over.1 - f.tone_b[k] * std.f64.sin(turn))
+        if k > 0 { under = (under.0 + f.tone_a[k - 1] * std.f64.cos(turn), under.1 - f.tone_a[k - 1] * std.f64.sin(turn)) }
+    }
+    let ratio = (over.0 * over.0 + over.1 * over.1) / (under.0 * under.0 + under.1 * under.1)
+    10.0 * std.f32.log10(std.f32.max(ratio.to_f32(), 0.000000001))
+}
+
+@inline
+priv fn nearer(now: f32, want: f32) -> f32 { now + (want - now) * EQ_GLIDE }
+priv fn Bump.nearer(a: Bump, b: Bump) -> Bump { Bump { hz: nearer(a.hz, b.hz), db: nearer(a.db, b.db), q: nearer(a.q, b.q) } }
+priv fn TubeStage.nearer(a: TubeStage, b: TubeStage) -> TubeStage { TubeStage { gain: nearer(a.gain, b.gain), bias: nearer(a.bias, b.bias), low_hz: nearer(a.low_hz, b.low_hz), high_hz: nearer(a.high_hz, b.high_hz) } }
+priv fn ToneParts.nearer(a: ToneParts, b: ToneParts) -> ToneParts { ToneParts { slope: nearer(a.slope, b.slope), treble: nearer(a.treble, b.treble), bass: nearer(a.bass, b.bass), mid: nearer(a.mid, b.mid), c1: nearer(a.c1, b.c1), c2: nearer(a.c2, b.c2), c3: nearer(a.c3, b.c3) } }
+
+priv fn AmpSet.nearer(a: AmpSet, b: AmpSet) -> AmpSet {
+    let stages = a.stages
+    for i in 0..3u64 { stages[i] = a.stages[i].nearer(b.stages[i]) }
+    let bumps = a.cab.bumps
+    for i in 0..4u64 { bumps[i] = a.cab.bumps[i].nearer(b.cab.bumps[i]) }
+    AmpSet {
+        drive: nearer(a.drive, b.drive), drive_hz: nearer(a.drive_hz, b.drive_hz), tight_hz: nearer(a.tight_hz, b.tight_hz), bright: nearer(a.bright, b.bright)
+        stages, tone: a.tone.nearer(b.tone)
+        bass: nearer(a.bass, b.bass), mid: nearer(a.mid, b.mid), treble: nearer(a.treble, b.treble), presence_db: nearer(a.presence_db, b.presence_db)
+        power: nearer(a.power, b.power), sag: nearer(a.sag, b.sag), level: nearer(a.level, b.level), spring: nearer(a.spring, b.spring)
+        cab: Cabinet { low: a.cab.low.nearer(b.cab.low), bumps, top_hz: nearer(a.cab.top_hz, b.cab.top_hz), top_q: nearer(a.cab.top_q, b.cab.top_q), end_hz: nearer(a.cab.end_hz, b.cab.end_hz), share: nearer(a.cab.share, b.cab.share) }
+    }
+}
+
+/// The share of a one-pole low-pass at four times the rate.
+priv fn pole(hz: f32) -> f32 { 1.0 - std.f32.exp(-std.f32.TAU * hz / FAST_RATE) }
+
+priv fn AmpSet.filters(a: AmpSet) -> AmpFilters {
+    let f = AmpFilters { pedal_high: pole(a.drive_hz), tight: pole(a.tight_hz), presence: coefs(.HighShelf, 2800.0 / 4.0, a.presence_db, 0.6) }
+    for i in 0..3u64 {
+        f.low[i] = pole(a.stages[i].low_hz)
+        f.high[i] = pole(a.stages[i].high_hz)
+        f.rest[i] = tube_rest(a.stages[i].bias)
+    }
+    a.set_tone(mut f)
+    f.cab[0] = coefs(.HighPass, a.cab.low.hz, 0.0, a.cab.low.q)
+    for i in 0..4u64 { f.cab[i + 1] = coefs(.Peak, a.cab.bumps[i].hz, a.cab.bumps[i].db, a.cab.bumps[i].q) }
+    f.cab[5] = coefs(.LowPass, a.cab.top_hz, 0.0, a.cab.top_q)
+    f.cab[6] = coefs(.LowPass, a.cab.end_hz, 0.0, 0.70710678)
+    f
+}
+
+/// The passive network of three pots behind most guitar amps, in which each control moves what the others do (Yeh and Smith,
+/// "Discretization of the '59 Fender Bassman Tone Stack", 2006), made digital with the bilinear transform. It has slow
+/// poles for so high a rate, hence the double precision.
+priv fn AmpSet.set_tone(a: AmpSet, mut f: AmpFilters) {
+    let (l, m, t) = (a.bass.to_f64(), a.mid.to_f64(), a.treble.to_f64())
+    let (r1, r2, r3, r4) = (a.tone.treble.to_f64(), a.tone.bass.to_f64(), a.tone.mid.to_f64(), a.tone.slope.to_f64())
+    let (c1, c2, c3) = (a.tone.c1.to_f64(), a.tone.c2.to_f64(), a.tone.c3.to_f64())
+    let (c12, c13, c23, c123) = (c1 * c2, c1 * c3, c2 * c3, c1 * c2 * c3)
+    let n1 = t * c1 * r1 + m * c3 * r3 + l * r2 * (c1 + c2) + r3 * (c1 + c2)
+    let n2 = t * r1 * r4 * (c12 + c13) - m * m * r3 * r3 * (c13 + c23) + m * (c13 * r1 * r3 + r3 * r3 * (c13 + c23)) + l * (c12 * r1 * r2 + r2 * r4 * (c12 + c13)) + l * m * r2 * r3 * (c13 + c23) + c12 * r1 * r3 + r3 * r4 * (c12 + c13)
+    let n3 = c123 * (l * m * r2 * r3 * (r1 + r4) + (m - m * m) * r3 * r3 * (r1 + r4) + t * (1.0 - m) * r1 * r3 * r4 + t * l * r1 * r2 * r4)
+    let d1 = c1 * r1 + c1 * r3 + c2 * r3 + c2 * r4 + c3 * r4 + m * c3 * r3 + l * r2 * (c1 + c2)
+    let d2 = m * (c13 * r1 * r3 - c23 * r3 * r4 + r3 * r3 * (c13 + c23)) + l * m * r2 * r3 * (c13 + c23) - m * m * r3 * r3 * (c13 + c23) + l * (c12 * r2 * r4 + c12 * r1 * r2 + r2 * r4 * (c13 + c23)) + r1 * r4 * (c12 + c13) + r3 * r4 * (c12 + c13 + c23) + c12 * r1 * r3
+    let d3 = c123 * (l * m * r2 * r3 * (r1 + r4) + (m - m * m) * r3 * r3 * (r1 + r4) + (1.0 - m) * r1 * r3 * r4 + l * r1 * r2 * r4)
+    let c = 2.0 * FAST_RATE.to_f64()
+    let (x1, x2, x3) = (n1 * c, n2 * c * c, n3 * c * c * c)
+    let (y1, y2, y3) = (d1 * c, d2 * c * c, d3 * c * c * c)
+    let over = 1.0 / (1.0 + y1 + y2 + y3)
+    f.tone_b = [(x1 + x2 + x3) * over, (x1 - x2 - 3.0 * x3) * over, (3.0 * x3 - x1 - x2) * over, (x2 - x1 - x3) * over]
+    f.tone_a = [(3.0 + y1 - y2 - 3.0 * y3) * over, (3.0 - y1 - y2 + 3.0 * y3) * over, (1.0 - y1 + y2 - y3) * over]
+}
+
+/// The gains an `AmpSet` leads to.
+priv fn AmpSet.gains(a: AmpSet) -> AmpGains { AmpGains { drive: a.drive, bright: a.bright, stages: [a.stages[0].gain, a.stages[1].gain, a.stages[2].gain], power: a.power, level: a.level, cab: a.cab.share, spring: a.spring } }
+
+/// Moves the gains by a frame.
+@inline
+priv fn AmpGains.ease(mut g: AmpGains, a: AmpSet) {
+    g.drive += (a.drive - g.drive) * 0.02
+    g.bright += (a.bright - g.bright) * 0.02
+    for i in 0..3u64 { g.stages[i] += (a.stages[i].gain - g.stages[i]) * 0.02 }
+    g.power += (a.power - g.power) * 0.02
+    g.level += (a.level - g.level) * 0.02
+    g.cab += (a.cab.share - g.cab) * 0.02
+    g.spring += (a.spring - g.spring) * 0.02
+}
+
+/// One sample at four times the rate, from the pedal's input to the output transformer.
+@inline
+priv fn AmpSide.play(mut s: AmpSide, f: AmpFilters, g: AmpGains, stages: [TubeStage; 3], power: f32, input: f32) -> f32 {
+    // The pedal adds what it clips to what it gets, without the lows, and takes the edge off both.
+    s.pedal_low += (input - s.pedal_low) * 0.0233
+    let clipped = s.pedal.bend((input - s.pedal_low) * g.drive) * 0.45
+    s.pedal_high += (input + clipped - s.pedal_high) * f.pedal_high
+    let x = if g.drive > 0.000001 { s.pedal_high } else { input }
+    s.tight += (x - s.tight) * f.tight
+    x -= s.tight
+    s.bright += (x - s.bright) * 0.0482
+    x += (x - s.bright) * g.bright
+    for i in 0..3u64 {
+        let y = s.tubes[i].bend(x * g.stages[i] + stages[i].bias) - f.rest[i]
+        s.high[i] += (y - s.high[i]) * f.high[i]
+        s.low[i] += (s.high[i] - s.low[i]) * f.low[i]
+        x = s.high[i] - s.low[i]
+        if i == 1 {
+            let z = x.to_f64()
+            let out = f.tone_b[0] * z + s.tone[0]
+            s.tone[0] = f.tone_b[1] * z - f.tone_a[0] * out + s.tone[1]
+            s.tone[1] = f.tone_b[2] * z - f.tone_a[1] * out + s.tone[2]
+            s.tone[2] = f.tone_b[3] * z - f.tone_a[2] * out
+            // Makes up for what the network loses.
+            x = out.to_f32() * 3.0
+        }
+    }
+    let y = s.power.bend(filter(mut s.presence, f.presence, x) * power)
+    s.end += (y - s.end) * 0.38
+    s.end
+}
+
+/// One frame of one side, without the spring.
+@inline
+priv fn AmpSide.run(mut s: AmpSide, f: AmpFilters, g: AmpGains, now: AmpSet, input: f32) -> f32 {
+    let (a, b) = halves_wide(mut s.up, input, input)
+    let (a0, a1) = halves_short(mut s.up2, a, a)
+    let (b0, b1) = halves_short(mut s.up2, b, b)
+    // The supply gives way under load and recovers slowly.
+    let power = g.power / (1.0 + now.sag * s.load)
+    let w0 = s.play(f, g, now.stages, power, a0)
+    let w1 = s.play(f, g, now.stages, power, a1)
+    let w2 = s.play(f, g, now.stages, power, b0)
+    let w3 = s.play(f, g, now.stages, power, b1)
+    let heavy = w3.abs()
+    s.load += (heavy - s.load) * if heavy > s.load { 0.004 } else { 0.0003 }
+    let (c1, c0) = halves_short(mut s.down2, w1, w0)
+    let (d1, d0) = halves_short(mut s.down2, w3, w2)
+    let (e1, e0) = halves_wide(mut s.down, (d0 + d1) * 0.5, (c0 + c1) * 0.5)
+    let x = (e0 + e1) * 0.5
+    let y = x
+    for i in 0..7u64 { y = filter(mut s.cab[i], f.cab[i], y) }
+    (x + (y - x) * g.cab) * g.level
+}
+
+/// The tubes of a side that has long been idling.
+priv fn AmpSet.fresh(a: AmpSet) -> AmpSide {
+    let s = AmpSide { pedal: idle(0.0), power: idle(0.0) }
+    for i in 0..3u64 { s.tubes[i] = idle(a.stages[i].bias) }
+    s
+}
+
+pub fn run_amp(mut s: AmpState, p: AmpParams, mut space: [f32], mut l: [f32], mut r: [f32]) {
+    if !p.on && s.mix < 0.0001 {
+        if s.warm { s = AmpState {} }
+        return
+    }
+    let loudest: f32 = 0.0
+    let twins = true
+    for i in 0..l.len() {
+        loudest = std.f32.max(loudest, std.f32.max(l[i].abs(), r[i].abs()))
+        twins = twins && l[i] == r[i]
+    }
+    // Nothing goes in and nothing has come out for a while: it rests until something does.
+    let hushed = loudest < AMP_HUSH
+    if hushed && s.warm && s.quiet >= AMP_REST { s = AmpState { mix: if p.on { 1.0 } else { 0.0 } } }
+    if hushed && !s.warm && s.mix == (if p.on { 1.0 } else { 0.0 }) { return }
+    let want = p.parts()
+    if !s.warm {
+        s.warm = true
+        s.want = want
+        s.now = want
+        s.filters = want.filters()
+        s.gains = want.gains()
+        s.left = want.fresh()
+    } else if s.want != want {
+        s.want = want
+        s.moving = AMP_STEPS
+    }
+    if !twins && !s.apart {
+        s.apart = true
+        s.right = s.left
+    }
+    let on = if p.on { 1.0 } else { 0.0 }
+    let springs = space.len() >= SPACE_LEN
+    let most: f32 = 0.0
+    let differ: f32 = 0.0
+    for i in 0..l.len() {
+        if i % AMP_STEP == 0 && s.moving > 0 {
+            s.moving -= 1
+            s.now = if s.moving == 0 { s.want } else { s.now.nearer(s.want) }
+            s.filters = s.now.filters()
+        }
+        s.gains.ease(s.now)
+        s.mix = approach(s.mix, on, EASE, 0.0001)
+        let x = s.left.run(s.filters, s.gains, s.now, amp_input(l[i]))
+        let y = if s.apart { s.right.run(s.filters, s.gains, s.now, amp_input(r[i])) } else { x }
+        differ = std.f32.max(differ, (x - y).abs())
+        if springs && (s.want.spring > 0.0 || s.spring.at > 0) {
+            let wet = s.spring.shake(mut space, (x + y) * 0.5) * s.gains.spring
+            x += wet
+            y += wet
+        }
+        most = std.f32.max(most, std.f32.max(x.abs(), y.abs()))
+        l[i] = std.f32.lerp(l[i], x, s.mix)
+        r[i] = std.f32.lerp(r[i], y, s.mix)
+    }
+    if s.spring.at > 0 && s.want.spring == 0.0 && s.gains.spring < 0.000001 { s.spring = SpringState {} }
+    s.quiet = if most < AMP_QUIET { std.num.min(s.quiet + l.len().to_u32(), AMP_REST) } else { 0 }
+    s.alike = if twins && differ < 0.000003 { std.num.min(s.alike + l.len().to_u32(), AMP_REST) } else { 0 }
+    if s.alike >= AMP_REST { s.apart = false }
+}
+
+/// What is no number stays none: whoever calls this looks for it.
+@inline
+priv fn amp_input(x: f32) -> f32 { if x > AMP_MOST { AMP_MOST } else if x < -AMP_MOST { -AMP_MOST } else { x } }
+
+/// Two springs side by side. The high end of a sound travels slower along a spring than the low end, up to a limit, which a
+/// row of allpass filters over several frames each imitates (Abel, Berners, Costello and Smith, 2006). `at` counts the frames written.
+@repr(C) @derive(Copy)
+priv struct SpringState { at: u64 = 0, low: f32 = 0.0, high: f32 = 0.0, loss: [f32; 2] = [0.0f32; 2], out: f32 = 0.0, out2: f32 = 0.0 }
+
+priv const SPRING_LINE: u64 = 4096
+priv const SPRING_COILS: u64 = 40
+priv const SPRING_COIL: u64 = 8
+priv const SPRING_SPAN: u64 = SPRING_LINE + SPRING_COILS * SPRING_COIL
+pub const SPRING_LEN: u64 = SPRING_SPAN * 2
+/// How far apart the frames of the filters are, which sets the limit, 4 and 4.8 kHz, and how long each spring is.
+priv const SPRING_STEPS: [u64; 2] = [6, 5]
+priv const SPRING_BACK: [u64; 2] = [1531, 1907]
+/// How strongly the filters spread, and what is left after a round: it falls by 60 dB in about 2 seconds.
+priv const SPRING_SPREAD: f32 = 0.6
+priv const SPRING_KEEP: [f32; 2] = [0.92, 0.9]
+
+priv fn SpringState.shake(mut s: SpringState, mut space: [f32], input: f32) -> f32 {
+    s.low += (input - s.low) * 0.035
+    s.high += (input - s.low - s.high) * 0.42
+    let sum: f32 = 0.0
+    for k in 0..2u64 {
+        let base = SPRING_AT + k * SPRING_SPAN
+        let y = if SPRING_BACK[k] > s.at { 0.0 } else { space[base + ((s.at - SPRING_BACK[k]) & (SPRING_LINE - 1))] }
+        s.loss[k] += (y - s.loss[k]) * 0.7
+        let x = s.high - s.loss[k] * SPRING_KEEP[k]
+        let coil = base + SPRING_LINE
+        for _ in 0..SPRING_COILS {
+            let old = if SPRING_STEPS[k] > s.at { 0.0 } else { space[coil + ((s.at - SPRING_STEPS[k]) & (SPRING_COIL - 1))] }
+            let held = x - SPRING_SPREAD * old
+            space[coil + (s.at & (SPRING_COIL - 1))] = held
+            x = SPRING_SPREAD * held + old
+            coil += SPRING_COIL
+        }
+        space[base + (s.at & (SPRING_LINE - 1))] = x
+        sum += y
+    }
+    s.at += 1
+    s.out += (sum - s.out) * 0.4
+    s.out2 += (s.out - s.out2) * 0.4
+    s.out2 * 0.4
+}

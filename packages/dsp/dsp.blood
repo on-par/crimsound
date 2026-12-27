@@ -16,15 +16,18 @@ pub struct StripDsp {
     delay: DelayState = DelayState {}
     reverb: ReverbState = ReverbState {}
     tune: TuneState = TuneState {}
+    amp: AmpState = AmpState {}
 }
 
 /// Runs one strip's rack in place on a block and returns the most gain reduction, in dB.
-/// `space` holds the lines of the tuning, delay and reverb, or is empty while the strip has never used them.
+/// `space` holds the lines of the tuning, the amp's spring, delay and reverb, or is empty while the strip has never used them.
 /// Returns NaN after silencing the block and resetting the strip if the audio was not finite.
 pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f32], mut r: [f32]) -> f32 {
     let p = rack.fx
     let eq = p.eq
-    if space.len() >= SPACE_LEN { run_tune(mut st.tune, p.tune, mut space[TUNE_AT..SPACE_LEN], mut l, mut r) }
+    if space.len() >= SPACE_LEN { run_tune(mut st.tune, p.tune, mut space[TUNE_AT..SPRING_AT], mut l, mut r) }
+    // The amp stands for what was recorded, so all that a mixer does to a recording comes after it.
+    run_amp(mut st.amp, p.amp, mut space, mut l, mut r)
     let slope = if eq.on { p.cut.slope } else { 0 }
     run_cut(mut st.cut[0], p.cut.hz, slope > 0, cut_q(0, p.cut.slope), mut l, mut r)
     run_cut(mut st.cut[1], p.cut.hz, slope > 1, cut_q(1, p.cut.slope), mut l, mut r)
@@ -51,7 +54,7 @@ pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f
 pub fn glide(ms: f32) -> f32 { 1.0 - std.f32.exp(-1000.0 / (ms * SAMPLE_RATE.to_f32())) }
 
 @derive(Copy)
-priv enum Shape { LowShelf, Peak, HighShelf, HighPass }
+priv enum Shape { LowShelf, Peak, HighShelf, HighPass, LowPass }
 
 @repr(C) @derive(Copy)
 priv struct Svf { a: f32 = 0.0, b: f32 = 0.0 }
@@ -61,8 +64,8 @@ priv struct Svf { a: f32 = 0.0, b: f32 = 0.0 }
 @repr(C) @derive(Copy)
 pub struct Band { hz: f32 = 0.0, db: f32 = 0.0, q: f32 = 0.0, l: Svf = Svf {}, r: Svf = Svf {} }
 
-@derive(Copy)
-priv struct Coefs { a1: f32, a2: f32, a3: f32, m0: f32, m1: f32, m2: f32 }
+@repr(C) @derive(Copy)
+priv struct Coefs { a1: f32 = 0.0, a2: f32 = 0.0, a3: f32 = 0.0, m0: f32 = 0.0, m1: f32 = 0.0, m2: f32 = 0.0 }
 
 /// Settings move once per this many frames.
 priv const EQ_STEP: u64 = 32
@@ -74,7 +77,7 @@ priv const EQ_GLIDE: f32 = 0.065
 priv fn coefs(shape: Shape, hz: f32, db: f32, q: f32) -> Coefs {
     let a = std.f32.pow(10.0, db / 40.0)
     let warped = std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32())
-    let g = match shape { .LowShelf => warped / std.f32.sqrt(a), .Peak | .HighPass => warped, .HighShelf => warped * std.f32.sqrt(a) }
+    let g = match shape { .LowShelf => warped / std.f32.sqrt(a), .Peak | .HighPass | .LowPass => warped, .HighShelf => warped * std.f32.sqrt(a) }
     let k = if shape is .Peak { 1.0 / (q * a) } else { 1.0 / q }
     let a1 = 1.0 / (1.0 + g * (g + k))
     let a2 = g * a1
@@ -84,11 +87,12 @@ priv fn coefs(shape: Shape, hz: f32, db: f32, q: f32) -> Coefs {
         .Peak => Coefs { a1, a2, a3, m0: 1.0, m1: k * (a * a - 1.0), m2: 0.0 }
         .HighShelf => Coefs { a1, a2, a3, m0: a * a, m1: k * (1.0 - a) * a, m2: 1.0 - a * a }
         .HighPass => Coefs { a1, a2, a3, m0: 1.0, m1: -k, m2: -1.0 }
+        .LowPass => Coefs { a1, a2, a3, m0: 0.0, m1: 0.0, m2: 1.0 }
     }
 }
 
 /// How much a filter with these coefficients raises a frequency, in dB. For the UI, which draws it.
-priv fn Coefs.response_db(c: Coefs, hz: f32) -> f32 {
+priv fn raised_db(c: Coefs, hz: f32) -> f32 {
     let g = c.a2 / c.a1
     let k = (1.0 / c.a1 - 1.0) / g - g
     let w = std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32()) / g
@@ -107,8 +111,8 @@ priv fn cut_q(stage: u64, slope: u32) -> f32 { if slope < 2 { 0.70710678 } else 
 pub fn FxParams.response_db(fx: FxParams, hz: f32) -> f32 {
     let p = fx.eq
     let cut: f32 = 0.0
-    for i in 0..fx.cut.slope.to_u64() { cut += coefs(.HighPass, fx.cut.hz, 0.0, cut_q(i, fx.cut.slope)).response_db(hz) }
-    cut + coefs(.LowShelf, p.low_hz, p.low_db, p.low_q).response_db(hz) + coefs(.Peak, p.mid_hz, p.mid_db, p.mid_q).response_db(hz) + coefs(.HighShelf, p.high_hz, p.high_db, p.high_q).response_db(hz)
+    for i in 0..fx.cut.slope.to_u64() { cut += raised_db(coefs(.HighPass, fx.cut.hz, 0.0, cut_q(i, fx.cut.slope)), hz) }
+    cut + raised_db(coefs(.LowShelf, p.low_hz, p.low_db, p.low_q), hz) + raised_db(coefs(.Peak, p.mid_hz, p.mid_db, p.mid_q), hz) + raised_db(coefs(.HighShelf, p.high_hz, p.high_db, p.high_q), hz)
 }
 
 @inline

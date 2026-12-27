@@ -6,9 +6,10 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-bool vocals_ready(void); // all three are for vocals.m too
+bool vocals_ready(void); // all four are for vocals.m too
 NSURL *vocals_home(void);
 void vocals_set_up(dispatch_block_t then);
+void vocals_renew(void);
 
 static const long long ROOM = 2500000000; // what it takes at its peak, with some to spare
 static _Atomic pid_t running;             // the script, and with it its process group
@@ -37,6 +38,15 @@ static NSString *setup_script(void) {
         if ([NSFileManager.defaultManager fileExistsAtPath:script]) return script;
     }
     return nil;
+}
+
+// An installation of an earlier CrimSound has that one's renderer.
+void vocals_renew(void) {
+    NSString *script = setup_script();
+    NSData *ours = script ? [NSData dataWithContentsOfFile:[script.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"render.py"]] : nil;
+    NSString *there = [vocals_home().path stringByAppendingPathComponent:@"render.py"];
+    if (!ours.length || [ours isEqualToData:[NSData dataWithContentsOfFile:there]]) return;
+    if (![ours writeToFile:there atomically:YES]) daw_log("warn", "vocals.renew", 0, "the renderer of an earlier version stays");
 }
 
 // Bash alone would leave the download it waits for. NSTask gives each task a group of its own.

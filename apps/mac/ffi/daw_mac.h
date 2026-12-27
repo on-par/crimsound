@@ -50,7 +50,9 @@ void daw_app_lyric_open(const uint8_t *data, size_t len);
 int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
 // Sing on this Mac, in the background. `job` is the caller's number for what comes of it.
 void daw_app_sing_phrases(uint64_t job, const uint8_t *data, size_t len);
-void daw_app_vocal(uint64_t job, const uint8_t *score, size_t len);
+// Asks for the words and the voice. With `wav`, a path, it converts that file
+// instead, and `score` is "FIRST COUNT", which frames of it; with neither it asks for a file.
+void daw_app_vocal(uint64_t job, const uint8_t *score, size_t len, const uint8_t *wav, size_t wav_len);
 // The path of the next WAV that was sung, and its length, which is 0 if there is none. `part` counts the job's phrases
 // from 0. All parts of a job come at once.
 int64_t daw_app_next_vocal(uint64_t *job, uint64_t *part, uint8_t *out, size_t cap);

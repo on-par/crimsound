@@ -347,11 +347,16 @@ static void run_track(Mix *m, uint32_t t) {
     PluginTime now = time_behind(c, 0, autos);
     clips_mix(t, c->pos, c->rolling, c->offline, l, r, n);
     if (!c->offline) monitor_mix(t, c, l, r, n);
-    midi_render(t, &now, GET(b->mute) && !(plan->taps[t] & TAP_PRE), l, r, n);
+    const bool early = m->taps && m->taps->early_l[t];
+    midi_render(t, &now, GET(b->mute) && !(plan->taps[t] & TAP_PRE) && !early, l, r, n);
     line_run(&wait_lines[t], plan->waits[t], l, r, n);
     run_rack(plan, t, c, autos, l, r, n);
     if (plan->taps[t]) keep_key(plan, t, c, autos, l, r, n);
     line_run(&pad_lines[t], plan->pads[t], l, r, n);
+    if (early) {
+        memcpy(m->taps->early_l[t], l, n * sizeof *l);
+        memcpy(m->taps->early_r[t], r, n * sizeof *r);
+    }
     now = time_behind(c, plan->faders[t], autos);
     scale_ramped(r, &(float){b->cur_open}, m->heard.open[t], n);
     scale_ramped(l, &b->cur_open, m->heard.open[t], n);

@@ -195,6 +195,14 @@ Right-click, two-finger click or Control-click a header or a strip in the mixer 
 
 The number in a track's header is on the track's colour. Click it, or the colour beside the name of a track or group in the inspector, to choose another one. With several tracks selected they all get it. The colour stays with the track wherever it moves, is saved with the project, and shows on the iPhone too.
 
+### Freezing and bouncing
+
+**Track > Freeze Track** renders a track with its instrument, rack and plugins into a file in the project's folder, and plays that instead. Its plugins are let go of, which frees the processor and memory they took. Volume, pan, mute, sends and their automation work as before. A frozen track has a snowflake in its header: click it, or choose the command again, to unfreeze, and its clips, plugins and settings are as they were. Changing any of them on a frozen track asks to unfreeze it first. After a tempo change, and if a file is missing, it is made again as soon as the song stops. A sidechain in a frozen track stays as it was when it was frozen. The iPhone plays the file, so it also has what plugins do.
+
+**Track > Bounce in Place...** (Opt+B) makes a new audio track of the selected clips, or of the whole track if none is selected, with or without rack and plugins. The new track gets the volume, pan and sends of the old one, whose clips are muted, removed or kept, as you choose. Echoes and reverb ring out in both.
+
+Both show how far they are, with a button to cancel. Nothing can play or be changed meanwhile.
+
 ### Groups
 
 **Track > Group Tracks** (Cmd+G) puts the selected tracks, audio and MIDI alike, into a group with a strip of its own: fader, pan, mute, solo, meter, rack, plugins, sends and automation. Compress the group and you compress the sum of its tracks, while each keeps its own notes, clips and effects.

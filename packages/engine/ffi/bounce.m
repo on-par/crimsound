@@ -22,6 +22,7 @@
 
 typedef struct {
     uint32_t bus;
+    bool early;      // before the fader
     char path[1024], raw_path[1024];
     Sink *sink;
     FILE *raw;       // the audio before normalizing
@@ -130,8 +131,9 @@ static void render(Clock *c, uint32_t n) {
     float l[CHUNK], r[CHUNK];
     for (uint32_t i = 0; i < file_count; i++) {
         if (files[i]->bus == DAW_BUS_MASTER) continue;
-        taps.l[files[i]->bus] = files[i]->l;
-        taps.r[files[i]->bus] = files[i]->r;
+        float **to_l = files[i]->early ? taps.early_l : taps.l, **to_r = files[i]->early ? taps.early_r : taps.r;
+        to_l[files[i]->bus] = files[i]->l;
+        to_r[files[i]->bus] = files[i]->r;
     }
     engine_render_offline(c, &taps, l, r, n);
     const Plan *plan = plan_now();
@@ -456,8 +458,10 @@ void daw_bounce_clear(void) {
     if (!running) free_files();
 }
 
-int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len) {
-    if (running || bus >= DAW_BUSES || file_count == DAW_BUSES || path_len == 0 || path_len >= sizeof files[0]->path) {
+int32_t daw_bounce_add(uint32_t wanted, const uint8_t *path, size_t path_len) {
+    const bool early = wanted & DAW_BEFORE_FADER;
+    const uint32_t bus = wanted & ~DAW_BEFORE_FADER;
+    if (running || bus >= (early ? DAW_MAX_TRACKS : DAW_BUSES) || file_count == DAW_BUSES || path_len == 0 || path_len >= sizeof files[0]->path) {
         daw_log("warn", "bounce.add", running ? DAW_ERR_BUSY : DAW_ERR_LIMIT, "no such bus, or an unusable path");
         return running ? DAW_ERR_BUSY : DAW_ERR_LIMIT;
     }
@@ -467,6 +471,7 @@ int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len) {
         return DAW_ERR_NO_MEMORY;
     }
     f->bus = bus;
+    f->early = early;
     memcpy(f->path, path, path_len);
     files[file_count++] = f;
     return 0;

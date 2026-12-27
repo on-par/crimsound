@@ -83,7 +83,8 @@ pub fn mark_insert(mut s: State, bus: u64, ix: u64) {
 /// another one, which is then a state of its own. Otherwise it takes the place of the last, also in the
 /// steps that name that: automation or a control in the lanes had moved it since.
 priv fn collect_state(mut s: State, bus: u64, ix: u64, change: bool) needs { Audio, std.sys.Stdio } {
-    if s.strip(bus).inserts[ix].status != 0 { return }
+    // What a frozen track has is what its file was made from.
+    if s.strip(bus).inserts[ix].status != 0 || s.strip(bus).frozen != "" { return }
     let slot = s.strip(bus).inserts[ix].slot
     match insert_state(bus, slot) {
         .Ok(text) => {
@@ -116,7 +117,7 @@ pub fn keep_leaving(mut s: State, text: str) needs { Audio, std.sys.Stdio } {
 
 /// Makes a step of what the user did in a plugin's editor, once it is over or at once with `now`.
 priv fn take_change(mut s: State, bus: u64, ix: u64, now: bool) needs { Audio, std.sys.Stdio } {
-    if s.strip(bus).inserts[ix].status != 0 { return }
+    if s.strip(bus).inserts[ix].status != 0 || s.strip(bus).frozen != "" { return }
     let slot = s.strip(bus).inserts[ix].slot
     let how = Audio.plugin_settled(bus.to_u32(), slot.to_u32(), if now { 1 } else { 0 })
     if how == 0 { return }
@@ -140,10 +141,10 @@ pub fn flush_inserts(mut s: State) needs { Audio, std.sys.Stdio } {
     read_plugin_edits(mut s)
 }
 
-/// Gives the strips, just taken from a step, their plugins. `was` is where those were. One that is in both
+/// Gives the strips, just taken from a step, their plugins. `all` is where those were. One that is in both
 /// runs on, moved if need be and with its state put back if that was another one. True if any came, went or
 /// moved.
-pub fn reseat(mut s: State, was: Vec<Seat>) -> bool needs { Audio } {
+pub fn reseat(mut s: State, all: Vec<Seat>) -> bool needs { Audio } {
     for bus in s.buses() {
         for ix in 0..s.strip(bus).inserts.len() {
             let (uid, key) = read_mark(s.strip(bus).inserts[ix].state) ?? (0, 0)
@@ -151,7 +152,18 @@ pub fn reseat(mut s: State, was: Vec<Seat>) -> bool needs { Audio } {
             change_strip(mut s, bus) { mut t => { t.inserts[ix].uid = uid; t.inserts[ix].key = key; t.inserts[ix].state = state.clone() } }
         }
     }
-    let wanted = s.seats()
+    // Those let go of for a frozen track have nothing to hand over.
+    let resting = [w.insert.uid for w in all if w.insert.status == PLUGIN_RESTS]
+    for bus in s.buses() {
+        for ix in 0..s.strip(bus).inserts.len() {
+            if !resting.contains(s.strip(bus).inserts[ix].uid) { continue }
+            let state = s.strip(bus).inserts[ix].state.clone()
+            for w in all { if w.insert.uid == s.strip(bus).inserts[ix].uid && state == "" { state = w.insert.state.clone() } }
+            change_strip(mut s, bus) { mut t => { t.inserts[ix].status = PLUGIN_RESTS; t.inserts[ix].state = state.clone() } }
+        }
+    }
+    let was = [w.clone() for w in all if w.insert.status != PLUGIN_RESTS]
+    let wanted = [w.clone() for w in s.seats() if w.insert.status != PLUGIN_RESTS]
     let stays = [seat_of(wanted, w.insert.uid).is_some() for w in was]
     let at = [(w.bus, w.insert.slot) for w in was]
     for i in 0..was.len() { if !stays[i] { Audio.plugin_remove(at[i].0.to_u32(), at[i].1.to_u32()) } }

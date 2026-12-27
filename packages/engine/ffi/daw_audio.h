@@ -262,7 +262,9 @@ typedef struct {
 } DawBounce;
 
 // Also forgets files added earlier but never started. `bus` DAW_BUS_MASTER is the full mix; a track, a group or
-// return is taken after its fader, before the master.
+// return is taken after its fader, before the master. With DAW_BEFORE_FADER a track is taken before its mute, solo, fader
+// and sends, so also if it is not heard.
+#define DAW_BEFORE_FADER 0x10000u
 void daw_bounce_clear(void);
 int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len);
 int32_t daw_bounce_start(const DawBounceSpec *spec);

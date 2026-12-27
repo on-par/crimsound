@@ -92,7 +92,15 @@ priv fn show_sheet(mut s: State, draft: str) needs { Audio } {
     s.compose.bar = s.bar_here()
     s.compose.editing_sheet = true
     s.compose.editing_draft = draft != ""
-    Audio.lyric_open(std.bytes.of_str(std.json.encode(LyricSheet { draft: draft.clone(), ..song_sheet(s) })))
+    Audio.lyric_open(std.bytes.of_str(std.json.encode(draft_sheet(s, draft))))
+}
+
+/// What the editor opens with. A draft for a track of its own comes with a melody to start from.
+pub fn draft_sheet(s: State, draft: str) -> LyricSheet {
+    if draft == "" || s.compose.song_target.is_some() { return LyricSheet { draft: draft.clone(), ..song_sheet(s) } }
+    let (root, scale) = song_key(s.session)
+    let notes = [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity } for n in sketch_melody(draft, root, scale)]
+    LyricSheet { lyrics: draft.clone(), notes, vocals: s.lab(.Vocals) }
 }
 
 /// Where a draft goes: over the words of the selected clip, or else to a track of its own. A clip without words, such
@@ -181,8 +189,9 @@ pub struct VocalPhrase { score: str, words: str, frame: u64, sings: u64 }
 /// Cut only between syllables. Never start a new render in the middle of a held vowel.
 pub fn vocal_phrases(s: State, c: MidiClip, first: u64, stop: u64) -> Vec<VocalPhrase> {
     let words = syllables(c.lyrics)
+    let written = hyphened(c.lyrics)
     let batch: Vec<VocalPhrase> = []
-    if stop > c.notes.len() || stop > words.len() { return [] }
+    if stop > c.notes.len() || stop > words.len() || written.len() != words.len() { return [] }
     let i = first
     while i < stop {
         if words[i] == "+" { return [] }
@@ -196,9 +205,13 @@ pub fn vocal_phrases(s: State, c: MidiClip, first: u64, stop: u64) -> Vec<VocalP
         }
         while j > i && j < stop && words[j] == "+" { j -= 1 }
         if j == i { return [] }
+        // Nor in the middle of a word, unless it is too long for one render.
+        let whole = j
+        while whole > i && whole < stop && (words[whole] == "+" || written[whole - 1].ends_with("-")) { whole -= 1 }
+        if whole > i { j = whole }
         let score = song_phrase(s, c, i, j)
         if score == "" { return [] }
-        batch.push(VocalPhrase { score, words: std.text.join([words[k].clone() for k in i..j], " "), frame, sings: s.frames_of(c.start + c.notes[i].start) })
+        batch.push(VocalPhrase { score, words: std.text.join([written[k].clone() for k in i..j], " "), frame, sings: s.frames_of(c.start + c.notes[i].start) })
         i = j
     }
     batch

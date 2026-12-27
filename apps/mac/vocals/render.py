@@ -26,12 +26,46 @@ TIMBRES = {
 }
 
 
+def sung_words(lyrics, known):
+    """What Warble sings on each note. "mem- o- ries" or "mem-o-ries" is looked up as one word, for on
+    their own its syllables would be read as other words. "+" on a note goes to the word's next syllable,
+    "+~" holds the one before. `known` says whether the dictionary has a word."""
+    # The dictionary has no curly apostrophes, and reads "light," as another word than "light".
+    text = lyrics.replace("\u2019", "'").replace("\u2018", "'").replace("-", "- ")
+    out, word = [], []  # places in `out` and syllables of the word under way
+
+    def close():
+        parts = [part for _, part in word]
+        whole = "".join(parts)
+        # Not "oh-oh-oh", nor "well-known", whose parts are words and the whole is none.
+        if len(parts) > 1 and len(set(parts)) > 1 and (known(whole) or not all(map(known, parts))):
+            for at, _ in word:
+                out[at] = "+"
+            out[word[0][0]] = whole
+        word.clear()
+
+    for token in text.split():
+        syllable = token.rstrip("-")
+        if syllable == "+":
+            out.append("+~")
+        elif syllable:
+            syllable = syllable.strip(".,;:!?\"()\u201c\u201d\u2026") or syllable
+            word.append((len(out), syllable.lower()))
+            out.append(syllable)
+        if not token.endswith("-"):
+            close()
+    close()
+    return out
+
+
 def guide(score, lyrics, bank="Chiaki", timbre="natural", mode=None):
+    from warble.g2p.arpabet import ArpabetG2p
     from warble.score import Note, Score, Track
     from warble.sing import sing
 
     rows = [list(map(int, line.split())) for line in score.splitlines()]
-    words = lyrics.split() or ["la"] * len(rows)
+    dictionary = ArpabetG2p().dict
+    words = sung_words(lyrics, lambda w: dictionary.query(w) is not None) or ["la"] * len(rows)
     if len(words) != len(rows):
         raise ValueError(f"Enter {len(rows)} syllables separated by spaces, or leave blank.")
     controls, throat, transpose = TIMBRES[timbre]
@@ -39,6 +73,9 @@ def guide(score, lyrics, bank="Chiaki", timbre="natural", mode=None):
     # At 120 BPM, Warble's 480 ticks per beat give exactly 50 project frames per tick.
     for (start, end, pitch), word in zip(rows, words):
         pos = round(start / 50)
+        if word.startswith("+") and track.notes:
+            # Warble only goes on with a word where its last note ends, so a word is sung through its rests.
+            track.notes[-1].duration = pos - track.notes[-1].position
         note = Note(word, pitch + transpose, pos, round(end / 50) - pos)
         note.controls.update(controls)
         track.notes.append(note)

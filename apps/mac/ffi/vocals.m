@@ -75,7 +75,7 @@ static void start_vocal(uint64_t job, NSString *score, NSString *wav, NSString *
     } else if (score.length && !wav.length) {
         NSUInteger count = [score componentsSeparatedByString:@"\n"].count - 1;
         NSAlert *ask = notice(@"Sing the selected melody", [NSString stringWithFormat:
-            @"Enter %lu English syllables separated by spaces. Use + to hold a vowel or leave blank for la.\n\nCredit CHiAKi as “Vocal: CHiAKi (DiffSinger)”, or as guide vocal if converted.", (unsigned long)count]);
+            @"Enter %lu English syllables: spaces between words, hyphens inside them (to-mor-row). Use + to hold a vowel or leave blank for la.\n\nCredit CHiAKi as “Vocal: CHiAKi (DiffSinger)”, or as guide vocal if converted.", (unsigned long)count]);
         NSView *panel = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 350, 58)];
         NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 34, 350, 24)];
         field.placeholderString = @"One syllable per note";

@@ -3,6 +3,10 @@
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+bool vocals_ready(void); // vocals_setup.m
+NSURL *vocals_home(void);
+void vocals_set_up(dispatch_block_t then);
+
 static NSTask *render;
 
 static NSAlert *notice(NSString *title, NSString *detail) {
@@ -31,14 +35,13 @@ static void start_vocal(NSString *score, NSArray *batch, NSUInteger index, NSURL
         return;
     }
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *base = [fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
-    NSURL *home = [base URLByAppendingPathComponent:@"CrimSound/Vocals"];
-    NSURL *python = [home URLByAppendingPathComponent:@"env/bin/python"];
-    NSString *script = [home URLByAppendingPathComponent:@"render.py"].path;
-    if (![fm isExecutableFileAtPath:python.path] || ![fm fileExistsAtPath:script]) {
-        [notice(@"Local vocals need setup", @"Run apps/mac/vocals/setup.sh from the CrimSound checkout first.") runModal];
+    if (!vocals_ready()) {
+        vocals_set_up(^{ start_vocal(score, batch, index, folder); });
         return;
     }
+    NSURL *home = vocals_home();
+    NSURL *python = [home URLByAppendingPathComponent:@"env/bin/python"];
+    NSString *script = [home URLByAppendingPathComponent:@"render.py"].path;
     NSString *lyrics = @"", *voice = @"", *wav = @"";
     BOOL convert = YES;
     if (preset) {

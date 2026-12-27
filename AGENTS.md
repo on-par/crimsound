@@ -48,8 +48,8 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi_input.m` |
 | `apps/mac/src/record` | Inputs, arming, monitoring, takes | `input.m`, `record.c`, `monitor.c` |
 | `apps/mac/src/synth` | The instrument's page in the rack | |
-| `apps/mac/src/rack` | The effects' controls and pictures. `scope` reads the sound before and after the EQ for the spectrum behind its curve | |
-| `apps/mac/src/mixer` | Mixer, inspector, mastering, and the output device the master plays to (`output`) | |
+| `apps/mac/src/rack` | The effects' controls and pictures. `scope` reads the sound before and after the EQ for the spectrum behind its curve, and `master_units_view` is the page for the bands and the width | |
+| `apps/mac/src/mixer` | Mixer, inspector, mastering, the song that the mix is compared with (`reference`), and the output device the master plays to (`output`) | |
 | `apps/mac/src/plugins` | Audio Units and VST3 in their slots | `plugins.m`, `plugin_*.m`, `vst3_*` |
 | `apps/mac/src/export` | Export and its presets, and listening to the mix (`mix_check`), which renders as an export does, into numbers and no file | |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |

@@ -37,7 +37,7 @@ typedef struct {
 } Bus;
 
 typedef struct {
-    _Atomic float peak[2], rms[2], reduction, pitch, note, gate, ess;
+    _Atomic float peak[2], rms[2], reduction, pitch, note, gate, ess, bands[4];
     float mean_sq[2]; // writer thread only
 } Meter;
 
@@ -177,8 +177,9 @@ static void run_rack(const Plan *plan, uint32_t bus, const Clock *c, const Autos
         if (seen) scope_add(heard, heard + (to - from), to - from);
         if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
         else raise_peak(&meters[bus].reduction, reduction);
-        float gate, ess;
-        daw_dsp_dynamics(b->state, &gate, &ess);
+        float gate, ess, bands[4];
+        daw_dsp_dynamics(b->state, &gate, &ess, bands, 4);
+        for (int k = 0; k < 4; k++) raise_peak(&meters[bus].bands[k], bands[k]);
         raise_peak(&meters[bus].gate, gate);
         raise_peak(&meters[bus].ess, ess);
     }
@@ -593,4 +594,5 @@ void daw_audio_take_levels(uint32_t meter, DawLevels *out) {
     out->note = atomic_exchange(&m->note, 0.0f);
     out->gate_db = atomic_exchange(&m->gate, 0.0f);
     out->ess_db = atomic_exchange(&m->ess, 0.0f);
+    for (int k = 0; k < 4; k++) out->bands_db[k] = atomic_exchange(&m->bands[k], 0.0f);
 }

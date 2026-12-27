@@ -2,6 +2,7 @@
 // half fills blocks of 100 ms, which reach the UI thread through a ring.
 #include "internal.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +15,21 @@ static DawSizes sizes;
 static _Atomic uint32_t settings[MAX_LIMITER_WORDS];
 static _Atomic float reduction;
 static _Atomic uint32_t faults;
+
+static struct {
+    _Atomic bool on;
+    _Atomic float gain;
+    float blend, level; // audio thread only: how much of it is heard, and how loud
+} reference = {.gain = 1};
+#define COMPARE_GLIDE 0.004f // about 5 ms
+
+static struct {
+    pthread_t worker;
+    bool begun;
+    _Atomic int32_t state;
+    char path[1024];
+    Loudness found;
+} measured = {.state = -1};
 
 static LoudnessBlock ring[RING];
 static _Atomic uint32_t head, tail, lost;
@@ -45,6 +61,7 @@ void master_reset(void) {
     memset(tap, 0, sizes.loudness_tap);
 }
 
+uint64_t master_limiter_bytes(void) { return sizes.limiter; }
 uint64_t master_tap_bytes(void) { return sizes.loudness_tap; }
 uint64_t master_stats_bytes(void) { return sizes.loudness_stats; }
 uint64_t master_ear_bytes(void) { return sizes.sound_ear; }
@@ -123,10 +140,101 @@ void master_poll(void) {
 void daw_audio_take_master(DawMaster *out) {
     Loudness now;
     daw_loudness_read(stats, &now);
-    *out = (DawMaster){now.momentary, now.short_term, now.integrated, now.true_peak, now.sample_peak, atomic_exchange(&reduction, 0.0f)};
+    *out = (DawMaster){now.momentary, now.short_term, now.integrated, now.true_peak, now.sample_peak, now.correlation, atomic_exchange(&reduction, 0.0f)};
 }
 
 void daw_audio_reset_loudness(void) {
     read_ring(false);
     memset(stats, 0, sizes.loudness_stats);
+}
+
+void daw_audio_set_reference(uint32_t on, float gain) {
+    atomic_store(&reference.gain, gain);
+    atomic_store(&reference.on, on != 0);
+}
+
+// Audio thread. The mix goes on beside it, and its meters with it.
+void master_compare(const Clock *c, float *l, float *r, uint32_t n) {
+    bool on = atomic_load_explicit(&reference.on, memory_order_relaxed);
+    if (!on && reference.blend == 0) return;
+    float gain = atomic_load_explicit(&reference.gain, memory_order_relaxed), other_l[CHUNK] = {0}, other_r[CHUNK] = {0};
+    if (reference.blend == 0) reference.level = gain;
+    clips_mix(DAW_REFERENCE, c->pos, c->rolling, false, other_l, other_r, n);
+    for (uint32_t i = 0; i < n; i++) {
+        reference.blend += ((on ? 1 : 0) - reference.blend) * COMPARE_GLIDE;
+        reference.level += (gain - reference.level) * COMPARE_GLIDE;
+        l[i] += (other_l[i] * reference.level - l[i]) * reference.blend;
+        r[i] += (other_r[i] * reference.level - r[i]) * reference.blend;
+    }
+    if (!on && reference.blend < 1e-4f) reference.blend = 0;
+    if (on && reference.blend > 0.9999f) reference.blend = 1;
+}
+
+static int32_t measure_file(const char *path, Loudness *out) {
+    enum { PIECE = 4096 };
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const uint8_t *)path, (CFIndex)strlen(path), false);
+    ExtAudioFileRef file = NULL;
+    OSStatus st = url ? ExtAudioFileOpenURL(url, &file) : kAudio_ParamError;
+    if (url) CFRelease(url);
+    AudioStreamBasicDescription src = {0};
+    UInt32 size = sizeof src;
+    if (st == noErr) st = ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileDataFormat, &size, &src);
+    uint32_t channels = src.mChannelsPerFrame > 1 ? 2 : 1;
+    AudioStreamBasicDescription fmt = {
+        .mSampleRate = DAW_SAMPLE_RATE, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
+        .mBytesPerPacket = 4 * channels, .mFramesPerPacket = 1, .mBytesPerFrame = 4 * channels, .mChannelsPerFrame = channels, .mBitsPerChannel = 32,
+    };
+    if (st == noErr) st = ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof fmt, &fmt);
+    void *ear = calloc(1, sizes.loudness_tap), *all = calloc(1, sizes.loudness_stats);
+    if (st == noErr && (!ear || !all)) st = DAW_ERR_NO_MEMORY;
+    while (st == noErr) {
+        float samples[2 * PIECE], l[PIECE], r[PIECE];
+        UInt32 n = PIECE;
+        AudioBufferList list = {1, {{channels, n * 4 * channels, samples}}};
+        st = ExtAudioFileRead(file, &n, &list);
+        if (st != noErr || n == 0) break;
+        for (uint32_t i = 0; i < n; i++) l[i] = samples[i * channels], r[i] = samples[i * channels + channels - 1];
+        LoudnessBlock block;
+        if (daw_loudness_tap(ear, l, n, r, n, &block)) daw_loudness_add(all, &block);
+    }
+    if (st == noErr) {
+        daw_loudness_end(ear, all);
+        daw_loudness_read(all, out);
+    }
+    free(ear);
+    free(all);
+    if (file) ExtAudioFileDispose(file);
+    if (st != noErr) daw_log("error", "loudness.measure", st, path);
+    return st;
+}
+
+static void *measure_work(void *ctx) {
+    (void)ctx;
+    atomic_store(&measured.state, measure_file(measured.path, &measured.found) == 0 ? 1 : -1);
+    return NULL;
+}
+
+void master_wait_measured(void) {
+    if (measured.begun) pthread_join(measured.worker, NULL);
+    measured.begun = false;
+}
+
+int32_t daw_audio_measure_file(const uint8_t *path, size_t path_len) {
+    master_wait_measured();
+    if (path_len == 0 || path_len >= sizeof measured.path) return DAW_ERR_LIMIT;
+    memcpy(measured.path, path, path_len);
+    measured.path[path_len] = 0;
+    atomic_store(&measured.state, 0);
+    int err = pthread_create(&measured.worker, NULL, measure_work, NULL);
+    measured.begun = err == 0;
+    if (!err) return 0;
+    atomic_store(&measured.state, -1);
+    daw_log("error", "loudness.measure", err, "no thread to measure on");
+    return err;
+}
+
+int32_t daw_audio_file_measured(DawMaster *out) {
+    int32_t state = atomic_load(&measured.state);
+    if (state == 1) *out = (DawMaster){measured.found.momentary, measured.found.short_term, measured.found.integrated, measured.found.true_peak, measured.found.sample_peak, measured.found.correlation, 0};
+    return state;
 }

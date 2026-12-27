@@ -36,8 +36,8 @@ float daw_dsp_strip(void *state, const void *params, float tempo, float *space, 
                     const float *comp_key, size_t comp_len, const float *gate_key, size_t gate_len);
 // What the tuning in a rack hears and the note it moves that to, as MIDI notes, or 0. On the audio thread.
 void daw_dsp_pitch(const void *state, float *pitch, float *note);
-// The most that the gate and the de-esser took away in the last call of daw_dsp_strip, in dB. On the audio thread.
-void daw_dsp_dynamics(const void *state, float *gate, float *ess);
+// The most that the gate, the de-esser and the four bands' compressor took away in the last call of daw_dsp_strip, in dB. On the audio thread.
+void daw_dsp_dynamics(const void *state, float *gate, float *ess, float *bands, size_t count);
 // packages/dsp/tune.blood: the delay a rack's settings cause, if it has its `space`.
 uint32_t daw_dsp_latency(const void *params);
 
@@ -59,14 +59,17 @@ float daw_auto_value(uint32_t kind, uint32_t param, float height);
 // packages/dsp/limiter.blood, called on the audio thread, and the delay its settings cause.
 float daw_limiter(void *state, const void *params, float *l, size_t l_len, float *r, size_t r_len);
 uint32_t daw_limiter_latency(const void *params);
+// The same with settings of its own, to bring a mix to a loudness, never on the audio thread. The state begins as zeros.
+void daw_limiter_to(void *state, float drive_db, float ceiling_db, float *l, size_t l_len, float *r, size_t r_len);
+uint32_t daw_limiter_to_latency(void);
 
 // packages/dsp/loudness.blood. The tap runs on the audio thread; it is true when a block of 100 ms is in `out`.
 typedef struct {
     double left, right;
-    float true_peak, sample_peak;
+    float true_peak, sample_peak, correlation;
 } LoudnessBlock;
 typedef struct {
-    float momentary, short_term, integrated, true_peak, sample_peak;
+    float momentary, short_term, integrated, true_peak, sample_peak, correlation;
 } Loudness;
 bool daw_loudness_tap(void *tap, const float *l, size_t l_len, const float *r, size_t r_len, LoudnessBlock *out);
 void daw_loudness_add(void *stats, const LoudnessBlock *block);
@@ -218,6 +221,10 @@ void master_limit(const PluginTime *now, float *l, float *r, uint32_t n); // fol
 void master_listen(const float *l, const float *r, uint32_t n);
 uint32_t master_latency(void);
 void master_poll(void);
+// Audio thread: fades between the mix and the reference, whose place in time is `c`'s.
+void master_compare(const Clock *c, float *l, float *r, uint32_t n);
+void master_wait_measured(void); // only for shutdown
+uint64_t master_limiter_bytes(void);
 uint64_t master_tap_bytes(void);
 uint64_t master_stats_bytes(void);
 

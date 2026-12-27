@@ -1,0 +1,184 @@
+/// What an export does to reach a loudness and to round to whole numbers, and the reference song, in the real engine.
+namespace companion
+
+priv extern service Compared {
+    fn set_reference(on: u32, gain: f32) = "daw_audio_set_reference"
+    fn measure_file(path: [u8]) -> i32 = "daw_audio_measure_file"
+    fn file_measured(mut out: daw.MasterReadout) -> i32 = "daw_audio_file_measured"
+}
+
+priv const SECONDS_6: u64 = 288000
+
+/// One track of six seconds of noise.
+priv fn noise_bench(dir: str) -> Bench needs { Engine, Lab } {
+    let b = bench(dir)
+    let path = "$dir/long.wav"
+    assert Lab.noise(std.bytes.of_str(path), 5, SECONDS_6.to_u32()) == 0
+    let clip = daw.EngineClip {}
+    assert Engine.source_load(std.bytes.of_str(path), mut clip) == 0
+    b.ids[0] = clip.id
+    b.session = plain(b)
+    b.session.sources[0].frames = SECONDS_6
+    b.session.clips = [daw.Clip.of(0, 0, 0, 0, SECONDS_6)]
+    b
+}
+
+priv fn written(b: Bench, buses: Vec<u64>, spec: daw.BounceSpec) -> (daw.BounceStatus, Vec<Vec<f32>>) needs { Engine, Lab } {
+    sync_engine(b.session, b.ids)
+    Engine.bounce_clear()
+    for bus in buses { assert Engine.bounce_add(bus.to_u32(), std.bytes.of_str("${b.dir}/out-$bus.wav")) == 0 }
+    assert Engine.bounce_start(spec) == 0
+    assert Lab.bounced() == 0
+    let now = daw.BounceStatus {}
+    Engine.bounce_status(mut now)
+    let all: Vec<Vec<f32>> = []
+    for bus in buses {
+        let heard = Vec.filled<f32>(SECONDS_6, 9.0)
+        assert Lab.read(std.bytes.of_str("${b.dir}/out-$bus.wav"), mut heard.items.slice_mut(0, SECONDS_6)) == SECONDS_6.to_i64()
+        all.push(heard)
+    }
+    let out: (daw.BounceStatus, Vec<Vec<f32>>) = (now, all)
+    out
+}
+
+/// What the meter says of a file whose sides are the same.
+priv fn loudness_of(x: Vec<f32>) -> daw.Loudness {
+    let tap = daw.LoudnessTap {}
+    let stats = daw.LoudnessStats {}
+    let block = daw.LoudnessBlock {}
+    let at: u64 = 0
+    while at + 480 <= x.len() {
+        if daw.loudness_tap(mut tap, x[at..at + 480], x[at..at + 480], mut block) { daw.loudness_add(mut stats, block) }
+        at += 480
+    }
+    daw.loudness_end(mut tap, mut stats)
+    let now = daw.Loudness {}
+    daw.loudness_read(stats, mut now)
+    now
+}
+
+priv fn rms(x: Vec<f32>) -> f64 {
+    let sum: f64 = 0.0
+    for a in x { sum += a.to_f64() * a.to_f64() }
+    std.f64.sqrt(sum / x.len().to_f64())
+}
+
+/// How much of a frequency is in it, over pieces of 512 frames.
+priv fn share_of(x: Vec<f32>, hz: f64) -> f64 {
+    let k = 2.0 * std.f64.cos(std.f64.TAU * hz / 48000.0)
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    while at + 512 <= x.len() {
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        for i in at..at + 512 { let c = x[i].to_f64() + k * a - b; b = a; a = c }
+        sum += a * a + b * b - k * a * b
+        at += 512
+    }
+    sum
+}
+
+test "an export to a loudness has it, and keeps under its highest peak" {
+    provide { std.sys.Host, Engine, Lab } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = noise_bench(dir.path())
+        let plain_shape: f32 = 0.0
+        // There is room for the first. The other two have to be limited.
+        for (lufs, peak) in [(-14.0f32, -1.0f32), (-14.0, -11.0), (-9.0, -5.5)] {
+            let (now, files) = written(b, [daw.MASTER_BUS, 0], daw.BounceSpec { from: 0, to: SECONDS_6, tail: daw.TAIL_NONE, normalize: daw.NORMALIZE_LOUDNESS, target_lufs: lufs, target_db: peak })
+            let found = loudness_of(files[0])
+            assert (found.integrated - lufs).abs() < 0.2 && found.true_peak <= peak && (peak == -1.0 || found.true_peak > peak - 0.5)
+            assert (now.loudness.integrated - found.integrated).abs() < 0.05 && (now.loudness.true_peak - found.true_peak).abs() < 0.05
+            // The stem is not limited: it is the track, louder.
+            let shape = files[1][5000] / files[1][5001]
+            if peak == -1.0 { plain_shape = shape }
+            assert loudness_of(files[1]).true_peak <= peak + 0.01 && (shape / plain_shape - 1.0).abs() < 0.001
+        }
+        // Without the mix there is nothing to measure.
+        Engine.bounce_clear()
+        assert Engine.bounce_add(0, std.bytes.of_str("${b.dir}/no.wav")) == 0
+        assert Engine.bounce_start(daw.BounceSpec { from: 0, to: SECONDS_6, normalize: daw.NORMALIZE_LOUDNESS }) != 0
+    }
+}
+
+test "dithered silence is noise of half a step, shaped or not, and undithered silence is silent" {
+    provide { std.sys.Host, Engine, Lab } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = noise_bench(dir.path())
+        b.session.tracks[0].mute = true
+        for (bits, step) in [(16u32, 32768.0f64), (24, 8388608.0)] {
+            let spec = daw.BounceSpec { from: 0, to: SECONDS_6, tail: daw.TAIL_NONE, bits }
+            assert silent(written(b, [daw.MASTER_BUS], spec).1[0])
+            let flat = written(b, [daw.MASTER_BUS], daw.BounceSpec { dither: daw.DITHER, ..spec }).1[0].clone()
+            // Triangular noise of a step either way has 1/6 of a step squared, and rounding adds 1/12: together 1/4.
+            assert (rms(flat) * step - 0.5).abs() < 0.01
+            let shaped = written(b, [daw.MASTER_BUS], daw.BounceSpec { dither: daw.DITHER_SHAPED, ..spec }).1[0].clone()
+            assert share_of(shaped, 3500.0) < share_of(flat, 3500.0) * 0.05 && share_of(shaped, 20000.0) > share_of(flat, 20000.0)
+        }
+    }
+}
+
+test "the reference is heard in place of the mix, on time and at its gain, and never in an export" {
+    provide { std.sys.Host, Engine, Lab, Ear, Compared } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        let ids: Vec<i32> = []
+        for (name, level) in [("mix", 0.3f32), ("song", 0.1)] {
+            let path = "${dir.path()}/$name.wav"
+            assert Ear.tone(std.bytes.of_str(path), level, SECONDS_6.to_u32()) == 0
+            let clip = daw.EngineClip {}
+            assert Engine.source_load(std.bytes.of_str(path), mut clip) == 0
+            ids.push(clip.id)
+        }
+        b.ids[0] = ids[0]
+        b.session = plain(b)
+        b.session.sources[0].frames = SECONDS_6
+        b.session.clips = [daw.Clip.of(0, 0, 0, 0, SECONDS_6)]
+        sync_engine(b.session, b.ids)
+        // It begins half a second in.
+        assert Engine.set_regions(daw.REFERENCE.to_u32(), [daw.EngineRegion { start: 24000, end: 200000, src: 0, source: ids[1], gain: 1.0 }], []) == 0
+        Engine.seek(0)
+        Engine.play()
+        assert near(Ear.render(10), 0.3)
+        Compared.set_reference(1, 2.0)
+        assert Ear.render(20) < 0.003
+        assert near(Ear.render(30), 0.2)
+        Compared.set_reference(1, 0.5)
+        assert near(Ear.render(10), 0.05)
+        Compared.set_reference(0, 0.5)
+        assert near(Ear.render(10), 0.3)
+        Compared.set_reference(1, 1.0)
+        assert near(Ear.render(10), 0.1)
+        Engine.stop()
+        assert Ear.render(10) < 0.003
+        let (_, files) = written(b, [daw.MASTER_BUS], daw.BounceSpec { from: 0, to: SECONDS_6, tail: daw.TAIL_NONE })
+        assert near(files[0][100000], 0.3)
+        Compared.set_reference(0, 1.0)
+        assert Engine.set_regions(daw.REFERENCE.to_u32(), [], []) == 0
+    }
+}
+
+test "a file's loudness is measured beside everything else" {
+    provide { std.sys.Host, Engine, Lab, Compared } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let path = "${dir.path()}/song.wav"
+        assert Lab.noise(std.bytes.of_str(path), 9, SECONDS_6.to_u32()) == 0
+        assert Compared.measure_file(std.bytes.of_str(path)) == 0
+        let out = daw.MasterReadout {}
+        let state: i32 = 0
+        while state == 0 { state = Compared.file_measured(mut out) }
+        assert state == 1 && out.loudness.integrated > -26.0 && out.loudness.integrated < -12.0 && out.loudness.true_peak > -20.0 && (out.loudness.correlation - 1.0).abs() < 0.001
+        assert Compared.measure_file(std.bytes.of_str("${dir.path()}/none.wav")) == 0
+        state = 0
+        while state == 0 { state = Compared.file_measured(mut out) }
+        assert state < 0
+    }
+}

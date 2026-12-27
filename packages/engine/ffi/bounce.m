@@ -250,26 +250,111 @@ static float normal_gain(void) {
     return spec.target_db - peak;
 }
 
-static int32_t write_normal(float gain_db, uint64_t frames) {
+static int32_t read_raw(File *f, float *stereo, size_t *n) {
+    *n = fread(stereo, 2 * sizeof(float), CHUNK, f->raw);
+    if (*n > 0) return 0;
+    daw_log("error", "bounce.read", errno ? errno : EIO, f->raw_path);
+    return errno ? errno : EIO;
+}
+
+// Sends the full mix through a limiter, and either writes or only measures what comes out.
+static int32_t limit_mix(float drive_db, uint64_t frames, bool write, Loudness *out) {
+    File *f = files[0];
+    void *limiter = calloc(1, master_limiter_bytes());
+    if (!limiter) {
+        daw_log("error", "bounce.limit", DAW_ERR_NO_MEMORY, "");
+        return DAW_ERR_NO_MEMORY;
+    }
+    memset(f->tap, 0, master_tap_bytes());
+    memset(f->stats, 0, master_stats_bytes());
+    rewind(f->raw);
+    int32_t st = 0;
+    const uint64_t late = daw_limiter_to_latency();
+    for (uint64_t done = 0; st == 0 && done < frames + late;) {
+        if (atomic_load(&cancelled)) st = DAW_ERR_CANCELLED;
+        float stereo[2 * CHUNK] = {0}, l[CHUNK], r[CHUNK];
+        size_t n = 0;
+        if (st == 0 && done < frames) st = read_raw(f, stereo, &n);
+        else n = frames + late - done < CHUNK ? (size_t)(frames + late - done) : CHUNK;
+        if (st != 0) break;
+        for (size_t i = 0; i < n; i++) l[i] = stereo[2 * i], r[i] = stereo[2 * i + 1];
+        daw_limiter_to(limiter, drive_db, spec.target_db, l, n, r, n);
+        size_t from = done < late ? (late - done < n ? (size_t)(late - done) : n) : 0;
+        for (size_t i = 0; i < n; i++) stereo[2 * i] = l[i], stereo[2 * i + 1] = r[i];
+        LoudnessBlock block;
+        if (from < n && daw_loudness_tap(f->tap, l + from, n - from, r + from, n - from, &block)) daw_loudness_add(f->stats, &block);
+        if (write && from < n) st = sink_write(f->sink, stereo + 2 * from, (uint32_t)(n - from));
+        done += n;
+    }
+    daw_loudness_end(f->tap, f->stats);
+    daw_loudness_read(f->stats, out);
+    free(limiter);
+    return st;
+}
+
+static int32_t write_normal(float gain_db, uint64_t frames, uint32_t first, uint32_t end) {
     float gain = powf(10, gain_db / 20), stereo[2 * CHUNK];
-    for (uint32_t i = 0; i < file_count; i++) {
+    for (uint32_t i = first; i < end; i++) {
         File *f = files[i];
         rewind(f->raw);
         for (uint64_t done = 0; done < frames;) {
             if (atomic_load(&cancelled)) return DAW_ERR_CANCELLED;
-            size_t n = fread(stereo, 2 * sizeof(float), CHUNK, f->raw);
-            if (n == 0) {
-                daw_log("error", "bounce.read", errno ? errno : EIO, f->raw_path);
-                return errno ? errno : EIO;
-            }
+            size_t n;
+            int32_t st = read_raw(f, stereo, &n);
+            if (st != 0) return st;
             for (size_t k = 0; k < 2 * n; k++) stereo[k] *= gain;
-            int32_t st = sink_write(f->sink, stereo, (uint32_t)n);
+            st = sink_write(f->sink, stereo, (uint32_t)n);
             if (st != 0) return st;
             done += n;
             atomic_store(&progress, 0.8f + 0.19f * ((float)i + (float)done / (float)frames) / (float)file_count);
         }
     }
     return 0;
+}
+
+#define LOUD_PASSES 8
+#define LOUD_NEAR 0.05f // LU
+#define LOUD_MOST 24 // dB into the limiter
+#define LOUD_COST 8  // dB into the limiter for one more LU
+
+// Brings the full mix to a loudness. Where that needs more than the peaks leave room for, it goes through a limiter,
+// which takes some loudness away again, so it is measured and driven a little harder until it fits. Stems get the plain
+// gain, all the same, and less of it if one of them would go over the ceiling.
+static int32_t write_loud(uint64_t frames, Loudness *mix, float *gain_db) {
+    if (mix->integrated <= -69) {
+        daw_log("warn", "bounce.normalize", 0, "there is only silence: nothing to bring to a level");
+        return write_normal(0, frames, 0, file_count);
+    }
+    float gain = spec.target_lufs - mix->integrated, stems = gain;
+    for (uint32_t i = 1; i < file_count; i++) {
+        Loudness l;
+        daw_loudness_read(files[i]->stats, &l);
+        stems = fminf(stems, spec.target_db - l.true_peak);
+    }
+    *gain_db = gain;
+    if (mix->true_peak + gain <= spec.target_db) {
+        mix->momentary += gain, mix->short_term += gain, mix->integrated += gain, mix->true_peak += gain, mix->sample_peak += gain;
+        int32_t st = write_normal(gain, frames, 0, 1);
+        return st ? st : write_normal(stems, frames, 1, file_count);
+    }
+    // The harder it is driven, the less of that arrives as loudness: `cost` is how many dB one LU took at last.
+    float drive = gain, cost = 1, before_drive = 0, before = 0;
+    int32_t st = 0;
+    for (int pass = 0; st == 0 && pass < LOUD_PASSES; pass++) {
+        Loudness now;
+        st = limit_mix(drive, frames, false, &now);
+        float missing = spec.target_lufs - now.integrated;
+        if (fabsf(missing) < LOUD_NEAR) break;
+        if (pass > 0) cost = fmaxf(fabsf(drive - before_drive) / fmaxf(fabsf(now.integrated - before), 1e-3f), 1);
+        // Under so low a peak it gets no louder, only worse.
+        if (cost > LOUD_COST || drive + missing * cost > gain + LOUD_MOST) break;
+        before_drive = drive, before = now.integrated;
+        drive += missing * cost;
+        atomic_store(&progress, 0.8f + 0.1f * (float)(pass + 1) / LOUD_PASSES);
+    }
+    *gain_db = drive;
+    if (st == 0) st = limit_mix(drive, frames, true, mix);
+    return st ? st : write_normal(stems, frames, 1, file_count);
 }
 
 // All files get their names, or none is left behind.
@@ -291,21 +376,24 @@ static void *work(void *ctx) {
     int32_t st = render_range(&frames);
     float gain = 0;
     for (uint32_t i = 0; i < file_count; i++) daw_loudness_end(files[i]->tap, files[i]->stats);
-    if (st == 0 && spec.normalize) {
+    Loudness l;
+    daw_loudness_read(files[0]->stats, &l);
+    if (st == 0 && spec.normalize == DAW_NORMALIZE_LOUDNESS) {
+        st = write_loud(frames, &l, &gain);
+    } else if (st == 0 && spec.normalize) {
         gain = normal_gain();
-        st = write_normal(gain, frames);
+        st = write_normal(gain, frames, 0, file_count);
+        l.momentary += gain, l.short_term += gain, l.integrated += gain, l.true_peak += gain, l.sample_peak += gain;
     }
     if (st == 0 && spec.format == DAW_MEASURE) keep_measured();
     else if (st == 0) st = commit();
-    Loudness l;
-    daw_loudness_read(files[0]->stats, &l);
     double took = (double)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime() - begun) / 1e9;
     result = (DawBounce){
         .state = st == 0 ? DAW_BOUNCE_DONE : st == DAW_ERR_CANCELLED ? DAW_BOUNCE_CANCELLED : DAW_BOUNCE_FAILED,
         .status = st, .progress = 1, .files = file_count, .frames = frames, .gain_db = gain,
         .speed = (float)((double)frames / DAW_SAMPLE_RATE / fmax(took, 1e-6)),
-        .momentary = l.momentary + gain, .short_term = l.short_term + gain, .integrated = l.integrated + gain,
-        .true_peak = l.true_peak + gain, .sample_peak = l.sample_peak + gain,
+        .momentary = l.momentary, .short_term = l.short_term, .integrated = l.integrated,
+        .true_peak = l.true_peak, .sample_peak = l.sample_peak, .correlation = l.correlation,
     };
     free_files();
     atomic_store(&finished, true);
@@ -346,9 +434,10 @@ static int32_t check(void) {
         daw_log("warn", "bounce.start", DAW_ERR_BUSY, "recording or bouncing already");
         return DAW_ERR_BUSY;
     }
-    bool sane = file_count > 0 && spec.to > spec.from && spec.format <= DAW_MEASURE && spec.tail <= DAW_TAIL_FIXED && spec.normalize <= DAW_NORMALIZE_TRUE_PEAK
-                && spec.tail_seconds >= 0 && spec.tail_seconds <= 600 && isfinite(spec.target_db)
+    bool sane = file_count > 0 && spec.to > spec.from && spec.format <= DAW_MEASURE && spec.tail <= DAW_TAIL_FIXED && spec.normalize <= DAW_NORMALIZE_LOUDNESS && spec.dither <= DAW_DITHER_SHAPED
+                && spec.tail_seconds >= 0 && spec.tail_seconds <= 600 && isfinite(spec.target_db) && isfinite(spec.target_lufs)
                 && spec.gap_seconds >= 0 && spec.gap_seconds <= MOST_TAIL / DAW_SAMPLE_RATE;
+    if (spec.normalize == DAW_NORMALIZE_LOUDNESS) sane = sane && files[0]->bus == DAW_BUS_MASTER;
     // There is no file to normalize, and a tail is after the bars that were asked for.
     if (spec.format == DAW_MEASURE) sane = sane && spec.tail == DAW_TAIL_NONE && spec.normalize == DAW_KEEP_LEVEL && most_blocks() > 0;
     if (!sane) {

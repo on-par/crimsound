@@ -34,6 +34,13 @@ pub const SIDE_HZ: Range = Range { min: 20.0, max: 2000.0, log: true }
 /// Not shorter, or a gate would close between the two halves of a low note's wave.
 pub const GATE_HOLD_MS: Range = Range { min: 10.0, max: 1000.0, log: true }
 pub const ESS_HZ: Range = Range { min: 2000.0, max: 12000.0, log: true }
+/// The multiband compressor's crossovers. They may meet but never pass each other.
+pub const CROSS_LOW_HZ: Range = Range { min: 40.0, max: 300.0, log: true }
+pub const CROSS_MID_HZ: Range = Range { min: 300.0, max: 3000.0, log: true }
+pub const CROSS_HIGH_HZ: Range = Range { min: 3000.0, max: 12000.0, log: true }
+pub const WIDTH: Range = Range { min: 0.0, max: 2.0 }
+/// Below it both sides get the same. At its lowest nothing is made mono.
+pub const MONO_HZ: Range = Range { min: 20.0, max: 500.0, log: true }
 pub const ESS_DB: Range = Range { min: 0.0, max: 24.0 }
 pub const MOD_HZ: Range = Range { min: 0.02, max: 10.0, log: true }
 /// Below 0 what goes round comes back upside down.
@@ -191,6 +198,31 @@ pub struct ModParams { on: bool = false, kind: u32 = CHORUS, rate_hz: f32 = 0.6,
 @repr(C) @derive(Copy, Eq, std.Json)
 pub struct SideParams { comp_hz: f32 = 20.0, gate_hz: f32 = 20.0 }
 
+/// One band of the multiband compressor.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct BandParams { threshold_db: f32 = -24.0, ratio: f32 = 2.0, gain_db: f32 = 0.0 }
+
+/// A compressor for each of four bands, whose borders are `low_hz`, `mid_hz` and `high_hz`. They share an attack and a release.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct MultiParams {
+    on: bool = false
+    low_hz: f32 = 120.0
+    mid_hz: f32 = 1000.0
+    high_hz: f32 = 6000.0
+    low: BandParams = BandParams {}
+    low_mid: BandParams = BandParams {}
+    high_mid: BandParams = BandParams {}
+    high: BandParams = BandParams {}
+    attack_ms: f32 = 20.0
+    release_ms: f32 = 150.0
+}
+
+/// How far apart the sides are, the last in the rack: 0 is mono, 1 as it was and 2 twice as wide.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct StereoParams { on: bool = false, width: f32 = 1.0, mono_hz: f32 = 20.0 }
+
+priv fn BandParams.clamped(b: BandParams) -> BandParams { BandParams { threshold_db: THRESHOLD_DB.clamp(b.threshold_db), ratio: RATIO.clamp(b.ratio), gain_db: EQ_DB.clamp(b.gain_db) } }
+
 /// One strip's rack. The shim copies it as 32-bit words without looking inside, and automation knows a
 /// setting by the number of its word: what is new goes to the end.
 @repr(C) @derive(Copy, std.Json)
@@ -211,6 +243,8 @@ pub struct FxParams {
     sat: SatParams = SatParams {}
     mod: ModParams = ModParams {}
     side: SideParams = SideParams {}
+    multi: MultiParams = MultiParams {}
+    stereo: StereoParams = StereoParams {}
 }
 
 /// What the engine gets: the rack, and what its note lengths come to at the present tempo, in
@@ -307,5 +341,12 @@ pub fn FxParams.clamped(p: FxParams) -> FxParams {
         sat: SatParams { on: p.sat.on, kind: if p.sat.kind >= SATS { SAT_TAPE } else { p.sat.kind }, drive: UNIT.clamp(p.sat.drive), tone: UNIT.clamp(p.sat.tone), mix: UNIT.clamp(p.sat.mix) }
         mod: ModParams { on: p.mod.on, kind: if p.mod.kind >= MODS { CHORUS } else { p.mod.kind }, rate_hz: MOD_HZ.clamp(p.mod.rate_hz), sync: if p.mod.sync >= DIVISIONS { 0 } else { p.mod.sync }, depth: UNIT.clamp(p.mod.depth), feedback: MOD_FEEDBACK.clamp(p.mod.feedback), mix: UNIT.clamp(p.mod.mix) }
         side: SideParams { comp_hz: SIDE_HZ.clamp(p.side.comp_hz), gate_hz: SIDE_HZ.clamp(p.side.gate_hz) }
+        multi: MultiParams {
+            on: p.multi.on
+            low_hz: CROSS_LOW_HZ.clamp(p.multi.low_hz), mid_hz: CROSS_MID_HZ.clamp(p.multi.mid_hz), high_hz: CROSS_HIGH_HZ.clamp(p.multi.high_hz)
+            low: p.multi.low.clamped(), low_mid: p.multi.low_mid.clamped(), high_mid: p.multi.high_mid.clamped(), high: p.multi.high.clamped()
+            attack_ms: ATTACK_MS.clamp(p.multi.attack_ms), release_ms: RELEASE_MS.clamp(p.multi.release_ms)
+        }
+        stereo: StereoParams { on: p.stereo.on, width: WIDTH.clamp(p.stereo.width), mono_hz: MONO_HZ.clamp(p.stereo.mono_hz) }
     }
 }

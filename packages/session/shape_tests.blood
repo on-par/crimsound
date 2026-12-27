@@ -1,0 +1,72 @@
+namespace daw
+
+priv fn looped() -> Session {
+    let s = Session.new()
+    s.bpm = 120.0
+    s.sources.push(Source { file: "beat.wav", frames: 192000 })
+    // Two bars at 120, from bar 2 on.
+    s.clips.push(Clip { warp: 120.0, ..Clip.of(0, 96000, 0, 0, 192000) })
+    s
+}
+
+test "a copy's name says what it was made from" {
+    let shape = Shape { stretch: 1_200_000, pitch: -3 }
+    assert shaped_name("a~b.wav", shape) == "a~b.wav~1200000~-3.wav"
+    let .Some(c) = copied_from("a~b.wav~1200000~-3.wav") else { assert false; return }
+    assert c.file == "a~b.wav" && c.shape == shape
+    for own in ["take-1.wav", "a~1~2.wav", "~1200000~3.wav", "x~1200000~99.wav", "x~1200000~3"] { assert copied_from(own).is_none() }
+    assert shaped_name("a.wav", Shape {}) == "a.wav"
+}
+
+test "a warped clip keeps its bars when the tempo changes, and comes back" {
+    let s = looped()
+    s.clips.push(Clip.of(1, 96000, 0, 0, 192000))
+    s.bpm = 100.0
+    assert s.follow_tempo(120.0, []) == [0]
+    let c = s.clips[0]
+    assert c.start == s.frames_of(BAR_TICKS) && c.end() == s.frames_of(3 * BAR_TICKS)
+    assert c.stretch == 1_200_000 && s.sources[c.takes[0].source].file == "beat.wav~1200000~0.wav" && s.sources[c.takes[0].source].frames == 230400
+    // One that is not warped stays where it is.
+    assert s.clips[1].start == 96000 && s.clips[1].frames == 192000
+    s.bpm = 120.0
+    assert s.follow_tempo(100.0, []) == [0]
+    assert s.clips[0].start == 96000 && s.clips[0].frames == 192000 && s.clips[0].takes[0].source == 0
+}
+
+test "a warped clip over a change of tempo has both its ends in place" {
+    let s = looped()
+    assert s.set_tempo(2 * BAR_TICKS, 60.0)
+    assert s.follow_tempo(120.0, []) == [0]
+    assert s.clips[0].start == s.frames_of(BAR_TICKS)
+    assert s.clips[0].end().to_i64() - s.frames_of(3 * BAR_TICKS).to_i64() == 0
+}
+
+test "halves of a cut go on meeting at every tempo" {
+    let s = looped()
+    s.clips[0].link = 1
+    let right = s.clips[0].split(96000 + 70001)
+    s.clips.push(right)
+    let was = s.bpm
+    for bpm in [97.3f32, 133.0, 61.7, 180.0, 119.9] {
+        s.bpm = bpm
+        let _ = s.follow_tempo(was, [])
+        was = bpm
+        assert s.clips[0].end() == s.clips[1].start && s.clips[1].start + s.clips[0].offset == s.clips[0].start + s.clips[1].offset
+        for c in s.clips { assert c.takes[0].src + c.takes[0].frames <= s.sources[c.takes[0].source].frames }
+    }
+}
+
+test "transposing changes no time, and both are saved" {
+    let s = looped()
+    s.reshape(0, Shape { pitch: 5 })
+    assert s.clips[0].frames == 192000 && s.clips[0].start == 96000
+    let p = project_of(s)
+    assert p.version == PROJECT_VERSION
+    let back = try { session_of(read_project(write_project(p))?) } catch { _ => { assert false; return } }
+    assert back.clips[0].pitch == 5 && back.clips[0].warp == 120.0 && back.clips[0].stretch == UNSTRETCHED
+    // The recording is not in the project any more, but its name is, and it is found again.
+    back.reshape(0, Shape {})
+    assert back.sources[back.clips[0].takes[0].source].file == "beat.wav" && back.clips[0].frames == 192000
+    p.clips[0].pitch = 25
+    assert !p.valid()
+}

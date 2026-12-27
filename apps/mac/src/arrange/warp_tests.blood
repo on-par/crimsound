@@ -1,0 +1,99 @@
+namespace daw
+
+priv fn word(mut b: std.bytes.Bytes, x: u64, n: u64) { for i in 0..n { b.push_byte((x >> (8 * i) & 255).to_u8()) } }
+
+/// Ten seconds of a click on every beat, the first a quarter of a second in.
+priv fn clicks(bpm: f64) -> std.bytes.Bytes {
+    let frames: u64 = 480000
+    let out = std.bytes.Bytes.with_capacity(44 + frames * 2)
+    out.push_str("RIFF")
+    word(mut out, 36 + frames * 2, 4)
+    out.push_str("WAVEfmt ")
+    word(mut out, 16, 4)
+    word(mut out, 1, 2)
+    word(mut out, 1, 2)
+    word(mut out, 48000, 4)
+    word(mut out, 96000, 4)
+    word(mut out, 2, 2)
+    word(mut out, 16, 2)
+    out.push_str("data")
+    word(mut out, frames * 2, 4)
+    let beat = 48000.0 * 60.0 / bpm
+    for i in 0..frames {
+        let at = i.to_f64() - 12000.0
+        let since = if at < 0.0 { 1e9 } else { at - std.f64.floor(at / beat) * beat }
+        let x = if since < 2000.0 { std.f64.sin(since * 0.13) * (1.0 - since / 2000.0) * 20000.0 } else { 0.0 }
+        word(mut out, (x.to_i64() + 65536).to_u64() & 65535, 2)
+    }
+    out
+}
+
+test "an imported loop is warped onto the song's beats, played from a copy, and follows the tempo" {
+    provide { std.sys.Host, Audio } {
+        let dir = "build/warp-test"
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.make_dir_all("$dir/audio")?
+        std.sys.Fs.write_atomic("$dir/audio/beat.wav", clicks(100.0).view_of())?
+        let s = State.new()
+        s.project.dir = dir.clone()
+        let got = EngineClip {}
+        assert Audio.source_load(std.bytes.of_str("$dir/audio/beat.wav"), mut got) == 0
+        let source = add_source(mut s, "beat.wav", got)
+        s.session.bpm = 120.0
+        s.session.clips.push(Clip.of(0, 0, source, 0, got.frames))
+        s.arrange.selected = .Some(.Audio { ix: 0 })
+        toggle_warp(mut s)
+        assert (s.session.clips[0].warp - 100.0).abs() < 0.2
+        assert s.shapes_wait()
+        let rounds: u64 = 0
+        while s.shapes_wait() && rounds < 2000 {
+            poll_shapes(mut s)
+            std.time.sleep(std.time.millis(5))
+            rounds += 1
+        }
+        let c = s.session.clips[0]
+        assert s.loaded[c.takes[0].source].id >= 0
+        // Its beats are on the song's: 0.25 s recorded are 0.2083 s now, and a beat is half a second.
+        let first = (c.start.to_f64() / 48000.0 + 0.25 * 100.0 / 120.0) / 0.5
+        assert (first - std.f64.round(first)).abs() < 0.03
+        assert (c.frames.to_f64() / 400000.0 - 1.0).abs() < 0.003
+        set_pitch(mut s, true, 3)
+        assert s.session.clips[0].pitch == 3 && s.shapes_wait()
+        let was = s.session.bpm
+        s.session.bpm = 100.0
+        warp_to_tempo(mut s, was, [])
+        assert (s.session.clips[0].frames.to_f64() / 480000.0 - 1.0).abs() < 0.003
+        toggle_warp(mut s)
+        set_pitch(mut s, false, 0)
+        assert s.session.clips[0].shape().plain() && s.session.clips[0].takes[0].source == source
+    }
+}
+
+test "the warp menu offers what it is, half, double, and the bars it may be" {
+    provide { std.sys.Host, Audio } {
+        let s = State.new()
+        s.session.bpm = 120.0
+        s.session.sources.push(Source { file: "take-1.wav", frames: 192000 })
+        fill_loaded(mut s)
+        s.session.clips.push(Clip.of(0, 0, 0, 0, 192000))
+        s.arrange.selected = .Some(.Audio { ix: 0 })
+        let rows = s.warp_rows()
+        assert !rows[0].picked
+        assert rows.any { r => r.text == "The clip is 2 bars" && r.note == "120.0" }
+        toggle_warp(mut s)
+        // Recorded here: it is in the song's tempo, and does not move.
+        assert s.session.clips[0].warp == 120.0 && s.session.clips[0].start == 0 && s.session.clips[0].shape().plain()
+    }
+}
+
+test "a recording over a warped clip is a clip of its own" {
+    provide { std.sys.Host, Audio } {
+        let s = State.new()
+        s.session.sources.push(Source { file: "a.wav", frames: 48000 })
+        fill_loaded(mut s)
+        s.session.clips.push(Clip.of(0, 0, 0, 0, 48000))
+        s.session.clips[0].warp = 120.0
+        assert record_pass(mut s, 0, 0, 0, 24000, 24000) == 1
+        assert s.session.clips.len() == 2 && s.session.clips[0].takes.len() == 1
+    }
+}

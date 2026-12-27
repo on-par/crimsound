@@ -27,6 +27,9 @@ typedef struct {
     FILE *raw;       // the audio before normalizing
     Line wait;       // brings a stem as late as the full mix
     void *tap, *stats;
+    void *ear;       // only when measuring
+    uint8_t *blocks;
+    uint64_t block_count;
     float *held;     // the silence that may turn out to be the end, interleaved
     float l[CHUNK], r[CHUNK], stereo[2 * CHUNK];
 } File;
@@ -40,6 +43,9 @@ static bool running; // main thread
 static DawBounce result;
 static _Atomic float progress;
 static _Atomic bool cancelled, finished;
+// What the last measuring found, by the order in which the buses were added.
+static uint8_t *measured[DAW_BUSES];
+static uint64_t measured_count;
 
 static void free_files(void) {
     for (uint32_t i = 0; i < file_count; i++) {
@@ -52,11 +58,32 @@ static void free_files(void) {
         free(atomic_load(&f->wait.frames));
         free(f->tap);
         free(f->stats);
+        free(f->ear);
+        free(f->blocks);
         free(f->held);
         free(f);
         files[i] = NULL;
     }
     file_count = 0;
+}
+
+static uint64_t most_blocks(void) { return (spec.to - spec.from) / (DAW_SAMPLE_RATE / 10); }
+
+static void forget_measured(void) {
+    for (uint32_t i = 0; i < DAW_BUSES; i++) {
+        free(measured[i]);
+        measured[i] = NULL;
+    }
+    measured_count = 0;
+}
+
+// Before the files are freed.
+static void keep_measured(void) {
+    measured_count = file_count ? files[0]->block_count : 0;
+    for (uint32_t i = 0; i < file_count; i++) {
+        measured[i] = files[i]->blocks;
+        files[i]->blocks = NULL;
+    }
 }
 
 static void silence_graph(bool offline) {
@@ -87,10 +114,14 @@ static int32_t keep(File *f, const float *stereo, uint32_t n) {
             r[i] = stereo[2 * (done + i) + 1];
         }
         LoudnessBlock block;
-        if (daw_loudness_tap(f->tap, l, m, r, m, &block)) daw_loudness_add(f->stats, &block);
+        if (f->ear) daw_sound_tap(f->ear, l, m, r, m);
+        if (daw_loudness_tap(f->tap, l, m, r, m, &block)) {
+            daw_loudness_add(f->stats, &block);
+            if (f->ear && f->block_count < most_blocks()) daw_sound_take(f->ear, &block, f->blocks + f->block_count++ * master_block_bytes());
+        }
         done += m;
     }
-    return emit(f, stereo, n);
+    return f->ear ? 0 : emit(f, stereo, n);
 }
 
 // Renders a chunk into every file's `stereo`, all of them equally late.
@@ -265,7 +296,8 @@ static void *work(void *ctx) {
         gain = normal_gain();
         st = write_normal(gain, frames);
     }
-    if (st == 0) st = commit();
+    if (st == 0 && spec.format == DAW_MEASURE) keep_measured();
+    else if (st == 0) st = commit();
     Loudness l;
     daw_loudness_read(files[0]->stats, &l);
     double took = (double)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime() - begun) / 1e9;
@@ -291,6 +323,13 @@ static int32_t prepare(File *f) {
         daw_log("error", "bounce.start", DAW_ERR_NO_MEMORY, f->path);
         return DAW_ERR_NO_MEMORY;
     }
+    if (spec.format == DAW_MEASURE) {
+        f->ear = calloc(1, master_ear_bytes());
+        f->blocks = calloc(most_blocks(), master_block_bytes());
+        if (f->ear && f->blocks) return 0;
+        daw_log("error", "bounce.start", DAW_ERR_NO_MEMORY, "measuring");
+        return DAW_ERR_NO_MEMORY;
+    }
     if (spec.normalize) {
         if (!sink_temporary(f->raw_path, sizeof f->raw_path, f->path, ".raw.partial")) return kAudio_ParamError;
         f->raw = fopen(f->raw_path, "wb+");
@@ -308,9 +347,11 @@ static int32_t check(void) {
         daw_log("warn", "bounce.start", DAW_ERR_BUSY, "recording or bouncing already");
         return DAW_ERR_BUSY;
     }
-    bool sane = file_count > 0 && spec.to > spec.from && spec.format <= DAW_MP3 && spec.tail <= DAW_TAIL_FIXED && spec.normalize <= DAW_NORMALIZE_TRUE_PEAK
+    bool sane = file_count > 0 && spec.to > spec.from && spec.format <= DAW_MEASURE && spec.tail <= DAW_TAIL_FIXED && spec.normalize <= DAW_NORMALIZE_TRUE_PEAK
                 && spec.tail_seconds >= 0 && spec.tail_seconds <= 600 && isfinite(spec.target_db)
                 && spec.gap_seconds >= 0 && spec.gap_seconds <= MOST_TAIL / DAW_SAMPLE_RATE;
+    // There is no file to normalize, and a tail is after the bars that were asked for.
+    if (spec.format == DAW_MEASURE) sane = sane && spec.tail == DAW_TAIL_NONE && spec.normalize == DAW_KEEP_LEVEL && most_blocks() > 0;
     if (!sane) {
         daw_log("warn", "bounce.start", kAudio_ParamError, "nothing to write, an empty range or unusable settings");
         return kAudio_ParamError;
@@ -347,6 +388,7 @@ int32_t daw_bounce_start(const DawBounceSpec *wanted) {
     if (running) return DAW_ERR_BUSY;
     spec = *wanted;
     plugin_tail = plugins_tail();
+    forget_measured();
     int32_t st = check();
     for (uint32_t i = 0; st == 0 && i < file_count; i++) st = prepare(files[i]);
     daw_audio_stop();
@@ -409,6 +451,12 @@ void bounce_stop(void) {
 
 void daw_bounce_status(DawBounce *out) {
     *out = running ? (DawBounce){.state = DAW_BOUNCE_RUNNING, .progress = atomic_load(&progress)} : result;
+}
+
+uint64_t daw_bounce_blocks(uint32_t index, void *out, size_t cap) {
+    if (running || index >= DAW_BUSES || !measured[index]) return 0;
+    memcpy(out, measured[index], (cap < measured_count ? cap : measured_count) * master_block_bytes());
+    return measured_count;
 }
 
 uint32_t daw_bounce_has_mp3(void) { return mp3_available(); }

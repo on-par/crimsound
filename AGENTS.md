@@ -8,7 +8,7 @@ A macOS multitrack recorder and MIDI sequencer: a Blood UI over a CoreAudio engi
 make verify    # check, tests, module uses, saving on the iPhone, build
 ```
 
-It must pass on your Mac before you open a pull request, and again before you push to one: nothing else runs all of it. Say in the pull request that it did. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs only `make verify-portable`, on Linux (`.github/workflows/verify.yml`): the types of all Blood code, the packages' tests and the module uses. It compiles no C or Objective-C, builds no app and runs no app's tests, so a green check does not replace `make verify`. If a change should change nothing, as when files move, commit it and run this too:
+It must pass on your Mac before you open a pull request, and again before you push to one: nothing else runs all of it. Say in the pull request that it did. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs only `make verify-portable`, on Linux (`.github/workflows/verify.yml`): the types of all Blood code, the packages' tests, the recorded answers of `make eval-compose` and the module uses. It compiles no C or Objective-C, builds no app and runs no app's tests, so a green check does not replace `make verify`. If a change should change nothing, as when files move, commit it and run this too:
 
 ```sh
 make compare              # BASE=origin/main unless you name another commit
@@ -24,25 +24,25 @@ What is drawn or heard has no tests: say so in the pull request, and say what yo
 
 ## Modules
 
-`apps/` holds the programs, each a Blood package: the Mac app in `apps/mac`, the iPhone app in `apps/ios`, the helper through which AI programs reach the Mac app in `apps/mcp`, and a test client for the Mac's remote control in `apps/remote-client`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
+`apps/` holds the programs, each a Blood package: the Mac app in `apps/mac`, the iPhone app in `apps/ios`, the helper through which AI programs reach the Mac app in `apps/mcp`, a test client for the Mac's remote control in `apps/remote-client`, and what measures composing by words in `apps/compose-eval`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
 
 A module is a folder. One stream of work should stay inside one or two of them.
 
 | Folder | What is in it | C code that goes with it, in `apps/mac/ffi` |
 |---|---|---|
-| `packages/dsp` | Effects, tuning, finding a key and finding a beat (`beat`), synth, drum kits, limiter, loudness, automation curves, the EQ's presets and the kinds of reverb (`fx_presets`), the spectrum for a picture, and every setting by number. Pure: no app, no C, no system | |
-| `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. `shape` has warped and transposed clips, which play copies named after what they are made from. `saving` has the rules that keep a save from losing anything, and `mixing` changes a strip in the text of a `project.json` and leaves the rest as it is. No service, no C, no UI | |
+| `packages/dsp` | Effects, tuning, finding a key and finding a beat (`beat`), synth, drum kits, limiter, loudness, automation curves, the EQ's presets and the kinds of reverb (`fx_presets`), the spectrum for a picture, what a mix sounds like in numbers and words (`analysis`), and every setting by number. Pure: no app, no C, no system | |
+| `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. `chord_track` has the key and the chords. `shape` has warped and transposed clips, which play copies named after what they are made from. `saving` has the rules that keep a save from losing anything, and `mixing` changes a strip in the text of a `project.json` and leaves the rest as it is. No service, no C, no UI | |
 | `packages/engine` | The engine without a device: transport, mixing, clips, streaming, MIDI and bouncing. In Blood, what a `Session` is to it: lists of regions, notes and automation. `ffi/internal.h` says at its end what a program has to bring | in `packages/engine/ffi`: `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `clips.c`, `stream.c`, `midi.c`, `automation.c`, `delays.c`, `master.c`, `bounce.m`, `sink.c`, `tempo.c`, `diag.c` |
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
 | `packages/remote-link` | The connection of a remote control, for the iPhone app and the test client: finding Macs, the keys, the encrypted link. It knows nothing of what the messages say | its own: `ffi/link.m` |
-| `packages/compose` | From words to music: what a model is told, how each provider is asked and answers, the plan that comes back, and putting it into a `Session`. No service, no keys, no C, no UI | |
+| `packages/compose` | From words to music: what a model is told, how each provider is asked and answers, the plan that comes back, and putting it into a `Session`. `follow` writes the parts that follow the chord track, and again when it changes. No service, no keys, no C, no UI | |
 | `packages/mcp` | What an AI program and the Mac app say to each other over the Model Context Protocol: the messages, the list of tools, and what a call asks for. Text in, values out. No service, no C, no UI | |
 | `packages/listen` | What a speech recognizer has understood, kept over pauses and restarts. No Blood code: a header for the `speech.m` of both apps, tested by `make test-heard` | its own: `ffi/heard.h` |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_mac.h`, `mac.h`, `output.c`, `resample.c` |
 | `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `strip_menu` (what a right click on a track or a group offers), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`). A new button gets a `tip`, which shows when the pointer rests on it | `tips.m` |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
-| `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing. `group_edit` has groups of tracks: choosing several, dragging, grouping. `edge_scroll` scrolls the timeline and the piano roll while something is held at their edge. `warp` finds a clip's tempo and has the copies made that warped and transposed clips play. `vocals` has local vocals; the app installs what they need with `apps/mac/vocals/setup.sh` | `shape.c`, `vocals.m`, `vocals_setup.m` |
+| `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing. `group_edit` has groups of tracks: choosing several, dragging, grouping. `chord_lane` has the key and the chord track under the ruler. `edge_scroll` scrolls the timeline and the piano roll while something is held at their edge. `warp` finds a clip's tempo and has the copies made that warped and transposed clips play. `vocals` has local vocals; the app installs what they need with `apps/mac/vocals/setup.sh` | `shape.c`, `vocals.m`, `vocals_setup.m` |
 | `apps/mac/src/automation` | Lanes, recording them, what settings are called | |
 | `apps/mac/src/roll` | The piano roll | |
 | `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi_input.m` |
@@ -51,11 +51,11 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/rack` | The effects' controls and pictures. `scope` reads the sound before and after the EQ for the spectrum behind its curve | |
 | `apps/mac/src/mixer` | Mixer, inspector, mastering, and the output device the master plays to (`output`) | |
 | `apps/mac/src/plugins` | Audio Units and VST3 in their slots | `plugins.m`, `plugin_*.m`, `vst3_*` |
-| `apps/mac/src/export` | Export and its presets | |
+| `apps/mac/src/export` | Export and its presets, and listening to the mix (`mix_check`), which renders as an export does, into numbers and no file | |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project, and the settings panel: its pages (`tabs`), what they are made of (`settings_kit`), and those of no other feature | |
 | `apps/mac/src/compose` | Compose by words: its bar and page in the settings, the conversation, asking, working with tools (`tools`), speech, applying a plan. `door` is the one way into a session for all that is not the person's own hand | `ask.m`, `speech.m` |
-| `apps/mac/src/mcp` | The MCP server: its page in the settings, its connections, and what each tool does. Only `mcp_session` knows the session | `gate.m` |
+| `apps/mac/src/mcp` | The MCP server: its page in the settings, its connections, and what each tool does. Only `mcp_session` and `mcp_edit` know the session | `gate.m` |
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
 | `apps/ios/src/app` | The iPhone app's state, the bar with its pages, and the functions UIKit calls | in `apps/ios/host`: `main.m`, `metal.m`, and the splash, `splash.m` |
 | `apps/ios/src/home` | The page it begins with: what there is to do | |
@@ -65,6 +65,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/ios/src/remote` | Its remote control: Macs and pairing, the transport and the mixer. `remote` has the state and no connection, `remote_wire` ties it to `packages/remote-link` | in `apps/ios/host`: `remote.m` |
 | `apps/ios/src/compose` | Its page for composing on the Mac by talking or typing: what is missing, the request on its way, and the conversation as the Mac tells it. `compose` has the state and no service, `compose_wire` the speech | in `apps/ios/host`: `speech.m` |
 | `apps/ios/src/player` | Playing the project without a Mac: loading its audio, telling the engine what it is, the transport bar, the playhead, and which plugins are missed. `App.show` gives it the project that was opened, and `Player.hear` its audio, file by file as it arrives. Its tests render from the real engine, through `no_host.c` | in `apps/ios/host`: `player.m`, the output on `AVAudioSession` and RemoteIO, and `absent.c`, what the engine asks for and an iPhone lacks. Xcode compiles these and `packages/engine/ffi` |
+| `apps/compose-eval` | Measuring composing by words: `cases`, the `checks` that a program can make of an answer, and the table of the `runs`. It starts nothing: `scripts/eval-compose.py` does what it says. The cases are in `evals/compose` | |
 | `apps/mcp` | The helper that an AI program starts: MCP on its input and output, and the Mac app's socket behind it. It answers by itself what needs no project | its own: `ffi/pipe.c` |
 
 `*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp`, `packages/engine` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out, [docs/compose.md](docs/compose.md) what composing by words sends, and how to add a provider, and [docs/mcp.md](docs/mcp.md) the tools for AI programs and who gets in.

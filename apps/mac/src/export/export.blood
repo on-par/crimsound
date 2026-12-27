@@ -18,6 +18,7 @@ pub struct Export {
     /// Since when it waits for plugins to load, or 0.
     waits_ms: u64 = 0
     presets: PresetRow = .Closed
+    check: MixCheck = MixCheck {}
     /// The app is to quit once the export is over.
     quits: bool = false
 }
@@ -48,18 +49,29 @@ priv fn State.has_clips(s: State, track: u64) -> bool {
     false
 }
 
+/// The tracks with clips that mute and solo let be heard.
+pub fn State.open_tracks(s: State) -> Vec<u64> {
+    let solo = false
+    for t in s.session.tracks { solo = solo || t.solo }
+    for g in s.session.groups { solo = solo || g.solo }
+    let all: Vec<u64> = []
+    for i in 0..s.session.tracks.len() {
+        let t = s.session.tracks[i]
+        let muted = t.mute || (!t.direct && if t.group is .Some(g) { s.session.groups[g].mute } else { false })
+        let own = t.solo || if t.group is .Some(g) { s.session.groups[g].solo } else { false }
+        if !muted && (!solo || own) && s.has_clips(i) { all.push(i) }
+    }
+    all
+}
+
 /// The buses worth a file of their own: tracks with clips, the groups that some go through, which stand for those, and
 /// the returns they feed, as far as mute and solo let them be heard. They sum to what goes into the master: with a return
 /// soloed, its tracks still feed it but are not heard themselves, so they get no file. `hear` in the engine's buses.c
 /// has the same rules.
 pub fn State.stem_buses(s: State) -> Vec<u64> {
-    let solo = false
-    for t in s.session.tracks { solo = solo || t.solo }
-    for g in s.session.groups { solo = solo || g.solo }
     // Whether a track is soloed, by itself or with its group.
     let own = [t.solo || if t.group is .Some(g) { s.session.groups[g].solo } else { false } for t in s.session.tracks]
-    let muted = [t.mute || (!t.direct && if t.group is .Some(g) { s.session.groups[g].mute } else { false }) for t in s.session.tracks]
-    let open = [i for i in 0..s.session.tracks.len() if !muted[i] && (!solo || own[i]) && s.has_clips(i)]
+    let open = s.open_tracks()
     let aux_solo = false
     for a in s.session.auxes { aux_solo = aux_solo || a.solo }
     let found: Vec<u64> = []
@@ -214,6 +226,7 @@ pub fn follow_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     Audio.bounce_status(mut now)
     s.export.status = now
     if now.state == BOUNCE_RUNNING { return }
+    if s.export.check.running { end_check(mut s, now); return }
     s.export.note = match now.state {
         BOUNCE_DONE => "Exported ${now.files} ${if now.files == 1 { "file" } else { "files" }}"
         BOUNCE_CANCELLED => "Export cancelled, nothing was written"

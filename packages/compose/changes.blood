@@ -1,0 +1,92 @@
+/// What has changed between two looks at a session, in words: tracks and bars, not notes. For a program that works on a
+/// song together with a person, so that it does not write over what the person did meanwhile.
+namespace daw
+
+/// What a strip was like. A strip is known by its `uid`, or a return and the master by their place. `bars` has a number
+/// for each bar, which differs if what is in it does.
+pub struct StripLook { id: str, name: str, mix: str, sound: str, effects: str, lanes: str, home: str, bars: Vec<u64> }
+
+pub struct SongLook { tempo: str, harmony: str, strips: Vec<StripLook>, order: str }
+
+priv const LOOK_PRIME: u64 = 1_099_511_627_689
+
+priv fn stir(h: u64, x: u64) -> u64 { (h * 1_000_003 + x % LOOK_PRIME + 17) % LOOK_PRIME }
+
+priv fn mark_bar(mut bars: Vec<u64>, bar: u64, h: u64) {
+    while bars.len() <= bar { bars.push(0) }
+    // In whatever order they come.
+    bars[bar] = (bars[bar] + h) % LOOK_PRIME
+}
+
+priv fn look_at(t: Track, id: str) -> StripLook {
+    let lanes = ""
+    for l in t.autos {
+        let h: u64 = 1
+        for p in l.points { h = stir(stir(stir(h, p.at), (p.value * 100_000.0).to_u64()), ((p.curve + 1.0) * 1000.0).to_u64()) }
+        lanes.push("${l.name} $h;")
+    }
+    let sends = std.text.join(["${x.db}${x.pre}" for x in t.sends], " ")
+    let plugins = std.text.join(["${x.slot}${x.id}${x.bypass}" for x in t.inserts], " ")
+    StripLook { id: id.clone(), name: t.name.clone(), mix: "${t.db} ${t.pan} ${t.mute} ${t.solo}", sound: "${std.json.encode(t.synth)}$plugins", effects: "${std.json.encode(t.fx)}$sends", lanes, home: "${t.group ?? 99} ${t.direct}", bars: [] }
+}
+
+pub fn look_of(s: Session) -> SongLook {
+    let strips: Vec<StripLook> = []
+    for t in s.tracks { strips.push(look_at(t, "t${t.uid}")) }
+    for c in s.midi_clips {
+        if c.track >= s.tracks.len() { continue }
+        for x in c.sounds() { mark_bar(mut strips[c.track].bars, x.start / BAR_TICKS, stir(stir(stir(stir(3, x.start), x.end), x.pitch.to_u64()), x.velocity.to_u64() * 2 + if x.mute { 1 } else { 0 })) }
+        for e in c.changes() { if !e.entry && !e.leave { mark_bar(mut strips[c.track].bars, e.c.at / BAR_TICKS, stir(stir(stir(5, e.c.at), (e.c.status * 256 + e.c.a).to_u64()), e.c.b.to_u64())) } }
+        mark_bar(mut strips[c.track].bars, c.start / BAR_TICKS, stir(stir(7, c.start), c.len))
+    }
+    for c in s.clips {
+        if c.track >= s.tracks.len() { continue }
+        let h = stir(stir(stir(stir(11, c.start), c.frames), c.offset), ((c.gain_db + 100.0) * 100.0).to_u64())
+        h = stir(stir(stir(h, c.fade_in), c.fade_out), c.stretch + (c.pitch + 50).to_u64())
+        for r in c.runs() { h = stir(stir(stir(h, r.from), r.to), c.takes[r.take].source * 7 + c.takes[r.take].src) }
+        for bar in s.ticks_at(c.start) / BAR_TICKS..(s.ticks_at(c.end()) + BAR_TICKS - 1) / BAR_TICKS { mark_bar(mut strips[c.track].bars, bar, h) }
+    }
+    for t in s.groups { if t.uid != 0 { strips.push(look_at(t, "t${t.uid}")) } }
+    for i in 0..s.auxes.len() { strips.push(look_at(s.auxes[i], "a$i")) }
+    let master = look_at(s.master, "master")
+    master.effects.push(std.json.encode(s.limiter))
+    strips.push(master)
+    let tempo = bpm_said(s.bpm)
+    for m in s.tempos { tempo.push(", ${bpm_said(m.bpm)} from ${place_said(m.at)}") }
+    SongLook { tempo, harmony: harmony_told(s), strips, order: std.text.join(["${t.uid}" for t in s.tracks], " ") }
+}
+
+/// What is different now, a line for each strip.
+pub fn changes_between(was: SongLook, now: SongLook) -> Vec<str> {
+    let out: Vec<str> = []
+    if was.tempo != now.tempo { out.push("The tempo is ${now.tempo} now.") }
+    if was.harmony != now.harmony { out.push(if now.harmony == "" { "The key and the chord track are empty now." } else { "Key and chords are other ones now. ${now.harmony.trim().replace("\n", " ")}" }) }
+    let (gone, fresh) = (0u64, 0u64)
+    for a in was.strips {
+        let there = false
+        for b in now.strips { there = there || a.id == b.id }
+        if !there { out.push("${name_quoted(a.name)} was removed."); gone += 1 }
+    }
+    for b in now.strips {
+        let old: Option<u64> = .None
+        for i in 0..was.strips.len() { if was.strips[i].id == b.id { old = .Some(i) } }
+        let .Some(i) = old else { out.push("${name_quoted(b.name)} is new."); fresh += 1; continue }
+        let a = was.strips[i]
+        let what: Vec<str> = []
+        if a.name != b.name { what.push("was called ${name_quoted(a.name)} before") }
+        let spans: Vec<(u64, u64)> = []
+        for bar in 0..std.num.max(a.bars.len(), b.bars.len()) {
+            let (x, y) = (if bar < a.bars.len() { a.bars[bar] } else { 0 }, if bar < b.bars.len() { b.bars[bar] } else { 0 })
+            if x != y { spans.push((bar + 1, bar + 1)) }
+        }
+        if !spans.is_empty() { what.push("other music in bars ${bars_said(spans)}") }
+        if a.mix != b.mix { what.push("another level, pan, mute or solo") }
+        if a.sound != b.sound { what.push("another sound") }
+        if a.effects != b.effects { what.push("other effects or sends") }
+        if a.lanes != b.lanes { what.push("other automation") }
+        if a.home != b.home { what.push("another group") }
+        if !what.is_empty() { out.push("${name_quoted(b.name)}: ${std.text.join(what, ", ")}.") }
+    }
+    if was.order != now.order && gone == 0 && fresh == 0 { out.push("The tracks have another order.") }
+    out
+}

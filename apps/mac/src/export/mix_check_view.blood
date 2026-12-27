@@ -1,0 +1,61 @@
+/// Mix Check: what stands out in the mix, over the timeline above the mixer. A click on a line shows its strip.
+namespace daw
+
+priv const CHECK_W: f32 = 460.0
+priv const CHECK_LINE_H: f32 = 16.0
+/// As many letters fit into a line, with room to spare.
+priv const CHECK_LETTERS: u64 = 66
+priv const CHECK_LINES: f32 = 14.0
+
+priv fn check_lines(text: str) -> f32 { ((text.len() + CHECK_LETTERS - 1) / CHECK_LETTERS).to_f32() }
+
+/// Also shown while an AI program has the mix listened to, since nothing else can be done then.
+pub fn draw_mix_check(s: State, mut v: ui.View<Msg>) {
+    let c = s.export.check
+    if !c.running && !c.open { return }
+    let lines: f32 = 0.0
+    for f in c.findings { lines += check_lines(f.text) + 0.375 }
+    let list_h = if c.running { CHECK_LINE_H } else if c.findings.is_empty() { 2.0 * CHECK_LINE_H } else { std.f32.min(lines, CHECK_LINES) * CHECK_LINE_H }
+    let h = 48.0 + list_h
+    let dock = if s.show_mixer || s.roll.open { s.dock_height() + 1.0 } else { 0.0 }
+    let place = v.style(ui.Style { pad: ui.Insets { left: std.f32.max(s.window_w - CHECK_W - 14.0, 0.0), top: std.f32.max(s.window_h - s.foot() - dock - s.rack_height() - h - 12.0, TOP_H) } })
+    v.col("check_place", ui.Box { style: place }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 8.0, border_w: 1.0, border: .Some(rgb(CRIMSON)), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.5, pad: ui.Insets.xy(12.0, 10.0), overlay: true, blocks_input: true, clip_children: true })
+        v.col("mix_check", ui.Box { w: .Fixed { pt: CHECK_W }, h: .Fixed { pt: h }, gap: 8.0, style: st }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed { pt: 20.0 }, gap: 6.0, align: .Center }) { mut v =>
+                let bars = if c.running || c.said != "" { "Mix Check, bars ${c.first}-${c.last}" } else { "Mix Check" }
+                v.text_box("title", bars, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+                if c.running { chip(mut v, "stop", "Cancel", false, LIT, 60.0, .Export(.CancelExport)) } else {
+                    chip(mut v, "again", "Check Again", false, LIT, 86.0, .Export(.CheckMix))
+                    tip(mut v, "Listen to the loop or the whole song once more")
+                    chip(mut v, "close", "Close", false, LIT, 50.0, .Export(.CloseCheck))
+                }
+            }
+            if c.running {
+                v.stack("progress", fixed(CHECK_W - 24.0, 8.0)) { mut v =>
+                    fill(mut v, 0.0, 0.0, CHECK_W - 24.0, 8.0, rgb(WELL), 4.0)
+                    fill(mut v, 0.0, 0.0, std.f32.max(s.export.status.progress * (CHECK_W - 24.0), 8.0), 8.0, rgb(CRIMSON), 4.0)
+                }
+            } else if c.findings.is_empty() {
+                let text = if c.said == "" { c.note.clone() } else { "Nothing stands out: no clipping, nothing lost in mono, and no two tracks in each other's way." }
+                v.text_box("none", text, .Fill, .Fixed { pt: 2.0 * CHECK_LINE_H }, v.style(ink(11.0, ui.FACE_REGULAR, if c.said == "" { AMBER } else { GREEN }, .Left)))
+            } else {
+                v.scroll("findings", ui.Box { h: .Fixed { pt: list_h }, gap: 6.0 }) { mut v => for i in 0..c.findings.len() { draw_finding(s, c.findings[i], i, mut v) } }
+            }
+        }
+    }
+}
+
+priv fn draw_finding(s: State, f: CheckFinding, i: u64, mut v: ui.View<Msg>) {
+    let high = check_lines(f.text) * CHECK_LINE_H
+    let bus = f.bus
+    // The strip may have gone since.
+    let there = if bus is .Some(b) { s.buses().contains(b) } else { false }
+    v.col_ix(i, ui.Box { h: .Fixed { pt: high } }) { mut v =>
+        v.text_box("text", f.text, .Fill, .Fixed { pt: high }, v.style(ink(11.0, ui.FACE_REGULAR, if there && bus == .Some(s.focus) { 0xffffff } else { TEXT }, .Left)))
+        if there { tip(mut v, "Show this strip") }
+        v.on_input { move ev =>
+            match ev.kind { .Down { button: .Left, .. } => if there { .Send(.Mixer(.FindStrip { bus: bus ?? MASTER_BUS })) } else { .Pass }, _ => .Pass }
+        }
+    }
+}

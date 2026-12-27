@@ -1,0 +1,275 @@
+/// Whole bars of the song: making room, closing a gap, and writing bars somewhere else, on some tracks or on all. Clips are
+/// cut at the edges, and automation goes along. On all tracks at once the tempo changes, the chords and the automation of
+/// groups, returns and the master do too. Bars count from 0 here, and a range ends before `to`.
+namespace daw
+
+/// The most bars that one edit may add.
+pub const MOST_BARS_ADDED: u64 = 2048
+
+priv struct BarScope { tracks: Vec<u64>, all: bool }
+
+/// `these` are tracks, or none for all.
+priv fn Session.scope(s: Session, these: Vec<u64>) -> BarScope { if these.is_empty() { BarScope { tracks: [i for i in 0..s.tracks.len()], all: true } } else { BarScope { tracks: these.clone(), all: false } } }
+
+/// Where every audio clip lies in the music, which outlasts a change of tempo, and which one begins where it ends.
+priv struct Laid { ticks: Vec<f64>, after: Vec<Option<u64>> }
+
+priv fn Session.laid(s: Session) -> Laid {
+    let ticks: Vec<f64> = []
+    let after: Vec<Option<u64>> = []
+    for i in 0..s.clips.len() {
+        ticks.push(s.ticks_exact(s.clips[i].start))
+        let found: Option<u64> = .None
+        for k in 0..s.clips.len() { if k != i && s.clips[i].link > 0 && s.clips[k].link == s.clips[i].link && s.clips[k].track == s.clips[i].track && s.clips[k].end() == s.clips[i].start { found = .Some(k) } }
+        after.push(found)
+    }
+    Laid { ticks, after }
+}
+
+/// Puts the audio clips where `at` has them, under the tempo there is now. Halves of one clip that still follow each other
+/// in the music meet to the frame.
+priv fn Session.lay(mut s: Session, at: Laid, moved: Vec<bool>) {
+    for i in 0..s.clips.len() { s.clips[i].start = std.f64.round(frames_over(s.bpm, s.tempos.view_of(), at.ticks[i])).to_u64() }
+    let _ = s.refit()
+    let order = [i for i in 0..s.clips.len()]
+    order.sort_by { a, b => if s.clips[a].start == s.clips[b].start { a.cmp(b) } else { s.clips[a].start.cmp(s.clips[b].start) } }
+    for i in order { if at.after[i] is .Some(k) { if moved[i] == moved[k] { s.clips[i].start = s.clips[k].end() } } }
+}
+
+/// Cuts the clips of these tracks at a tick.
+priv fn Session.cut_at(mut s: Session, tracks: Vec<u64>, tick: u64) {
+    if tick == 0 { return }
+    for i in 0..s.clips.len() { if tracks.contains(s.clips[i].track) { let _ = s.cut_song_clip(.Audio { ix: i }, tick) } }
+    for i in 0..s.midi_clips.len() { if tracks.contains(s.midi_clips[i].track) { let _ = s.cut_song_clip(.Midi { ix: i }, tick) } }
+}
+
+/// Whether an audio clip, cut at that frame if it could be, lies behind it.
+priv fn Clip.behind(c: Clip, frame: u64) -> bool { c.start + MIN_FRAMES > frame }
+
+/// Changes the lanes of every strip that is meant.
+priv fn Session.each_lane(mut s: Session, scope: BarScope, change: (mut AutoLane) -> ()) {
+    for i in scope.tracks { for l in mut s.tracks[i].autos { change(mut l); l.chosen.clear() } }
+    if !scope.all { return }
+    for t in mut s.groups { for l in mut t.autos { change(mut l); l.chosen.clear() } }
+    for t in mut s.auxes { for l in mut t.autos { change(mut l); l.chosen.clear() } }
+    for l in mut s.master.autos { change(mut l); l.chosen.clear() }
+}
+
+priv fn push_point(mut out: Vec<AutoPoint>, p: AutoPoint) {
+    let n = out.len()
+    if n > 1 && out[n - 1].at == p.at && out[n - 2].at == p.at { out[n - 1] = p } else { out.push(p) }
+}
+
+/// Points with room of `by` ticks made at `at`, over which the lane stays where it was.
+priv fn roomed(points: Vec<AutoPoint>, at: u64, by: u64) -> Vec<AutoPoint> {
+    let out: Vec<AutoPoint> = []
+    let own = points.clone()
+    let amid = !own.is_empty() && own[0].at < at && own[own.len() - 1].at > at
+    if amid {
+        let ix = cut_points(mut own, at)
+        for i in 0..ix { out.push(own[i]) }
+        out.push(AutoPoint { at, value: auto_at(points.view_of(), at, 1) })
+        for i in ix..own.len() { out.push(AutoPoint { at: own[i].at + by, ..own[i] }) }
+        return out
+    }
+    for p in own { out.push(if p.at >= at && at + by > 0 && !(p.at == at && own[0].at < at) { AutoPoint { at: p.at + by, ..p } } else { p }) }
+    out
+}
+
+/// Points without those between two ticks, with what follows moved up. A step is left where the two sides differ.
+priv fn closed(points: Vec<AutoPoint>, from: u64, to: u64) -> Vec<AutoPoint> {
+    if points.is_empty() || points[points.len() - 1].at <= from { return points.clone() }
+    let own = points.clone()
+    let _ = cut_points(mut own, to)
+    let leads = own[0].at < from
+    let edge = auto_at(points.view_of(), from, 1)
+    if leads { let _ = cut_points(mut own, from) }
+    let out: Vec<AutoPoint> = []
+    for p in own { if p.at < from { out.push(p) } }
+    let then = auto_at(points.view_of(), to, 0)
+    if leads && edge != then { out.push(AutoPoint { at: from, value: edge }) }
+    for i in 0..own.len() {
+        if own[i].at < to || (own[i].at == to && i + 1 < own.len() && own[i + 1].at == to) { continue }
+        out.push(AutoPoint { at: own[i].at - (to - from), ..own[i] })
+    }
+    out
+}
+
+/// What a lane does between two ticks, from 0 on, with a point at either end.
+priv fn lane_piece(points: Vec<AutoPoint>, from: u64, to: u64) -> Vec<AutoPoint> {
+    let own = points.clone()
+    let _ = cut_points(mut own, from)
+    let _ = cut_points(mut own, to)
+    let out: Vec<AutoPoint> = []
+    for i in 0..own.len() {
+        let p = own[i]
+        // Of points in one place, the last begins the piece and the first ends it.
+        if p.at < from || p.at > to || (p.at == from && i + 1 < own.len() && own[i + 1].at == from) || (p.at == to && i > 0 && own[i - 1].at == to) { continue }
+        out.push(AutoPoint { at: p.at - from, curve: if p.at == to { 0.0 } else { p.curve }, ..p })
+    }
+    out
+}
+
+/// Puts a piece of `len` ticks over what a lane does from `at` on. `stands` is where its control stood without points.
+priv fn overlaid(points: Vec<AutoPoint>, piece: Vec<AutoPoint>, at: u64, len: u64, stands: f32) -> Vec<AutoPoint> {
+    let end = at + len
+    let (before, after) = if points.is_empty() { (stands, stands) } else { (auto_at(points.view_of(), at, 1), auto_at(points.view_of(), end, 0)) }
+    let own = points.clone()
+    if !own.is_empty() { let _ = cut_points(mut own, at); let _ = cut_points(mut own, end) }
+    let out: Vec<AutoPoint> = []
+    for p in own { if p.at < at { out.push(p) } }
+    if at > 0 && (piece.is_empty() || before != piece[0].value) { out.push(AutoPoint { at, value: before }) }
+    for p in piece { out.push(AutoPoint { at: p.at + at, ..p }) }
+    let curve: f32 = 0.0
+    for p in own { if p.at == end { curve = p.curve } }
+    if piece.is_empty() || after != piece[piece.len() - 1].value { out.push(AutoPoint { at: end, value: after, curve }) } else { out[out.len() - 1].curve = curve }
+    for p in own { if p.at > end { out.push(p) } }
+    out
+}
+
+priv fn check_bars(from: u64, to: u64) fails { BadEdit } { if to <= from { fail bad("The last bar is before the first.") } }
+
+priv fn Session.check_room(s: Session, tracks: Vec<u64>, by: u64) fails { BadEdit } {
+    if by > MOST_BARS_ADDED { fail bad("At most $MOST_BARS_ADDED bars can be added at once.") }
+    let last = MAX_BARS / 2 * BAR_TICKS
+    for i in tracks { for c in s.clips_on(i) { if s.span_of(c).1 + (by * BAR_TICKS).to_f64() > last.to_f64() { fail bad("That is beyond the end of what a project can hold.") } } }
+}
+
+/// The tempo changes in order, without those that change nothing.
+priv fn Session.settle_tempos(mut s: Session, marks: Vec<TempoMark>) fails { BadEdit } {
+    let own = marks.clone()
+    own.sort_by { a, b => a.at.cmp(b.at) }
+    let out: Vec<TempoMark> = []
+    let now = s.bpm
+    for m in own {
+        if m.at == 0 { s.bpm = m.bpm; now = m.bpm; continue }
+        if m.bpm == now { continue }
+        out.push(m)
+        now = m.bpm
+    }
+    if out.len() > MAX_TEMPOS { fail bad("There would be too many changes of tempo.") }
+    s.tempos = out
+}
+
+/// Makes room for `count` empty bars before bar `at`.
+pub fn insert_bars(mut s: Session, at: u64, count: u64, these: Vec<u64>) fails { BadEdit } {
+    check_bars(0, count)?
+    let scope = s.scope(these)
+    s.check_room(scope.tracks, count)?
+    let next = s.clone()
+    let (tick, by) = (at * BAR_TICKS, count * BAR_TICKS)
+    next.cut_at(scope.tracks, tick)
+    let laid = next.laid()
+    let frame = next.frames_of(tick)
+    let moved = Vec.filled<bool>(next.clips.len(), false)
+    for i in 0..next.clips.len() { if scope.tracks.contains(next.clips[i].track) && next.clips[i].behind(frame) { moved[i] = true; laid.ticks[i] += by.to_f64() } }
+    for c in mut next.midi_clips { if scope.tracks.contains(c.track) && c.start >= tick { c.start += by } }
+    next.each_lane(scope) { mut l => l.points = roomed(l.points, tick, by) }
+    // Bars put before the first go at the tempo the song begins with.
+    if scope.all { let marks = [if m.at >= tick { TempoMark { at: m.at + by, bpm: m.bpm } } else { m } for m in next.tempos]; next.settle_tempos(marks)?; next.chords = chords_roomed(next.chords, tick, by) }
+    next.lay(laid, moved)
+    s = next
+}
+
+/// Takes bars away and closes the gap.
+pub fn delete_bars(mut s: Session, from: u64, to: u64, these: Vec<u64>) fails { BadEdit } {
+    check_bars(from, to)?
+    let scope = s.scope(these)
+    let next = s.clone()
+    let (a, b) = (from * BAR_TICKS, to * BAR_TICKS)
+    next.empty_between(scope.tracks, a, b)
+    let laid = next.laid()
+    let frame = next.frames_of(b)
+    let moved = Vec.filled<bool>(next.clips.len(), false)
+    for i in 0..next.clips.len() { if scope.tracks.contains(next.clips[i].track) && next.clips[i].behind(frame) { moved[i] = true; laid.ticks[i] = std.f64.max(laid.ticks[i] - (b - a).to_f64(), 0.0) } }
+    for c in mut next.midi_clips { if scope.tracks.contains(c.track) && c.start >= b { c.start -= b - a } }
+    next.each_lane(scope) { mut l => l.points = closed(l.points, a, b) }
+    if scope.all {
+        let marks = [m for m in next.tempos if m.at < a]
+        marks.push(TempoMark { at: a, bpm: next.tempo_at(b) })
+        for m in next.tempos { if m.at > b { marks.push(TempoMark { at: m.at - (b - a), bpm: m.bpm }) } }
+        next.settle_tempos(marks)?
+        next.chords = chords_closed(next.chords, a, b)
+    }
+    next.lay(laid, moved)
+    s = next
+}
+
+/// Takes away the clips between two ticks, cut at the edges.
+priv fn Session.empty_between(mut s: Session, tracks: Vec<u64>, a: u64, b: u64) {
+    s.cut_at(tracks, a)
+    s.cut_at(tracks, b)
+    let (first, last) = (s.frames_of(a), s.frames_of(b))
+    s.clips = [c.clone() for c in s.clips if !(tracks.contains(c.track) && c.behind(first) && !c.behind(last))]
+    s.midi_clips = [c.clone() for c in s.midi_clips if !(tracks.contains(c.track) && c.start >= a && c.start < b)]
+}
+
+/// Copies bars to bar `at`, with `insert` into room made there, else over what is there, or moves them. A move that makes
+/// room closes the gap it leaves, and any other leaves the bars empty.
+pub fn copy_bars(mut s: Session, from: u64, to: u64, at: u64, insert: bool, leave: bool, these: Vec<u64>) fails { BadEdit } {
+    check_bars(from, to)?
+    let count = to - from
+    if count > MOST_BARS_ADDED { fail bad("At most $MOST_BARS_ADDED bars can be copied at once.") }
+    if at + count > MAX_BARS / 2 { fail bad("That is beyond the end of what a project can hold.") }
+    if at > from && at < to && (insert || leave) { fail bad("The bars cannot go into themselves.") }
+    if leave && (at == from || (insert && at == to)) { fail bad("The bars are there already.") }
+    let scope = s.scope(these)
+    let next = s.clone()
+    let (a, b, goal, len) = (from * BAR_TICKS, to * BAR_TICKS, at * BAR_TICKS, count * BAR_TICKS)
+    // What goes there, as it is now.
+    let piece = s.clone()
+    piece.cut_at(scope.tracks, a)
+    piece.cut_at(scope.tracks, b)
+    let (first, last) = (piece.frames_of(a), piece.frames_of(b))
+    let audio = [c.clone() for c in piece.clips if scope.tracks.contains(c.track) && c.behind(first) && !c.behind(last)]
+    let places = [piece.ticks_exact(c.start) - a.to_f64() + goal.to_f64() for c in audio]
+    let notes = [c.clone() for c in piece.midi_clips if scope.tracks.contains(c.track) && c.start >= a && c.start < b]
+    let tempos: Vec<TempoMark> = [TempoMark { at: goal, bpm: s.tempo_at(a) }]
+    for m in s.tempos { if m.at > a && m.at < b { tempos.push(TempoMark { at: m.at - a + goal, bpm: m.bpm }) } }
+    let lanes: Vec<Vec<AutoPoint>> = []
+    piece.each_lane(scope) { mut l => l.points = if l.points.is_empty() { [] } else { lane_piece(l.points, a, b) } }
+    piece.each_lane(scope) { mut l => lanes.push(l.points.clone()) }
+
+    if insert { insert_bars(mut next, at, count, these)? } else {
+        if leave { next.empty_between(scope.tracks, a, b) }
+        next.empty_between(scope.tracks, goal, goal + len)
+    }
+    let laid = next.laid()
+    let then = next.tempo_at(goal + len)
+    if scope.all {
+        let marks = [m for m in next.tempos if m.at < goal]
+        for m in tempos { marks.push(m) }
+        if goal + len < MAX_BARS * BAR_TICKS { marks.push(TempoMark { at: goal + len, bpm: then }) }
+        for m in next.tempos { if m.at > goal + len { marks.push(m) } }
+        next.settle_tempos(marks)?
+        if leave && !insert { let _ = next.put_chords(a, b, [ChordMark { at: a, name: "" }]) }
+        let _ = next.put_chords(goal, goal + len, [ChordMark { at: goal + m.at, name: m.name.clone() } for m in s.chords_in_ticks(a, b)])
+    }
+    let link = next.fresh_link()
+    let own: Vec<(u64, u64)> = []
+    for i in 0..audio.len() {
+        let c = audio[i].clone()
+        // Halves in the copy belong together, not with those they were copied from.
+        if c.link > 0 {
+            let fresh = link + own.len()
+            for (old, new) in own { if old == c.link { fresh = new } }
+            if fresh == link + own.len() { own.push((c.link, fresh)) }
+            c.link = fresh
+        }
+        next.clips.push(c)
+        laid.ticks.push(std.f64.max(places[i], 0.0))
+        laid.after.push(.None)
+    }
+    let base = laid.after.len() - audio.len()
+    for i in 0..audio.len() { for k in 0..audio.len() { if i != k && audio[i].link > 0 && audio[i].link == audio[k].link && audio[k].track == audio[i].track && audio[k].end() == audio[i].start { laid.after[base + i] = .Some(base + k) } } }
+    for c in notes { next.midi_clips.push(MidiClip { start: c.start - a + goal, ..c.clone() }) }
+    let k: u64 = 0
+    next.each_lane(scope) { mut l =>
+        // A lane that is empty both here and there says nothing.
+        if !lanes[k].is_empty() { l.points = overlaid(l.points, lanes[k], goal, len, lanes[k][0].value) }
+        k += 1
+    }
+    next.lay(laid, Vec.filled<bool>(next.clips.len(), false))
+    if leave && insert { let shift = if at <= from { count } else { 0 }; delete_bars(mut next, from + shift, to + shift, these)? }
+    s = next
+}

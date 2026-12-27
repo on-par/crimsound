@@ -7,7 +7,11 @@ need_blood = command -v blood >/dev/null || { echo "Blood not found: run make se
 # What `make compare` compares with.
 BASE ?= origin/main
 
-.PHONY: setup check test modules test-ios-files test-heard verify verify-portable compare build mcp test-gate test-vocals remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
+# Holds the answers in evals/compose/recorded to their cases. No provider, no network.
+build_eval = mkdir -p build && blood build compose_eval.main -o build/compose-eval
+recorded_evals = $(build_eval) && build/compose-eval recorded evals/compose
+
+.PHONY: setup check test modules test-ios-files test-heard verify verify-portable compare eval-compose build mcp test-gate test-vocals remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
 
 setup:
 	./scripts/setup.sh
@@ -39,16 +43,21 @@ test-vocals:
 
 # What must pass before a change is done. One after another: they share the store in .blood.
 verify:
-	@$(need_blood) && blood check && blood test && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && ./packages/listen/test.sh && ./apps/mac/scripts/test-gate.sh && ./apps/mac/scripts/test-vocals.sh && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client && blood build crimsound_mcp.main -o build/crimsound-mcp
+	@$(need_blood) && blood check && blood test && $(recorded_evals) && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && ./packages/listen/test.sh && ./apps/mac/scripts/test-gate.sh && ./apps/mac/scripts/test-vocals.sh && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client && blood build crimsound_mcp.main -o build/crimsound-mcp
 
 # The part of verify that needs no Mac: what GitHub runs, on Linux, for every pull request.
 # It names the files of the tests: given a folder, Blood adds the apps' tests that use it, and those need the C code.
 verify-portable:
-	@$(need_blood) && blood check && blood test packages/*/*_tests.blood && ./scripts/check-modules.sh
+	@$(need_blood) && blood check && blood test packages/*/*_tests.blood apps/compose-eval/src/*_tests.blood && $(recorded_evals) && ./scripts/check-modules.sh
 
 # For a change that should change nothing, such as moving files: builds and starts BASE and HEAD, and compares.
 compare:
 	@$(need_blood) && ./scripts/compare.sh $(BASE)
+
+# How well a provider composes: see docs/compose.md. Without one, only the recorded answers are checked. ARGS is for the
+# script, as in make eval-compose PROVIDER=claude ARGS="--runs 1 --cases easy,edit".
+eval-compose:
+	@$(need_blood) && $(if $(PROVIDER),$(build_eval) && python3 scripts/eval-compose.py $(PROVIDER) $(ARGS),$(recorded_evals))
 
 build:
 	@$(need_blood) && blood build daw.main -o build/crimsound

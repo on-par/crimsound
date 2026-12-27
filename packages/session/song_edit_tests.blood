@@ -1,0 +1,116 @@
+namespace daw
+
+/// A clip of notes on bars 1-4 with a note on each bar, and a second of audio at bar 3.
+priv fn four_bars() -> Session {
+    let s = Session.new()
+    s.sources.push(Source { file: "voice.wav", frames: 480000 })
+    s.midi_clips.push(MidiClip { track: 2, start: 0, len: 4 * BAR_TICKS, notes: [Note { start: i * BAR_TICKS, len: PPQ, pitch: 60 + i.to_u32(), velocity: 80 } for i in 0..4u64] })
+    s.clips.push(Clip.of(0, s.frames_of(2 * BAR_TICKS), 0, 0, 48000))
+    s
+}
+
+/// Which pitch begins in which bar, from 0.
+priv fn bar_notes(s: Session) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for c in s.midi_clips { for x in c.sounds() { out.push((x.start / BAR_TICKS, x.pitch)) } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+test "clips are numbered in order of time, and a number that is not there changes nothing" {
+    let s = four_bars()
+    s.clips.push(Clip.of(0, 0, 0, 0, 24000))
+    assert s.clips_on(0) == [.Audio { ix: 1 }, .Audio { ix: 0 }] && s.clips_on(1).is_empty()
+    let why = try { edit_clips(mut s, 0, [1, 3], .Delete)?; "" } catch { BadEdit { why } => why }
+    assert why.contains("no clip 3") && s.clips.len() == 2
+    edit_clips(mut s, 0, [1], .Delete)?
+    assert s.clips.len() == 1 && s.clips[0].start == s.frames_of(2 * BAR_TICKS)
+}
+
+test "clips move, are copied, cut, trimmed and repeated" {
+    let s = four_bars()
+    edit_clips(mut s, 0, [1], .Copy { to: .Some(4 * BAR_TICKS), track: .Some(1) })?
+    assert s.clips.len() == 2 && s.clips[1].track == 1 && s.clips[1].start == s.frames_of(4 * BAR_TICKS)
+    let wrong = try { edit_clips(mut s, 0, [1], .Move { to: .None, track: .Some(2) })?; false } catch { BadEdit { .. } => true }
+    assert wrong
+    edit_clips(mut s, 2, [1], .Split { at: 2 * BAR_TICKS })?
+    assert s.clips_on(2).len() == 2 && bar_notes(s) == [(0, 60), (1, 61), (2, 62), (3, 63)]
+    edit_clips(mut s, 2, [2], .Trim { from: .Some(3 * BAR_TICKS), to: .None })?
+    assert bar_notes(s) == [(0, 60), (1, 61), (3, 63)]
+    edit_clips(mut s, 0, [1], .Loop { times: 3 })?
+    assert s.clips_on(0).len() == 3
+    edit_clips(mut s, 0, [2], .Gain { db: -6.0 })?
+    edit_clips(mut s, 0, [3], .Mute { on: true })?
+    let own = [c.gain_db for c in s.clips if c.track == 0]
+    assert own.contains(-6.0) && own.contains(CLIP_DB_MIN) && own.contains(0.0)
+}
+
+test "room is made in the middle of clips, on all tracks" {
+    let s = four_bars()
+    insert_bars(mut s, 1, 2, [])?
+    assert bar_notes(s) == [(0, 60), (3, 61), (4, 62), (5, 63)] && s.clips[0].start == s.frames_of(4 * BAR_TICKS)
+    insert_bars(mut s, 0, 1, [2])?
+    assert bar_notes(s) == [(1, 60), (4, 61), (5, 62), (6, 63)] && s.clips[0].start == s.frames_of(4 * BAR_TICKS)
+}
+
+test "deleted bars close the gap, and take their audio along" {
+    let s = four_bars()
+    delete_bars(mut s, 1, 2, [])?
+    assert bar_notes(s) == [(0, 60), (1, 62), (2, 63)] && s.clips[0].start == s.frames_of(BAR_TICKS)
+    delete_bars(mut s, 1, 2, [])?
+    assert bar_notes(s) == [(0, 60), (1, 63)] && s.clips.is_empty()
+}
+
+test "bars are copied over others or into room of their own, and moved" {
+    let s = four_bars()
+    let t = s.clone()
+    copy_bars(mut t, 0, 2, 4, false, false, [])?
+    assert bar_notes(t) == [(0, 60), (1, 61), (2, 62), (3, 63), (4, 60), (5, 61)]
+    t = s.clone()
+    copy_bars(mut t, 2, 3, 0, true, false, [])?
+    assert bar_notes(t) == [(0, 62), (1, 60), (2, 61), (3, 62), (4, 63)] && [c.start for c in t.clips].contains(0)
+    t = s.clone()
+    copy_bars(mut t, 0, 1, 4, true, true, [])?
+    assert bar_notes(t) == [(0, 61), (1, 62), (2, 63), (3, 60)]
+    t = s.clone()
+    copy_bars(mut t, 3, 4, 0, true, true, [])?
+    assert bar_notes(t) == [(0, 63), (1, 60), (2, 61), (3, 62)]
+    t = s.clone()
+    copy_bars(mut t, 0, 1, 2, false, true, [])?
+    assert bar_notes(t) == [(1, 61), (2, 60), (3, 63)]
+}
+
+test "the tempo changes go along with bars of all tracks, and not with those of some" {
+    let s = four_bars()
+    assert s.set_tempo(2 * BAR_TICKS, 60.0)
+    let t = s.clone()
+    insert_bars(mut t, 1, 1, [2])?
+    assert t.tempos == s.tempos
+    insert_bars(mut s, 1, 1, [])?
+    assert s.tempos == [TempoMark { at: 3 * BAR_TICKS, bpm: 60.0 }] && s.clips[0].start == s.frames_of(3 * BAR_TICKS)
+    delete_bars(mut s, 0, 3, [])?
+    assert s.tempos.is_empty() && s.bpm == 60.0
+}
+
+test "automation goes along with its bars and holds over new ones" {
+    let s = four_bars()
+    s.tracks[2].autos.push(AutoLane { target: Target { kind: VOLUME }, name: "Volume", points: [AutoPoint { at: 0, value: 0.0 }, AutoPoint { at: 4 * BAR_TICKS, value: 1.0 }] })
+    insert_bars(mut s, 2, 2, [])?
+    let l = s.tracks[2].autos[0].points.clone()
+    for tick in [2 * BAR_TICKS, 3 * BAR_TICKS, 4 * BAR_TICKS] { assert (auto_at(l.view_of(), tick, 0) - 0.5).abs() < 0.001 }
+    assert l[l.len() - 1].at == 6 * BAR_TICKS
+    delete_bars(mut s, 2, 4, [])?
+    let back = s.tracks[2].autos[0].points.clone()
+    for bar in 0..5u64 { assert (auto_at(back.view_of(), bar * BAR_TICKS, 0) - bar.to_f32() / 4.0).abs() < 0.001 }
+}
+
+test "a return gets a send from every track, and no more than there is room for" {
+    let s = Session.new()
+    let n = s.auxes.len()
+    assert s.add_return("Hall", FxParams {}) == .Some(n)
+    for t in s.tracks { assert t.sends.len() == n + 1 && t.sends[n].db == DB_FLOOR }
+    while s.auxes.len() < MAX_AUXES { let _ = s.add_return("X", FxParams {}) }
+    assert s.add_return("Y", FxParams {}).is_none()
+    let ix = s.add_named_track(.Audio, "Voice") ?? 0
+    assert s.tracks[ix].name == "Voice" && s.tracks[ix].uid != 0 && s.tracks[ix].sends.len() == MAX_AUXES
+}

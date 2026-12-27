@@ -1,0 +1,172 @@
+/// The key, the chord track, and parts that follow it.
+namespace daw
+
+priv const FOLLOWED: str = r#"{"key": "D minor", "chords": [{"bar": 1, "chords": "Dm9 | Bbmaj7 | F/A C | A7", "repeat": 2}], "parts": [
+{"track": "Pad", "instrument": "Soft Pad", "bar": 1, "bars": 4, "repeat": 2, "follow": "chords"},
+{"track": "Bass", "instrument": "Round Bass", "bar": 1, "bars": 8, "follow": "chords", "style": "bass-octaves"},
+{"track": "Arp", "instrument": "Glass Pluck", "bar": 1, "bars": 8, "follow": "chords", "style": "arp-up"}]}"#
+
+priv fn followed() -> Session fails { BadPlan } {
+    let s = Session.new()
+    let plan = read_plan(FOLLOWED)?
+    let _ = plan_session(mut s, plan, 0)
+    s
+}
+
+/// The notes of a track that begin in a bar, from 1, as text.
+priv fn bar_of_track(s: Session, name: str, bar: u64) -> str {
+    let out = ""
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].name != name { continue }
+        for x in sounds_in(s, i, (bar - 1) * BAR_TICKS, bar * BAR_TICKS) { if x.start >= (bar - 1) * BAR_TICKS { out.push("${x.pitch}@${x.start % BAR_TICKS}+${x.end - x.start} ") } }
+    }
+    out
+}
+
+priv fn all_in_chords(s: Session) -> bool {
+    for c in s.midi_clips { for x in c.sounds() {
+        let h = harmony_of(s.chord_at(x.start)) ?? return false
+        if !h.plays(x.pitch) || (s.chord_end(x.start) ?? std.u64.MAX) < x.end { return false }
+    } }
+    true
+}
+
+priv fn clip_of_track(s: Session, name: str) -> u64 {
+    for i in 0..s.midi_clips.len() { if s.tracks[s.midi_clips[i].track].name == name { return i } }
+    std.u64.MAX
+}
+
+test "three parts that follow play the chords of the track and nothing else" {
+    let s = followed()?
+    assert s.key == .Some(SongKey { root: 2, scale: 2 })
+    assert s.midi_clips.len() == 3 && all_in_chords(s)
+    for name in ["Pad", "Bass", "Arp"] { for bar in 1..9u64 { assert bar_of_track(s, name, bar) != "" } }
+    assert s.chord_at(2 * BAR_TICKS + 2 * PPQ) == "C" && s.chord_at(8 * BAR_TICKS) == ""
+}
+
+test "changing one chord changes its bars and no others" {
+    let s = followed()?
+    let was = s.clone()
+    assert s.put_chords(BAR_TICKS, 2 * BAR_TICKS, [ChordMark { at: BAR_TICKS, name: "Gm7" }])
+    assert refollow(mut s).len() == 3
+    assert all_in_chords(s)
+    for name in ["Pad", "Bass", "Arp"] { for bar in 1..9u64 { assert (bar_of_track(s, name, bar) != bar_of_track(was, name, bar)) == (bar == 2) } }
+    // Nothing is left to do, and the old chord brings the old notes.
+    assert refollow(mut s).is_empty()
+    assert s.put_chords(BAR_TICKS, 2 * BAR_TICKS, [ChordMark { at: BAR_TICKS, name: "Bbmaj7" }])
+    let _ = refollow(mut s)
+    for name in ["Bass", "Arp"] { assert bar_of_track(s, name, 2) == bar_of_track(was, name, 2) }
+}
+
+test "a walking bass keeps to its own bar when the next chord changes" {
+    let s = Session.new()
+    let plan = read_plan(r#"{"chords": [{"bar": 1, "chords": "Dm7 | G7 | C"}], "parts": [{"track": "Bass", "bar": 1, "bars": 3, "follow": "chords", "style": "bass-walk"}]}"#)?
+    let _ = plan_session(mut s, plan, 0)
+    let first = bar_of_track(s, "Bass", 1)
+    s.set_chord(BAR_TICKS, "Bb7")
+    assert refollow(mut s).len() == 1
+    assert bar_of_track(s, "Bass", 1) == first
+    // Its notes that lead on are its own, not a person's.
+    assert strangers(s.midi_clips[0]).is_empty()
+}
+
+test "notes that a person has edited stay, and are marked where they are out of the chord" {
+    let s = followed()?
+    let pad = clip_of_track(s, "Pad")
+    let at: u64 = 0
+    for i in 0..s.midi_clips[pad].notes.len() { if s.midi_clips[pad].notes[i].start == BAR_TICKS { at = i; break } }
+    let count = s.midi_clips[pad].notes.len()
+    // A step up from a note of Bbmaj7, and shorter.
+    s.midi_clips[pad].notes[at].pitch = 78
+    s.midi_clips[pad].notes[at].len = PPQ
+    s.midi_clips[pad].tidy()
+    assert strangers(s.midi_clips[pad]).len() == 1
+    s.set_chord(BAR_TICKS, "Gm7")
+    let _ = refollow(mut s)
+    let kept = [n for n in s.midi_clips[pad].notes if n.start == BAR_TICKS && n.pitch == 78 && n.len == PPQ]
+    assert kept.len() == 1
+    // Nothing was put where it had been, and the others went along.
+    assert s.midi_clips[pad].notes.len() == count
+    assert strangers(s.midi_clips[pad]).len() == 1
+    // In a chord that has it, it is no stranger.
+    s.set_chord(BAR_TICKS, "D7")
+    let _ = refollow(mut s)
+    assert strangers(s.midi_clips[pad]).is_empty()
+}
+
+test "taking the chords away silences nothing" {
+    let s = followed()?
+    let was = bar_of_track(s, "Pad", 3)
+    s.chords = []
+    assert refollow(mut s).is_empty() && bar_of_track(s, "Pad", 3) == was
+    s.set_chord(0, "nonsense")
+    assert refollow(mut s).is_empty() && bar_of_track(s, "Pad", 3) == was
+}
+
+test "a clip that is cut, moved or lengthened goes on following" {
+    let s = followed()?
+    let arp = clip_of_track(s, "Arp")
+    let pad = clip_of_track(s, "Pad")
+    for ix in [arp, pad] { let right = s.midi_clips[ix].split(BAR_TICKS + PPQ); s.midi_clips.push(right) }
+    assert refollow(mut s).is_empty()
+    s.set_chord(BAR_TICKS, "Gm7")
+    let _ = refollow(mut s)
+    assert all_in_chords(s)
+    assert bar_of_track(s, "Pad", 2) != "" && bar_of_track(s, "Arp", 2).split(" ").len() == 9
+    // To where other chords are.
+    for i in 0..s.midi_clips.len() { s.midi_clips[i].start += BAR_TICKS }
+    let _ = refollow(mut s)
+    assert s.put_chords(8 * BAR_TICKS, 9 * BAR_TICKS, [ChordMark { at: 8 * BAR_TICKS, name: "Dm" }])
+    let _ = refollow(mut s)
+    assert all_in_chords(s)
+}
+
+test "a part cannot follow chords that are not there" {
+    let s = Session.new()
+    let plan = read_plan(r#"{"parts": [{"track": "Bass", "bar": 5, "bars": 4, "follow": "chords"}]}"#)?
+    assert follow_trouble(s, plan, 0).contains("bars 5-8")
+    assert s.put_chords(0, 5 * BAR_TICKS, [ChordMark { at: 0, name: "Am" }])
+    assert follow_trouble(s, plan, 0) == ""
+    for bad in [r#"{"parts": [{"track": "Bass", "follow": "drums"}]}"#, r#"{"parts": [{"track": "Bass", "follow": "chords", "chords": "Am"}]}"#, r#"{"key": "H major"}"#, r#"{"chords": [{"bar": 1, "chords": "Am | Xq"}]}"#, r#"{"chords": [{"bar": 1, "chords": " "}]}"#] {
+        let refused = try { let _ = read_plan(bad)?; false } catch { BadPlan { .. } => true }
+        assert refused
+    }
+}
+
+test "keys are read as they are written, and found in notes" {
+    assert song_key_named("D minor") == .Some(SongKey { root: 2, scale: 2 }) && song_key_named("Bb") == .Some(SongKey { root: 10, scale: 1 }) && song_key_named("F#m") == .Some(SongKey { root: 6, scale: 2 })
+    assert song_key_named("A dorian") == .Some(SongKey { root: 9, scale: 4 }) && song_key_named("E minor pentatonic") == .Some(SongKey { root: 4, scale: 7 }) && song_key_named("D-minor") == .Some(SongKey { root: 2, scale: 2 })
+    assert song_key_named("loud").is_none() && song_key_named("").is_none() && song_key_named("C something").is_none()
+    for root in 0..12u32 { for scale in 1..8u32 { let k = SongKey { root, scale }; assert song_key_named(k.said()) == .Some(k) } }
+    assert key_of_notes(followed()?) == .Some(SongKey { root: 2, scale: 2 }) && key_of_notes(Session.new()).is_none()
+}
+
+test "a note is fitted to the chord on a beat, and between beats to the key as well" {
+    let s = followed()?
+    assert fitted_pitch(s, 0, 61) == 60 && fitted_pitch(s, 0, 62) == 62
+    assert fitted_pitch(s, 0, 67) == 65 && fitted_pitch(s, PPQ / 2, 67) == 67
+    // Without a chord the key counts, and without either nothing.
+    assert fitted_pitch(s, 20 * BAR_TICKS, 66) == 65
+    assert fitted_pitch(Session.new(), 0, 66) == 66
+}
+
+test "a model is told the key and the chords, and the rules name every field" {
+    let s = followed()?
+    let said = compose_request(s, Here { bar: 0 }, [], "more")
+    assert said.contains("Key: D minor") && said.contains("Chord track from bar 1: Dm9 | Bbmaj7 | F/A C | A7 | Dm9") && said.contains("follows the chords in style bass-octaves")
+    assert describe_project(s, Now {}).contains("Chord track from bar 1")
+    assert !compose_request(Session.new(), Here { bar: 0 }, [], "x").contains("Chord track")
+    let rules = compose_rules()
+    for field in ["\"key\"", "\"chords\": [{\"bar\"", "\"repeat\"", "\"follow\": \"chords\"", "NC is none"] { assert rules.contains(field) }
+    // What is told can be written again.
+    let told = chords_told(s)
+    let chords = chords_of(told[12..told.len()].clone(), 8)?
+    assert chords.len() == 10 && chords[3].name == "C" && chords[3].at == 2 * BAR_TICKS + 2 * PPQ
+}
+
+test "chords without a place begin where the parts do" {
+    let s = Session.new()
+    let plan = read_plan(r#"{"chords": [{"chords": "Am | F"}], "parts": [{"track": "Pad", "bars": 2, "follow": "chords"}]}"#)?
+    let _ = plan_session(mut s, plan, 4)
+    assert s.chords.len() == 3 && s.chords[0].at == 4 * BAR_TICKS && s.midi_clips[0].start == 4 * BAR_TICKS && all_in_chords(s)
+}

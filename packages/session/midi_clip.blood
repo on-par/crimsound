@@ -35,6 +35,8 @@ pub struct MidiClip {
     /// and `controls`, and its place here, at `take`, is empty.
     takes: Vec<MidiTake> = []
     take: u64 = 0
+    /// Set for a clip that follows the chord track. Its places are those of the content.
+    follow: Option<Follow> = .None
 }
 
 /// A note as heard, in ticks on the timeline.
@@ -259,6 +261,8 @@ pub fn MidiClip.take_count(c: MidiClip) -> u64 { std.num.max(c.takes.len(), 1) }
 /// Makes another take the one that plays.
 pub fn MidiClip.choose_take(mut c: MidiClip, take: u64) {
     if take >= c.takes.len() || take == c.take { return }
+    // The chords are those of one take's notes.
+    c.follow = .None
     let next = std.mem.replace(mut c.takes[take], MidiTake {})
     c.takes[c.take] = MidiTake { notes: std.mem.replace(mut c.notes, next.notes.clone()), controls: std.mem.replace(mut c.controls, next.controls.clone()) }
     c.take = take
@@ -329,7 +333,7 @@ priv fn MidiTake.cut(mut t: MidiTake, from: u64, at: u64) {
 
 /// Turns the right half of `whole`, cut at `tick`, from a loop into what it plays, in every take, with
 /// what still sounds or is set from before the cut.
-priv fn MidiClip.unroll(mut c: MidiClip, whole: MidiClip, tick: u64) {
+pub fn MidiClip.unroll(mut c: MidiClip, whole: MidiClip, tick: u64) {
     let takes: Vec<MidiTake> = []
     for k in 0..c.take_count() {
         let right = c.clone()
@@ -348,6 +352,7 @@ priv fn MidiClip.unroll(mut c: MidiClip, whole: MidiClip, tick: u64) {
     c.takes = if c.takes.is_empty() { [] } else { takes }
     c.offset = 0
     c.loop_len = 0
+    c.follow = .None
     c.tidy()
 }
 
@@ -365,6 +370,11 @@ pub fn MidiClip.trim_start(mut c: MidiClip, tick: u64) {
         c.each_take() { mut t =>
             for n in mut t.notes { n.start += by }
             for e in mut t.controls { e.at += by }
+        }
+        if c.follow is .Some(f) {
+            let own = f.clone()
+            for x in mut own.chords { x.at += by }
+            c.follow = .Some(own)
         }
         c.offset = 0
     }
@@ -395,6 +405,7 @@ pub fn MidiClip.toggle_loop(mut c: MidiClip, room: u64) {
         for e in t.controls { if e.at >= from && e.at < to { set.push(Control { at: e.at - from, ..e }) } }
         t.controls = set
     }
+    if from > 0 { c.follow = .None }
     c.offset = 0
     c.loop_len = c.len
     c.len = std.num.max(c.len, std.num.min(c.len * 2, room))

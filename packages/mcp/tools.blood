@@ -10,19 +10,29 @@ pub const MAX_LANE_POINTS: u64 = 256
 @derive(Eq)
 pub enum McpValue { Number { x: f64 }, Name { text: str } }
 
-/// `at` is a place in bars and beats from 1. `value` is in dB for a level, or from -1 to 1 for a pan.
+/// A place in bars and beats from 1. `value` is in the setting's own unit: dB for a level, from -1 to 1 for a pan.
 @derive(Copy, Eq, std.Json)
 pub struct McpPoint { bar: f64, beat: f64 = 1.0, value: f64 }
 
 /// Tracks go by name, bars and beats from 1, and a range of bars has its last bar in it.
 pub enum McpTool {
     GetProject
-    GetNotes { track: str, from: u64, to: Option<u64> }
+    /// The beats narrow the bars, counted from 0 at the first.
+    GetNotes { track: str, from: u64, to: Option<u64>, low: u32, high: u32, from_beat: Option<f64>, to_beat: Option<f64> }
+    Describe { track: str, from: u64, to: Option<u64> }
+    /// Of all tracks if none is named.
+    GetClips { track: str }
+    GetAutomation { track: str, setting: str, from: u64, to: Option<u64> }
+    GetChanges
     WriteMusic { plan: Plan }
     SetMixer { track: str, volume: Option<f32>, pan: Option<f32>, mute: Option<bool>, solo: Option<bool> }
     ListSettings { track: str }
     SetSetting { track: str, setting: str, value: McpValue }
-    WriteAutomation { track: str, pan: bool, points: Vec<McpPoint> }
+    WriteAutomation { track: str, setting: str, points: Vec<McpPoint> }
+    EditNotes { track: str, ask: NotesAsk }
+    EditClips { track: str, ask: ClipsAsk }
+    EditBars { tracks: Vec<str>, ask: BarsAsk }
+    EditTracks { tracks: Vec<str>, ask: TracksAsk }
     Play
     Stop
     Locate { bar: u64, beat: f64 }
@@ -47,14 +57,14 @@ priv const PLAN_FIELDS: str = r#""parts":{"type":"array","maxItems":32,"descript
 priv fn mcp_rows() -> Vec<McpToolRow> {
     let presets: Vec<str> = [preset_name(i) for i in 0..PRESETS]
     let part = PART_FIELDS.replace("{presets}", std.text.join(presets, ", ")).replace("{styles}", STYLES)
-    [
+    let rows = [
         McpToolRow { name: "get_project", title: "Look at the project", reads: true
             about: "The open project in words: tempo and its changes, loop, whether it plays and where, and every track with its sound, level, pan, mute, solo, effects that are on, and which bars have something in them. No notes: get_notes has those." }
         McpToolRow { name: "get_notes", title: "Look at notes", reads: true, needed: "\"track\""
             about: "A MIDI track's notes between two bars, written as write_music takes them, and the chords they make, bar by bar."
-            fields: "$TRACK_FIELD,\"from_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"The first bar. 1 if left out.\"},\"to_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"The last bar. The end of the track if left out.\"}" }
+            fields: "$TRACK_FIELD,\"from_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"The first bar. 1 if left out.\"},\"to_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"The last bar. The end of the track if left out.\"},$BEAT_RANGE" }
         McpToolRow { name: "write_music", title: "Write music", destroys: true
-            about: "Writes notes, chords and drums on MIDI tracks, makes new tracks, chooses instruments, and changes tempo, level, pan, cutoff and reverb. Everything must agree on key, chords and tempo with what is there, unless a change was asked for. For a change, write again only the parts that change, at the same bars."
+            about: "Writes whole parts anew: notes, chords and drums on MIDI tracks, makes new tracks, chooses instruments, and changes tempo, level, pan, cutoff and reverb. Everything must agree on key, chords and tempo with what is there, unless a change was asked for. For a change, use edit_notes if only some notes change, or write again only the parts that do, at the same bars."
             fields: PLAN_FIELDS.replace("{{part}}", "{$part}") }
         McpToolRow { name: "set_mixer", title: "Set the mixer", needed: "\"track\""
             about: "Sets a track's level, pan, mute or solo, or the master's level. What is left out stays as it is."
@@ -66,8 +76,8 @@ priv fn mcp_rows() -> Vec<McpToolRow> {
             about: "Sets one setting that list_settings names. An effect is only heard while its switch, such as Reverb, is on."
             fields: "$TRACK_FIELD,\"setting\":{\"type\":\"string\",\"description\":\"The name as list_settings gives it, such as Synth Filter Cutoff or Reverb Mix\"},\"value\":{\"type\":[\"number\",\"string\",\"boolean\"],\"description\":\"A number in the setting's own unit, or the name of a choice, such as on or Hall\"}" }
         McpToolRow { name: "write_automation", title: "Write automation", destroys: true, needed: "\"track\",\"setting\",\"points\""
-            about: "Moves a track's level or pan over time: a line through these points takes the place of what the lane had between the first and the last. On a lane that was empty, the last value holds to the end."
-            fields: "$TRACK_FIELD,\"setting\":{\"type\":\"string\",\"enum\":[\"volume\",\"pan\"]},\"points\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":$MAX_LANE_POINTS,\"description\":\"In order of time\",\"items\":{\"type\":\"object\",\"properties\":{\"bar\":{\"type\":\"number\",\"minimum\":1},\"beat\":{\"type\":\"number\",\"minimum\":1,\"exclusiveMaximum\":5,\"description\":\"1 if left out\"},\"value\":{\"type\":\"number\",\"description\":\"dB from -60 to 6 for volume, -1 to 1 for pan\"}},\"required\":[\"bar\",\"value\"]}}" }
+            about: "Moves a track's level, pan or any other setting with a number over time: a line through these points takes the place of what the lane had between the first and the last. On a lane that was empty, the last value holds to the end."
+            fields: "$TRACK_FIELD,\"setting\":{\"type\":\"string\",\"description\":\"volume, pan, or a name as list_settings gives it, such as Synth Filter Cutoff\"},\"points\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":$MAX_LANE_POINTS,\"description\":\"In order of time\",\"items\":{\"type\":\"object\",\"properties\":{\"bar\":{\"type\":\"number\",\"minimum\":1},\"beat\":{\"type\":\"number\",\"minimum\":1,\"exclusiveMaximum\":5,\"description\":\"1 if left out\"},\"value\":{\"type\":\"number\",\"description\":\"In the setting's own unit: dB from -60 to 6 for volume, -1 to 1 for pan, and else as list_settings has it\"}},\"required\":[\"bar\",\"value\"]}}" }
         McpToolRow { name: "play", title: "Play", about: "Starts playing from the playhead, for the person to hear." }
         McpToolRow { name: "stop", title: "Stop", about: "Stops playing." }
         McpToolRow { name: "locate", title: "Move the playhead", needed: "\"bar\""
@@ -81,6 +91,8 @@ priv fn mcp_rows() -> Vec<McpToolRow> {
         McpToolRow { name: "begin_step", title: "Begin a step"
             about: "Says that a new request of the person begins: what you change from here on is a new step of undo. Changes nothing itself." }
     ]
+    for r in edit_rows() { rows.push(r.clone()) }
+    rows
 }
 
 /// The names, in the order they are listed.
@@ -101,7 +113,7 @@ pub fn mcp_tools_json() -> str {
 // Reading a call
 
 @derive(std.Json)
-priv struct NotesArgs { track: str, from_bar: f64 = 1.0, to_bar: Option<f64> = .None }
+priv struct NotesArgs { track: str, from_bar: f64 = 1.0, to_bar: Option<f64> = .None, from_beat: Option<f64> = .None, to_beat: Option<f64> = .None, lowest: str = "", highest: str = "" }
 @derive(std.Json)
 priv struct MixerArgs { track: str, volume: Option<f64> = .None, pan: Option<f64> = .None, mute: Option<bool> = .None, solo: Option<bool> = .None }
 @derive(std.Json)
@@ -130,7 +142,7 @@ priv fn only_known(object: std.json.Cursor, known: Vec<str>, of: str) fails { Ba
 
 priv fn mcp_fields(name: str) -> Vec<str> {
     match name {
-        "get_notes" => ["track", "from_bar", "to_bar"]
+        "get_notes" => ["track", "from_bar", "to_bar", "from_beat", "to_beat", "lowest", "highest"]
         "write_music" => ["parts", "tempo", "tempos", "remove", "say"]
         "set_mixer" => ["track", "volume", "pan", "mute", "solo"]
         "list_settings" => ["track"]
@@ -138,7 +150,7 @@ priv fn mcp_fields(name: str) -> Vec<str> {
         "write_automation" => ["track", "setting", "points"]
         "locate" => ["bar", "beat"]
         "loop" => ["on", "from_bar", "to_bar"]
-        _ => []
+        _ => edit_fields(name)
     }
 }
 
@@ -198,10 +210,9 @@ pub fn read_mcp_tool(name: str, args: str) -> McpTool fails { BadCall } {
         "get_project" => .GetProject
         "get_notes" => {
             let a = read_args<NotesArgs>(args)?
-            let from = mcp_bar("from_bar", a.from_bar)?
-            let to: Option<u64> = if a.to_bar is .Some(x) { .Some(mcp_bar("to_bar", x)?) } else { .None }
-            if to is .Some(x) && x < from { fail BadCall { why: "to_bar is before from_bar." } }
-            .GetNotes { track: a.track.clone(), from, to }
+            let (from, to) = bars_named(a.from_bar, a.to_bar)?
+            let _ = ticks_named(from, to, a.from_beat, a.to_beat)?
+            .GetNotes { track: a.track.clone(), from, to, low: pitch_named("lowest", a.lowest, 0)?, high: pitch_named("highest", a.highest, 127)?, from_beat: a.from_beat, to_beat: a.to_beat }
         }
         "write_music" => {
             let plan = try { read_plan(args)? } catch { BadPlan { why } => fail BadCall { why } }
@@ -220,17 +231,16 @@ pub fn read_mcp_tool(name: str, args: str) -> McpTool fails { BadCall } {
         }
         "write_automation" => {
             let a = read_args<LaneArgs>(args)?
-            let pan = a.setting == "pan"
-            if !pan && a.setting != "volume" { fail BadCall { why: "setting must be volume or pan." } }
+            if a.setting.trim() == "" { fail BadCall { why: "setting must be volume, pan, or a name that list_settings gives." } }
             if a.points.is_empty() || a.points.len() > MAX_LANE_POINTS { fail BadCall { why: "Give 1 to $MAX_LANE_POINTS points." } }
             let last: f64 = 0.0
             for p in a.points {
                 let at = mcp_bar("bar", p.bar)?.to_f64() * 4.0 + mcp_beat(p.beat)?
                 if at < last { fail BadCall { why: "The points must be in order of time." } }
                 last = at
-                let _ = if pan { mcp_within("value", p.value, -1.0, 1.0)? } else { mcp_within("value", p.value, DB_FLOOR.to_f64(), DB_TOP.to_f64())? }
+                let _ = match std.text.lower(a.setting.trim()) { "pan" => mcp_within("value", p.value, -1.0, 1.0)?, "volume" => mcp_within("value", p.value, DB_FLOOR.to_f64(), DB_TOP.to_f64())?, _ => 0.0 }
             }
-            .WriteAutomation { track: a.track.clone(), pan, points: a.points.clone() }
+            .WriteAutomation { track: a.track.clone(), setting: a.setting.trim(), points: a.points.clone() }
         }
         "play" => .Play
         "stop" => .Stop
@@ -245,7 +255,7 @@ pub fn read_mcp_tool(name: str, args: str) -> McpTool fails { BadCall } {
         }
         "undo" => .Undo
         "begin_step" => .BeginStep
-        _ => fail BadCall { why: "Unknown tool: ${mcp_quote(name)}" }
+        _ => read_edit_tool(name, args)? ?? fail BadCall { why: "Unknown tool: ${mcp_quote(name)}" }
     }
 }
 

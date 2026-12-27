@@ -1,0 +1,215 @@
+/// What the tools for notes, clips, bars, tracks and automation do to the session: each is worked out on a copy, so that
+/// it happens whole or not at all, and says what came of it.
+namespace daw
+
+/// The most notes that are told after an edit.
+priv const MOST_CHANGED_TOLD: u64 = 24
+
+/// The places of tracks by name, a group standing for all it has, in the order of the song.
+priv fn State.tracks_named(s: State, names: Vec<str>) -> Vec<u64> fails { BadCall } {
+    let found: Vec<u64> = []
+    for name in names {
+        let bus = s.bus_named(name)?
+        if is_group(bus) { for i in s.session.members(bus - GROUP_BUS) { found.push(i) } } else if bus < AUX_BUS { found.push(bus) } else { fail BadCall { why: "${mcp_quote(name)} is no track." } }
+    }
+    [i for i in 0..s.session.tracks.len() if found.contains(i)]
+}
+
+priv fn State.track_named(s: State, name: str) -> u64 fails { BadCall } {
+    let bus = s.bus_named(name)?
+    if bus >= AUX_BUS { fail BadCall { why: "${mcp_quote(name)} is no track, so it has no clips." } }
+    bus
+}
+
+priv fn notes_word(n: u64) -> str { if n == 1 { "1 note" } else { "$n notes" } }
+
+/// What a tool that edits asks for at the door. Nothing for the others.
+pub fn State.edit_wish(s: State, tool: McpTool) -> Option<Wish> fails { BadCall } {
+    match tool {
+        .EditNotes { track, ask } => .Some(s.notes_wish(s.midi_named(track)?, ask)?)
+        .EditClips { track, ask } => .Some(s.clips_wish(s.track_named(track)?, ask)?)
+        .EditBars { tracks, ask } => .Some(s.bars_wish(s.tracks_named(tracks)?, ask)?)
+        .EditTracks { tracks, ask } => .Some(s.tracks_wish(tracks, ask)?)
+        _ => .None
+    }
+}
+
+priv fn State.notes_wish(s: State, track: u64, ask: NotesAsk) -> Wish fails { BadCall } {
+    let next = s.session.clone()
+    let done = try { edit_notes(mut next, track, ask.pick, ask.change, ask.add)? } catch { BadEdit { why } => fail BadCall { why: "$why Nothing was changed." } }
+    if done.changed + done.added == 0 { fail BadCall { why: "No notes there are what you asked for, so nothing was changed. get_notes tells what is there." } }
+    let said = "Done: "
+    if done.changed > 0 { said.push("${notes_word(done.changed)} ${if ask.change.delete { "deleted" } else { "changed" }}") }
+    if done.added > 0 { said.push("${if done.changed > 0 { ", " } else { "" }}${notes_word(done.added)} added") }
+    said.push(".")
+    if !done.now.is_empty() {
+        let bar = done.now[0].start / BAR_TICKS
+        for x in done.now { bar = std.num.min(bar, x.start / BAR_TICKS) }
+        let told = [note_told(done.now[i], bar) for i in 0..std.num.min(done.now.len(), MOST_CHANGED_TOLD)]
+        said.push(" They are now, as pitch beat length velocity, with beats from 0 at bar ${bar + 1}: ${std.text.join(told, "; ")}${if done.now.len() > MOST_CHANGED_TOLD { " and so on" } else { "" }}.")
+    }
+    if done.unrolled { said.push(" A clip that repeated is written out now, as not all its rounds are the same any more.") }
+    .Session { next, name: "Edit Notes", said }
+}
+
+priv fn State.clips_wish(s: State, track: u64, ask: ClipsAsk) -> Wish fails { BadCall } {
+    let next = s.session.clone()
+    let goal: Option<u64> = if ask.to_track == "" { .None } else { .Some(s.track_named(ask.to_track)?) }
+    let change: ClipChange = match ask.change { .Move { to, .. } => ClipChange.Move { to, track: goal }, .Copy { to, .. } => ClipChange.Copy { to, track: goal }, _ => ask.change }
+    try { edit_clips(mut next, track, ask.clips, change)? } catch { BadEdit { why } => fail BadCall { why: "$why Nothing was changed." } }
+    let said = "Done. ${describe_clips(next, track)}"
+    if goal is .Some(g) && g != track { said.push(describe_clips(next, g)) }
+    .Session { next, name: "Edit Clips", said }
+}
+
+priv fn State.bars_wish(s: State, these: Vec<u64>, ask: BarsAsk) -> Wish fails { BadCall } {
+    let next = s.session.clone()
+    try {
+        match ask {
+            .Insert { at, count } => insert_bars(mut next, at, count, these)?
+            .Delete { from, to } => delete_bars(mut next, from, to, these)?
+            .Copy { from, to, at, insert, leave } => copy_bars(mut next, from, to, at, insert, leave, these)?
+        }
+    } catch { BadEdit { why } => fail BadCall { why: "$why Nothing was changed." } }
+    let last: f64 = 0.0
+    for i in 0..next.tracks.len() { for c in next.clips_on(i) { last = std.f64.max(last, next.span_of(c).1) } }
+    .Session { next, name: "Edit Bars", said: "Done: ${bars_told(ask)}. The song ends with bar ${(std.f64.round(last).to_u64() + BAR_TICKS - 1) / BAR_TICKS} now." }
+}
+
+priv fn bars_told(ask: BarsAsk) -> str {
+    match ask {
+        .Insert { at, count } => "$count empty ${if count == 1 { "bar" } else { "bars" }} before bar ${at + 1}"
+        .Delete { from, to } => "bars ${from + 1}-$to deleted"
+        .Copy { from, to, at, leave, .. } => "bars ${from + 1}-$to ${if leave { "moved" } else { "copied" }} to bar ${at + 1}"
+    }
+}
+
+/// A name that no other strip has, so that it can be called by it.
+priv fn State.free_name(s: State, name: str, own: u64) fails { BadCall } {
+    for bus in s.session.buses() { if bus != own && same_name(s.strip(bus).name, name) { fail BadCall { why: "There is ${mcp_quote(name)} already. Choose another name." } } }
+}
+
+priv fn State.tracks_wish(s: State, names: Vec<str>, ask: TracksAsk) -> Wish fails { BadCall } {
+    let next = s.session.clone()
+    match ask {
+        .Add { name, midi, instrument } => {
+            s.free_name(name, std.u64.MAX)?
+            let ix = next.add_named_track(if midi { .Midi } else { .Audio }, name) ?? fail BadCall { why: "A project has at most $MAX_TRACKS tracks." }
+            if midi { next.tracks[ix].synth = preset(instrument ?? instrument_said(name) ?? 0) }
+            return .Session { next, name: "Add Track", said: "Done: ${mcp_quote(name)} is track #${ix + 1}." }
+        }
+        .AddReturn { name, effect } => {
+            s.free_name(name, std.u64.MAX)?
+            let fx = FxParams {}
+            if effect == "reverb" { fx.reverb = ReverbParams { on: true, mix: 1.0, ..ReverbParams {} } }
+            if effect == "delay" { fx.delay = DelayParams { on: true, mix: 1.0, ..DelayParams {} } }
+            if next.add_return(name, fx).is_none() { fail BadCall { why: "A project has at most $MAX_AUXES returns, and has that many." } }
+            return .Session { next, name: "Add Return", said: "Done. Send a track there with set_setting: its setting is called ${mcp_quote("Send ${name}")}, in dB." }
+        }
+        .Rename { name } => {
+            let bus = s.bus_named(names[0])?
+            if bus == MASTER_BUS { fail BadCall { why: "The master cannot be renamed." } }
+            s.free_name(name, bus)?
+            next.name_strip(bus, name)
+            return .Session { next, name: "Rename Track", said: "Done." }
+        }
+        .Color { rgb } => {
+            for n in names {
+                let bus = s.bus_named(n)?
+                if bus >= AUX_BUS && !is_group(bus) { fail BadCall { why: "Only tracks and groups have a colour of their own." } }
+                if is_group(bus) { next.groups[bus - GROUP_BUS].color = rgb } else { next.tracks[bus].color = rgb }
+            }
+            return .Session { next, name: "Color Tracks", said: "Done." }
+        }
+        _ => {}
+    }
+    let these = s.tracks_named(names)?
+    if these.is_empty() { fail BadCall { why: "Say which tracks." } }
+    match ask {
+        .Remove => {
+            if these.len() >= s.session.tracks.len() { fail BadCall { why: "The last track cannot be removed. Nothing was changed." } }
+            .Tracks { edit: .Remove { these } }
+        }
+        .Move { place } => {
+            let (to, whole) = s.drop_to(these, place - 1) ?? fail BadCall { why: "That place is inside a group, and a group cannot go into another." }
+            .Tracks { edit: .Move { these, to, whole } }
+        }
+        .Group { name } => {
+            let there = s.group_called(name).is_some()
+            let full = [g for g in 0..s.session.groups.len() if s.session.has_group(g)].len() >= MAX_GROUPS
+            if !there && full { fail BadCall { why: "A project has at most $MAX_GROUPS groups." } }
+            if !there { s.free_name(name, std.u64.MAX)? }
+            .Tracks { edit: .Group { these, name: name.clone() } }
+        }
+        _ => .Tracks { edit: .Ungroup { these } }
+    }
+}
+
+/// The tracks in order, for a program that calls them by their places.
+pub fn State.order_said(s: State) -> str {
+    let all: Vec<str> = []
+    for i in 0..s.session.tracks.len() { let t = s.session.tracks[i]; all.push("#${i + 1} ${name_quoted(t.name)}${if t.group is .Some(g) { " in ${name_quoted(s.session.groups[g].name)}" } else { "" }}") }
+    "The tracks are now: ${std.text.join(all, ", ")}."
+}
+
+/// What an edit changed, for the log of Compose. Call after it.
+pub fn State.edit_told(s: State, tool: McpTool) -> str {
+    match tool {
+        .EditNotes { track, ask } => {
+            let last = if ask.pick.to >= MAX_BARS * BAR_TICKS { "on" } else { "to bar ${(ask.pick.to + BAR_TICKS - 1) / BAR_TICKS}" }
+            "${s.track_called(track)} notes from bar ${(if ask.change.nothing() && !ask.add.is_empty() { ask.add[0].start } else { ask.pick.from }) / BAR_TICKS + 1} $last"
+        }
+        .EditClips { track, .. } => "${s.track_called(track)} clips"
+        .EditBars { ask, tracks } => "${bars_told(ask)}${if tracks.is_empty() { "" } else { " on ${std.text.join(tracks, ", ")}" }}"
+        .EditTracks { tracks, ask } => {
+            let who = std.text.join(tracks, ", ")
+            match ask {
+                .Add { name, .. } | .AddReturn { name, .. } => "$name added", .Rename { name } => "$who renamed to $name", .Move { .. } => "$who moved", .Remove => "$who removed"
+                .Color { .. } => "$who coloured", .Group { name } => "$who in group $name", .Ungroup => "$who ungrouped"
+            }
+        }
+        _ => ""
+    }
+}
+
+// Automation
+
+/// What a lane may be asked for by name: the level, the pan, and every setting that list_settings has with a number, with
+/// the values it takes.
+pub fn State.lane_named(s: State, bus: u64, setting: str) -> (Target, Range) fails { BadCall } {
+    if same_name(setting, "volume") { return (Target { kind: VOLUME }, Range { min: DB_FLOOR, max: DB_TOP }) }
+    if same_name(setting, "pan") {
+        if bus == MASTER_BUS { fail BadCall { why: "The master has no pan." } }
+        return (Target { kind: PAN }, Range { min: -1.0, max: 1.0 })
+    }
+    for k in s.knobs(bus) {
+        if !same_name(k.name, setting) { continue }
+        if k.knob is .At { target, range } { if s.targets_of(bus).contains(target) { return (target, range) } }
+        fail BadCall { why: "${k.name} cannot be automated: only volume, pan and the settings with a number can, and not the limiter's or a kit's single drums." }
+    }
+    fail BadCall { why: "${name_quoted(s.strip(bus).name)} has no setting ${mcp_quote(setting)}. list_settings has their names." }
+}
+
+/// The lanes of a strip, or one of them, with their points from tick `from` to `to`, exclusive.
+pub fn State.lanes_said(s: State, bus: u64, setting: str, from: u64, to: u64) -> str fails { BadCall } {
+    let t = s.strip(bus)
+    let only: Option<Target> = if setting == "" { .None } else { .Some(s.lane_named(bus, setting)?.0) }
+    let out = "Automation of ${name_quoted(t.name)}${if t.auto_mode == .Off { ", which is Off, so nothing of it is heard" } else { "" }}. Points as bar, beat and value:\n"
+    let told: u64 = 0
+    for l in t.autos {
+        if only is .Some(target) { if l.target != target { continue } }
+        told += 1
+        let name = if l.target.kind == VOLUME { "volume" } else if l.target.kind == PAN { "pan" } else { target_name(s, l.target) }
+        let known = try { Option<(Target, Range)>.Some(s.lane_named(bus, name)?) } catch { BadCall { .. } => Option<(Target, Range)>.None }
+        let points = [p for p in l.points if p.at >= from && p.at < to]
+        let shown: Vec<str> = []
+        for i in 0..std.num.min(points.len(), MAX_LANE_POINTS) {
+            let p = points[i]
+            let value = if known is .Some(k) { k.1.at(p.value) } else { p.value }
+            shown.push("${p.at / BAR_TICKS + 1} ${mcp_number((p.at % BAR_TICKS).to_f64() / PPQ.to_f64() + 1.0)} ${mcp_number(value.to_f64())}")
+        }
+        out.push("${if known is .Some(_) { name } else { "${if l.name == "" { name } else { l.name.clone() }}, a plugin's, as heights from 0 to 1, which write_automation cannot write" }}: ${if shown.is_empty() { "no points there" } else { std.text.join(shown, "; ") }}${if points.len() > shown.len() { " and ${points.len() - shown.len()} more" } else { "" }}\n")
+    }
+    if told == 0 { out.push("No lanes.\n") }
+    out
+}

@@ -1,0 +1,87 @@
+namespace daw
+
+priv extern service ToolBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// Keys, Bass and Voice in the app, with notes on Keys, and what a program did to them so far as one work.
+priv fn song_for_tools() -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let s = State.new()
+    s.session.tracks.clear()
+    for name in ["Keys", "Bass", "Voice"] {
+        let t = new_track(if name == "Voice" { .Audio } else { .Midi }, 1, s.session.auxes.len())
+        t.name = name.clone()
+        s.session.tracks.push(t)
+    }
+    number_tracks(mut s.session)
+    s.session.midi_clips.push(MidiClip { track: 0, start: 0, len: 4 * BAR_TICKS, notes: [Note { start: i * BAR_TICKS, len: PPQ, pitch: 60 + 4 * i.to_u32(), velocity: 80 } for i in 0..4u64] })
+    forget_history(mut s)
+    s
+}
+
+priv fn does(mut s: State, name: str, args: str) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    try { run_mcp_tool(mut s, 5, "AI Edit", read_mcp_tool(name, args)?)? } catch { BadCall { why } => "REFUSED $why" }
+}
+
+test "edits of every kind are one step of undo, which brings all of it back" {
+    provide { std.sys.Host, Audio, ToolBench } {
+        assert ToolBench.prepare(engine_sizes()) == 0
+        let s = song_for_tools()
+        let was = s.history.now.clone()
+        let calls: Vec<(str, str)> = [
+            ("edit_notes", r#"{"track":"Keys","pitches":["E4"],"transpose":-1}"#), ("edit_clips", r#"{"track":"Keys","clips":[1],"action":"split","bar":3}"#), ("edit_bars", r#"{"action":"copy","from_bar":1,"to_bar":2,"at_bar":5}"#)
+            ("edit_tracks", r#"{"action":"add","name":"Pad"}"#), ("edit_tracks", "{\"action\":\"color\",\"tracks\":[\"Bass\"],\"color\":\"#112233\"}"), ("edit_tracks", r#"{"action":"move","tracks":["Voice"],"place":1}"#)
+            ("edit_tracks", r#"{"action":"group","tracks":["Keys","Bass"],"name":"Band"}"#), ("edit_tracks", r#"{"action":"add_return","name":"Hall","effect":"reverb"}"#), ("edit_tracks", r#"{"action":"remove","tracks":["Voice"]}"#)
+        ]
+        for (name, args) in calls { assert does(mut s, name, args).starts_with("Done") }
+        assert [t.name.clone() for t in s.session.tracks] == ["Keys", "Bass", "Pad"]
+        assert s.session.tracks[0].group.is_some() && s.session.groups[s.session.tracks[0].group ?? 0].name == "Band"
+        assert s.session.tracks[1].color == 0x112233 && s.session.clips_on(0).len() == 3
+        assert s.history.undo.len() == 1 && s.history.undo_names == ["AI Edit"]
+        step(mut s, false)
+        assert s.history.now == was && s.history.undo.is_empty()
+        step(mut s, true)
+        assert s.session.tracks.len() == 3 && s.session.tracks[2].name == "Pad"
+    }
+}
+
+test "a refused edit changes nothing and is no step" {
+    provide { std.sys.Host, Audio, ToolBench } {
+        assert ToolBench.prepare(engine_sizes()) == 0
+        let s = song_for_tools()
+        let was = s.history.now.clone()
+        for (name, args) in [("edit_notes", r#"{"track":"Keys","transpose":120}"#), ("edit_clips", r#"{"track":"Voice","clips":[1],"action":"delete"}"#), ("edit_tracks", r#"{"action":"remove","tracks":["Keys","Bass","Voice"]}"#), ("edit_bars", r#"{"action":"move","from_bar":1,"to_bar":4,"at_bar":2}"#)] {
+            assert does(mut s, name, args).starts_with("REFUSED")
+        }
+        s.engine.recording = 1
+        assert does(mut s, "edit_notes", r#"{"track":"Keys","transpose":1}"#).contains("recording")
+        assert session_text(s) == was && s.history.undo.is_empty()
+    }
+}
+
+test "a selected clip stays selected while its notes are edited, and not when clips come and go" {
+    provide { std.sys.Host, Audio, ToolBench } {
+        assert ToolBench.prepare(engine_sizes()) == 0
+        let s = song_for_tools()
+        select_clip(mut s, .Some(.Midi { ix: 0 }))
+        let _ = does(mut s, "edit_notes", r#"{"track":"Keys","transpose":1}"#)
+        assert s.arrange.selected == .Some(.Midi { ix: 0 })
+        let _ = does(mut s, "edit_clips", r#"{"track":"Keys","clips":[1],"action":"delete"}"#)
+        assert s.arrange.selected == .None && s.session.midi_clips.is_empty()
+    }
+}
+
+test "a return that undo takes away is not in the inspector any more" {
+    provide { std.sys.Host, Audio, ToolBench } {
+        assert ToolBench.prepare(engine_sizes()) == 0
+        let s = song_for_tools()
+        let n = s.session.auxes.len()
+        assert does(mut s, "edit_tracks", r#"{"action":"add_return","name":"Hall","effect":"reverb"}"#).starts_with("Done")
+        s.focus = AUX_BUS + n
+        s.point = .None
+        update(mut s, .Undo)
+        assert s.session.auxes.len() == n && s.focus == s.selected_track
+        update(mut s, .Redo)
+        assert s.session.auxes.len() == n + 1 && s.strip(AUX_BUS + n).name == "Hall" && s.session.tracks[0].sends.len() == n + 1
+    }
+}

@@ -1,0 +1,131 @@
+/// Looking closer at a session, in words: what a part plays without all its notes, and the clips of a track.
+namespace daw
+
+/// Bars that are told as repeats at most, and clips of a track.
+priv const MOST_REPEATS: u64 = 24
+priv const MOST_CLIPS_TOLD: u64 = 200
+
+/// A number with as few decimals as it needs.
+priv fn short(x: f64) -> str {
+    let text = std.text.fmt_f64_fixed(x, 2)
+    while text.ends_with("0") { text = text[0..text.len() - 1].clone() }
+    if text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    if text == "-0" { "0" } else { text }
+}
+
+/// A tick as "bar 3 beat 2.5", from 1.
+pub fn place_said(tick: u64) -> str { "bar ${tick / BAR_TICKS + 1} beat ${short((tick % BAR_TICKS).to_f64() / PPQ.to_f64() + 1.0)}" }
+
+/// What a MIDI track plays from bar `from` to bar `to`, both from 1 and `to` included.
+pub fn describe_part(s: Session, track: u64, from: u64, to: u64) -> str {
+    let t = s.tracks[track]
+    let base = (from - 1) * BAR_TICKS
+    let notes = [x for x in sounds_in(s, track, base, to * BAR_TICKS) if x.start >= base]
+    let out = "Track #${track + 1} ${name_quoted(t.name)}, ${sound_said(t)}, bars $from-$to: "
+    if notes.is_empty() { out.push("no notes begin there.\n"); return out }
+    let bars = to - from + 1
+    let drums = t.synth.kit != 0 && t.insert_in(INSTRUMENT_SLOT).is_none()
+    let (low, high, soft, loud) = (notes[0].pitch, notes[0].pitch, notes[0].velocity, notes[0].velocity)
+    let (sum, length, onbeat, offgrid, starts) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let last = std.u64.MAX
+    for x in notes {
+        low = std.num.min(low, x.pitch)
+        high = std.num.max(high, x.pitch)
+        soft = std.num.min(soft, x.velocity)
+        loud = std.num.max(loud, x.velocity)
+        sum += x.velocity.to_u64()
+        length += x.end - x.start
+        if x.start != last { starts += 1 }
+        last = x.start
+        if x.start % PPQ == 0 { onbeat += 1 }
+        if x.start % (PPQ / 4) != 0 && x.start % (PPQ / 3) != 0 { offgrid += 1 }
+    }
+    let n = notes.len()
+    out.push("$n notes, ${short(n.to_f64() / bars.to_f64())} to a bar.\n")
+    if !drums { out.push("Range ${pitch_name(low)} to ${pitch_name(high)}, ${if starts * 5 < n * 4 { "chords or several voices, ${short(n.to_f64() / starts.to_f64())} notes at a time" } else { "mostly one note at a time" }}.\n") }
+    out.push("Velocity $soft to $loud, ${sum / n} on average. ${onbeat * 100 / n} % begin on a beat, ${offgrid * 100 / n} % off the grid of sixteenths and triplets. Notes last ${short(length.to_f64() / n.to_f64() / PPQ.to_f64())} beats on average.\n")
+    if drums { out.push("Drums: ${drums_said(notes, bars)}.\n") } else {
+        let heard = NoteTally {}
+        for x in notes { heard.hear(x.pitch.to_f32(), (x.end - x.start).to_f32() / PPQ.to_f32()) }
+        if heard.key() is .Some(k) { out.push("Fits ${key_name(k.0)} ${std.text.lower(tune_scale_name(k.1))}.\n") }
+        out.push("Chords, bar by bar (NC is silence, ? has no name): ${chords_in(sounds_in(s, track, base, to * BAR_TICKS), from - 1, std.num.min(to, from + MOST_CHORD_BARS - 1))}\n")
+    }
+    let repeats = repeats_said(notes, from, to)
+    if repeats != "" { out.push("$repeats\n") }
+    out
+}
+
+/// How often each drum is hit in a bar, and where in the first bar it plays.
+priv fn drums_said(notes: Vec<Sound>, bars: u64) -> str {
+    let keys: Vec<u32> = []
+    for x in notes { if !keys.contains(x.pitch) { keys.push(x.pitch) } }
+    keys.sort()
+    let out: Vec<str> = []
+    for k in keys {
+        let own = [x for x in notes if x.pitch == k]
+        let bar = own[0].start / BAR_TICKS
+        let beats = [short((x.start % BAR_TICKS).to_f64() / PPQ.to_f64() + 1.0) for x in own if x.start / BAR_TICKS == bar]
+        let shown = [beats[i].clone() for i in 0..std.num.min(beats.len(), 16)]
+        out.push("${drum_name(k)} ${short(own.len().to_f64() / bars.to_f64())} to a bar, in bar ${bar + 1} at beats ${std.text.join(shown, " ")}")
+    }
+    std.text.join(out, "; ")
+}
+
+/// Which bars play the same as an earlier one.
+priv fn repeats_said(notes: Vec<Sound>, from: u64, to: u64) -> str {
+    let plays: Vec<str> = []
+    let i: u64 = 0
+    for bar in from - 1..std.num.min(to, from + MOST_CHORD_BARS) {
+        let text = ""
+        while i < notes.len() && notes[i].start < (bar + 1) * BAR_TICKS {
+            text.push("${notes[i].start - bar * BAR_TICKS} ${notes[i].pitch} ${notes[i].end - notes[i].start};")
+            i += 1
+        }
+        plays.push(text)
+    }
+    let out: Vec<str> = []
+    for k in 1..plays.len() {
+        if plays[k] == "" { continue }
+        for j in 0..k { if plays[j] == plays[k] { out.push("${from + k} as ${from + j}"); break } }
+    }
+    if out.is_empty() { return "" }
+    let shown = [out[k].clone() for k in 0..std.num.min(out.len(), MOST_REPEATS)]
+    "Bars with the same notes: ${std.text.join(shown, ", ")}${if out.len() > MOST_REPEATS { " and more" } else { "" }}."
+}
+
+/// The clips of a track by their numbers. Of audio it tells the name of the recording, and nothing of how it sounds.
+pub fn describe_clips(s: Session, track: u64) -> str {
+    let all = s.clips_on(track)
+    let out = "Track #${track + 1} ${name_quoted(s.tracks[track].name)}, ${if s.tracks[track].is_midi() { "MIDI" } else { "audio" }}: ${if all.is_empty() { "no clips" } else { "${all.len()} ${if all.len() == 1 { "clip" } else { "clips" }}" }}.\n"
+    for i in 0..std.num.min(all.len(), MOST_CLIPS_TOLD) {
+        let (start, end) = s.span_of(all[i])
+        out.push("${i + 1}: ${place_said(std.f64.round(start).to_u64())} to ${place_said(std.f64.round(end).to_u64())}, ${short((end - start) / PPQ.to_f64())} beats")
+        match all[i] {
+            .Audio { ix } => {
+                let c = s.clips[ix]
+                out.push(", ${name_quoted(recording_of(s.sources[c.takes[0].source].file))}")
+                out.push(if c.gain_db <= CLIP_DB_MIN { ", muted" } else { ", gain ${short(c.gain_db.to_f64())} dB" })
+                if c.fade_in > 0 { out.push(", fades in over ${c.fade_in * 1000 / SAMPLE_RATE.to_u64()} ms") }
+                if c.fade_out > 0 { out.push(", fades out over ${c.fade_out * 1000 / SAMPLE_RATE.to_u64()} ms") }
+                if c.warp > 0.0 { out.push(", follows the tempo, recorded at ${short(c.warp.to_f64())} BPM") }
+                if c.pitch != 0 { out.push(", transposed by ${c.pitch} semitones") }
+                if c.takes.len() > 1 { out.push(", ${c.takes.len()} takes") }
+            }
+            .Midi { ix } => {
+                let c = s.midi_clips[ix]
+                let (from, to) = c.region()
+                let own = [n.mute for n in c.notes if n.start >= from && n.start < to]
+                out.push(", ${own.len()} notes${if !own.is_empty() && !own.contains(false) { ", muted" } else { "" }}")
+                if c.loop_len > 0 { out.push(", a round of ${short(c.loop_len.to_f64() / PPQ.to_f64())} beats repeated") }
+                if c.takes.len() > 1 { out.push(", ${c.takes.len()} takes") }
+                if c.lyrics != "" { out.push(", with lyrics") }
+            }
+        }
+        out.push("\n")
+    }
+    if all.len() > MOST_CLIPS_TOLD { out.push("${all.len() - MOST_CLIPS_TOLD} more are not shown.\n") }
+    out
+}
+
+/// A note as get_notes and write_music have it, with beats from 0 at `bar`, from 0.
+pub fn note_told(x: Sound, bar: u64) -> str { "${pitch_name(x.pitch)} ${fmt_beats(x.start - bar * BAR_TICKS)} ${fmt_beats(x.end - x.start)} ${x.velocity}" }

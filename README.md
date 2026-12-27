@@ -314,7 +314,7 @@ Whoever composes is sent your words, the last few requests, and the track names,
 
 ## AI programs
 
-AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks and notes, write music, set the mixer, effects and automation, play and undo. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
+AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks, notes and clips, write music, change single notes, clips, bars and tracks, set the mixer, effects and automation, play and undo. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
 
 ## Remote control
 

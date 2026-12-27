@@ -55,7 +55,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project, and the settings panel: its pages (`tabs`), what they are made of (`settings_kit`), and those of no other feature | |
 | `apps/mac/src/compose` | Compose by words: its bar and page in the settings, the conversation, asking, working with tools (`tools`), speech, applying a plan. `door` is the one way into a session for all that is not the person's own hand | `ask.m`, `speech.m` |
-| `apps/mac/src/mcp` | The MCP server: its page in the settings, its connections, and what each tool does. Only `mcp_session` knows the session | `gate.m` |
+| `apps/mac/src/mcp` | The MCP server: its page in the settings, its connections, and what each tool does. Only `mcp_session` and `mcp_edit` know the session | `gate.m` |
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
 | `apps/ios/src/app` | The iPhone app's state, the bar with its pages, and the functions UIKit calls | in `apps/ios/host`: `main.m`, `metal.m` |
 | `apps/ios/src/files` | Its project folder: opening, saving, what to ask first, and which audio is there. It decides, and the C code beside it picks, reads and writes. `make test-ios-files` cuts saving off at every step | in `apps/ios/host`: `files.m`, `project_folder.m` |

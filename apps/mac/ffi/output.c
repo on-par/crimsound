@@ -1,4 +1,7 @@
-// Drives `engine_render`: from the default output device, or from a timer thread without one.
+// Drives `engine_render`: from the chosen output device, or from a timer thread without one.
+//
+// The device is chosen by name, or it is the system's default, which also stands in while the chosen one is not
+// connected.
 //
 // The system tells listeners, on threads of its own, when the device or its settings change. They only
 // take a note. `output_watch`, on the main thread, then opens the device again, so nothing is rebuilt
@@ -11,6 +14,7 @@
 #include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -22,10 +26,25 @@ enum { DIED = 1, OTHER_DEFAULT = 2, RATE = 4, BUFFER = 8, DEVICES = 16, WOKE = 3
 #define PROVEN_MS 10000  // of working, and the next loss is retried at once
 #define FIRST_WAIT_MS 1000
 #define LONGEST_WAIT_MS 30000
+#define MOST_DEVICES 64
+#define MOST_CHANNELS 256
 #define NAP_MS 30000     // awake for this long after a warning of sleep: it never came
+
+typedef struct {
+    AudioDeviceID device;
+    uint32_t channels;
+    char name[256];
+} Found;
+
+// Main thread only, as is everything here that is not atomic.
+static Found found[MOST_DEVICES];
+static uint32_t found_count, setup;
+static char chosen[256]; // by name, or empty for the system's default
+static uint32_t chosen_first; // the channel of it that gets the left side, from 0
 
 static AudioUnit unit;
 static AudioDeviceID device; // the one `unit` plays to, and how it was set up when opened
+static int32_t first; // its channel for the left side, or -1 if that is left to the system
 static Float64 rate;
 static UInt32 buffer;
 static OSStatus status;
@@ -168,6 +187,54 @@ static OSStatus default_device(AudioDeviceID *out) {
     return st == noErr && *out == kAudioObjectUnknown ? kAudioHardwareBadDeviceError : st;
 }
 
+static uint32_t channels_of(AudioDeviceID of) {
+    AudioObjectPropertyAddress at = {kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(of, &at, 0, NULL, &size) != noErr || size < sizeof(UInt32)) return 0;
+    AudioBufferList *list = calloc(1, size > sizeof *list ? size : sizeof *list);
+    uint32_t channels = 0;
+    if (list && AudioObjectGetPropertyData(of, &at, 0, NULL, &size, list) == noErr)
+        for (UInt32 b = 0; b < list->mNumberBuffers; b++) channels += list->mBuffers[b].mNumberChannels;
+    free(list);
+    return channels < MOST_CHANNELS ? channels : MOST_CHANNELS;
+}
+
+static void find_devices(void) {
+    AudioObjectPropertyAddress at = address(kAudioHardwarePropertyDevices);
+    AudioDeviceID all[256];
+    UInt32 size = sizeof all;
+    OSStatus st = AudioObjectGetPropertyData(kAudioObjectSystemObject, &at, 0, NULL, &size, all);
+    if (st != noErr) {
+        daw_log("warn", "output.devices", st, "the list of devices could not be read");
+        size = 0;
+    }
+    found_count = 0;
+    for (UInt32 i = 0; i < size / sizeof *all && found_count < MOST_DEVICES; i++) {
+        Found *f = &found[found_count];
+        CFStringRef name = NULL;
+        if (!(f->channels = channels_of(all[i]))) continue;
+        f->device = all[i];
+        st = read_property(all[i], kAudioObjectPropertyName, &name, sizeof name);
+        if (st != noErr || !name || !CFStringGetCString(name, f->name, sizeof f->name, kCFStringEncodingUTF8)) snprintf(f->name, sizeof f->name, "Unnamed output");
+        if (name) CFRelease(name);
+        found_count++;
+    }
+    setup++;
+}
+
+// The device to play to, and its channel for the left side as in `first`.
+static OSStatus pick_device(AudioDeviceID *out, int32_t *left) {
+    *left = -1;
+    for (uint32_t i = 0; chosen[0] && i < found_count; i++) {
+        if (strcmp(found[i].name, chosen)) continue;
+        *out = found[i].device;
+        // With other settings the device may have fewer channels than when they were chosen.
+        if (found[i].channels > 2) *left = chosen_first + 1 < found[i].channels ? (int32_t)chosen_first : 0;
+        return noErr;
+    }
+    return default_device(out);
+}
+
 static void close_device(void) {
     if (!unit) return;
     listen(device, of_device, false);
@@ -181,7 +248,7 @@ static void close_device(void) {
 }
 
 // Everything but starting it.
-static OSStatus set_up(AudioDeviceID chosen) {
+static OSStatus set_up(AudioDeviceID to, int32_t left) {
     AudioComponentDescription want = {kAudioUnitType_Output, kAudioUnitSubType_HALOutput, kAudioUnitManufacturer_Apple, 0, 0};
     AudioComponent comp = AudioComponentFindNext(NULL, &want);
     if (!comp) return kAudioUnitErr_FailedInitialization;
@@ -190,7 +257,8 @@ static OSStatus set_up(AudioDeviceID chosen) {
         unit = NULL;
         return st;
     }
-    device = chosen;
+    device = to;
+    first = left;
     listen(device, of_device, true);
     if ((st = read_property(device, kAudioDevicePropertyNominalSampleRate, &rate, sizeof rate)) != noErr) return st;
     if ((st = read_property(device, kAudioDevicePropertyBufferFrameSize, &buffer, sizeof buffer)) != noErr) return st;
@@ -206,8 +274,25 @@ static OSStatus set_up(AudioDeviceID chosen) {
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &most, sizeof most);
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
+    if (st == noErr && first >= 0) {
+        SInt32 map[MOST_CHANNELS]; // which of our two channels each of the device's plays, or -1
+        uint32_t channels = channels_of(device);
+        for (uint32_t c = 0; c < channels; c++) map[c] = c == (uint32_t)first ? 0 : c == (uint32_t)first + 1 ? 1 : -1;
+        st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_ChannelMap, kAudioUnitScope_Output, 0, map, channels * (UInt32)sizeof *map);
+    }
     if (st == noErr) st = AudioUnitInitialize(unit);
     return st;
+}
+
+static uint32_t index_of(AudioDeviceID of) {
+    uint32_t i = 0;
+    while (i < found_count && found[i].device != of) i++;
+    return i;
+}
+
+static bool output_is_chosen(void) {
+    uint32_t i = index_of(device);
+    return chosen[0] && i < found_count && !strcmp(found[i].name, chosen);
 }
 
 static void wait_longer(void) {
@@ -215,18 +300,20 @@ static void wait_longer(void) {
     retry_ms = now_ms() + wait_ms;
 }
 
-// Opens the default device or leaves the timer running. Failing again the same way is not logged again.
+// Opens the device to play to or leaves the timer running. Failing again the same way is not logged again.
 static void open_device(const char *why) {
     OSStatus was = status;
-    AudioDeviceID chosen;
-    OSStatus st = default_device(&chosen);
-    if (st == noErr) st = set_up(chosen);
+    AudioDeviceID to;
+    int32_t left;
+    OSStatus st = pick_device(&to, &left);
+    if (st == noErr) st = set_up(to, left);
     if (st == noErr) {
         start_timer();
         opened_calls = atomic_load(&device_calls);
         st = AudioOutputUnitStart(unit);
     }
     status = st;
+    setup++; // another one may be in use
     if (st != noErr) {
         close_device();
         start_timer();
@@ -236,8 +323,9 @@ static void open_device(const char *why) {
     }
     opened_ms = now_ms();
     seen_ms = 0;
-    char line[160];
-    snprintf(line, sizeof line, "%s: 48000 Hz stereo on the default output device, which runs at %.0f Hz with %u frames", why, rate, buffer);
+    char line[200], place[40] = "";
+    if (first >= 0) snprintf(place, sizeof place, ", channels %d and %d", first + 1, first + 2);
+    snprintf(line, sizeof line, "%s: 48000 Hz stereo on the %s output device%s, which runs at %.0f Hz with %u frames", why, output_is_chosen() ? "chosen" : "default", place, rate, buffer);
     daw_log("info", "output.start", 0, line);
 }
 
@@ -245,6 +333,7 @@ int32_t output_start(void) {
     listen(kAudioObjectSystemObject, of_system, true);
     started = true;
     status = noErr;
+    find_devices();
     open_device("starting");
     return status;
 }
@@ -258,11 +347,12 @@ void output_stop(void) {
 
 // Why an open device has to be opened again, or NULL if what was noted makes no difference to it.
 static const char *what_changed(uint32_t seen) {
-    AudioDeviceID chosen;
+    AudioDeviceID to;
+    int32_t left;
     UInt32 alive = 1, frames = buffer;
     Float64 hz = rate;
     if (seen & DIED && (read_property(device, kAudioDevicePropertyDeviceIsAlive, &alive, sizeof alive) != noErr || !alive)) return "the device went away";
-    if (seen & (OTHER_DEFAULT | DEVICES) && default_device(&chosen) == noErr && chosen != device) return "another default device";
+    if (pick_device(&to, &left) == noErr && (to != device || left != first)) return "another device";
     if (seen & RATE && read_property(device, kAudioDevicePropertyNominalSampleRate, &hz, sizeof hz) == noErr && hz != rate) return "another sample rate";
     if (seen & BUFFER && read_property(device, kAudioDevicePropertyBufferFrameSize, &frames, sizeof frames) == noErr && frames != buffer) return "another buffer size";
     return NULL;
@@ -285,6 +375,7 @@ void output_watch(void) {
         return;
     }
     uint32_t seen = atomic_load(&noted) && now - atomic_load(&noted_ms) >= SETTLE_MS ? atomic_exchange(&noted, 0) : 0;
+    if (seen) find_devices();
     if (!unit) {
         if (!seen && now < retry_ms) return;
         diag_add(DIAG_RESTARTS, 1);
@@ -326,3 +417,33 @@ void output_wake(void) {
 }
 
 int32_t output_status(void) { return status; }
+
+int32_t daw_audio_output_choose(const uint8_t *name, size_t len, uint32_t left) {
+    if (len >= sizeof chosen || left >= MOST_CHANNELS) {
+        daw_log("warn", "output.choose", DAW_ERR_LIMIT, "the device's name is too long, or it has no such channel");
+        return DAW_ERR_LIMIT;
+    }
+    if (len) memcpy(chosen, name, len);
+    chosen[len] = 0;
+    chosen_first = left;
+    if (!started || asleep) return 0;
+    AudioDeviceID to;
+    int32_t at;
+    if (unit && pick_device(&to, &at) == noErr && to == device && at == first) return status;
+    close_device();
+    wait_ms = 0;
+    open_device("chosen");
+    return status;
+}
+
+uint32_t daw_audio_output_setup(void) { return setup; }
+
+int64_t daw_audio_output_name(uint32_t ix, uint8_t *out, size_t cap) {
+    if (ix == DAW_LIVE) ix = index_of(device);
+    if (ix >= found_count) return -1;
+    size_t len = strlen(found[ix].name);
+    if (len <= cap) memcpy(out, found[ix].name, len);
+    return (int64_t)len;
+}
+
+uint32_t daw_audio_output_channels(uint32_t ix) { return ix < found_count ? found[ix].channels : 0; }

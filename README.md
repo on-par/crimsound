@@ -118,7 +118,7 @@ In a text field the keys edit the text. While a plugin's window is in front it g
 
 The empty parts of the top bar are the window's title bar: drag them to move the window, or double-click them to zoom it, or whatever the Mac's own setting says.
 
-Drag the bars between the inspector, the arrange view, the rack and the bottom panel to resize them; a double click, or **View > Automatic Panel Sizes** for all, goes back to the automatic size. Sizes, open panels, the window's place, shortcuts, export presets, the input device and its names, and recent projects belong to you, not to a project, and are kept in `~/Library/Application Support/CrimSound/settings.json`.
+Drag the bars between the inspector, the arrange view, the rack and the bottom panel to resize them; a double click, or **View > Automatic Panel Sizes** for all, goes back to the automatic size. Sizes, open panels, the window's place, shortcuts, export presets, the input device and its names, the output device, and recent projects belong to you, not to a project, and are kept in `~/Library/Application Support/CrimSound/settings.json`.
 
 ## Racks and plugins
 
@@ -182,6 +182,8 @@ A take has no length limit but the disk. It is written as 32-bit float WAV while
 Takes are placed by the devices' time stamps and reported latencies, so they line up with what you heard; **Record offset** makes up for gear that reports them wrongly. The input can be another device than the output, at any sample rate: it is converted to 48 kHz and follows the drift between the two clocks (within 0.3 ms in a test with clocks 350 ppm apart).
 
 The light at the top of a meter comes on above 0 dBFS and stays on until it is clicked or playback starts. Peaks hold for two seconds.
+
+The master plays to the device chosen under **Output** in its mixer strip, in the inspector with the master selected, or in **CrimSound > Settings**, once for all projects. A device with more than two outputs is listed once for every pair, such as 3/4. "System default" follows the system. If the chosen device is not connected, CrimSound says so and plays through the system's default until it is back. The output cannot be changed during a recording.
 
 When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
 

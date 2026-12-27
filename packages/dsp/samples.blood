@@ -1,0 +1,73 @@
+/// Oscillator one's recorded sources. scripts/instruments.py writes a 16-byte entry per key
+/// followed by little-endian mono PCM. Positions are relative to each recording for precision.
+namespace daw
+
+pub const RECORDED: u32 = 4
+pub const LAP_STEEL: u32 = 10
+
+@repr(C) @derive(Copy)
+priv struct Recording {
+    wave: u32 = 0
+    offset: u64 = 0
+    loop_at: u64 = 0
+    end: u64 = 0
+    speed: f32 = 0.0
+    scoop: f32 = 0.0
+    position: [f64; 7] = [0.0; 7]
+}
+
+priv fn bank_word(bank: [u8], i: u64) -> u64 {
+    bank[i].to_u64() + 256 * bank[i + 1].to_u64() + 65536 * bank[i + 2].to_u64() + 16777216 * bank[i + 3].to_u64()
+}
+
+priv fn recording(bank: [u8], wave: u32, key: u32) -> Recording {
+    let row = wave - RECORDED
+    let i = (row.to_u64() * 128 + key.to_u64()) * 16
+    if i + 16 > bank.len() { return Recording {} }
+    let offset = bank_word(bank, i)
+    let loop_at = bank_word(bank, i + 4)
+    let end = bank_word(bank, i + 8)
+    if offset + end * 2 > bank.len() || loop_at >= end { return Recording {} }
+    Recording {
+        wave, offset, loop_at, end, speed: bank_word(bank, i + 12).to_f32() / 16777216.0
+        scoop: if wave == LAP_STEEL { 0.85 } else { 0.0 }
+    }
+}
+
+@inline
+priv fn bank_frame(bank: [u8], i: u64) -> f32 {
+    let hi = bank[i + 1].to_f32()
+    (bank[i].to_f32() + 256.0 * if hi >= 128.0 { hi - 256.0 } else { hi }) / 32768.0
+}
+
+priv fn play_recording(mut rec: Recording, bank: [u8], s: Step, n: u64, mut x: [f32; 16], mut y: [f32; 16]) {
+    if rec.end == 0 || rec.offset + rec.end * 2 > bank.len() { return }
+    let speed = rec.speed * std.f32.exp2((s.bend - rec.scoop) / 12.0)
+    // A short slide up to the bar, independent of the player's bend and vibrato.
+    rec.scoop *= 1.0 - s.frames / 3000.0
+    let rise = (s.now.first - s.was.first) * s.share
+    for u in 0..MAX_UNISON {
+        let left = s.now.left[u]
+        let right = s.now.right[u]
+        if left == 0.0 && right == 0.0 { continue }
+        let step = (speed * s.now.tune[u]).to_f64()
+        let pos = rec.position[u]
+        let gain = s.was.first
+        for i in 0..n {
+            let a = pos.to_u64()
+            let b = if a + 1 == rec.end { rec.loop_at } else { a + 1 }
+            let first = bank_frame(bank, rec.offset + 2 * a)
+            let second = bank_frame(bank, rec.offset + 2 * b)
+            gain += rise
+            let z = (first + (second - first) * (pos - a.to_f64()).to_f32()) * gain
+            x[i & 15] += z * left
+            y[i & 15] += z * right
+            pos += step
+            if pos >= rec.end.to_f64() {
+                let span = (rec.end - rec.loop_at).to_f64()
+                pos = rec.loop_at.to_f64() + std.f64.fract((pos - rec.end.to_f64()) / span) * span
+            }
+        }
+        rec.position[u] = pos
+    }
+}

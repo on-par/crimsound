@@ -225,7 +225,11 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
-CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from, and with **Labs > Drum kits** four kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has 24 pitched sounds to start from, and with **Labs > Drum kits** four kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+
+Scroll **Presets** for the original Poly16 sounds below the new instruments. **Acoustic Guitar**, **Electric Guitar**, **Bass Guitar**, **Grand Piano**, **Tine Keys** and **Bowed Strings** play recordings across the keyboard. **Lap Steel** slides into the note using the clean electric samples. Bend up or down two semitones and raise the mod wheel for more vibrato. Try the sustain pedal with **Felt Piano**, or **Air Keys** for tines layered with a sine an octave up. **Slow Bloom**, **Pulse Lead** and **Octave Bass** use the synth alone.
+
+The recordings replace oscillator 1. Choosing a waveform there switches it back to synthesis. Choose the preset again to restore the recording. The Mac and iPhone include the same [FluidR3 samples and license](packages/engine/ffi/FluidR3.txt), with no downloads or project media needed. [The bank builder](scripts/instruments.py) takes one channel from each selected zone and adjusts levels while retaining the source loops and tuning.
 
 **Maple Kit**, **Studio Kit**, **Analog Kit** and **Hard Kit** turn the instrument into a drum kit with the keys of General MIDI: 36 is the kick, 38 the snare, 42 and 46 the hi-hat. The piano roll writes the drums' names on its keys. The sounds are computed, not samples.
 

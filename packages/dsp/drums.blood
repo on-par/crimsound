@@ -6,7 +6,8 @@
 namespace daw
 
 /// 0 is the synth itself.
-pub const KITS: u32 = 4
+pub const KITS: u32 = 5
+pub const MAPLE: u32 = 4
 pub const DRUMS: u64 = 24
 
 pub const KICK: u32 = 36
@@ -25,7 +26,7 @@ pub const COWBELL: u32 = 56
 pub const CONGA: u32 = 63
 pub const SHAKER: u32 = 70
 
-pub fn kit_name(kit: u32) -> str { match kit { 0 => "Synth", 1 => "Studio Kit", 2 => "Analog Kit", _ => "Hard Kit" } }
+pub fn kit_name(kit: u32) -> str { match kit { 0 => "Synth", 1 => "Studio Kit", 2 => "Analog Kit", 3 => "Hard Kit", _ => "Maple Kit" } }
 
 /// The drums that a kit tells apart, each with settings of its own. They are numbered as `DrumMix` has them.
 pub const DRUM_KINDS: u32 = 16
@@ -52,7 +53,12 @@ pub fn drum_kind_name(drum: u32) -> str {
 }
 
 /// What a key plays, short enough for the piano roll's keys.
-pub fn drum_name(pitch: u32) -> str { drum_kind_name(drum_kind(pitch)) }
+pub fn drum_name(pitch: u32) -> str {
+    match pitch {
+        40 => "Rimshot", 44 => "Pedal", 52 => "China", 53 => "Bell", 55 => "Splash"
+        57 => "Crash 2", 59 => "Ride 2", _ => drum_kind_name(drum_kind(pitch))
+    }
+}
 
 pub const DRUM_DB: Range = Range { min: -24.0, max: 6.0 }
 pub const DRUM_TUNING: Range = Range { min: -12.0, max: 12.0 }
@@ -155,11 +161,13 @@ pub struct DrumVoice {
     tune: f32 = 0.0
     left: f32 = 0.0
     right: f32 = 0.0
+    body: Resonance = Resonance {}
     ring: [f32; 6] = [0.0; 6]
 }
 
 /// Studio first; the others say what they change.
 priv fn strike(kit: u32, pitch: u32) -> Strike {
+    if kit == MAPLE && maple_strike(pitch) is .Some(s) { return s }
     let analog = kit == 2
     let hard = kit == 3
     match pitch {
@@ -204,14 +212,15 @@ priv fn fall_of(ms: f32) -> f32 { std.f32.exp(-6.9078 / (std.f32.max(ms, 1.0) * 
 /// Lets a drum go within 5 ms.
 pub fn DrumVoice.stop(mut d: DrumVoice) { if d.on != 0 { d.cut = 0.98 } }
 
-/// Strikes the drum of a key, as loud and as high as `mix` has it. The same drum struck before makes room, and a closed hat closes an open one.
+/// Repeated strikes make room for the next, except for Maple’s ringing cymbals. All hats choke one another.
 pub fn hit(mut drums: [DrumVoice], kit: u32, mix: DrumMix, pitch: u32, velocity: u8, order: u64) {
     let hat = pitch == 42 || pitch == 44 || pitch == 46
+    let overlap = kit == MAPLE && (drum_kind(pitch) == 9 || drum_kind(pitch) == 10)
     let at: u64 = 0
     let first: u64 = std.u64.MAX
     for i in 0..drums.len() {
         let d = drums[i]
-        if d.on != 0 && (d.pitch == pitch || hat && (d.pitch == 42 || d.pitch == 44 || d.pitch == 46)) { drums[i].stop() }
+        if d.on != 0 && (d.pitch == pitch && !overlap || hat && (d.pitch == 42 || d.pitch == 44 || d.pitch == 46)) { drums[i].stop() }
         let since = if d.on == 0 { 0 } else { d.order }
         if since < first {
             first = since
@@ -220,13 +229,16 @@ pub fn hit(mut drums: [DrumVoice], kit: u32, mix: DrumMix, pitch: u32, velocity:
     }
     let s = strike(kit, pitch)
     let own = mix.tone(drum_kind(pitch))
-    let tune = std.f32.exp2(own.semitones / 12.0)
+    let seed = scatter((order & 0xffff_ffff).to_u32())
+    let variation = if kit == MAPLE { 1.0 + 0.006 * bipolar(seed) } else { 1.0 }
+    let tune = std.f32.exp2(own.semitones / 12.0) * variation
     let force = velocity.to_f32() / 127.0
     // Harder strikes are brighter as well as louder.
     let hz = std.f32.clamp(s.hz * (0.8 + 0.25 * force) * tune, 40.0, 16000.0)
     let turn = std.f32.PI * 0.25 * (1.0 + std.f32.clamp(s.pan, -1.0, 1.0) * 0.6)
     drums[at] = DrumVoice {
-        on: 1, pitch, order, claps: s.claps, band: if s.band { 1 } else { 0 }, seed: scatter((order & 0xffff_ffff).to_u32())
+        on: 1, pitch, order, claps: s.claps, band: if s.band { 1 } else { 0 }, seed
+        body: if kit == MAPLE { resonance(pitch, s, tune, force, seed) } else { Resonance {} }
         low: s.low / SAMPLE_RATE.to_f32() * tune, above: (s.high - s.low) / SAMPLE_RATE.to_f32() * tune, drop: fall_of(s.drop * 2.0), ratio: s.ratio
         tone: s.tone, over: s.over, tone_fall: fall_of(s.tone_ms), noise: s.noise * (0.6 + 0.4 * force), metal: s.metal, air: 1.0, noise_fall: fall_of(s.noise_ms)
         g: std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32()), drive: s.drive, level: force * (0.35 + 0.65 * force) * gain_of(own.db), cut: 1.0, tune
@@ -270,6 +282,7 @@ priv fn DrumVoice.run(mut d: DrumVoice, level: f32, from: u64, to: u64, mut l: [
                 }
                 z += sum * d.metal
             }
+            if d.body.count != 0 { x += ring_body(mut d.body, bipolar(d.seed)) }
             let v3 = z - d.b
             let v1 = a1 * d.a + d.g * a1 * v3
             let v2 = d.b + d.g * a1 * d.a + d.g * d.g * a1 * v3

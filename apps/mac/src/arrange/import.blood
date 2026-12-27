@@ -52,6 +52,27 @@ priv fn import_file(mut s: State, path: str, mut track: u64, at: u64) -> Option<
         s.message = "$MAX_TRACKS tracks is the limit"
         return .None
     }
+    let .Some((source, frames)) = take_file(mut s, path, title) else { return .None }
+    if needs_track { track = add_audio_track(mut s, "") }
+    s.session.clips.push(Clip.of(track, at, source, 0, frames))
+    select_track(mut s, track)
+    select_clip(mut s, .Some(.Audio { ix: s.session.clips.len() - 1 }))
+    sync_regions(s, track)
+    .Some(at + frames)
+}
+
+/// Adds a track of audio below the others and returns its place. Without a name it gets the next number.
+pub fn add_audio_track(mut s: State, name: str) -> u64 needs { Audio, std.sys.Stdio } {
+    let t = new_track(.Audio, s.session.next_number(.Audio), s.session.auxes.len())
+    if name != "" { t.name = name.clone() }
+    s.session.tracks.push(t)
+    number_tracks(mut s.session)
+    sync_engine(s)
+    s.session.tracks.len() - 1
+}
+
+/// Copies a file into the project, named after `title`, and returns its source and length. It is on no track yet.
+pub fn take_file(mut s: State, path: str, title: str) -> Option<(u64, u64)> needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if !s.project_there() {
         gone_notice(mut s)
         return .None
@@ -66,19 +87,9 @@ priv fn import_file(mut s: State, path: str, mut track: u64, at: u64) -> Option<
         return .None
     }
     let source = add_source(mut s, file.clone(), got)
-    if needs_track {
-        track = s.session.tracks.len()
-        s.session.tracks.push(new_track(.Audio, s.session.next_number(.Audio), s.session.auxes.len()))
-        number_tracks(mut s.session)
-        sync_engine(s)
-    }
-    s.session.clips.push(Clip.of(track, at, source, 0, got.frames))
-    select_track(mut s, track)
-    select_clip(mut s, .Some(.Audio { ix: s.session.clips.len() - 1 }))
-    sync_regions(s, track)
     log("info", "import", "status=$kept frames=${got.frames} $title as $file")
     s.message = if kept == 0 { "Imported $title" } else { "$title is on the track, but its copy was not written (status $kept)" }
-    .Some(at + got.frames)
+    .Some((source, got.frames))
 }
 
 /// A name in the project's audio folder that no file and no source has.

@@ -26,8 +26,129 @@ pub fn render_vocal(mut s: State) needs { Audio } {
             s.message = "Select a single melody up to 30 seconds, 1–128 notes, each at least 50 ms"
             return
         }
-        Audio.app_vocal(std.bytes.of_str(score))
+        let c = s.session.midi_clips[ix]
+        let at = s.frames_of(c.start)
+        let name = sung_name(s, c.track)
+        Audio.app_vocal(vocal_job(mut s, name, [VocalPlace { at, sings: at }]), std.bytes.of_str(score))
     } else {
-        Audio.app_vocal(std.bytes.of_str(""))
+        let at = s.engine.position
+        Audio.app_vocal(vocal_job(mut s, "Vocal", [VocalPlace { at, sings: at }]), std.bytes.of_str(""))
     }
 }
+
+/// Where a phrase goes, in frames: the start of its file, and of its first note.
+@derive(Copy)
+pub struct VocalPlace { at: u64, sings: u64 }
+
+/// What was asked of the singer: the track it is for, the place of each phrase, and the tempo it is sung to.
+pub struct VocalJob { id: u64, name: str, places: Vec<VocalPlace>, bpm: f32, tempos: Vec<TempoMark> }
+
+/// Notes a job and returns its number.
+pub fn vocal_job(mut s: State, name: str, places: Vec<VocalPlace>) -> u64 {
+    s.arrange.last_vocal += 1
+    let id = s.arrange.last_vocal
+    s.arrange.vocals.push(VocalJob { id, name: name.clone(), places: places.clone(), bpm: s.session.bpm, tempos: s.session.tempos.clone() })
+    id
+}
+
+/// What the track of audio for a melody is called.
+pub fn sung_name(s: State, track: u64) -> str { "${s.session.tracks[track].name} (sung)" }
+
+/// A file that was sung, as a source of the session.
+@derive(Copy)
+pub struct Sung { part: u64, source: u64, frames: u64 }
+
+/// The clips for a job's files, on no track yet. A file ends in a little silence, over which the next phrase would be
+/// faded in, so each ends at the latest where that one's first note begins.
+pub fn sung_clips(job: VocalJob, files: Vec<Sung>) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for f in files {
+        if f.part >= job.places.len() { continue }
+        let p = job.places[f.part]
+        let frames = f.frames
+        if f.part + 1 < job.places.len() { frames = std.num.min(frames, job.places[f.part + 1].sings.saturating_sub(p.at)) }
+        if frames >= MIN_FRAMES { out.push(Clip.of(0, p.at, f.source, 0, frames)) }
+    }
+    out
+}
+
+/// The track that sung clips go to, and its name: the one of this name if they fit between its clips, else one with a
+/// number behind the name. It is past the last track if there is none yet.
+pub fn sung_track(s: State, name: str, clips: Vec<Clip>) -> (u64, str) {
+    let title = name.clone()
+    let k: u64 = 1
+    while true {
+        let at = s.session.tracks.len()
+        for i in 0..s.session.tracks.len() { if at == s.session.tracks.len() && s.session.tracks[i].name == title { at = i } }
+        if at == s.session.tracks.len() { return (at, title) }
+        let fits = !s.session.tracks[at].is_midi()
+        for c in s.session.clips { for n in clips { if c.track == at && c.start < n.end() && n.start < c.end() { fits = false } } }
+        if fits { return (at, title) }
+        k += 1
+        title = "$name $k"
+    }
+    (s.session.tracks.len(), title)
+}
+
+/// Puts what was sung in the background on a track, once nothing is under way that it would disturb.
+pub fn poll_vocals(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.engine.recording != 0 || s.export.running() || s.ask.is_some() || s.history.open.is_some() { return }
+    if s.drag is .Nothing {} else { return }
+    let id: u64 = 0
+    let part: u64 = 0
+    let room = Vec.filled<u8>(MAX_PATH, 0)
+    let paths: Vec<(u64, u64, str)> = []
+    while true {
+        let n = Audio.app_next_vocal(mut id, mut part, mut room.items.slice_mut(0, MAX_PATH))
+        if n <= 0 { break }
+        paths.push((id, part, std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()])))
+    }
+    while !paths.is_empty() {
+        let (job, _, _) = paths[0]
+        let parts = [(p, path.clone()) for (j, p, path) in paths if j == job]
+        paths = [(j, p, path.clone()) for (j, p, path) in paths if j != job]
+        place_vocal(mut s, job, parts)
+    }
+}
+
+priv fn place_vocal(mut s: State, id: u64, parts: Vec<(u64, str)>) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let found: Option<u64> = .None
+    for i in 0..s.arrange.vocals.len() { if s.arrange.vocals[i].id == id { found = .Some(i) } }
+    let .Some(ix) = found else {
+        s.message = "Another project is open now, so the vocal stays in $RENDERS"
+        return
+    }
+    let j = s.arrange.vocals[ix]
+    let job = VocalJob { id, name: j.name.clone(), places: j.places.clone(), bpm: j.bpm, tempos: j.tempos.clone() }
+    // Those before it were given up: there is one render at a time.
+    s.arrange.vocals.drop_front(ix + 1)
+    commit(mut s)
+    let files: Vec<Sung> = []
+    for (part, path) in parts {
+        // It has said why.
+        let .Some((source, frames)) = take_file(mut s, path, "${job.name}.wav") else { return }
+        files.push(Sung { part, source, frames })
+    }
+    let clips = sung_clips(job, files)
+    let (track, name) = sung_track(s, job.name, clips)
+    if track == s.session.tracks.len() {
+        if track >= MAX_TRACKS {
+            s.message = "$MAX_TRACKS tracks is the limit, so the vocal stays in $RENDERS"
+            return
+        }
+        track = add_audio_track(mut s, name)
+    }
+    for c in clips {
+        let clip = c.clone()
+        clip.track = track
+        s.session.clips.push(clip)
+    }
+    sync_regions(s, track)
+    // The melody stays selected, to be changed and sung again.
+    reveal_strip(mut s, track)
+    s.message = if s.session.bpm == job.bpm && s.session.tempos == job.tempos { "The vocal is on $name" } else { "The vocal is on $name, but the tempo has changed since: render it again" }
+    s.history.label = "Add Vocal"
+    commit(mut s)
+}
+
+priv const RENDERS: str = "Application Support/CrimSound/Vocals/Renders"

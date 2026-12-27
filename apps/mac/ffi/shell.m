@@ -187,6 +187,8 @@ void app_take_files(void) {
 
 // The window
 
+void daw_app_attention(void) { [NSApp requestUserAttention:NSInformationalRequest]; }
+
 void daw_app_mark(uint32_t edited) { app_window().documentEdited = edited != 0; }
 
 // In the screen's points, from its bottom left. Nothing in full screen, whose size is not the window's own.

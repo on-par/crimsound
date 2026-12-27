@@ -85,7 +85,7 @@ Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a
 | Space, Enter | Play or stop; go to the start |
 | R | Start or finish a take on every armed track (or the selected one) |
 | C, K | Loop, metronome |
-| M, S, A | Mute, solo and show the automation of the selected track |
+| M, S, A | Mute or solo the selected tracks or group, show the automation |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
@@ -97,6 +97,7 @@ Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a
 | Backspace, Delete | Delete the selected breakpoints or notes, or else the selected clips |
 | Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
+| Cmd+G, Shift+Cmd+G, Option+Cmd+G | Group the selected tracks, ungroup, fold or unfold the group |
 | Cmd+K | Musical typing on or off |
 | Cmd+J, V | With **Labs > Compose** on: type a request; talk while V is held |
 | Cmd+. | Panic: silence every note and controller |
@@ -121,7 +122,7 @@ Drag the bars between the inspector, the arrange view, the rack and the bottom p
 
 ## Racks and plugins
 
-Every strip has an effects rack, shown for the selected one: EQ, compressor, stereo delay and reverb, in that order. Each track has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
+Every strip has an effects rack, shown for the selected one: EQ, compressor, stereo delay and reverb, in that order. Each track and each [group](#groups) has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
 
 - **EQ**: low shelf, mid bell, high shelf and a high-pass (**HPF**) of 12 or 24 dB per octave. Drag the nodes on the curve for frequency and gain, with Shift or the wheel for Q. Double-click a node to flatten its band, or to switch the high-pass.
 - **Delay**: **Link L+R** off gives each side its own time, and the note button beside a time makes it follow the tempo, from 1/32 to 1/2 with dotted and triplet lengths. **Hi Cut** darkens the repeats.
@@ -144,6 +145,22 @@ Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). P
 ## Tracks
 
 Double-click a track's name to rename it, and drag its header to another place. The buttons in the header of the selected track move, duplicate and delete it, together with its clips, sends, automation and plugins; each is one undo step. The last track cannot be deleted.
+
+Click a header to select its track. Cmd-click adds or takes away one, Shift-click selects all up to there. Mute, solo, dragging and grouping then act on all of them.
+
+### Groups
+
+**Track > Group Tracks** (Cmd+G) puts the selected tracks, audio and MIDI alike, into a group with a strip of its own: fader, pan, mute, solo, meter, rack, plugins, sends and automation. Compress the group and you compress the sum of its tracks, while each keeps its own notes, clips and effects.
+
+- The arrow in the group's row folds its tracks away, in the timeline and in the mixer. That changes only what you see.
+- Click the group's row or its strip to see it in the inspector and the rack. Double-click its name to rename it, drag its row to move all of it.
+- To add a track, drag it between the group's tracks, or choose the group in the track's inspector under **Group**. To take it out, drag it away or choose **None**.
+- **Output** in a track's inspector says where it goes: through the **Group**, or straight to the **Master**. A track that goes to the master stays in the group's place on screen, but the group's fader, effects and mute do not touch it.
+- A track's own sends to the returns work either way, and leave before the group's fader and effects. Muting the group silences the tracks that go through it, their sends too.
+- Solo on a track lets it be heard through its group. Solo on a group plays all its tracks, also those that go straight to the master.
+- **Ungroup** (Shift+Cmd+G) keeps the tracks and sends them to the master again. The group's own settings go with it.
+
+There can be 16 groups, and none inside another.
 
 A clip of more than 10 seconds is played from its file, read ahead of the playhead, so its length costs no memory; shorter ones are held in memory. Keep the files where they are while the project is open.
 
@@ -170,11 +187,11 @@ When the output device goes away, changes its settings or another one becomes th
 
 Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations, lost input and lost events should all stay at 0.
 
-Drag the strip above the ruler to set the loop, and the ruler itself to move the playhead. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
+Drag along the strip above the ruler to set the loop, and the ruler itself to move the playhead. Drag an edge of the loop to move only that edge, or its middle to move all of it. With Shift held, a drag draws a new loop, also over the old one. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
 
 ## Automation
 
-**Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
+**Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. A group's lanes lie below its row. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 
 - Click in a lane to add a breakpoint, double-click one to delete it. Drag it to move it, on the grid unless Shift is held.
 - Drag over an empty part to select several breakpoints, or Shift-click them, then drag, delete or, with Option, copy them together.
@@ -225,9 +242,11 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
-CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from, and with **Labs > Drum kits** three kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from, and with **Labs > Drum kits** four kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 
-**Studio Kit**, **Analog Kit** and **Hard Kit** turn the instrument into a drum kit with the keys of General MIDI: 36 is the kick, 38 the snare, 42 and 46 the hi-hat. The piano roll writes the drums' names on its keys. The sounds are computed, not samples. The rack's **Drums** page has a level, from -24 to 6 dB, and a tuning, of up to an octave down or up, for each of the 16 drums. Of a kit only its whole level can be automated.
+**Maple Kit**, **Studio Kit**, **Analog Kit** and **Hard Kit** turn the instrument into a drum kit with the keys of General MIDI: 36 is the kick, 38 the snare, 42 and 46 the hi-hat. The piano roll writes the drums' names on its keys. The sounds are computed, not samples.
+
+For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum kit” for an empty MIDI track or “Four bars of a maple drum groove” for a beat. Use 37 for a cross-stick, 40 for a rimshot and 44 for a foot closure. Try 51 and 59 for rides, 53 for the bell, 49 and 57 for crashes, 52 for china and 55 for splash. Cymbals ring across repeated strokes. Play softly for ghost notes and harder for more stick attack. The rack's **Drums** page has a level, from -24 to 6 dB, and a tuning, of up to an octave down or up, for each of the 16 drums. Of a kit only its whole level can be automated.
 
 ## Labs
 
@@ -249,6 +268,8 @@ Say or type what you want to hear, and it is written as MIDI notes on tracks: "f
 - **No model**: simple phrases only, such as "play Am F C G on strings", "a house beat for 8 bars" or "tempo 96".
 
 "Play", "stop", "undo", "loop bars 3 to 6", "mute the bass" and the like are done at once, whoever composes.
+
+When a composition is done, a green message over the timeline says so, with a button to play it. It does not play by itself, unless you say so, as in "a house beat, and play it", or turn on **Play what was composed as soon as it is done (autoplay)** on Compose's page in the settings.
 
 If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation. **Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
 

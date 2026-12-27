@@ -48,6 +48,9 @@ pub struct Compose {
     /// The log is shown over the bar. `foot` is the height of all that as it was laid out last.
     shows_log: bool = false
     foot: f32 = 0.0
+    /// Where the request in flight has written first, in ticks, and what is told of the last one that is done.
+    wrote_from: Option<u64> = .None
+    finished: Option<Finished> = .None
     /// `History.last_id` as it was seen last: it only goes down when another song is opened.
     seen_id: u64 = 0
 }
@@ -67,6 +70,7 @@ pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.
     }
     if s.compose.foot != s.foot() { s.compose.foot = s.foot(); lay_out(mut s) }
     if !ticked { return }
+    watch_finished(mut s)
     if s.compose.listening { hear(mut s) }
     if s.compose.accounts.sign_in == .Checking { read_sign_in(mut s) }
     // Not while the timeline is held by a drag, a take or an export.
@@ -118,6 +122,8 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     s.compose.reply = ""
     open_exchange(mut s, from, req, said)
     s.compose.work = s.new_work()
+    s.compose.wrote_from = .None
+    s.compose.finished = .None
     // What can be done at once needs no model.
     let acts = read_acts(said)
     if !acts.is_empty() {
@@ -230,7 +236,11 @@ priv fn finish_request(mut s: State, plan: Plan, said: str, answer: str) needs {
     }
     let acts: Vec<PhraseAct> = []
     for o in plan.r#do { if read_order(o) is .Some(act) { acts.push(act.clone()) } }
-    let (changed, wrong) = do_acts(mut s, acts, if music.is_empty() { "Compose" } else { "" })
+    let (others, ordered) = without_play(acts, s.compose.tools.plays)
+    let plays = s.plays_after(said, !music.is_empty(), ordered)
+    if plays { others.push(.Play) }
+    let (changed, wrong) = do_acts(mut s, others, if music.is_empty() { "Compose" } else { "" })
+    let req = s.compose.req.clone()
     s.compose.asked = ""
     s.compose.request = ""
     let line = if plan.say.trim() != "" { plan.say.trim() } else if music.say.trim() != "" { music.say.trim() } else { "Done." }
@@ -240,6 +250,7 @@ priv fn finish_request(mut s: State, plan: Plan, said: str, answer: str) needs {
     keep_chords(mut s, music)
     offer_versions(mut s, plan, acts)
     end_exchange(mut s, .Done, before, both(plan_changes(music, s.compose.bar), changed))
+    tell_finished(mut s, req, plays)
     speak(mut s, here)
 }
 

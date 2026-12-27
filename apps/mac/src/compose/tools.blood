@@ -13,6 +13,8 @@ pub struct ToolRun {
     step: u64 = 0
     base: u64 = 0
     changed: str = ""
+    /// It wanted the app to play, or to stop. That waits for its end, see `State.plays_after`.
+    plays: Option<bool> = .None
 }
 
 /// Working with tools takes many short answers in place of one.
@@ -78,6 +80,15 @@ pub fn note_tool(mut s: State, what: str, undone: bool) {
     if !s.compose.tools.changed.contains(what) { s.compose.tools.changed = both(s.compose.tools.changed, what) }
 }
 
+/// Play and stop from a program that Compose has started. Playing waits until the request is done, when it is known whether
+/// it wrote anything: then it may be new music, which starts only for those who want that. Playing gives what the program
+/// is told in place of it.
+pub fn hold_play(mut s: State, plays: bool) -> Option<str> {
+    s.compose.tools.plays = .Some(plays)
+    if !plays { return .None }
+    .Some("Noted. Once you are done it plays, if the person asked to hear it. Go on, and do not say that it is playing.")
+}
+
 // The end
 
 /// Whether an answer is to be read as a plan after all: it looks like one, and nothing has been written with the tools.
@@ -96,7 +107,7 @@ pub fn tools_said(answer: str) -> (bool, str) {
     (false, if flat == "" { "Done." } else { flat[0..flat.floor_char_boundary(MOST_SAID)].clone() })
 }
 
-priv fn finish_tools(mut s: State, said: str, answer: str) needs { Audio } {
+priv fn finish_tools(mut s: State, said: str, answer: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let here = s.asked_here()
     let (question, text) = tools_said(answer)
     let changed = s.compose.tools.changed.clone()
@@ -107,7 +118,11 @@ priv fn finish_tools(mut s: State, said: str, answer: str) needs { Audio } {
     keep_turn(mut s, said, text)
     let n = s.compose.turns.len()
     if changed != "" && n > 0 && s.compose.turns[n - 1].id == s.compose.req { s.compose.turns[n - 1].note = "You changed: $changed." }
+    let plays = !question && s.plays_after(said, s.compose.tools.step != 0, s.compose.tools.plays)
+    if plays { let _ = do_acts(mut s, [.Play], "") }
+    let req = s.compose.req.clone()
     end_exchange(mut s, if question { .Question } else { .Done }, s.history.now_id, "")
+    if !question { tell_finished(mut s, req, plays) }
     if question && s.takes_answer(here) { s.compose.typing = true }
     speak(mut s, here)
 }

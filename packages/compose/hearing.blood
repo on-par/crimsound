@@ -1,0 +1,94 @@
+/// Whether a request in words also asks to hear what comes of it, or not to. The app asks this, not a model: new music
+/// plays by itself only if the person's own words say so, or their setting.
+namespace daw
+
+/// What may stand before "play it" and changes nothing about it.
+priv fn before_play() -> Vec<str> { [
+    "please", "can you", "could you", "also", "just", "now", "finally", "afterwards", "after that", "i want you to", "i'd like you to"
+    "when you're done", "when you are done", "when it's done", "when it is done", "when you're finished", "when it's finished", "when it's ready"
+    "once you're done", "once you are done", "once it's done", "once it is done", "once you're finished", "once it's finished", "once it's ready"
+] }
+/// "I want to play it" may be about playing along, so with these it is hearing alone that counts.
+priv fn before_hear() -> Vec<str> { ["let me", "let us", "let's", "i want to", "i'd like to", "i would like to"] }
+/// What may follow "play" without saying how the music should be, only what is to be heard, and when.
+priv fn after_play() -> Vec<str> { [
+    "it", "that", "this", "them", "these", "those", "back", "me", "us", "now", "please", "once", "again", "yet", "immediately", "afterwards", "straight", "right", "away"
+    "when", "you're", "you", "are", "it's", "is", "done", "finished", "ready", "from", "the", "start", "beginning", "top", "in", "a", "loop"
+    "whole", "thing", "song", "result", "everything", "all", "of", "chorus", "verse", "intro", "outro", "bridge"
+] }
+
+priv fn one_of(list: Vec<str>, word: str) -> bool {
+    for a in list { if a == word { return true } }
+    false
+}
+
+/// The words behind the first of these beginnings that `text` has, or nothing.
+priv fn behind(text: str, beginnings: Vec<str>) -> Option<str> {
+    for b in beginnings { if text.starts_with("$b ") { return .Some(text[b.len() + 1..text.len()].clone()) } }
+    .None
+}
+
+/// Whether only what is to be heard is said, from a word on. "From bar 5 to 8" is, "for 8 bars" or "on strings" is about
+/// the music itself.
+priv fn says_no_more(words: Vec<str>, from: u64) -> bool {
+    let i = from
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "for" && i + 1 < words.len() && (words[i + 1] == "me" || words[i + 1] == "us") { i += 2; continue }
+        if w == "from" && i + 2 < words.len() && (words[i + 1] == "bar" || words[i + 1] == "measure") && is_count(words[i + 2]) {
+            i += 3
+            if i + 1 < words.len() && words[i] == "to" && is_count(words[i + 1]) { i += 2 }
+            continue
+        }
+        if !one_of(after_play(), w) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_count(word: str) -> bool { if try { std.text.parse_u64(word)? } catch { _ => 0 } > 0 { true } else { spoken(word) > 0 } }
+
+/// One clause: whether all it asks for is to hear something.
+priv fn asks_to_hear(clause: str) -> bool {
+    let text = clause.clone()
+    while behind(text, before_play()) is .Some(rest) { text = rest }
+    let hears = false
+    if behind(text, before_hear()) is .Some(rest) { text = rest; hears = true }
+    if text.starts_with("start ") { text = text[6..text.len()].clone() }
+    let words = words_of(text)
+    if words.is_empty() { return false }
+    match words[0] {
+        "play" | "playing" | "playback" => !hears && says_no_more(words, 1)
+        "hear" => words.len() > 1 && says_no_more(words, 1)
+        "listen" => if words.len() > 2 && words[1] == "to" { says_no_more(words, 2) } else { hears && words.len() == 1 }
+        _ => false
+    }
+}
+
+/// True if the words ask to hear the music, such as "and play it" or "let me hear it", false if they ask not to, and
+/// nothing if they say neither. "Play Am F C G on strings" says what to write, so it is neither: what is not certain
+/// starts nothing.
+pub fn hearing_asked(text: str) -> Option<bool> {
+    let plain = std.text.lower(text).replace("’", "'").replace("\n", " | ").replace(",", " | ").replace(";", " | ").replace(":", " | ").replace("!", " | ").replace("?", " | ")
+    let clauses: Vec<str> = [""]
+    for word in words_of(plain) {
+        let w = word.clone()
+        let ends = false
+        while w.ends_with(".") { w = w[0..w.len() - 1].clone(); ends = true }
+        if one_of(["|", "and", "then", "but", "so"], w) { clauses.push(""); continue }
+        if w != "" {
+            let last = clauses.len() - 1
+            if clauses[last] != "" { clauses[last].push(" ") }
+            clauses[last].push(w)
+        }
+        if ends { clauses.push("") }
+    }
+    let found: Option<bool> = .None
+    for c in clauses {
+        if behind(c, ["don't", "dont", "do not", "please don't", "please do not", "never"]) is .Some(rest) {
+            if asks_to_hear(rest) || rest.starts_with("play it until") || rest.starts_with("start playing until") { found = .Some(false) }
+        } else if c == "without playing it" || c.ends_with(" without playing it") { found = .Some(false) }
+        else if asks_to_hear(c) { found = .Some(true) }
+    }
+    found
+}

@@ -7,7 +7,7 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 | `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`), phrases that need no model (`phrase`), and a plan into a `Session` (`perform`) |
 | `apps/mac/ffi/ask.m` | Starts a program or posts to a service, with a time limit. The keys, in the keychain |
 | `apps/mac/ffi/speech.m` | Speech to text, on this Mac only, and answers read out |
-| `apps/mac/src/compose` | The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step |
+| `apps/mac/src/compose` | `finished` decides whether a composition plays, and tells that it is done. The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step |
 | `packages/mcp`, `apps/mcp`, `apps/mac/src/mcp` | The tools for that, which other AI programs can use too: see [mcp.md](mcp.md) |
 | `apps/ios/src/compose` | The iPhone's page, which sends requests to the Mac: see [remote.md](remote.md) |
 
@@ -17,9 +17,24 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". With **No model**, `read_phrase` takes the rest.
 3. Anything else goes to the provider: `compose_rules`, and `compose_request` with the tracks, tempo and notes there are and the last turns.
 4. `read_plan` reads the answer. If it is no plan, the reason is sent back once.
-5. `apply_plan` puts it on the timeline, and then `do_acts` does what the plan's `do` says. Both are one step of undo.
+5. `apply_plan` puts it on the timeline, and then `do_acts` does what the plan's `do` says. Both are one step of undo. Whether it plays is [decided apart](#when-it-is-done).
 
 What was asked, what came of it and what it changed is in `Compose.log`, the last 24 exchanges, in memory only. **Log** in the bar shows it.
+
+## When it is done
+
+New music does not start playing by itself. `State.plays_after` in `finished.blood` decides, not the model, for plans and for programs with tools:
+
+| The request | Plays |
+|---|---|
+| Changed the song | If the person's own words ask to hear it, or with **Play what was composed as soon as it is done (autoplay)** on Compose's page (`Settings.compose_autoplay`, off at first) |
+| Changed the song, and the words say "don't play it", or the last order is `stop` | Never |
+| Changed nothing, such as "play me the chorus" | If the model says `play` |
+| Needs no model, such as "play" or "loop bars 1 to 4 and play" | At once |
+
+`hearing_asked` in `packages/compose` reads the person's words. Only a clause that asks for nothing else counts, such as "and play it" or "let me hear it": "play Am F C G on strings" says what to write. What is not certain starts nothing. An answer to a question counts together with the request before it. A program with tools that uses `play` is told that this waits for its end (`hold_play`). Other AI programs on the MCP server play when they like.
+
+What has changed the song is told in a green message over the timeline, with what was done and **Play**, which begins where the music does. The icon in the Dock bounces if another app is in front. The message stays until it is put away, something plays, or the next request, and it goes with undo. If the music plays by itself, it goes after 12 seconds. A failure stays in the bar, in amber.
 
 ## A question back
 
@@ -50,7 +65,7 @@ To look again, start the program against a server of your own in place of its mo
 
 A plan with `versions` offers up to three. The first is written, the others are kept with the exchange. `pick_version` takes the last step back and writes another in its place, so there is always one step. It does so only if the song is as that exchange left it, or as it was before it (`State.pick_way`, by the numbers of the undo steps). Whatever the person has changed since is a step of its own and is never taken back: then nothing is written, and the bar says why. Opening another song ends the offer.
 
-A `mute` or `solo` in `do` belongs to the step and comes with every version. `play` and `loop` happen once.
+A `mute` or `solo` in `do` belongs to the step and comes with every version. `loop` happens once, as does playing, and choosing another version starts nothing.
 
 ## What a model can have the app do
 

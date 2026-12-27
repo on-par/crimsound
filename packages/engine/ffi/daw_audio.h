@@ -161,6 +161,8 @@ typedef struct {
 } DawSizes;
 
 int32_t daw_audio_init(const DawSizes *sizes);
+// The part of it that opens no device and listens to nothing, for tests: everything can be set, and nothing renders.
+int32_t daw_audio_prepare(const DawSizes *sizes);
 void daw_audio_shutdown(void);
 void daw_audio_poll(DawStatus *out);
 void daw_audio_diag(DawDiag *out);

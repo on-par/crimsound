@@ -1,0 +1,77 @@
+/// A group's own row in the arrange view, above its tracks: its header, and on the timeline a small picture of what its
+/// tracks have there.
+namespace daw
+
+/// How far the headers of tracks in a group are set in.
+pub const GROUP_INSET: f32 = 8.0
+priv const PICTURE_TOP: f32 = 6.0
+/// The least height that a track's line in the picture gets, with the space below it.
+priv const LINE_MIN: f32 = 2.0
+
+/// Whether nothing is heard of a track: it is muted, or the group is that it goes through.
+pub fn State.quiet(s: State, track: u64) -> bool { s.session.tracks[track].mute || if s.session.through(track) is .Some(g) { s.session.groups[g].mute } else { false } }
+
+pub fn draw_group(s: State, g: u64, mut v: ui.View<Msg>) {
+    let bus = GROUP_BUS + g
+    v.row("group", ui.Box { h: .Fixed { pt: GROUP_H } }) { mut v =>
+        draw_group_head(s, g, mut v)
+        let st = v.style(ui.Style { clip_children: true, ..filled(0x181b21) })
+        v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
+            draw_grid_lines(s, GROUP_H, mut v)
+            draw_picture(s, g, mut v)
+            fill(mut v, 0.0, GROUP_H - 1.0, s.arrange.lane_w, 1.0, rgb(LINE))
+            playhead(s, GROUP_H, mut v)
+        }
+        v.on_input { move ev => if ev.kind is .Down { button, .. } { if button == .Left { .Send(.Tracks(.SelectGroup { group: g })) } else { .Pass } } else { wheel_reply(ev, 0.0) } }
+    }
+    for lane in 0..s.group_autos(g) { draw_auto_row(s, bus, lane, mut v) }
+}
+
+priv fn draw_group_head(s: State, g: u64, mut v: ui.View<Msg>) {
+    let bus = GROUP_BUS + g
+    let t = s.session.groups[g]
+    let shown = s.focus == bus
+    let color = group_color(g)
+    let st = v.style(ui.Style { bg: .Some(rgb(if shown { PRESSED } else { CONTROL })), pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 4.0 } })
+    v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 3.0, style: st }) { mut v =>
+        fill(mut v, 0.0, 0.0, 4.0, GROUP_H, rgb(color))
+        fill(mut v, 0.0, GROUP_H - 1.0, HEAD_W, 1.0, rgb(LINE))
+        v.row("title", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
+            mini_symbol(mut v, "fold", "${if t.folded { "Unfold" } else { "Fold" }} ${t.name}", if t.folded { "chevron.right" } else { "chevron.down" }, .Tracks(.FoldGroup { group: g }))
+            if !draw_name_field(s, bus, "Group name", mut v) {
+                v.text_box("name", t.name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.5, ui.FACE_SEMIBOLD, color, .Left)))
+                v.text_box("count", "${s.session.members(g).len()}", .Fixed { pt: 16.0 }, .Fixed { pt: 13.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, FAINT, .Right)))
+                if t.show_auto { small_chip(mut v, "target", "+", false, LIT, 18.0, 17.0, .Auto(.PickTarget { track: bus })); mode_chip(mut v, t.auto_mode, bus) }
+                small_chip(mut v, "autos", "Auto", t.show_auto, LIT, 32.0, 17.0, .Auto(.ToggleAuto { track: bus }))
+            }
+        }
+        v.row("buttons", ui.Box { h: .Fixed { pt: 20.0 }, gap: 4.0, align: .Center }) { mut v =>
+            chip(mut v, "mute", "M", t.mute, BLUE, 22.0, .Mixer(.Mute { bus }))
+            chip(mut v, "solo", "S", t.solo, AMBER, 22.0, .Mixer(.Solo { bus }))
+            let target = Target { kind: VOLUME }
+            let height = s.shown(bus, target)
+            value_bar(mut v, "volume", "${t.name} volume", "Vol", target_text(target, height), Bar { ratio: height, home: db_ratio(0.0), w: HEAD_W - 68.0, color }) { h => Msg.Mixer(.Set { bus, target, height: h }) }
+        }
+    }
+    v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.Tracks(.GroupHead { group: g, p })) } else { wheel_reply(ev, HEAD_W) } }
+}
+
+/// A line for each track, in its colour where it has clips, as many as there is room for.
+priv fn draw_picture(s: State, g: u64, mut v: ui.View<Msg>) {
+    let all = s.session.members(g)
+    let room = GROUP_H - 2.0 * PICTURE_TOP
+    let each = std.f32.clamp(room / all.len().to_f32(), LINE_MIN, 10.0)
+    for k in 0..all.len() {
+        let y = PICTURE_TOP + k.to_f32() * each
+        if y + each > GROUP_H - 2.0 { break }
+        let color = rgb(track_color(all[k])).with_alpha(if s.quiet(all[k]) { 0.25 } else { 0.8 })
+        for c in s.session.clips { if c.track == all[k] { span_line(s, c.start, c.end(), y, each, color, mut v) } }
+        for c in s.session.midi_clips { if c.track == all[k] { span_line(s, s.frames_of(c.start), s.frames_of(c.end()), y, each, color, mut v) } }
+    }
+}
+
+priv fn span_line(s: State, from: u64, to: u64, y: f32, h: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let x0 = std.f32.max(s.x_of(from), 0.0)
+    let x1 = std.f32.min(s.x_of(to), s.arrange.lane_w)
+    if x1 > x0 { fill(mut v, x0, y, std.f32.max(x1 - x0 - 1.0, 1.0), std.f32.max(h - 1.0, 1.0), color, 1.0) }
+}

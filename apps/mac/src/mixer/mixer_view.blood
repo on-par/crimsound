@@ -1,4 +1,4 @@
-/// The mixer: one channel strip per track, one per aux return, and the master with its loudness meter
+/// The mixer: one channel strip per track and per group, which stands before its tracks, one per aux return, and the master with its loudness meter
 /// and limiter.
 namespace daw
 
@@ -34,25 +34,53 @@ priv fn State.tracks_room(s: State) -> f32 {
     s.arrange.lane_w + HEAD_W - 12.0 - s.session.auxes.len().to_f32() * (AUX_W + STRIP_GAP) - MASTER_W - MASTERING_W - 2.0 * STRIP_GAP
 }
 
-/// How many tracks the mixer shows at once.
+/// The buses of the strips on the left, in order: the tracks, and before the first of a group the group. The tracks of a
+/// folded one are left out.
+pub fn State.desk(s: State) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..s.session.tracks.len() {
+        if s.session.group_at(i) is .Some(g) { all.push(GROUP_BUS + g) }
+        if !s.session.hides(i) { all.push(i) }
+    }
+    all
+}
+
+/// How many of them the mixer shows at once.
 pub fn State.strips_shown(s: State) -> u64 {
     let room = s.tracks_room()
-    if s.session.tracks.len().to_f32() * (LEAST_W + STRIP_GAP) <= room { return s.session.tracks.len() }
+    let n = s.desk().len()
+    if n.to_f32() * (LEAST_W + STRIP_GAP) <= room { return n }
     std.num.max(((room - PAGER_W - STRIP_GAP) / (LEAST_W + STRIP_GAP)).to_u64(), 1)
 }
 
-/// The width of a track's strip.
+pub fn clamp_strips(mut s: State) { s.first_strip = std.num.min(s.first_strip, s.desk().len() - s.strips_shown()) }
+
+/// Pages to the strip of a track or a group, or of the folded group that a track is in.
+pub fn reveal_in_mixer(mut s: State, bus: u64) {
+    let shown = s.strips_shown()
+    let desk = s.desk()
+    let at: u64 = 0
+    for k in 0..desk.len() { if desk[k] == bus || (bus < AUX_BUS && s.session.hides(bus) && desk[k] == GROUP_BUS + (s.session.tracks[bus].group ?? 0)) { at = k } }
+    if at < s.first_strip { s.first_strip = at } else if at >= s.first_strip + shown { s.first_strip = at + 1 - shown }
+    clamp_strips(mut s)
+}
+
+/// The width of a track's strip, and of a group's.
 priv fn State.track_strip_w(s: State) -> f32 {
     let shown = s.strips_shown()
-    let room = s.tracks_room() - if shown < s.session.tracks.len() { PAGER_W + STRIP_GAP } else { 0.0 }
+    let room = s.tracks_room() - if shown < s.desk().len() { PAGER_W + STRIP_GAP } else { 0.0 }
     std.f32.floor(std.f32.clamp(room / shown.to_f32() - STRIP_GAP, LEAST_W, 96.0))
 }
 
-/// Where a strip begins in the mixer, if it is shown: tracks from the left, the others from the right.
+/// Where a strip begins in the mixer, if it is shown: tracks and groups from the left, the others from the right.
 priv fn State.strip_x(s: State, bus: u64) -> Option<f32> {
     let shown = s.strips_shown()
-    let first = std.num.min(s.first_strip, s.session.tracks.len() - shown)
-    if bus < AUX_BUS { return if bus >= first && bus < first + shown { .Some((bus - first).to_f32() * (s.track_strip_w() + STRIP_GAP)) } else { .None } }
+    if bus < AUX_BUS || is_group(bus) {
+        let desk = s.desk()
+        let first = std.num.min(s.first_strip, desk.len() - shown)
+        for k in first..first + shown { if desk[k] == bus { return .Some((k - first).to_f32() * (s.track_strip_w() + STRIP_GAP)) } }
+        return .None
+    }
     let master = s.arrange.lane_w + HEAD_W - 12.0 - MASTERING_W - STRIP_GAP - MASTER_W
     if bus == MASTER_BUS { return .Some(master) }
     .Some(master - (s.session.auxes.len() - (bus - AUX_BUS)).to_f32() * (AUX_W + STRIP_GAP))
@@ -63,7 +91,7 @@ pub fn State.strip_beside(s: State, bus: u64, dx: f32) -> Option<u64> {
     let x = (s.strip_x(bus) ?? 0.0) + dx
     for b in s.buses() {
         let .Some(from) = s.strip_x(b) else { continue }
-        let w = if b < AUX_BUS { s.track_strip_w() } else if b == MASTER_BUS { MASTER_W } else { AUX_W }
+        let w = if b < AUX_BUS || is_group(b) { s.track_strip_w() } else if b == MASTER_BUS { MASTER_W } else { AUX_W }
         if x >= from && x < from + w { return .Some(b) }
     }
     .None
@@ -72,12 +100,13 @@ pub fn State.strip_beside(s: State, bus: u64, dx: f32) -> Option<u64> {
 pub fn draw_mixer(s: State, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 6.0), bg: .Some(rgb(LINE)) })
     let shown = s.strips_shown()
-    let paged = shown < s.session.tracks.len()
+    let desk = s.desk()
+    let paged = shown < desk.len()
     let strip_w = s.track_strip_w()
-    let first = std.num.min(s.first_strip, s.session.tracks.len() - shown)
+    let first = std.num.min(s.first_strip, desk.len() - shown)
     v.row("mixer", ui.Box { h: .Fixed { pt: s.dock_height() }, gap: STRIP_GAP, style: st }) { mut v =>
-        for i in first..first + shown { draw_strip(s, i, strip_w, mut v) }
-        if paged { draw_pager(first, shown, s.session.tracks.len(), mut v) }
+        for k in first..first + shown { draw_strip(s, desk[k], strip_w, mut v) }
+        if paged { draw_pager(first, shown, desk.len(), mut v) }
         v.space()
         for a in 0..s.session.auxes.len() { draw_strip(s, AUX_BUS + a, AUX_W, mut v) }
         draw_strip(s, MASTER_BUS, MASTER_W, mut v)
@@ -97,16 +126,22 @@ priv fn draw_pager(first: u64, shown: u64, count: u64, mut v: ui.View<Msg>) {
 priv fn draw_strip(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let t = s.strip(bus)
     let inner = w - 8.0
-    let shown = s.focus == bus
+    let shown = s.focus == bus || (bus < AUX_BUS && s.arrange.beside.contains(bus))
     let st = v.style(ui.Style { bg: .Some(rgb(if shown { PANEL_HI } else { PANEL })), radius: 5.0, border_w: 1.0, border: .Some(rgb(if shown { CRIMSON } else { 0x22262d })), pad: ui.Insets.xy(0.0, 6.0) })
     let sends_h = sends_height(s)
     // The slots, the sends, the rows of 20, 18, 13 and 18 below them, six gaps, and the padding.
     let levels_h = s.dock_height() - 12.0 - slots_height(SLOT_H) - sends_h - PAN_H - 49.0 - 30.0 - 12.0
     v.col_ix(bus, ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 5.0, align: .Center, style: st }) { mut v =>
-        v.on_click(if bus < AUX_BUS { Msg.Tracks(.SelectTrack { track: bus }) } else { Msg.Mixer(.Inspect { bus }) })
+        // A group and its tracks have one line over them, broken where a track goes straight to the master.
+        let home: Option<u64> = if is_group(bus) { .Some(bus - GROUP_BUS) } else if bus < AUX_BUS { s.session.tracks[bus].group } else { .None }
+        if home is .Some(g) {
+            fill(mut v, 0.0, 0.0, if t.direct { 8.0 } else { w }, 3.0, rgb(group_color(g)), 1.5)
+            if t.direct { fill(mut v, w - 8.0, 0.0, 8.0, 3.0, rgb(group_color(g)), 1.5) }
+        }
+        v.on_click(if bus < AUX_BUS { Msg.Tracks(.SelectTrack { track: bus }) } else if is_group(bus) { Msg.Tracks(.SelectGroup { group: bus - GROUP_BUS }) } else { Msg.Mixer(.Inspect { bus }) })
         draw_slots(s, bus, inner, SLOT_H, true, mut v)
         v.col("sends", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: sends_h }, gap: SEND_GAP }) { mut v =>
-            if bus >= AUX_BUS && sends_h > 0.0 {
+            if bus >= AUX_BUS && !is_group(bus) && sends_h > 0.0 {
                 v.row("top", ui.Box { h: .Fixed { pt: SEND_H }, align: .Center }) { mut v =>
                     v.text_box("kind", if bus == MASTER_BUS { "OUTPUT" } else { "RETURN" }, .Fill, .Fixed { pt: 12.0 }, v.style(ink(8.5, ui.FACE_SEMIBOLD, FAINT, .Left)))
                     small_chip(mut v, "autos", "Auto", t.show_auto, LIT, 30.0, SEND_H, .Auto(.ToggleAuto { track: bus }))
@@ -141,10 +176,11 @@ priv fn volume_db(s: State, bus: u64) -> f32 { DB_FLOOR + s.shown(bus, Target { 
 
 pub fn strip_buttons(t: Track, bus: u64, w: f32, mut v: ui.View<Msg>) {
     if bus == MASTER_BUS { return }
-    let each = if bus < AUX_BUS { (w - 4.0) / 3.0 } else { (w - 2.0) / 2.0 }
+    let each = if bus < AUX_BUS || is_group(bus) { (w - 4.0) / 3.0 } else { (w - 2.0) / 2.0 }
     small_chip(mut v, "mute", "M", t.mute, BLUE, each, 18.0, .Mixer(.Mute { bus }))
     small_chip(mut v, "solo", "S", t.solo, AMBER, each, 18.0, .Mixer(.Solo { bus }))
     if bus < AUX_BUS { small_chip(mut v, "arm", "R", t.arm, CRIMSON, each, 18.0, .Record(.Arm { track: bus })) }
+    if is_group(bus) { small_chip(mut v, "fold", if t.folded { "▸" } else { "▾" }, false, LIT, each, 18.0, .Tracks(.FoldGroup { group: bus - GROUP_BUS })) }
 }
 
 /// A return's name for the narrow strips: what it does if its name says so, else its number.
@@ -163,7 +199,7 @@ pub fn draw_sends(s: State, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
             value_bar(mut v, "level", "${t.name} send to ${s.session.auxes[a].name}", left, target_text(target, at), bar) { r =>
                 Msg.Mixer(.Set { bus, target, height: r })
             }
-            tap_chip(mut v, t.sends[a].pre, tap_w, h, .Mixer(.SendPre { track: bus, aux: a }))
+            tap_chip(mut v, t.sends[a].pre, tap_w, h, .Mixer(.SendPre { bus, aux: a }))
         }
     }
 }

@@ -39,9 +39,13 @@ pub fn State.bus_named(s: State, name: str) -> u64 fails { BadCall } {
         let places: Vec<str> = ["#${i + 1}" for i in found]
         fail BadCall { why: "Several tracks are called ${mcp_quote(said)}. Say which: ${std.text.join(places, ", ")}." }
     }
+    let groups = [GROUP_BUS + g for g in 0..s.session.groups.len() if s.session.has_group(g) && same_name(s.session.groups[g].name, said)]
+    if groups.len() == 1 { return groups[0] }
+    if groups.len() > 1 { fail BadCall { why: "Several groups are called ${mcp_quote(said)}. The person can rename them." } }
     for a in 0..s.session.auxes.len() { if same_name(s.session.auxes[a].name, said) { return AUX_BUS + a } }
     let names: Vec<str> = []
     for t in s.session.tracks { names.push(name_quoted(t.name)) }
+    for g in s.session.groups { if g.uid != 0 { names.push("group ${name_quoted(g.name)}") } }
     fail BadCall { why: "There is no track ${mcp_quote(said)}. There are: ${std.text.join(names, ", ")}." }
 }
 
@@ -227,11 +231,11 @@ pub fn State.mcp_wishes(s: State, tool: McpTool) -> Vec<Wish> fails { BadCall } 
         }
         .SetMixer { track, volume, pan, mute, solo } => {
             let bus = s.bus_named(track)?
-            if bus >= AUX_BUS && (mute.is_some() || solo.is_some()) { fail BadCall { why: "Only tracks can be muted or soloed." } }
+            if bus >= AUX_BUS && !is_group(bus) && (mute.is_some() || solo.is_some()) { fail BadCall { why: "Only tracks and groups can be muted or soloed." } }
             if bus == MASTER_BUS && pan.is_some() { fail BadCall { why: "The master has no pan." } }
             if volume.is_some() || pan.is_some() { s.not_writing(bus)? }
-            let uid = if bus < AUX_BUS { s.session.tracks[bus].uid } else { REMOTE_MASTER }
-            let aux = bus >= AUX_BUS && bus != MASTER_BUS
+            let uid = if bus < AUX_BUS || is_group(bus) { s.strip(bus).uid } else { REMOTE_MASTER }
+            let aux = bus >= AUX_BUS && !is_group(bus) && bus != MASTER_BUS
             if volume is .Some(db) {
                 if aux { out.push(.Setting { bus, target: Target { kind: VOLUME }, height: db_ratio(db) }) } else {
                     out.push(.Control { command: .Fader { track: uid, db } })

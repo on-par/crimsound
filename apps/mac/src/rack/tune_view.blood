@@ -1,0 +1,95 @@
+/// The rack's page for tuning a voice: what it hears and where it moves that, how much and how fast, and the key.
+namespace daw
+
+/// A pitch as its nearest key and how many cents it is off.
+pub fn pitch_said(pitch: f32) -> str {
+    let near = std.f32.round(pitch)
+    let cents = std.f32.round((pitch - near) * 100.0)
+    let sign = if cents > 0.0 { "+" } else if cents < 0.0 { "-" } else { "" }
+    "${key_name(near.to_u32())}${near.to_u32() / 12 - 1} $sign${std.text.fmt_f32_fixed(cents.abs(), 0)} ct"
+}
+
+/// What the page says of the key it found, or of what it waits for.
+pub fn key_said(p: TuneParams, tally: NoteTally) -> str {
+    if tally.key() is .Some((key, scale)) { return "Sounds like ${key_name(key)} ${std.text.lower(tune_scale_name(scale))}" }
+    if !p.on { return "Turn it on and play to find the key" }
+    if tally.total() < TALLY_LEAST { "Play or sing to find the key" } else { "No clear key yet" }
+}
+
+priv fn FxParams.tuned_by(fx: FxParams, tune: TuneParams) -> FxParams { FxParams { tune, ..fx } }
+
+/// Takes the place of the effects' panels, which leave this much for bars.
+pub fn draw_tune(s: State, bus: u64, bars: f32, mut v: ui.View<Msg>) {
+    let fx = s.strip(bus).fx
+    // Two panels here have the padding of four there.
+    let w = std.f32.floor(std.f32.min((bars + 4.0 * PAD - 2.0 * GAP) / 4.0, 260.0))
+    let m = s.metrics()
+    let p = fx.tune
+    let l = s.meters[bus].levels
+    let off = TuneParams { on: !p.on, ..p }
+    panel(mut v, "tune", "CrimSound Tune", p.on, 2.0, w, m, .Rack(.Fx { bus, fx: fx.tuned_by(off) }), |mut v| {}, |mut v, wide| { draw_pitch(l.pitch, l.note, wide, m.picture, mut v) }) { mut v =>
+        column(mut v, "much", w) { mut v =>
+            fx_knob(s, bus, TUNE_AMOUNT_IX, w, TuneParams {}.amount, 0.0, mut v)
+            fx_knob(s, bus, TUNE_SPEED_IX, w, TuneParams {}.speed_ms, TUNE_MS.min, mut v)
+        }
+        column(mut v, "ways", w) { mut v =>
+            for (name, amount, speed_ms) in [("Gentle", 0.6f32, 150.0f32), ("Tight", 1.0, 30.0), ("Robot", 1.0, 1.0)] {
+                small_chip(mut v, name, name, p.amount == amount && p.speed_ms == speed_ms, LIT, w, m.row, .Rack(.Fx { bus, fx: fx.tuned_by(TuneParams { amount, speed_ms, ..p }) }))
+            }
+        }
+    }
+    draw_tune_key(s, fx, bus, w, m, mut v)
+}
+
+/// The pitch between the two keys beside the note it is moved to: a line for each, and a mark that is where it came from.
+priv fn draw_pitch(pitch: f32, note: f32, w: f32, h: f32, mut v: ui.View<Msg>) {
+    v.stack("heard", fixed(w, h)) { mut v =>
+        fill(mut v, 0.0, 0.0, w, h, rgb(WELL), 3.0)
+        let middle = w * 0.5
+        for k in 0..5u64 { fill(mut v, w * (0.1 + 0.2 * k.to_f32()), 0.0, 1.0, h, rgb(CONTROL)) }
+        fill(mut v, middle - 1.0, 0.0, 2.0, h, rgb(EDGE))
+        let y = std.f32.max(h * 0.5 - 8.0, 0.0)
+        if pitch <= 0.0 {
+            write_at(mut v, "No pitch heard", 6.0, y, w - 12.0, 9.0, rgb(FAINT))
+            return
+        }
+        // A semitone either way.
+        let at = middle + std.f32.clamp(pitch - note, -1.0, 1.0) * (w * 0.4)
+        fill(mut v, std.f32.min(at, middle), h - 4.0, (at - middle).abs(), 4.0, rgb(AMBER).with_alpha(0.4))
+        fill(mut v, at - 2.0, 2.0, 4.0, h - 4.0, rgb(AMBER), 1.0)
+        write_figure(mut v, pitch_said(pitch), 6.0, y, w * 0.4, 9.0, rgb(TEXT))
+        write_figure(mut v, "to ${key_name(note.to_u32())}${note.to_u32() / 12 - 1}", w * 0.55, y, w * 0.45 - 6.0, 9.0, rgb(TEXT), .Right)
+    }
+}
+
+/// The scale and its key, and the key that what was sung seems to be in.
+priv fn draw_tune_key(s: State, fx: FxParams, bus: u64, w: f32, m: Metrics, mut v: ui.View<Msg>) {
+    let p = fx.tune
+    let tally = s.meters[bus].tally
+    let wide = 2.0 * w + GAP
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 5.0, pad: ui.Insets.xy(PAD, m.pad), opacity: if p.on { 1.0 } else { 0.72 } })
+    v.col("key", ui.Box { w: .Fixed { pt: wide + 2.0 * PAD }, h: .Fill, gap: m.gap, style: st }) { mut v =>
+        v.text_box("title", "Key", .Fill, .Fixed { pt: 18.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+        v.row("scales", ui.Box { h: .Fixed { pt: m.row }, gap: GAP }) { mut v =>
+            for scale in CHROMATIC..MINOR + 1 {
+                let name = tune_scale_name(scale)
+                small_chip(mut v, name, name, p.scale == scale, LIT, (wide - 2.0 * GAP) / 3.0, m.row, .Rack(.Fx { bus, fx: fx.tuned_by(TuneParams { scale, ..p }) }))
+            }
+        }
+        v.row("keys", ui.Box { h: .Fixed { pt: m.row }, gap: 2.0 }) { mut v =>
+            for key in 0..12u32 {
+                // All keys are the same to a chromatic scale, so picking one asks for another.
+                let next = TuneParams { key, scale: if p.scale == CHROMATIC { MAJOR } else { p.scale }, ..p }
+                small_chip(mut v, key_name(key), key_name(key), p.scale != CHROMATIC && p.key == key, LIT, (wide - 22.0) / 12.0, m.row, .Rack(.Fx { bus, fx: fx.tuned_by(next) }))
+            }
+        }
+        v.row("found", ui.Box { h: .Fixed { pt: m.row }, gap: GAP, align: .Center }) { mut v =>
+            v.text_box("said", key_said(p, tally), .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, MUTED, .Left)))
+            if tally.key() is .Some((key, scale)) {
+                let is_set = p.scale == scale && p.key == key
+                small_chip(mut v, "use", if is_set { "In use" } else { "Use" }, is_set, GREEN, 52.0, m.row, .Rack(.Fx { bus, fx: fx.tuned_by(TuneParams { key, scale, ..p }) }))
+            }
+            if tally.total() > 0.0 { small_chip(mut v, "forget", "Listen Again", false, LIT, 84.0, m.row, .Rack(.ForgetKey { bus })) }
+        }
+    }
+}

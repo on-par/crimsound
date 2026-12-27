@@ -28,7 +28,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 
 | Folder | What is in it | C code that goes with it, in `apps/mac/ffi` |
 |---|---|---|
-| `packages/dsp` | Effects, synth, drum kits, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
+| `packages/dsp` | Effects, tuning and finding a key, synth, drum kits, limiter, loudness, automation curves, and every setting by number. Pure: no app, no C, no system | |
 | `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. `saving` has the rules that keep a save from losing anything. No service, no C, no UI | |
 | `packages/engine` | The engine without a device: transport, mixing, clips, streaming, MIDI and bouncing. In Blood, what a `Session` is to it: lists of regions, notes and automation. `ffi/internal.h` says at its end what a program has to bring | in `packages/engine/ffi`: `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `clips.c`, `stream.c`, `midi.c`, `automation.c`, `delays.c`, `master.c`, `bounce.m`, `sink.c`, `tempo.c`, `diag.c` |
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |

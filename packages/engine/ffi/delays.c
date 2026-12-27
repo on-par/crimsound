@@ -1,4 +1,4 @@
-// Delay compensation. The main thread adds up what plugins and the limiter delay and works out what
+// Delay compensation. The main thread adds up what racks, plugins and the limiter delay and works out what
 // every other path has to wait. The result is an immutable Plan behind one atomic pointer.
 #include "internal.h"
 #include <stdlib.h>
@@ -57,9 +57,9 @@ static uint32_t wait_in(Line *line, uint32_t frames) { return frames && line_pre
 
 static uint32_t most(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
-// What the plugins of a bus delay in all.
+// What the rack and the plugins of a bus delay in all.
 static uint32_t add_slots(Plan *p, uint32_t bus) {
-    uint32_t sum = 0;
+    uint32_t sum = p->racks[bus] = buses_latency(bus);
     for (uint32_t s = 0; s < SLOTS; s++) {
         uint32_t frames = plugins_latency(bus, s);
         // Checked as a sum, since each line has to hold the difference between two paths.
@@ -88,8 +88,8 @@ void plan_update(void) {
     next.total = next.master + master_latency();
 
     const Plan *old = atomic_load(&live);
-    // Everything before `slots` is bookkeeping.
-    size_t from = offsetof(Plan, slots);
+    // Everything before `racks` is bookkeeping.
+    size_t from = offsetof(Plan, racks);
     if (memcmp((const char *)old + from, (const char *)&next + from, sizeof next - from) == 0) return;
     Plan *fresh = malloc(sizeof *fresh);
     if (!fresh) {

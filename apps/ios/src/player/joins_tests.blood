@@ -184,3 +184,28 @@ test "the example is loaded only if no other project is about to open" {
     a.play_from("/example")
     assert !a.example_stays() && a.player.count(.Here) == 2
 }
+
+test "a tuned track stays in time with the others" {
+    provide { std.sys.Host, Engine, Ear } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let song = "${dir.path()}/Song"
+        std.sys.Fs.create_dir(song)?
+        std.sys.Fs.create_dir("$song/audio")?
+        for file in ["low.wav", "mid.wav"] { assert Ear.tone(std.bytes.of_str("$song/audio/$file"), LOW, 480000) == 0 }
+        // The second track begins where the first ends. If the first came late, both would sound at once for a moment.
+        let plain = duet("One").replace("\"file\":\"low.wav\",\"start\":0,\"frames\":480000}", "\"file\":\"low.wav\",\"start\":0,\"frames\":20000}").replace("\"file\":\"mid.wav\",\"start\":0,\"frames\":480000}", "\"file\":\"mid.wav\",\"start\":20000,\"frames\":400000}")
+        for tuned in [false, true] {
+            let a = listener()
+            open_there(mut a, "Song", song, if tuned { plain.replace("\"name\":\"One\",", "\"name\":\"One\",\"fx\":{\"tune\":{\"on\":true}},") } else { plain.clone() })
+            assert a.player.session.tracks[0].fx.tune.on == tuned
+            update_player(mut a.player, .PlayOrStop)
+            run(mut a)
+            let first = loud(mut a)
+            let across = Ear.render(60)
+            assert first > 0.05 && near(across, first)
+            update_player(mut a.player, .PlayOrStop)
+            run(mut a)
+        }
+    }
+}

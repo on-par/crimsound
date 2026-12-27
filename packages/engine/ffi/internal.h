@@ -31,6 +31,10 @@ void *alloc_touched(size_t bytes);
 // packages/dsp/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
 float daw_dsp_strip(void *state, const void *params, float tempo, float *space, size_t space_len,
                     float *l, size_t l_len, float *r, size_t r_len);
+// What the tuning in a rack hears and the note it moves that to, as MIDI notes, or 0. On the audio thread.
+void daw_dsp_pitch(const void *state, float *pitch, float *note);
+// packages/dsp/tune.blood: the delay a rack's settings cause, if it has its `space`.
+uint32_t daw_dsp_latency(const void *params);
 
 // One MIDI message, `offset` frames into the chunk being rendered.
 typedef struct {
@@ -131,9 +135,10 @@ typedef struct {
 // Mixes `n` <= CHUNK frames of every track, return and the master into `l` and `r`. Real-time safe.
 void buses_render(const Clock *c, bool click, const Taps *taps, float *l, float *r, uint32_t n);
 float buses_master_gain(void);
+uint32_t buses_latency(uint32_t bus); // what its rack delays, in frames
 void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames);
 
-// delays.c: delay compensation. Whatever a plugin or the limiter delays, the paths beside it are
+// delays.c: delay compensation. Whatever a rack, a plugin or the limiter delays, the paths beside it are
 // delayed as well, so that everything meets in time: tracks before their faders, and the direct sound
 // and the returns before the master.
 #define SLOTS (DAW_INSTRUMENT_SLOT + 1)
@@ -141,6 +146,7 @@ void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t f
 typedef struct Plan {
     struct Plan *next_retired;
     uint64_t retired_at;
+    uint32_t racks[DAW_BUSES];        // what each rack delays
     uint32_t slots[DAW_BUSES][SLOTS]; // what each plugin delays
     uint32_t pads[DAW_BUS_MASTER];    // what a track or return waits after its rack and plugins
     uint32_t direct;                  // what the tracks' direct sound waits for the returns

@@ -67,7 +67,7 @@ priv fn State.follows(s: State, bus: u64, target: Target) -> bool {
 
 /// The switches and choices, which are no `Target`.
 @derive(Copy, Eq)
-pub enum Pick { Eq, Comp, Delay, Reverb, Slope, Split, SyncL, SyncR, Kind, Limiter }
+pub enum Pick { Eq, Comp, Delay, Reverb, Slope, Split, SyncL, SyncR, Kind, Limiter, Tune, TuneKey, TuneScale }
 
 @derive(Copy)
 pub enum Knob { At { target: Target, range: Range }, Choice { pick: Pick } }
@@ -86,7 +86,7 @@ pub fn State.knobs(s: State, bus: u64) -> Vec<KnobRow> {
     let t = s.strip(bus)
     let own = t.insert_in(INSTRUMENT_SLOT).is_none()
     let out: Vec<KnobRow> = []
-    for target in t.targets() {
+    for target in s.targets_of(bus) {
         if target.kind == VOLUME || target.kind == PAN || (target.kind == SYNTH && !own) { continue }
         let range = if target.kind == SEND { Range { min: DB_FLOOR, max: DB_TOP } } else if target.kind == FX { fx_range(target.param) } else { synth_range(target.param) }
         out.push(KnobRow { name: target_name(s, target), knob: .At { target, range } })
@@ -100,6 +100,7 @@ pub fn State.knobs(s: State, bus: u64) -> Vec<KnobRow> {
         }
     }
     for (pick, name) in picks() { out.push(KnobRow { name: name.clone(), knob: .Choice { pick } }) }
+    if s.tunes(bus) { for (pick, name) in [(Pick.Tune, "Tune"), (.TuneKey, "Tune Key"), (.TuneScale, "Tune Scale")] { out.push(KnobRow { name: name.clone(), knob: .Choice { pick } }) } }
     if bus == MASTER_BUS {
         out.push(KnobRow { name: "Limiter", knob: .Choice { pick: .Limiter } })
         for param in [DRIVE_IX, CEILING_IX] { let target = Target { kind: LIMITER, param }; out.push(KnobRow { name: target_name(s, target), knob: .At { target, range: limiter_range(param) } }) }
@@ -109,7 +110,7 @@ pub fn State.knobs(s: State, bus: u64) -> Vec<KnobRow> {
 
 priv fn unit_of(t: Target) -> str {
     if t.kind == SEND || t.kind == LIMITER { return " dB" }
-    if t.kind == FX { return match t.param { 1 | 4 | 7 | 19 | 26 => " Hz", 2 | 5 | 8 | 11 | 15 => " dB", 12 => " to 1", 13 | 14 | 17 | 28 | 33 => " ms", 32 => " s", _ => "" } }
+    if t.kind == FX { return match t.param { 1 | 4 | 7 | 19 | 26 => " Hz", 2 | 5 | 8 | 11 | 15 => " dB", 12 => " to 1", 13 | 14 | 17 | 28 | 33 | 38 => " ms", 32 => " s", _ => "" } }
     match t.param {
         2 | 19 => " cents", 5 => " dB", 6 | 29 => " Hz", 8 | 31 => " octaves", 9 | 10 | 12 | 13 | 14 | 16 => " ms", 18 | 30 => " semitones"
         _ => if t.param < DRUMS_IX { "" } else if (t.param - DRUMS_IX) % 2 == 1 { " semitones" } else { " dB" }
@@ -122,6 +123,8 @@ pub fn choices(p: Pick) -> Vec<str> {
     match p {
         .Slope => ["off", "12 dB", "24 dB"]
         .Kind => ["Room", "Hall", "Plate"]
+        .TuneKey => [key_name(i) for i in 0..12u32]
+        .TuneScale => [tune_scale_name(i) for i in CHROMATIC..MINOR + 1]
         .SyncL | .SyncR => [if i == 0 { "free" } else { note_name(i) } for i in 0..=NOTES]
         _ => ["off", "on"]
     }
@@ -131,6 +134,7 @@ pub fn State.chosen(s: State, bus: u64, p: Pick) -> u64 {
     let fx = s.strip(bus).fx
     let on = match p {
         .Slope => return fx.cut.slope.to_u64(), .Kind => return fx.room.kind.to_u64(), .SyncL => return fx.echo.sync_l.to_u64(), .SyncR => return fx.echo.sync_r.to_u64()
+        .TuneKey => return fx.tune.key.to_u64(), .TuneScale => return fx.tune.scale.to_u64(), .Tune => fx.tune.on
         .Eq => fx.eq.on, .Comp => fx.comp.on, .Delay => fx.delay.on, .Reverb => fx.reverb.on, .Split => fx.echo.split, .Limiter => s.session.limiter.on
     }
     if on { 1 } else { 0 }
@@ -142,6 +146,7 @@ priv fn State.choose_wish(s: State, bus: u64, p: Pick, n: u64) -> Wish {
     match p {
         .Eq => fx.eq.on = n == 1, .Comp => fx.comp.on = n == 1, .Delay => fx.delay.on = n == 1, .Reverb => fx.reverb.on = n == 1, .Split => fx.echo.split = n == 1
         .Slope => fx.cut.slope = n.to_u32(), .Kind => fx.room.kind = n.to_u32(), .SyncL => fx.echo.sync_l = n.to_u32(), .SyncR => fx.echo.sync_r = n.to_u32()
+        .Tune => fx.tune.on = n == 1, .TuneKey => fx.tune.key = n.to_u32(), .TuneScale => fx.tune.scale = n.to_u32()
         .Limiter => {}
     }
     .Effects { bus, fx }

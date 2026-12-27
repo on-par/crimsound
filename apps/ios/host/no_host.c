@@ -262,3 +262,9 @@ static int16_t noise_next(void *ctx) {
 
 // The same, of noise that is an eighth of full scale at most.
 int32_t crimsound_test_noise(const uint8_t *path, size_t path_len, uint32_t seed, uint32_t frames) { return write_wav(path, path_len, frames, noise_next, &seed); }
+
+// What the metronome adds from `from` on, on the left.
+void crimsound_test_clicks(uint64_t from, float *out, size_t cap) {
+    float r[512];
+    for (size_t i = 0; i < cap; i += 512) engine_add_click(from + i, 1, out + i, (memset(r, 0, sizeof r), r), (uint32_t)(cap - i < 512 ? cap - i : 512));
+}

@@ -1,0 +1,40 @@
+/// The click as the engine gives it, against where the session says that the beats are.
+namespace companion
+
+priv extern service Clicks {
+    /// What the metronome adds from a frame on.
+    fn clicks(from: u64, mut out: [f32]) = "crimsound_test_clicks"
+}
+
+/// Where clicks begin, and which of them are accented: those are higher, so they rise faster.
+priv fn clicks_in(wave: Vec<f32>) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    let quiet: u64 = 1000
+    for i in 0..wave.len() {
+        // One begins with a sample of silence.
+        if wave[i] == 0.0 { quiet += 1; continue }
+        if quiet > 100 { out.push((i - 1, wave[i] > 0.066)) }
+        quiet = 0
+    }
+    out
+}
+
+test "the click counts three and then six, with its accents on one" {
+    provide { std.sys.Host, Engine, Clicks } {
+        let s = daw.Session.new()
+        s.bpm = 120.0
+        assert s.set_signature(0, daw.Signature { beats: 3, unit: 4 }) && s.set_signature(8, daw.Signature { beats: 6, unit: 8 })
+        assert Engine.set_tempos(daw.engine_tempos(s).view_of(), daw.engine_signatures(s).view_of()) == 0
+        let wave = Vec.filled<f32>(s.frames_of(s.bar_tick(11)), 0.0)
+        Clicks.clicks(0, mut wave)
+        let found = clicks_in(wave)
+        // Eight bars of three, and three of six.
+        assert found.len() == 8 * 3 + 3 * 6
+        for k in 0..found.len() {
+            let tick = if k < 24 { k * daw.PPQ } else { 24 * daw.PPQ + (k - 24) * daw.PPQ / 2 }
+            assert found[k].0 == s.frames_of(tick) && found[k].1 == (s.bar_place(tick).start == tick)
+        }
+        // Nothing that makes no sense takes the place of what is there.
+        assert Engine.set_tempos(daw.engine_tempos(s).view_of(), []) != 0
+    }
+}

@@ -35,7 +35,7 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 - **Home** is where it begins: mix on this iPhone, control a Mac, or compose. **New Project** asks for a name and a place, and begins with the same tracks as on the Mac, to [record onto](#recording-on-the-iphone). **Try the Demo** opens the example in `apps/ios/example`, which plays the app's own instruments, and **Back to** the project from before.
 - **Mixer** mixes the open project without a Mac: see [Mixing on the iPhone](#mixing-on-the-iphone).
-- **Timeline** shows the tracks, clips and notes of the project, and opens, plays and saves it: drag to scroll, pinch to zoom. Tempo changes are marked on its ruler.
+- **Timeline** shows the tracks, clips and notes of the project, and opens, plays and saves it: drag to scroll, pinch to zoom. Changes of tempo and time signature are marked on its ruler.
 - **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
 - **Compose** sends the Mac what you say or type, such as "four bars of mellow chords in D minor", and shows the conversation: see [Compose](#compose). The Mac composes. **Hold to Talk** listens while you hold it. The iPhone turns speech into text itself and sends only that, once you press **Send**. If the connection is lost, the request goes on, and runs once.
 
@@ -319,7 +319,13 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
 
-The project format is at version 18. A project says the lowest version that has all it holds: 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 19. A project says the lowest version that has all it holds: 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+
+## Time signatures
+
+A click on the signature in the top bar, beside the tempo, opens a list from 2/4 to 12/8. It sets the one that holds at the playhead. **Transport > Add Time Signature Change at Playhead** begins another at the nearest bar line, up to 256 of them, and **Remove Time Signature Change** takes away the one that holds at the playhead. The timeline's ruler marks each.
+
+The ruler, the grids, the loop, the count-in, the click and hosted plugins count in the signature of each bar, with the accent on its first beat. The tempo is always in quarter notes: at 120 BPM a bar of 6/8 lasts a second and a half. Notes, clips and automation stay where they are when a signature changes, and the bars move beneath them. The loop keeps its bar numbers.
 
 ## Auto-tuning
 
@@ -354,7 +360,7 @@ A paired [iPhone](#the-iphone-app) can send requests as well. Each uses your pla
 
 Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Listen for at most** in **Settings > Compose**. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
 
-Whoever composes is sent your words, the last few requests, and the track names, tempo, key, chords and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name, and have the mix measured: it is told numbers about the sound, such as loudness and peaks. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
+Whoever composes is sent your words, the last few requests, and the track names, tempo, key, chords and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name, and have the mix measured: it is told numbers about the sound, such as loudness and peaks. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 
 ## AI programs
 

@@ -1,0 +1,168 @@
+/// The time signatures: how many beats a bar has, and which note is a beat. A project has the one it begins with and marks
+/// from which bar on it is another one. Times in ticks do not move with them, only what bar they are in.
+namespace daw
+
+/// `beats` to a bar, each a `unit`th note.
+@derive(Copy, Eq, std.Json)
+pub struct Signature { beats: u32 = 4, unit: u32 = 4 }
+
+/// From bar `bar` on, counted from 0.
+@derive(Copy, Eq, std.Json)
+pub struct SignatureMark { bar: u64, beats: u32, unit: u32 }
+
+pub fn SignatureMark.signature(m: SignatureMark) -> Signature { Signature { beats: m.beats, unit: m.unit } }
+
+/// The signatures to choose from. Others, up to `MAX_BEATS`, can be asked for in words or by tools.
+pub const SIGNATURES: [Signature; 12] = [Signature { beats: 2, unit: 4 }, Signature { beats: 3, unit: 4 }, Signature { beats: 4, unit: 4 }, Signature { beats: 5, unit: 4 }, Signature { beats: 6, unit: 4 }, Signature { beats: 7, unit: 4 }, Signature { beats: 3, unit: 8 }, Signature { beats: 5, unit: 8 }, Signature { beats: 6, unit: 8 }, Signature { beats: 7, unit: 8 }, Signature { beats: 9, unit: 8 }, Signature { beats: 12, unit: 8 }]
+
+pub fn Signature.valid(x: Signature) -> bool { x.beats >= 1 && x.beats <= MAX_BEATS && (x.unit == 2 || x.unit == 4 || x.unit == 8 || x.unit == 16) }
+
+pub fn Signature.beat_ticks(x: Signature) -> u64 { PPQ * 4 / x.unit.to_u64() }
+
+pub fn Signature.bar_ticks(x: Signature) -> u64 { x.beats.to_u64() * x.beat_ticks() }
+
+/// As in "6/8".
+pub fn Signature.format(x: Signature) -> str { "${x.beats}/${x.unit}" }
+
+/// Reads "6/8". Nothing for what is no signature a project may have.
+pub fn signature_named(text: str) -> Option<Signature> {
+    let parts: Vec<str> = [p.trim() for p in text.split("/")]
+    if parts.len() != 2 { return .None }
+    let beats = try { std.text.parse_u64(parts[0])? } catch { _ => return .None }
+    let unit = try { std.text.parse_u64(parts[1])? } catch { _ => return .None }
+    if beats > MAX_BEATS.to_u64() || unit > 16 { return .None }
+    let x = Signature { beats: beats.to_u32(), unit: unit.to_u32() }
+    if x.valid() { .Some(x) } else { .None }
+}
+
+/// A bar, counted from 0: the tick it begins at, and its signature.
+@derive(Copy, Eq)
+pub struct BarPlace { bar: u64, start: u64, signature: Signature }
+
+pub fn BarPlace.end(p: BarPlace) -> u64 { p.start + p.signature.bar_ticks() }
+
+/// The tick at which a bar begins. `first` is the signature at first, `marks` are in order.
+pub fn bar_tick_over(first: Signature, marks: [SignatureMark], bar: u64) -> u64 {
+    let (at, ticks, now) = (0u64, 0u64, first)
+    for m in marks {
+        if m.bar >= bar { break }
+        ticks += (m.bar - at) * now.bar_ticks()
+        at = m.bar
+        now = m.signature()
+    }
+    ticks + (bar - at) * now.bar_ticks()
+}
+
+/// The bar that a tick is in.
+pub fn bar_over(first: Signature, marks: [SignatureMark], tick: u64) -> BarPlace {
+    let (at, ticks, now) = (0u64, 0u64, first)
+    for m in marks {
+        let next = ticks + (m.bar - at) * now.bar_ticks()
+        if next > tick { break }
+        ticks = next
+        at = m.bar
+        now = m.signature()
+    }
+    let gone = (tick - ticks) / now.bar_ticks()
+    BarPlace { bar: at + gone, start: ticks + gone * now.bar_ticks(), signature: now }
+}
+
+/// Bar, beat and sixteenth of a tick, counted from 1 and as wide as a bar number up to 999 needs.
+pub fn bar_text_over(first: Signature, marks: [SignatureMark], tick: u64) -> str {
+    let p = bar_over(first, marks, tick)
+    let (beat, into) = ((tick - p.start) / p.signature.beat_ticks(), (tick - p.start) % p.signature.beat_ticks())
+    let text = ""
+    text.push_u64_pad_start(p.bar + 1, 3, std.text.Char('0'))
+    text.push(".")
+    text.push_u64_pad_start(beat + 1, 2, std.text.Char('0'))
+    text.push(".")
+    text.push_u64_pad_start(into / (PPQ / 4) + 1, 2, std.text.Char('0'))
+    text
+}
+
+/// In order, no two at one bar, none at the first, and all with a signature a project may have.
+pub fn signatures_valid(marks: Vec<SignatureMark>) -> bool {
+    if marks.len() > MAX_SIGNATURES { return false }
+    let last: u64 = 0
+    for m in marks {
+        if m.bar <= last || m.bar > MAX_BARS || !m.signature().valid() { return false }
+        last = m.bar
+    }
+    true
+}
+
+/// The signatures of a session, for what works out places without the rest of it.
+pub struct Meter { first: Signature = Signature {}, marks: Vec<SignatureMark> = [] }
+
+pub fn Session.meter(s: Session) -> Meter { Meter { first: s.signature, marks: s.signatures.clone() } }
+
+pub fn Meter.bar_tick(m: Meter, bar: u64) -> u64 { bar_tick_over(m.first, m.marks.view_of(), bar) }
+
+pub fn Meter.bar_place(m: Meter, tick: u64) -> BarPlace { bar_over(m.first, m.marks.view_of(), tick) }
+
+pub fn Session.bar_tick(s: Session, bar: u64) -> u64 { bar_tick_over(s.signature, s.signatures.view_of(), bar) }
+
+pub fn Session.bar_place(s: Session, tick: u64) -> BarPlace { bar_over(s.signature, s.signatures.view_of(), tick) }
+
+/// The bar that a tick is in, from 0.
+pub fn Session.bar_of(s: Session, tick: u64) -> u64 { s.bar_place(tick).bar }
+
+/// The first bar that begins at a tick or after it: where bars that are to hold all before it end.
+pub fn Session.bar_after(s: Session, tick: u64) -> u64 {
+    let p = s.bar_place(tick)
+    if p.start == tick { p.bar } else { p.bar + 1 }
+}
+
+/// The bar whose beginning is nearest to a tick.
+pub fn Session.nearest_bar(s: Session, tick: f64) -> u64 {
+    let p = s.bar_place(std.f64.max(tick, 0.0).to_u64())
+    if tick - p.start.to_f64() < (p.end() - p.start).to_f64() * 0.5 { p.bar } else { p.bar + 1 }
+}
+
+pub fn Session.bar_text(s: Session, tick: u64) -> str { bar_text_over(s.signature, s.signatures.view_of(), tick) }
+
+/// The mark whose signature counts at a bar, or nothing where it is still the one the project begins with.
+pub fn Session.signature_mark(s: Session, bar: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.signatures.len() { if s.signatures[i].bar <= bar { found = .Some(i) } }
+    found
+}
+
+pub fn Session.signature_at(s: Session, bar: u64) -> Signature { if s.signature_mark(bar) is .Some(i) { s.signatures[i].signature() } else { s.signature } }
+
+/// Counts in `to` from a bar on. False if there are too many changes already.
+pub fn Session.set_signature(mut s: Session, bar: u64, to: Signature) -> bool {
+    if bar == 0 { s.signature = to; return true }
+    for m in mut s.signatures { if m.bar == bar { m.beats = to.beats; m.unit = to.unit; return true } }
+    if s.signatures.len() >= MAX_SIGNATURES { return false }
+    s.signatures.push(SignatureMark { bar, beats: to.beats, unit: to.unit })
+    s.signatures.sort_by { a, b => a.bar.cmp(b.bar) }
+    true
+}
+
+/// The line nearest to a place in ticks of a grid that begins anew with every bar. A bar's end is a line too.
+pub fn nearest_line(first: Signature, marks: [SignatureMark], x: f64, step: u64) -> u64 {
+    let at = std.f64.max(x, 0.0)
+    let p = bar_over(first, marks, at.to_u64())
+    let line = p.start + nearest(at - p.start.to_f64(), step)
+    // With what is left over at the end of a bar, the bar line may be nearer than the last of the grid.
+    if line >= p.end() || (p.end().to_f64() - at) < (at - line.to_f64()).abs() { p.end() } else { line }
+}
+
+/// The signatures as they are from a tick on, with that as the beginning of the first bar. For what is shown by itself,
+/// such as a clip.
+pub fn Session.signatures_from(s: Session, tick: u64) -> (Signature, Vec<SignatureMark>) {
+    let first = s.bar_place(tick).signature
+    let marks: Vec<SignatureMark> = []
+    let (bar, at, now) = (0u64, tick, first)
+    for m in s.signatures {
+        let start = s.bar_tick(m.bar)
+        if start <= tick { continue }
+        // From the middle of a bar, a change comes with the next bar line that is counted from there.
+        bar += up_to(start - at, now.bar_ticks()) / now.bar_ticks()
+        marks.push(SignatureMark { bar, beats: m.beats, unit: m.unit })
+        at = tick + bar_tick_over(first, marks.view_of(), bar)
+        now = m.signature()
+    }
+    (first, marks)
+}

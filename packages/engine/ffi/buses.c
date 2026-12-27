@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_PARAM_WORDS 64
+#define MAX_PARAM_WORDS 128
 
 typedef struct {
     _Atomic float gain, pan;
@@ -33,7 +33,7 @@ typedef struct {
 } Bus;
 
 typedef struct {
-    _Atomic float peak[2], rms[2], reduction, pitch, note;
+    _Atomic float peak[2], rms[2], reduction, pitch, note, gate, ess;
     float mean_sq[2]; // writer thread only
 } Meter;
 
@@ -156,6 +156,10 @@ static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, const Autos *au
         if (seen) scope_add(heard, heard + (to - from), to - from);
         if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
         else raise_peak(&meters[bus].reduction, reduction);
+        float gate, ess;
+        daw_dsp_dynamics(b->state, &gate, &ess);
+        raise_peak(&meters[bus].gate, gate);
+        raise_peak(&meters[bus].ess, ess);
     }
     float pitch, note;
     daw_dsp_pitch(b->state, &pitch, &note);
@@ -452,7 +456,7 @@ int32_t daw_audio_prepare_space(uint32_t bus) {
     if (atomic_load(&buses[bus].space)) return 0;
     float *fresh = alloc_touched(space_len * sizeof(float));
     if (!fresh) {
-        daw_log("error", "fx.space", DAW_ERR_NO_MEMORY, "no room for the lines of the tuning, delay and reverb");
+        daw_log("error", "fx.space", DAW_ERR_NO_MEMORY, "no room for the lines of the tuning, modulation, delay and reverb");
         return DAW_ERR_NO_MEMORY;
     }
     atomic_store_explicit(&buses[bus].space, fresh, memory_order_release);
@@ -492,4 +496,6 @@ void daw_audio_take_levels(uint32_t meter, DawLevels *out) {
     out->reduction_db = atomic_exchange(&m->reduction, 0.0f);
     out->pitch = atomic_exchange(&m->pitch, 0.0f);
     out->note = atomic_exchange(&m->note, 0.0f);
+    out->gate_db = atomic_exchange(&m->gate, 0.0f);
+    out->ess_db = atomic_exchange(&m->ess, 0.0f);
 }

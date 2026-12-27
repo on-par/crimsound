@@ -48,6 +48,12 @@ uint32_t daw_app_take_pinch(DawPinch *out);
 void daw_app_take_right_clicks(uint64_t window);
 void daw_app_lyric_open(const uint8_t *data, size_t len);
 int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
+// Makes a copy of a file of exactly `frames` frames at 48 kHz that lasts `stretch` times as long and sounds higher by
+// `semitones`, in the background, one at a time. Its name has no file until it is whole. The poll says once how it ended:
+// DAW_SHAPE_DONE, or a status below 0.
+enum { DAW_SHAPE_IDLE, DAW_SHAPE_RUNNING, DAW_SHAPE_DONE };
+int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t frames, double stretch, double semitones);
+int32_t daw_shape_poll(void);
 // Sing on this Mac, in the background. `job` is the caller's number for what comes of it.
 void daw_app_sing_phrases(uint64_t job, const uint8_t *data, size_t len);
 // Asks for the words and the voice. With `wav`, a path, it converts that file

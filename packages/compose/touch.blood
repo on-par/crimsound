@@ -95,11 +95,6 @@ pub fn touch_trouble(t: Playing) -> str {
     ""
 }
 
-/// How much earlier a note may be than it is written.
-priv fn lead_of(t: Playing) -> u64 {
-    std.f64.ceil(match feel_key(t.feel) { "pushed" => t.amount * (DRAG * 0.8 + 12.0), "loose" => t.amount * 40.0, "tight" | "laid back" => t.amount * 12.0, _ => 0.0 }).to_u64()
-}
-
 /// Whether the player is one of a few kinds, which have habits of their own: `drums`, `keys`, `guitar`, `bass` or none.
 pub fn player_of(t: Track) -> str {
     if t.synth.kit != 0 && t.insert_in(INSTRUMENT_SLOT).is_none() { return "drums" }
@@ -119,8 +114,9 @@ priv fn habit(player: str, x: Struck) -> (f64, f64) {
     (if sixteenth == 0 { 1.03 } else if sixteenth % 4 == 0 { 1.0 } else if sixteenth % 2 == 0 { 0.92 } else { 0.86 }, 1.0)
 }
 
-/// Plays notes of the ticks from `from` to `to` of a part. Nothing begins before `from` by more than the feel leans
-/// forward, nothing sounds at `to` or later that did not before, and notes of one pitch never overlap.
+/// Plays notes of the ticks from `from` to `to` of a part, and all of them stay there. However a feel leans forward, no
+/// note begins before the bar it is written in, so that a bar that is written anew takes all of its notes along. Notes
+/// of one pitch never overlap.
 pub fn touched(notes: Vec<Struck>, t: Playing, from: u64, to: u64) -> Vec<Struck> {
     let all = varied(notes, t)
     // Notes that are struck together are one hand's.
@@ -130,7 +126,6 @@ pub fn touched(notes: Vec<Struck>, t: Playing, from: u64, to: u64) -> Vec<Struck
     let levels = levels_of(t.dynamics) ?? []
     let steps: Vec<u8> = [b for b in std.bytes.of_str(t.accents) if b != 32 && b != 124]
     let part = marks_said(t.articulation) ?? 0
-    let lead = lead_of(t)
     let i: u64 = 0
     let out: Vec<Struck> = []
     while i < all.len() {
@@ -173,11 +168,9 @@ pub fn touched(notes: Vec<Struck>, t: Playing, from: u64, to: u64) -> Vec<Struck
             if marks & LEGATO != 0 && next > at { len = std.num.max(len, next - at) }
             if marks & STACCATO != 0 { len = std.num.max(len * 9 / 20, MIN_TICKS) }
             let start = std.f64.round(std.f64.max(x.n.start.to_f64() + late, 0.0)).to_u64()
-            // What reaches the end makes room for what leans forward behind it.
-            let last = if to > lead + MIN_TICKS { to - lead } else { to }
-            start = std.num.max(start, if from > lead { from - lead } else { 0 })
-            start = std.num.min(start, last - std.num.min(MIN_TICKS, last))
-            let stop = std.num.max(std.num.min(start + len, last), start + MIN_TICKS)
+            start = std.num.max(start, std.num.max(from, at / BAR_TICKS * BAR_TICKS))
+            start = std.num.min(start, to - std.num.min(MIN_TICKS, to))
+            let stop = std.num.max(std.num.min(start + len, to), start + MIN_TICKS)
             out.push(Struck { n: Note { start, len: stop - start, velocity: std.f64.clamp(std.f64.round(loud), 1.0, 127.0).to_u32(), ..x.n }, at, marks })
         }
         i = end

@@ -6,7 +6,7 @@
 // Answers are read out too, never into a microphone of ours. That has a queue of its own, so that it falls silent even
 // while the main thread waits for an input to open.
 #include "../../../packages/listen/ffi/heard.h"
-#include "input.h"
+#include "mac_input.h"
 #include "mac.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>

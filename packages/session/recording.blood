@@ -1,0 +1,87 @@
+/// Putting a recording into a project: into a `Session`, and into a project's text, where like `with_strip` it leaves
+/// alone what it has no business with.
+namespace daw
+
+/// Where a pass went: the clip's place, the clips that became part of that one, and whether a clip that is full of takes
+/// lies under it.
+pub struct Recorded { clip: u64, joined: Vec<u64> = [], full: bool = false }
+
+/// Puts one pass of a recording on a track. Over clips that are already there it becomes a take of
+/// theirs, and they become one clip.
+pub fn Session.record_pass(mut s: Session, track: u64, source: u64, src: u64, start: u64, frames: u64) -> Recorded {
+    let into: Option<u64> = .None
+    let rest: Vec<u64> = []
+    for i in 0..s.clips.len() {
+        let c = s.clips[i]
+        if c.track != track || c.start >= start + frames || c.end() <= start { continue }
+        // A recording as it came cannot be a take beside shaped ones: it is laid over them.
+        if c.warp > 0.0 || !c.shape().plain() { into = .None; rest.clear(); break }
+        if into is .None { into = .Some(i) } else { rest.push(i) }
+    }
+    let .Some(ix) = into else {
+        s.clips.push(Clip.of(track, start, source, src, frames))
+        return Recorded { clip: s.clips.len() - 1 }
+    }
+    let folder = s.clips[ix].clone()
+    folder.unmute()
+    let fits = true
+    for i in rest { fits = fits && folder.absorb(s.clips[i]) }
+    fits = fits && folder.add_take(source, src, start, frames, -folder.gain_db)
+    if !fits {
+        s.clips.push(Clip.of(track, start, source, src, frames))
+        return Recorded { clip: s.clips.len() - 1, full: true }
+    }
+    s.clips[ix] = folder
+    // Those absorbed all come after `ix`, whose place stays the same.
+    s.clips = [s.clips[i].clone() for i in 0..s.clips.len() if !rest.contains(i)]
+    Recorded { clip: ix, joined: rest }
+}
+
+/// The text of a project with a recording of `frames` frames, all of `file`, on `track` from `start` on. `file` is new to
+/// the project. Fails if the text is of a form that cannot be added to.
+pub fn with_take(text: str, track: u64, file: str, start: u64, frames: u64) -> str fails { std.Malformed, std.json.Bad, Newer } {
+    let p = read_project(text)?
+    // A clip had no takes before version 5, and was read another way before version 4.
+    if p.version < PLAIN_VERSION || frames == 0 || track >= p.tracks.len() || p.tracks[track].kind != "audio" { fail std.Malformed { at: 0 } }
+    let s = session_of(p)
+    if s.source_named(file) is .Some(_) { fail std.Malformed { at: 0 } }
+    s.sources.push(Source { file: file.clone(), frames })
+    let put = s.record_pass(track, s.sources.len() - 1, 0, start, frames)
+    let want = project_of(s)
+    let made = std.json.encode(want.clips[put.clip])
+    let clips = std.json.Cursor.new(std.bytes.of_str(text)).field("clips")?
+    let splices: Vec<Splice> = []
+    if put.clip == p.clips.len() { append_to(clips, made, mut splices)? } else {
+        replace_value(clips.index(put.clip)?, made, mut splices)?
+        for i in put.joined {
+            // With the comma before it. There is one, as the clip it became part of comes earlier.
+            let before = clips.index(i - 1)?
+            let gone = clips.index(i)?
+            splices.push(Splice { from: before.offset() + before.raw()?.len(), to: gone.offset() + gone.raw()?.len(), text: "" })
+        }
+    }
+    let out = spliced(text, splices)
+    if std.json.encode(project_of(session_of(read_project(out)?)).clips) != std.json.encode(want.clips) { fail std.Malformed { at: clips.offset() } }
+    out
+}
+
+/// The text of a project with one more audio track at the end, or a failure if there are too many.
+pub fn with_audio_track(text: str) -> str fails { std.Malformed, std.json.Bad, Newer } {
+    let p = read_project(text)?
+    let s = session_of(p)
+    let name = "Audio ${s.next_number(.Audio)}"
+    if s.add_named_track(.Audio, name) is .None { fail std.Malformed { at: 0 } }
+    let tracks = std.json.Cursor.new(std.bytes.of_str(text)).field("tracks")?
+    let splices: Vec<Splice> = []
+    append_to(tracks, std.json.encode(track_file(s.tracks[s.tracks.len() - 1])), mut splices)?
+    let out = spliced(text, splices)
+    let again = read_project(out)?
+    if again.tracks.len() != p.tracks.len() + 1 || again.tracks[p.tracks.len()].name != name { fail std.Malformed { at: tracks.offset() } }
+    out
+}
+
+priv fn append_to(list: std.json.Cursor, text: str, mut out: Vec<Splice>) fails { std.json.Bad } {
+    let n = count(list)?
+    let at = if n == 0 { list.offset() + 1 } else { let last = list.index(n - 1)?; last.offset() + last.raw()?.len() }
+    out.push(Splice { from: at, to: at, text: if n == 0 { text.clone() } else { ",$text" } })
+}

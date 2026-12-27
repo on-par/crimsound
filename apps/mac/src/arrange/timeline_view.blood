@@ -28,7 +28,7 @@ pub fn draw_arrange(s: State, mut v: ui.View<Msg>) {
 
 /// The tracks in view, and after the last the lanes of returns and the master. All of them during a drag, whose track has to stay even when it scrolls away.
 priv fn lanes_shown(s: State) -> ui.ListAt {
-    let heights = [s.track_h(i) for i in 0..s.session.tracks.len()]
+    let heights = [s.head_h(i) + s.track_h(i) for i in 0..s.session.tracks.len()]
     for bus in s.under_tracks() { heights.push(s.under_h(bus)) }
     let n = heights.len()
     if !(s.drag is .Nothing) { return ui.ListAt { first: 0, end: n, anchor: 0, top: -s.arrange.lanes_top, sticky: .None, count: n } }
@@ -48,6 +48,8 @@ priv fn lanes_shown(s: State) -> ui.ListAt {
 }
 
 priv fn draw_track(s: State, i: u64, mut v: ui.View<Msg>) {
+    if s.session.group_at(i) is .Some(g) { draw_group(s, g, mut v) }
+    if s.session.hides(i) { return }
     v.row("main", ui.Box { h: .Fixed { pt: LANE_H } }) { mut v =>
         draw_header(s, i, mut v)
         draw_lane(s, i, mut v)
@@ -59,11 +61,16 @@ priv fn draw_track(s: State, i: u64, mut v: ui.View<Msg>) {
 /// Over all tracks: where a dragged track would go, and how far the view is scrolled.
 priv fn draw_lanes_over(s: State, mut v: ui.View<Msg>) {
     let all = s.all_lanes_h()
-    let gap: Option<u64> = if s.drag is .Head { gap, .. } { gap } else { .None }
+    let gap: Option<Drop> = if s.drag is .Head { to, .. } { to } else { .None }
     if gap.is_none() && all <= s.lanes_h() { return }
     v.stack("over", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, pad: ui.Insets.zero() }) }) { mut v =>
         v.decorative()
-        if gap is .Some(g) { fill(mut v, 0.0, std.f32.max(s.track_top(g) - s.arrange.lanes_top - 1.5, 0.0), HEAD_W + s.arrange.lane_w, 3.0, rgb(CRIMSON)) }
+        if gap is .Some(d) {
+            // Set in and in the group's colour where it goes into one.
+            let left: f32 = if d.group.is_some() { GROUP_INSET + 4.0 } else { 0.0 }
+            let color = if d.group is .Some(g) { group_color(g) } else { CRIMSON }
+            fill(mut v, left, std.f32.max(s.drop_y(d) - s.arrange.lanes_top - 1.5, 0.0), HEAD_W + s.arrange.lane_w - left, 3.0, rgb(color))
+        }
         if all > s.lanes_h() {
             let h = std.f32.max(s.lanes_h() * s.lanes_h() / all, 20.0)
             let y = s.arrange.lanes_top / (all - s.lanes_h()) * (s.lanes_h() - h)
@@ -128,24 +135,35 @@ priv fn draw_ruler(s: State, mut v: ui.View<Msg>) {
 }
 
 /// Where the name being typed is, for the keyboard to go there.
-pub fn rename_id(track: u64) -> ui.Id {
-    ui.key("root").child("panels").child("body").child("work").child("arrange").child("view").child("tracks").index(track).child("main").child("head").child("title").child("rename")
+pub fn rename_id(s: State, bus: u64) -> ui.Id {
+    // A group's row is drawn with its first track.
+    let row = if is_group(bus) { s.session.members(bus - GROUP_BUS)[0] } else { bus }
+    ui.key("root").child("panels").child("body").child("work").child("arrange").child("view").child("tracks").index(row).child(if is_group(bus) { "group" } else { "main" }).child("head").child("title").child("rename")
+}
+
+/// The field for a track's or a group's name while it is typed. False if it is not.
+pub fn draw_name_field(s: State, bus: u64, label: str, mut v: ui.View<Msg>) -> bool {
+    let .Some(r) = s.arrange.rename else { return false }
+    if r.bus != bus { return false }
+    let look = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Left), color: .Some(rgb(TEXT)), bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(CRIMSON)), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0) })
+    v.field("rename", label, r.text, ui.FieldSpec { h: .Fixed { pt: 18.0 }, style: look }) { move text => Msg.Tracks(.TypeName { text }) }
+    true
 }
 
 priv fn draw_header(s: State, i: u64, mut v: ui.View<Msg>) {
     let t = s.session.tracks[i]
-    let chosen = s.selected_track == i
-    let st = v.style(ui.Style { bg: .Some(rgb(if chosen { PANEL_HI } else { PANEL })), pad: ui.Insets { left: 12.0, top: 6.0, right: 8.0, bottom: 4.0 } })
+    let chosen = s.selected_track == i && s.group_shown().is_none()
+    let lit = s.selected_track == i || s.arrange.beside.contains(i)
+    let inset: f32 = if t.group.is_some() { GROUP_INSET } else { 0.0 }
+    let st = v.style(ui.Style { bg: .Some(rgb(if lit { PANEL_HI } else { PANEL })), pad: ui.Insets { left: 12.0 + inset, top: 6.0, right: 8.0, bottom: 4.0 } })
     v.col("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, style: st }) { mut v =>
-        fill(mut v, 0.0, 0.0, 4.0, LANE_H, rgb(track_color(i)))
+        if t.group is .Some(g) { fill(mut v, 0.0, 0.0, 4.0, LANE_H, rgb(group_color(g)).with_alpha(if t.direct { 0.35 } else { 1.0 })) }
+        fill(mut v, inset, 0.0, 4.0, LANE_H, rgb(track_color(i)))
+        if lit { fill(mut v, HEAD_W - 2.0, 0.0, 2.0, LANE_H - 1.0, rgb(LIT).with_alpha(0.6)) }
         fill(mut v, 0.0, LANE_H - 1.0, HEAD_W, 1.0, rgb(LINE))
         v.row("title", ui.Box { h: .Fixed { pt: 18.0 }, gap: 2.0, align: .Center }) { mut v =>
             v.text_box("number", "${i + 1}", .Fixed { pt: 18.0 }, .Fixed { pt: 14.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, track_color(i), .Left)))
-            let typed: Option<str> = if s.arrange.rename is .Some(r) { if r.track == i { .Some(r.text.clone()) } else { .None } } else { .None }
-            if typed is .Some(text) {
-                let look = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Left), color: .Some(rgb(TEXT)), bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(CRIMSON)), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0) })
-                v.field("rename", "Track name", text, ui.FieldSpec { h: .Fixed { pt: 18.0 }, style: look }) { move text => Msg.Tracks(.TypeName { text }) }
-            } else {
+            if !draw_name_field(s, i, "Track name", mut v) {
                 v.text_box("name", t.name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.5, ui.FACE_SEMIBOLD, TEXT, .Left)))
                 if chosen {
                     mini_symbol(mut v, "up", "Move track up", "chevron.up", .Tracks(.MoveTrack { by: -1 }))
@@ -162,13 +180,14 @@ priv fn draw_header(s: State, i: u64, mut v: ui.View<Msg>) {
             let target = Target { kind: VOLUME }
             let height = s.shown(i, target)
             let home = db_ratio(0.0)
-            value_bar(mut v, "volume", "${t.name} volume", "Vol", target_text(target, height), Bar { ratio: height, home, w: HEAD_W - 98.0, color: track_color(i) }) { h => Msg.Mixer(.Set { bus: i, target, height: h }) }
+            value_bar(mut v, "volume", "${t.name} volume", "Vol", target_text(target, height), Bar { ratio: height, home, w: HEAD_W - 98.0 - inset, color: track_color(i) }) { h => Msg.Mixer(.Set { bus: i, target, height: h }) }
         }
         v.row("lanes", ui.Box { h: .Fixed { pt: 19.0 }, gap: 5.0 }) { mut v =>
             small_chip(mut v, "autos", "Auto", t.show_auto, LIT, 32.0, 19.0, .Auto(.ToggleAuto { track: i }))
             mode_chip(mut v, t.auto_mode, i)
             if t.show_auto { small_chip(mut v, "target", "+ Lane", false, LIT, 40.0, 19.0, .Auto(.PickTarget { track: i })) }
-            if !t.is_midi() { small_chip(mut v, "takes", "Takes", t.show_takes, LIT, 36.0, 19.0, .Tracks(.ToggleTakes { track: i })) }
+            // Three buttons and the set-in leave no room for a fourth in a group.
+            if !t.is_midi() { small_chip(mut v, "takes", "Takes", t.show_takes, LIT, if t.group.is_some() { 32.0 } else { 36.0 }, 19.0, .Tracks(.ToggleTakes { track: i })) }
         }
     }
     v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.Tracks(.Head { track: i, p })) } else { wheel_reply(ev, HEAD_W) } }
@@ -198,7 +217,7 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
     let live = s.engine.recording != 0 && (s.live_take(i).is_some() || (s.session.tracks[i].arm && s.session.tracks[i].is_midi()))
     v.stack("lane", ui.Box { h: .Fill, style: st }) { mut v =>
         draw_grid_lines(s, LANE_H, mut v)
-        v.stack("clips", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: if s.session.tracks[i].mute { 0.4 } else { 1.0 }, pad: ui.Insets.zero() }) }) { mut v =>
+        v.stack("clips", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: if s.quiet(i) { 0.4 } else { 1.0 }, pad: ui.Insets.zero() }) }) { mut v =>
             v.decorative()
             draw_clips(s, i, mut v)
             draw_waves(s, i, mut v)
@@ -229,7 +248,7 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
 }
 
 /// Bar lines, and once they are wide enough apart the lines of the grid between them.
-priv fn draw_grid_lines(s: State, h: f32, mut v: ui.View<Msg>) {
+pub fn draw_grid_lines(s: State, h: f32, mut v: ui.View<Msg>) {
     let grid = s.grid_ticks()
     let step = (s.arrange.pps.to_f64() * s.session.beat_frames(s.ticks_at(s.arrange.view_start)) / SAMPLE_RATE * grid.to_f64() / PPQ.to_f64()).to_f32()
     if grid > 1 && grid < BAR_TICKS && step >= 10.0 {

@@ -172,3 +172,22 @@ test "bars and beats from 1 become ticks, frames and the loop's bars" {
     assert commands_in(goes) == [.Locate { frame: s.bar_start(1) }]
     assert asked_for(s, "locate", r#"{"bar":100000}"#).1.contains("beyond")
 }
+
+test "a group goes by its name, and is mixed like a track" {
+    let s = mcp_state()
+    let g = s.session.add_group() ?? 9
+    for i in 0..2u64 { s.session.tracks[i].enter(.Some(g)) }
+    s.session.tracks[1].direct = true
+    s.session.groups[g].name = "Rhythm"
+    let uid = s.session.groups[g].uid
+    assert s.bus_named("rhythm")? == GROUP_BUS + g
+    let (wishes, why) = asked_for(s, "set_mixer", r#"{"track":"Rhythm","volume":-6,"mute":true}"#)
+    assert why == "" && commands_in(wishes) == [.Fader { track: uid, db: -6.0 }, .Release, .Mute { track: uid, on: true }]
+    assert asked_for(s, "set_setting", r#"{"track":"Rhythm","setting":"Comp","value":true}"#).1 == ""
+    assert asked_for(s, "get_notes", r#"{"track":"Rhythm"}"#).0.is_empty()
+    let text = s.mcp_look(.GetProject)? ?? ""
+    assert text.contains("Group \"Rhythm\", through which") && text.contains(", in group \"Rhythm\".") && text.contains("in group \"Rhythm\" but heard past it")
+    // Only a track can be armed, whatever number is sent.
+    let refused = try { let _ = s.messages_for(.Arm { track: uid, on: true })?; false } catch { _ => true }
+    assert refused
+}

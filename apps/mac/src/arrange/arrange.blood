@@ -31,7 +31,9 @@ pub struct Arrange {
     kept: Vec<ClipRef> = []
     /// The audio clip being dragged as it was at first.
     base: Option<Clip> = .None
-    /// The track whose name is being typed.
+    /// The other selected tracks: see group_edit.blood.
+    beside: Vec<u64> = []
+    /// The track or group whose name is being typed.
     rename: Option<Rename> = .None
     /// What the pointer is over on the loop's strip.
     loop_hover: Option<LoopGrip> = .None
@@ -80,16 +82,15 @@ pub fn State.snapped(s: State, frame: u64, free: bool) -> u64 {
     s.frames_of(nearest(s.session.ticks_exact(frame), grid))
 }
 
-/// Where a track begins below the top of the first, and all of them end.
+/// Where a track's own lane begins below the top of the first row, and all of them end.
 pub fn State.track_top(s: State, i: u64) -> f32 {
-    let y: f32 = 0.0
-    for t in 0..i { y += s.track_h(t) }
+    let y = s.head_h(i)
+    for t in 0..i { y += s.head_h(t) + s.track_h(t) }
     y
 }
 
-/// The height the tracks have on screen.
 /// The returns and the master whose automation is unfolded, which come after the tracks.
-pub fn State.under_tracks(s: State) -> Vec<u64> { [bus for bus in s.buses() if bus >= AUX_BUS && s.strip(bus).show_auto] }
+pub fn State.under_tracks(s: State) -> Vec<u64> { [bus for bus in s.buses() if bus >= AUX_BUS && !is_group(bus) && s.strip(bus).show_auto] }
 
 /// How high the lanes of one of them are.
 pub fn State.under_h(s: State, bus: u64) -> f32 { BUS_HEAD_H + s.strip(bus).autos.len().to_f32() * AUTO_H }
@@ -109,9 +110,18 @@ pub fn clamp_lanes(mut s: State) {
 
 /// Scrolls until a track is in view, all of it if it fits. Never under a drag, which would lose its hold.
 pub fn reveal_track(mut s: State, track: u64) {
+    if s.session.tracks[track].group is .Some(g) && s.session.groups[g].folded { reveal_group(mut s, g); return }
+    reveal_rows(mut s, s.track_top(track), s.track_h(track))
+}
+
+pub fn reveal_group(mut s: State, group: u64) {
+    let first = s.session.members(group)[0]
+    reveal_rows(mut s, s.track_top(first) - s.head_h(first), s.head_h(first))
+}
+
+priv fn reveal_rows(mut s: State, top: f32, high: f32) {
     if !(s.drag is .Nothing) { return }
-    let top = s.track_top(track)
-    let h = std.f32.min(s.track_h(track), s.lanes_h())
+    let h = std.f32.min(high, s.lanes_h())
     if top < s.arrange.lanes_top { s.arrange.lanes_top = top } else if top + h > s.arrange.lanes_top + s.lanes_h() { s.arrange.lanes_top = top + h - s.lanes_h() }
     clamp_lanes(mut s)
 }

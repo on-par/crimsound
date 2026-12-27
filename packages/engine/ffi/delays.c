@@ -7,7 +7,7 @@
 #define LINE_FRAMES 65536 // a power of two
 _Static_assert(MAX_DELAY == LINE_FRAMES - CHUNK, "a line holds its delay and the chunk being written");
 
-Line pad_lines[DAW_BUS_MASTER], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
+Line pad_lines[DAW_BUS_MASTER], past_line, feed_lines[DAW_MAX_AUX], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
 
 static const Plan no_delay;
 static _Atomic(const Plan *) live = &no_delay;
@@ -76,14 +76,19 @@ static uint32_t add_slots(Plan *p, uint32_t bus) {
 void plan_update(void) {
     static uint32_t warned;
     Plan next = {0};
-    uint32_t own[DAW_BUSES], returns = 0;
+    uint32_t own[DAW_BUSES], groups = 0, returns = 0;
     for (uint32_t b = 0; b < DAW_BUSES; b++) own[b] = add_slots(&next, b);
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) next.tracks = most(next.tracks, own[t]);
     for (uint32_t a = 0; a < DAW_MAX_AUX; a++) returns = most(returns, own[DAW_BUS_AUX + a]);
+    for (uint32_t g = 0; g < DAW_MAX_GROUPS; g++) groups = most(groups, own[DAW_BUS_GROUP + g]);
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) next.pads[t] = wait_in(&pad_lines[t], next.tracks - own[t]);
-    for (uint32_t b = DAW_BUS_AUX; b < DAW_BUS_MASTER; b++) next.pads[b] = wait_in(&pad_lines[b], returns - own[b]);
+    for (uint32_t b = DAW_BUS_AUX; b < DAW_BUS_GROUP; b++) next.pads[b] = wait_in(&pad_lines[b], returns - own[b]);
+    for (uint32_t b = DAW_BUS_GROUP; b < DAW_BUS_MASTER; b++) next.pads[b] = wait_in(&pad_lines[b], groups - own[b]);
+    next.gather = wait_in(&past_line, groups);
+    for (uint32_t a = 0; a < DAW_MAX_AUX; a++) wait_in(&feed_lines[a], groups);
     next.direct = wait_in(&direct_line, returns);
-    next.returns = next.tracks + returns;
+    next.groups = next.tracks + groups;
+    next.returns = next.groups + returns;
     next.master = next.returns + own[DAW_BUS_MASTER];
     next.total = next.master + master_latency();
 
@@ -131,6 +136,8 @@ static void line_reset(Line *line, uint32_t delay) {
 void delays_reset(void) {
     const Plan *p = atomic_load(&live);
     for (uint32_t b = 0; b < DAW_BUS_MASTER; b++) line_reset(&pad_lines[b], p->pads[b]);
+    line_reset(&past_line, p->gather);
+    for (uint32_t a = 0; a < DAW_MAX_AUX; a++) line_reset(&feed_lines[a], p->gather);
     line_reset(&direct_line, p->direct);
     for (uint32_t b = 0; b < DAW_BUSES; b++)
         for (uint32_t s = 0; s < DAW_INSERTS; s++) line_reset(&dry_lines[b][s], p->slots[b][s]);
@@ -138,6 +145,8 @@ void delays_reset(void) {
 
 void delays_free(void) {
     for (uint32_t b = 0; b < DAW_BUS_MASTER; b++) free(atomic_exchange(&pad_lines[b].frames, NULL));
+    free(atomic_exchange(&past_line.frames, NULL));
+    for (uint32_t a = 0; a < DAW_MAX_AUX; a++) free(atomic_exchange(&feed_lines[a].frames, NULL));
     free(atomic_exchange(&direct_line.frames, NULL));
     for (uint32_t b = 0; b < DAW_BUSES; b++)
         for (uint32_t s = 0; s < DAW_INSERTS; s++) free(atomic_exchange(&dry_lines[b][s].frames, NULL));

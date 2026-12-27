@@ -1,9 +1,10 @@
-// The mixer. Every track, aux return and the master is one Bus: rack (in Blood), plugin
+// The mixer. Every track, aux return, group and the master is one Bus: rack (in Blood), plugin
 // inserts, sends, fader, meter.
 //
 //   clips, input, instrument -> rack -> inserts -> wait -> gate -+-> pre-fader sends
 //                                                         +-> fader, pan -+-> post-fader sends
-//                                                                         +-> wait -> master
+//                                                                         +-> its group, or wait -> master
+//   tracks of a group -> rack -> inserts -> wait -> gate, sends, fader and pan like a track's -> wait -> master
 //   sends -> rack -> inserts -> fader, pan -> wait -> master
 //   master -> rack -> inserts -> fader -> limiter -> loudness -> output
 //
@@ -18,6 +19,7 @@
 typedef struct {
     _Atomic float gain, pan;
     _Atomic uint32_t mute, solo;
+    _Atomic uint32_t route; // of a track: 0, or its group's number + 1, with THROUGH if it is heard through it
     _Atomic float send_gain[DAW_MAX_AUX];
     _Atomic uint32_t send_pre[DAW_MAX_AUX];
     _Atomic uint32_t params[MAX_PARAM_WORDS]; // settings glide one by one, so a torn update is harmless
@@ -26,7 +28,7 @@ typedef struct {
     bool fault_logged; // UI thread only
     // Audio thread only: the rack's state and the gains being ramped.
     void *state;
-    float cur_open, cur_l, cur_r, cur_direct;
+    float cur_open, cur_l, cur_r, cur_direct, cur_group[DAW_MAX_GROUPS];
     float cur_pre[DAW_MAX_AUX], cur_post[DAW_MAX_AUX];
 } Bus;
 
@@ -34,6 +36,8 @@ typedef struct {
     _Atomic float peak[2], rms[2], reduction, pitch, note;
     float mean_sq[2]; // writer thread only
 } Meter;
+
+#define THROUGH 0x100u
 
 static Bus buses[DAW_BUSES];
 static Meter meters[DAW_BUSES];
@@ -200,17 +204,55 @@ static void tap(const Taps *taps, uint32_t bus, const float *l, const float *r, 
     memcpy(taps->r[bus], r, n * sizeof *r);
 }
 
+// What the solos and mutes come to, for one chunk.
+typedef struct {
+    bool any, aux;                                                     // whether tracks or groups are soloed, and returns
+    uint32_t route[DAW_MAX_TRACKS];
+    bool open[DAW_MAX_TRACKS], direct[DAW_MAX_TRACKS];                 // whether a track sounds, and not only on returns
+    bool group_open[DAW_MAX_GROUPS], group_direct[DAW_MAX_GROUPS];     // the same of groups
+} Heard;
+
+// A solo keeps the returns it feeds audible, and the group it goes through. The solo of a group is one of all its
+// tracks, also of those that go past it. A soloed return keeps its tracks feeding it, but takes their direct sound away.
+// A track that goes through a muted group is as good as muted, or its sends would go on.
+static void hear(Heard *h) {
+    bool solo[DAW_MAX_GROUPS], mute[DAW_MAX_GROUPS], member[DAW_MAX_GROUPS] = {0};
+    h->aux = any_solo(DAW_BUS_AUX, DAW_MAX_AUX);
+    h->any = false;
+    for (uint32_t g = 0; g < DAW_MAX_GROUPS; g++) {
+        solo[g] = GET(buses[DAW_BUS_GROUP + g].solo);
+        mute[g] = GET(buses[DAW_BUS_GROUP + g].mute);
+        h->any |= solo[g];
+    }
+    bool own[DAW_MAX_TRACKS];
+    for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) h->any |= own[t] = GET(buses[t].solo);
+    for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
+        uint32_t route = h->route[t] = GET(buses[t].route), g = (route & ~THROUGH) - 1;
+        bool chosen = own[t] || (route && solo[g]), through = route & THROUGH;
+        if (through) member[g] |= own[t];
+        h->open[t] = !GET(buses[t].mute) && (!h->any || chosen) && !(through && mute[g]);
+        h->direct[t] = !h->aux || chosen;
+    }
+    for (uint32_t g = 0; g < DAW_MAX_GROUPS; g++) {
+        bool chosen = solo[g] || member[g];
+        h->group_open[g] = !mute[g] && (!h->any || chosen);
+        h->group_direct[g] = !h->aux || chosen;
+    }
+}
+
 void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, float *mix_r, uint32_t n) {
     float l[CHUNK], r[CHUNK], aux_l[DAW_MAX_AUX][CHUNK] = {{0}}, aux_r[DAW_MAX_AUX][CHUNK] = {{0}};
+    static float group_l[DAW_MAX_GROUPS][CHUNK], group_r[DAW_MAX_GROUPS][CHUNK]; // only one thread renders at a time
+    memset(group_l, 0, sizeof group_l);
+    memset(group_r, 0, sizeof group_r);
     memset(mix_l, 0, n * sizeof *mix_l);
     memset(mix_r, 0, n * sizeof *mix_r);
     if (atomic_exchange_explicit(&hush, false, memory_order_relaxed))
         for (int i = 0; i < DAW_BUSES; i++) memset(buses[i].state, 0, strip_bytes);
     plugins_begin_chunk();
     const Plan *plan = plan_now();
-    // A soloed track keeps its returns audible. A soloed return keeps its tracks feeding it, but
-    // takes their direct sound away.
-    bool track_solo = any_solo(0, DAW_MAX_TRACKS), aux_solo = any_solo(DAW_BUS_AUX, DAW_MAX_AUX);
+    Heard heard;
+    hear(&heard);
 
     if (!c->offline) monitor_begin(c, n);
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
@@ -225,13 +267,33 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
         run_rack(t, c, plan->slots[t][DAW_INSTRUMENT_SLOT], autos, l, r, n);
         line_run(&pad_lines[t], plan->pads[t], l, r, n);
         now = time_behind(c, plan->tracks, autos);
-        bool solo = GET(b->solo), open = !GET(b->mute) && (!track_solo || solo);
-        scale_ramped(r, &(float){b->cur_open}, open, n);
-        scale_ramped(l, &b->cur_open, open, n);
+        scale_ramped(r, &(float){b->cur_open}, heard.open[t], n);
+        scale_ramped(l, &b->cur_open, heard.open[t], n);
         run_strip(b, &now, l, r, aux_l, aux_r, n);
-        add_ramped(mix_l, mix_r, l, r, &b->cur_direct, !aux_solo || solo, n);
+        // Every way out has a gain of its own, so that a new route crossfades.
+        const uint32_t route = heard.route[t];
+        for (uint32_t g = 0; g < DAW_MAX_GROUPS; g++)
+            add_ramped(group_l[g], group_r[g], l, r, &b->cur_group[g], route == (THROUGH | (g + 1)), n);
+        add_ramped(mix_l, mix_r, l, r, &b->cur_direct, !(route & THROUGH) && heard.direct[t], n);
         buses_add_levels(t, l, r, n);
         tap(taps, t, l, r, n);
+    }
+    line_run(&past_line, plan->gather, mix_l, mix_r, n);
+    for (uint32_t a = 0; a < DAW_MAX_AUX; a++) line_run(&feed_lines[a], plan->gather, aux_l[a], aux_r[a], n);
+
+    for (uint32_t g = 0; g < DAW_MAX_GROUPS; g++) {
+        uint32_t bus = DAW_BUS_GROUP + g;
+        Bus *b = &buses[bus];
+        const Autos *autos = autos_of(bus);
+        run_rack(bus, c, plan->tracks, autos, group_l[g], group_r[g], n);
+        line_run(&pad_lines[bus], plan->pads[bus], group_l[g], group_r[g], n);
+        scale_ramped(group_r[g], &(float){b->cur_open}, heard.group_open[g], n);
+        scale_ramped(group_l[g], &b->cur_open, heard.group_open[g], n);
+        PluginTime now = time_behind(c, plan->groups, autos);
+        run_strip(b, &now, group_l[g], group_r[g], aux_l, aux_r, n);
+        add_ramped(mix_l, mix_r, group_l[g], group_r[g], &b->cur_direct, heard.group_direct[g], n);
+        buses_add_levels(bus, group_l[g], group_r[g], n);
+        tap(taps, bus, group_l[g], group_r[g], n);
     }
     line_run(&direct_line, plan->direct, mix_l, mix_r, n);
 
@@ -239,11 +301,11 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
         uint32_t bus = DAW_BUS_AUX + a;
         Bus *b = &buses[bus];
         const Autos *autos = autos_of(bus);
-        run_rack(bus, c, plan->tracks, autos, aux_l[a], aux_r[a], n);
-        bool audible = !GET(b->mute) && (!aux_solo || GET(b->solo));
+        run_rack(bus, c, plan->groups, autos, aux_l[a], aux_r[a], n);
+        bool audible = !GET(b->mute) && (!heard.aux || GET(b->solo));
         scale_ramped(aux_r[a], &(float){b->cur_open}, audible, n);
         scale_ramped(aux_l[a], &b->cur_open, audible, n);
-        PluginTime now = time_behind(c, after_slots(plan, bus, plan->tracks), autos);
+        PluginTime now = time_behind(c, after_slots(plan, bus, plan->groups), autos);
         run_strip(b, &now, aux_l[a], aux_r[a], NULL, NULL, n);
         line_run(&pad_lines[bus], plan->pads[bus], aux_l[a], aux_r[a], n);
         add_ramped(mix_l, mix_r, aux_l[a], aux_r[a], &b->cur_direct, 1, n);
@@ -302,6 +364,7 @@ void buses_reset(void) {
         Bus *b = &buses[i];
         memset(b->state, 0, strip_bytes);
         b->cur_open = b->cur_l = b->cur_r = b->cur_direct = 0;
+        memset(b->cur_group, 0, sizeof b->cur_group);
         memset(b->cur_pre, 0, sizeof b->cur_pre);
         memset(b->cur_post, 0, sizeof b->cur_post);
         memset(meters[i].mean_sq, 0, sizeof meters[i].mean_sq);
@@ -332,10 +395,15 @@ void daw_audio_set_bus(uint32_t bus, float gain, float pan, uint32_t mute, uint3
     atomic_store(&buses[bus].solo, solo);
 }
 
-void daw_audio_set_send(uint32_t track, uint32_t aux, float gain, uint32_t pre) {
-    if (!valid("send.set", track, DAW_MAX_TRACKS) || !valid("send.set", aux, DAW_MAX_AUX)) return;
-    atomic_store(&buses[track].send_gain[aux], gain);
-    atomic_store(&buses[track].send_pre[aux], pre);
+void daw_audio_set_send(uint32_t bus, uint32_t aux, float gain, uint32_t pre) {
+    if (!valid("send.set", bus < DAW_BUS_AUX || bus >= DAW_BUS_GROUP ? bus : DAW_BUSES, DAW_BUS_MASTER) || !valid("send.set", aux, DAW_MAX_AUX)) return;
+    atomic_store(&buses[bus].send_gain[aux], gain);
+    atomic_store(&buses[bus].send_pre[aux], pre);
+}
+
+void daw_audio_set_route(uint32_t track, uint32_t group, uint32_t through) {
+    if (!valid("route.set", track, DAW_MAX_TRACKS) || (group != DAW_NO_GROUP && !valid("route.set", group, DAW_MAX_GROUPS))) return;
+    atomic_store(&buses[track].route, group == DAW_NO_GROUP ? 0 : (group + 1) | (through ? THROUGH : 0));
 }
 
 void daw_audio_set_fx(uint32_t bus, const void *params) {

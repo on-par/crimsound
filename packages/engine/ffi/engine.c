@@ -124,8 +124,8 @@ Clock clock_behind(const Clock *c, uint32_t lag) {
 // the frame.
 uint32_t engine_chunk(const Clock *c, uint32_t n) {
     const Plan *plan = plan_now();
-    const uint32_t lags[] = {plan->tracks, plan->returns, plan->master, plan->total};
-    for (int i = 0; i < 4; i++)
+    const uint32_t lags[] = {plan->tracks, plan->groups, plan->returns, plan->master, plan->total};
+    for (int i = 0; i < 5; i++)
         if (lags[i] > c->since && lags[i] - c->since < n) n = (uint32_t)(lags[i] - c->since);
     return n;
 }
@@ -349,8 +349,8 @@ void engine_interrupt(void) {
     daw_log("info", "transport.stop", 0, "the computer goes to sleep");
 }
 
-int32_t daw_audio_init(const DawSizes *sizes) {
-    if (sizes->tracks != DAW_MAX_TRACKS || sizes->returns != DAW_MAX_AUX) {
+int32_t daw_audio_prepare(const DawSizes *sizes) {
+    if (sizes->tracks != DAW_MAX_TRACKS || sizes->returns != DAW_MAX_AUX || sizes->groups != DAW_MAX_GROUPS) {
         daw_log("error", "audio.init", DAW_ERR_LIMIT, "packages/engine/engine.blood and daw_audio.h disagree about bus numbers");
         return DAW_ERR_LIMIT;
     }
@@ -358,6 +358,11 @@ int32_t daw_audio_init(const DawSizes *sizes) {
     int32_t st = midi_init(sizes->synth, sizes->synth_params);
     if (st == 0) st = buses_init(sizes->strip, sizes->strip_params, sizes->space_floats);
     if (st == 0) st = master_init(sizes);
+    return st;
+}
+
+int32_t daw_audio_init(const DawSizes *sizes) {
+    int32_t st = daw_audio_prepare(sizes);
     if (st != 0) return st;
     midi_input_start();
     input_start();

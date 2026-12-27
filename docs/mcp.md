@@ -73,7 +73,7 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 | `undo` | Takes back the last step, whoever made it |
 | `begin_step` | What follows is a new step of undo |
 
-Tracks go by name, or by place as `#2`. If two have the same name, only the place will do. Bars and beats count from 1.
+Tracks go by name, or by place as `#2`. If two have the same name, only the place will do. A group goes by its name, for its level, effects and automation; grouping itself is left to the person. Bars and beats count from 1.
 
 All that one connection changes is a single step of undo called "AI Edit", until the program calls `begin_step`, a minute passes without a change, or you change something yourself.
 

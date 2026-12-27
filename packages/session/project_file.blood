@@ -6,9 +6,10 @@ namespace daw
 /// clips, instruments and shortened audio clips, version 5 trims, fades, takes and automation, version 6
 /// the master limiter and the export settings, version 7 controllers, input choices, reordered plugins
 /// and window layout, version 8 tempo changes and drum kits, version 9 a level and a tuning for each drum, version 10 the
-/// tuning of voices. Every field they added has a default, so older projects still load.
-pub const PROJECT_VERSION: u64 = 10
+/// tuning of voices, version 11 groups. Every field they added has a default, so older projects still load.
+pub const PROJECT_VERSION: u64 = 11
 /// What a project is written as that needs no more, so that an app that does not know what came later still opens it.
+pub const TUNE_VERSION: u64 = 10
 pub const DRUM_VERSION: u64 = 9
 pub const KIT_VERSION: u64 = 8
 pub const PLAIN_VERSION: u64 = 7
@@ -27,9 +28,9 @@ pub struct PointFile { at: u64, value: f32, curve: f32 = 0.0 }
 @derive(std.Json)
 pub struct AutoFile { kind: u32, slot: u32 = 0, param: u32 = 0, name: str = "", hand: f32 = 0.0, points: Vec<PointFile> = [] }
 
-/// A track, or an aux return, which has no sends. `kind` is `audio` or `midi`, `auto_mode` is `off`, `read`, `touch`, `latch` or `write`.
+/// A track, a group, or an aux return, which has no sends. `group` counts from 1 in `ProjectFile.groups`, 0 is none. `kind` is `audio` or `midi`, `auto_mode` is `off`, `read`, `touch`, `latch` or `write`.
 @derive(std.Json)
-pub struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, uid: u64 = 0, rack: u32 = 0, midi_from: str = "", midi_channel: u32 = 0, input: u32 = 0, stereo: bool = false, monitor: str = "off" }
+pub struct TrackFile { name: str, db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile> = [], fx: FxParams = FxParams {}, inserts: Vec<InsertFile> = [], kind: str = "audio", synth: SynthParams = SynthParams {}, autos: Vec<AutoFile> = [], auto_mode: str = "read", show_auto: bool = false, show_takes: bool = false, uid: u64 = 0, rack: u32 = 0, midi_from: str = "", midi_channel: u32 = 0, input: u32 = 0, stereo: bool = false, monitor: str = "off", group: u64 = 0, direct: bool = false, folded: bool = false }
 
 /// The present form of a rack in `TrackFile.rack`. In form 0 the reverb's size was its decay.
 pub const RACK_FORM: u32 = 1
@@ -111,6 +112,8 @@ pub struct ProjectFile {
     snap: str = ""
     /// Empty in version 1, which gets the default returns.
     auxes: Vec<TrackFile> = []
+    /// One without a `uid` is a free place.
+    groups: Vec<TrackFile> = []
     tracks: Vec<TrackFile>
     clips: Vec<ClipFile>
     midi_clips: Vec<MidiClipFile> = []
@@ -124,7 +127,7 @@ pub struct ProjectFile {
 /// The file may have been edited by hand, so everything later used as an index, a file name or
 /// in frame arithmetic is checked before anyone gets to use it.
 pub fn ProjectFile.valid(p: ProjectFile) -> bool {
-    if p.version == 0 || p.version > PROJECT_VERSION || p.auxes.len() > MAX_AUXES { return false }
+    if p.version == 0 || p.version > PROJECT_VERSION || p.auxes.len() > MAX_AUXES || p.groups.len() > MAX_GROUPS { return false }
     if p.tracks.is_empty() || p.tracks.len() > MAX_TRACKS { return false }
     if p.loop_from > MAX_BARS || p.loop_to > MAX_BARS || !p.roll.valid() || !tempos_valid(p.tempos) { return false }
     for c in p.clips {
@@ -134,10 +137,12 @@ pub fn ProjectFile.valid(p: ProjectFile) -> bool {
     for t in p.tracks {
         if (t.kind != "audio" && t.kind != "midi") || t.midi_channel > 16 || t.uid > MAX_FRAMES { return false }
         if t.input >= INPUT_CHANNELS || (t.stereo && t.input + 1 >= INPUT_CHANNELS) || monitor_named(t.monitor) is .None { return false }
+        if t.group > p.groups.len() || (t.group > 0 && p.groups[t.group - 1].uid == 0) { return false }
         if !autos_valid(t.autos, 0) || mode_named(t.auto_mode) is .None { return false }
         if !slots_valid(t.inserts, if t.kind == "midi" { INSTRUMENT_SLOT + 1 } else { INSERTS }) { return false }
     }
     for t in p.auxes { if !slots_valid(t.inserts, INSERTS) || !autos_valid(t.autos, AUX_BUS) || mode_named(t.auto_mode) is .None { return false } }
+    for t in p.groups { if t.uid > MAX_FRAMES || !slots_valid(t.inserts, INSERTS) || !autos_valid(t.autos, GROUP_BUS) || mode_named(t.auto_mode) is .None { return false } }
     if !autos_valid(p.master_autos, MASTER_BUS) || mode_named(p.master_auto_mode) is .None { return false }
     slots_valid(p.master_inserts, INSERTS)
 }
@@ -163,7 +168,7 @@ priv fn autos_valid(autos: Vec<AutoFile>, bus: u64) -> bool {
         let a = autos[i]
         let known = match a.kind {
             VOLUME | PAN => a.param == 0
-            SEND => bus < AUX_BUS && a.param.to_u64() < MAX_AUXES
+            SEND => (bus < AUX_BUS || is_group(bus)) && a.param.to_u64() < MAX_AUXES
             FX => fx_name(a.param) != ""
             SYNTH => bus < AUX_BUS && synth_name(a.param) != ""
             PLUGIN => a.slot.to_u64() < INSERTS || (bus < AUX_BUS && a.slot.to_u64() == INSTRUMENT_SLOT)

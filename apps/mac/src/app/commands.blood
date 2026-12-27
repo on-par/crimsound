@@ -9,7 +9,7 @@ pub enum Act {
     About, Settings
     New, Open, Save, SaveAs, Revert, Import, Export
     Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Delete, SelectAll, Quantize, MuteNotes
-    AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
+    AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
     Play, Stop, Record, Rewind, Cycle, Click, CountIn, AddTempo, RemoveTempo, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
     Pointer, Scissors, Fade, Pencil
@@ -20,7 +20,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 70] = [
+pub const COMMANDS: [Command; 73] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -49,6 +49,9 @@ pub const COMMANDS: [Command; 70] = [
     Command { act: .TrackUp, id: "track-up", title: "Move Track Up", menu: "Track" }
     Command { act: .TrackDown, id: "track-down", title: "Move Track Down", menu: "Track" }
     Command { act: .DeleteTrack, id: "delete-track", title: "Delete Track", menu: "Track" }
+    Command { act: .Group, id: "group-tracks", title: "Group Tracks", menu: "Track", key: "cmd+g", rule: true }
+    Command { act: .Ungroup, id: "ungroup-tracks", title: "Ungroup Tracks", menu: "Track", key: "cmd+shift+g" }
+    Command { act: .Fold, id: "fold-group", title: "Fold Group", menu: "Track", key: "cmd+opt+g" }
     Command { act: .Mute, id: "mute", title: "Mute", menu: "Track", key: "m", rule: true }
     Command { act: .Solo, id: "solo", title: "Solo", menu: "Track", key: "s" }
     Command { act: .Arm, id: "arm", title: "Arm for Recording", menu: "Track" }
@@ -235,10 +238,18 @@ pub fn State.can(s: State, act: Act) -> bool {
         .Loop => s.arrange.selected is .Some(.Midi { .. })
         .Delete => s.arrange.selected.is_some() || s.point.is_some() || s.roll_clip().is_some()
         .Quantize | .MuteNotes | .Taller | .Lower | .RollFit | .NudgeLeft | .NudgeRight | .NudgeUp | .NudgeDown | .BarLeft | .BarRight | .OctaveUp | .OctaveDown => s.roll.open && s.roll_clip().is_some()
-        .DeleteTrack => !recording && s.session.tracks.len() > 1
-        .TrackUp => !recording && s.selected_track > 0
-        .TrackDown => !recording && s.selected_track + 1 < s.session.tracks.len()
-        .AddAudio | .AddMidi | .DuplicateTrack => !recording && s.session.tracks.len() < MAX_TRACKS
+        .DeleteTrack => !recording && s.chosen_tracks().len() < s.session.tracks.len()
+        .TrackUp => !recording && s.stepped(-1).is_some()
+        .TrackDown => !recording && s.stepped(1).is_some()
+        .Group => !recording && s.group_shown().is_none()
+        .Ungroup => {
+            let grouped = false
+            for i in s.chosen_tracks() { grouped = grouped || s.session.tracks[i].group.is_some() }
+            !recording && grouped
+        }
+        .Fold => s.session.tracks[s.selected_track].group.is_some()
+        .DuplicateTrack => !recording && s.session.tracks.len() < MAX_TRACKS && s.arrange.beside.is_empty() && s.group_shown().is_none()
+        .AddAudio | .AddMidi => !recording && s.session.tracks.len() < MAX_TRACKS
         .Arm | .Cycle | .AddTempo => !recording
         .Talk => !recording
         .RemoveTempo => !recording && s.session.tempo_mark(s.ticks_at(s.engine.position)).is_some()
@@ -248,8 +259,9 @@ pub fn State.can(s: State, act: Act) -> bool {
 
 priv fn State.ticked(s: State, act: Act) -> bool {
     let t = s.session.tracks[s.selected_track]
+    let shown = s.strip(s.strip_shown())
     match act {
-        .Mute => t.mute, .Solo => t.solo, .Arm => t.arm, .Automation => t.show_auto, .Takes => t.show_takes
+        .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes
         .Cycle => s.session.loop_on, .Click => s.session.metronome, .CountIn => s.session.count_in, .Typing => s.typing
         .Inspector => s.show_inspector, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .Diagnostics => s.show_hud
         _ => false
@@ -267,7 +279,8 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .SelectAll => .SelectAllNotes, .Quantize => .Roll(.Quantize), .MuteNotes => .Roll(.MuteNotes)
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
-        .Mute => .Mixer(.Mute { bus: track }), .Solo => .Mixer(.Solo { bus: track }), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track }), .Takes => .Tracks(.ToggleTakes { track })
+        .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })
+        .Mute => .Tracks(.MuteChosen), .Solo => .Tracks(.SoloChosen), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track: s.strip_shown() }), .Takes => .Tracks(.ToggleTakes { track })
         .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
         .Compose => .Compose(.Write), .Talk => .Compose(.Talk { by_key: true })
         .Inspector => .Panels(.ToggleInspector), .Rack => .Panels(.ToggleRack), .Mixer => .Panels(.ToggleMixer), .Roll => .Roll(.Toggle), .Diagnostics => .Panels(.ToggleHud), .ResetPanes => .Panels(.ResetPanes)
@@ -353,6 +366,9 @@ priv fn State.menu_title(s: State, i: u64) -> str {
         .Stop => "Stop and Go to Start"
         .Record => if s.engine.recording != 0 { "Stop Recording" } else { "Record" }
         .Revert => "Revert to Saved"
+        .DeleteTrack => if s.group_shown().is_some() { "Delete Group and Its Tracks" } else if s.arrange.beside.is_empty() { "Delete Track" } else { "Delete ${s.chosen_tracks().len()} Tracks" }
+        .RenameTrack => if s.group_shown().is_some() { "Rename Group" } else { "Rename Track" }
+        .Ungroup => if s.group_shown().is_some() { "Ungroup Tracks" } else { "Take out of Group" }
         _ => COMMANDS[i].title.clone()
     }
 }

@@ -9,6 +9,20 @@ pub enum TracksMsg {
     /// Unfolds or folds a track's lanes.
     ToggleTakes { track: u64 }
     Head { track: u64, p: Pointer }
+    GroupHead { group: u64, p: Pointer }
+    /// Puts the selected tracks into a new group.
+    Group
+    /// Dissolves the group in the inspector, or takes the selected tracks out of theirs.
+    Ungroup
+    /// Puts a track into a group, or out of its own, with all that are selected if it is.
+    PutInGroup { track: u64, group: Option<u64> }
+    /// Lets a track go past its group, with all that are selected if it is.
+    Direct { track: u64, on: bool }
+    FoldGroup { group: u64 }
+    SelectGroup { group: u64 }
+    /// Mutes or solos all that is selected.
+    MuteChosen
+    SoloChosen
     DeleteTrack
     DuplicateTrack
     /// Moves the selected track by this many places.
@@ -31,20 +45,28 @@ pub fn TracksMsg.aside(m: TracksMsg) -> bool {
 /// The gesture a message is part of, if it comes in streams.
 pub fn TracksMsg.gesture(m: TracksMsg, _s: State) -> Option<Gesture> {
     match m {
-        .Head { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
+        .Head { p, .. } | .GroupHead { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
         _ => .None
     }
 }
 
 /// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
 /// name, or it only ends what an earlier one began.
-pub fn TracksMsg.step_name(m: TracksMsg, _s: State) -> Option<str> {
+pub fn TracksMsg.step_name(m: TracksMsg, s: State) -> Option<str> {
     .Some(match m {
         .AddTrack { .. } => "Add Track"
-        .Head { .. } | .MoveTrack { .. } => "Move Track"
-        .DeleteTrack => "Delete Track"
+        .Head { .. } => "Move Track"
+        .GroupHead { .. } => "Move Group"
+        .MoveTrack { .. } => if is_group(s.focus) { "Move Group" } else { "Move Track" }
+        .DeleteTrack => if is_group(s.focus) { "Delete Group" } else if s.arrange.beside.is_empty() { "Delete Track" } else { "Delete Tracks" }
+        .Group => "Group Tracks"
+        .Ungroup => "Ungroup Tracks"
+        .PutInGroup { .. } => "Change Group"
+        .Direct { .. } => "Track Output"
+        .MuteChosen => "Mute"
+        .SoloChosen => "Solo"
         .DuplicateTrack => "Duplicate Track"
-        .EndRename { .. } => "Rename Track"
+        .EndRename { .. } => if s.arrange.rename is .Some(r) && is_group(r.bus) { "Rename Group" } else { "Rename Track" }
         _ => return .None
     })
 }
@@ -52,7 +74,7 @@ pub fn TracksMsg.step_name(m: TracksMsg, _s: State) -> Option<str> {
 pub fn update_tracks(mut s: State, move m: TracksMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let recording = s.engine.recording != 0
     match m {
-        .BeginRename => { select_track(mut s, s.selected_track); begin_rename(mut s, s.selected_track) }
+        .BeginRename => { reveal_strip(mut s, s.strip_shown()); begin_rename(mut s, s.strip_shown()) }
         .AddTrack { kind } => {
             if s.session.tracks.len() < MAX_TRACKS {
                 let track = s.session.tracks.len()
@@ -66,12 +88,22 @@ pub fn update_tracks(mut s: State, move m: TracksMsg) needs { Audio, std.sys.Fs,
         }
         .Import => Audio.app_choose_audio()
         .ToggleTakes { track } => { s.session.tracks[track].show_takes = !s.session.tracks[track].show_takes; reveal_track(mut s, track) }
-        .Head { track, p } => head_pointer(mut s, track, p)
-        .DeleteTrack => delete_track(mut s, s.selected_track)
+        .Head { track, p } => head_pointer(mut s, track, false, p)
+        // The group may have gone while its header was held.
+        .GroupHead { group, p } => { let all = s.session.members(group); if !all.is_empty() { head_pointer(mut s, all[0], true, p) } }
+        .Group => group_tracks(mut s, s.chosen_tracks())
+        .Ungroup => ungroup(mut s)
+        .PutInGroup { track, group } => put_in_group(mut s, s.with_chosen(track), group)
+        .Direct { track, on } => set_direct(mut s, s.with_chosen(track), on)
+        .FoldGroup { group } => { s.session.groups[group].folded = !s.session.groups[group].folded; reveal_group(mut s, group) }
+        .SelectGroup { group } => select_group(mut s, group)
+        .MuteChosen => switch_chosen(mut s, false)
+        .SoloChosen => switch_chosen(mut s, true)
+        .DeleteTrack => delete_chosen(mut s)
         .DuplicateTrack => duplicate_track(mut s, s.selected_track)
-        .MoveTrack { by } => move_track(mut s, s.selected_track, s.selected_track.to_i64() + by)
+        .MoveTrack { by } => step_track(mut s, by)
         .FocusName => {}
-        .TypeName { text } => if std.mem.take(mut s.arrange.rename) is .Some(r) { s.arrange.rename = .Some(Rename { track: r.track, text }) }
+        .TypeName { text } => if std.mem.take(mut s.arrange.rename) is .Some(r) { s.arrange.rename = .Some(Rename { bus: r.bus, text }) }
         .EndRename { keep } => end_rename(mut s, keep)
         .SelectTrack { track } => select_track(mut s, track)
     }

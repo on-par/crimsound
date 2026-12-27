@@ -311,8 +311,8 @@ priv fn State.span(s: State, clip: ClipRef) -> (u64, u64) {
     }
 }
 
-/// How tall a track is with its unfolded lanes.
-pub fn State.track_h(s: State, i: u64) -> f32 { LANE_H + s.take_rows(i).to_f32() * TAKE_H + s.auto_rows(i).to_f32() * AUTO_H }
+/// How tall a track is with its unfolded lanes. Nothing of it shows while its group is folded.
+pub fn State.track_h(s: State, i: u64) -> f32 { if s.session.hides(i) { 0.0 } else { LANE_H + s.take_rows(i).to_f32() * TAKE_H + s.auto_rows(i).to_f32() * AUTO_H } }
 
 /// The comp's row and one for every take, or none while they are folded.
 pub fn State.take_rows(s: State, i: u64) -> u64 {
@@ -324,20 +324,15 @@ pub fn State.take_rows(s: State, i: u64) -> u64 {
 
 pub fn State.auto_rows(s: State, i: u64) -> u64 { if s.session.tracks[i].show_auto { s.session.tracks[i].autos.len() } else { 0 } }
 
-/// The track `y` points below the top of track `from`, or a number outside the list.
+/// The track `y` points below the top of track `from`, or a number outside the list. A group's row counts as its first
+/// track, or while it is folded as what is above it.
 pub fn State.track_at(s: State, from: u64, y: f32) -> i64 {
-    let i = from.to_i64()
-    let top: f32 = 0.0
-    while y < top {
-        i -= 1
-        if i < 0 { return i }
-        top -= s.track_h(i.to_u64())
+    match s.row_at(s.track_top(from) + y) {
+        .Above => -1
+        .Track { ix, .. } => ix.to_i64()
+        .Group { ix, .. } => { let first = s.session.members(ix)[0].to_i64(); if s.session.groups[ix].folded { first - 1 } else { first } }
+        .Beyond => s.session.tracks.len().to_i64()
     }
-    while i < s.session.tracks.len().to_i64() && y >= top + s.track_h(i.to_u64()) {
-        top += s.track_h(i.to_u64())
-        i += 1
-    }
-    i
 }
 
 /// Where on a clip the pointer is.
@@ -477,16 +472,15 @@ priv fn swipe(mut s: State, a: u64, y_a: f32, b: u64, y_b: f32) {
     let (from, to) = (std.num.min(a, b), std.num.max(a, b))
     let (top, low) = (std.f32.min(y_a, y_b), std.f32.max(y_a, y_b))
     let hit = s.arrange.kept.clone()
-    let y: f32 = 0.0
     for t in 0..s.session.tracks.len() {
-        if y < low && y + LANE_H > top {
+        let y = s.track_top(t)
+        if !s.session.hides(t) && y < low && y + LANE_H > top {
             for i in 0..s.session.clips.len() { if s.session.clips[i].track == t && s.session.clips[i].start < to && s.session.clips[i].end() > from && !hit.contains(.Audio { ix: i }) { hit.push(.Audio { ix: i }) } }
             for i in 0..s.session.midi_clips.len() {
                 let (start, end) = s.span(.Midi { ix: i })
                 if s.session.midi_clips[i].track == t && start < to && end > from && !hit.contains(.Midi { ix: i }) { hit.push(.Midi { ix: i }) }
             }
         }
-        y += s.track_h(t)
     }
     select_clips(mut s, hit)
 }
@@ -534,7 +528,7 @@ priv fn move_clips(mut s: State, lead: ClipRef, from: u64, at: u64, to: i64) nee
     let fits = true
     for h in s.arrange.held {
         let t = h.track.to_i64() + down
-        fits = fits && t >= 0 && t < s.session.tracks.len().to_i64() && s.session.tracks[t.to_u64()].is_midi() == s.session.tracks[h.track].is_midi()
+        fits = fits && t >= 0 && t < s.session.tracks.len().to_i64() && (down == 0 || !s.session.hides(t.to_u64())) && s.session.tracks[t.to_u64()].is_midi() == s.session.tracks[h.track].is_midi()
     }
     let touched: Vec<u64> = []
     for i in 0..s.arrange.held.len() {

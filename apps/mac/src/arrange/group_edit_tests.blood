@@ -1,0 +1,286 @@
+/// Grouping as the app does it: through `update`, with the engine there but never started, so nothing is heard.
+namespace daw
+
+priv extern service Bench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// Six tracks called A to F, the third a MIDI track, and a history.
+priv fn six() -> State {
+    let s = State.new()
+    while s.session.tracks.len() < 6 { s.session.tracks.push(new_track(.Audio, 1, s.session.auxes.len())) }
+    let names: [str; 6] = ["A", "B", "C", "D", "E", "F"]
+    for i in 0..6 { s.session.tracks[i].name = names[i].clone() }
+    number_tracks(mut s.session)
+    s.window_h = 2000.0
+    forget_history(mut s)
+    s
+}
+
+/// The tracks in order, and those of a group in its brackets; one that goes past it with a dash.
+priv fn layout(s: State) -> str {
+    let out = ""
+    for i in 0..s.session.tracks.len() {
+        let t = s.session.tracks[i]
+        if s.session.group_at(i).is_some() { out.push("(") }
+        if t.direct { out.push("-") }
+        out.push(t.name)
+        if t.group.is_some() && (i + 1 == s.session.tracks.len() || s.session.tracks[i + 1].group != t.group) { out.push(")") }
+    }
+    out
+}
+
+priv fn click(mut s: State, track: u64, cmd: bool = false, shift: bool = false) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Tracks(.Head { track, p: Pointer { kind: .Down, x: 100.0, y: 40.0, cmd, shift } }))
+    update(mut s, .Tracks(.Head { track, p: Pointer { kind: .Up, x: 100.0, y: 40.0 } }))
+}
+
+/// Drags a header to a height of the arrange view, a track's or that of the group whose first track it is.
+priv fn drag_to(mut s: State, track: u64, y: f32, whole: bool = false) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let top = s.track_top(track) - if whole { s.head_h(track) } else { 0.0 }
+    let steps: Vec<(PointerKind, f32)> = [(.Down, 40.0), (.Move, y - top), (.Up, y - top)]
+    for (kind, at) in steps {
+        let p = Pointer { kind, x: 100.0, y: at }
+        update(mut s, if whole { .Tracks(.GroupHead { group: s.session.tracks[track].group ?? 0, p }) } else { .Tracks(.Head { track, p }) })
+    }
+}
+
+/// The middle of the upper or the lower half of a track's rows.
+priv fn half_of(s: State, track: u64, low: bool) -> f32 { s.track_top(track) + s.track_h(track) * if low { 0.75 } else { 0.25 } }
+
+test "tracks are selected together, grouped where the first is, and ungrouped" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = six()
+        click(mut s, 1)
+        click(mut s, 4, true)
+        click(mut s, 2, true)
+        assert s.chosen_tracks() == [1, 2, 4] && s.selected_track == 2
+        click(mut s, 4, true)
+        assert s.chosen_tracks() == [1, 2]
+        click(mut s, 4, true)
+        update(mut s, .Do { act: .Group })
+        assert layout(s) == "A(BCE)DF" && s.focus == GROUP_BUS && s.chosen_tracks() == [1, 2, 3]
+        assert s.history.undo_names == ["Group Tracks"]
+        // It is one already.
+        assert !s.can(.Group) && s.can(.Ungroup)
+        update(mut s, .Do { act: .Ungroup })
+        assert layout(s) == "ABCEDF" && s.session.groups.is_empty() && s.focus == 1
+        click(mut s, 2)
+        click(mut s, 5, false, true)
+        assert s.chosen_tracks() == [2, 3, 4, 5]
+        click(mut s, 0)
+        assert s.chosen_tracks() == [0]
+    }
+}
+
+test "grouping is undone and redone, with the group's settings and what is in it" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = six()
+        let was = [t.uid for t in s.session.tracks]
+        click(mut s, 0)
+        click(mut s, 3, true)
+        update(mut s, .Do { act: .Group })
+        update(mut s, .Mixer(.Set { bus: GROUP_BUS, target: Target { kind: VOLUME }, height: db_ratio(-6.0) }))
+        update(mut s, .Mixer(.Release))
+        update(mut s, .Tracks(.FoldGroup { group: 0 }))
+        update(mut s, .Tracks(.Direct { track: 1, on: true }))
+        assert layout(s) == "(A-D)BCEF" && s.session.groups[0].folded
+        let done = s.session.groups[0].db
+        update(mut s, .Undo)
+        assert layout(s) == "(AD)BCEF" && s.session.groups[0].folded && s.focus == GROUP_BUS
+        update(mut s, .Undo)
+        assert s.session.groups[0].db == 0.0
+        update(mut s, .Undo)
+        assert layout(s) == "ABCDEF" && [t.uid for t in s.session.tracks] == was && s.focus < AUX_BUS
+        for _ in 0..3 { update(mut s, .Redo) }
+        assert layout(s) == "(A-D)BCEF" && s.session.groups[0].db == done && done < -5.9
+        let text = project_text(s)
+        assert session_of(read_project(text)?).tracks[1].direct
+    }
+}
+
+test "deleting, duplicating and moving keep the tracks of a group together" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = six()
+        click(mut s, 1)
+        click(mut s, 3, false, true)
+        update(mut s, .Do { act: .Group })
+        assert layout(s) == "A(BCD)EF"
+        // A track outside goes past the whole group, one inside stays in it, and the group moves as one.
+        click(mut s, 0)
+        update(mut s, .Do { act: .TrackDown })
+        assert layout(s) == "(BCD)AEF" && s.selected_track == 3
+        click(mut s, 2)
+        assert !s.can(.TrackDown)
+        update(mut s, .Do { act: .TrackUp })
+        assert layout(s) == "(BDC)AEF"
+        update(mut s, .Tracks(.SelectGroup { group: 0 }))
+        update(mut s, .Do { act: .TrackDown })
+        assert layout(s) == "A(BDC)EF" && s.focus == GROUP_BUS
+        // A copy is in the same group and goes the same way.
+        update(mut s, .Tracks(.Direct { track: 2, on: true }))
+        click(mut s, 2)
+        update(mut s, .Do { act: .DuplicateTrack })
+        assert layout(s) == "A(B-D-D copyC)EF"
+        click(mut s, 1)
+        click(mut s, 3, false, true)
+        update(mut s, .Do { act: .DeleteTrack })
+        assert layout(s) == "A(C)EF" && s.session.has_group(0)
+        // The last one takes the group along, and undo brings both back.
+        click(mut s, 1)
+        update(mut s, .Do { act: .DeleteTrack })
+        assert layout(s) == "AEF" && s.session.groups.is_empty()
+        update(mut s, .Undo)
+        assert layout(s) == "A(C)EF"
+        // A group in the inspector is deleted with its tracks, but never the last ones there are.
+        update(mut s, .Tracks(.SelectGroup { group: 0 }))
+        update(mut s, .Do { act: .DeleteTrack })
+        assert layout(s) == "AEF" && s.focus < AUX_BUS
+        click(mut s, 0)
+        click(mut s, 2, false, true)
+        assert !s.can(.DeleteTrack)
+    }
+}
+
+test "headers are dragged into a group, out of it, and past it" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = six()
+        click(mut s, 1)
+        click(mut s, 2, true)
+        update(mut s, .Do { act: .Group })
+        assert layout(s) == "A(BC)DEF"
+        drag_to(mut s, 4, half_of(s, 1, true))
+        assert layout(s) == "A(BEC)DF"
+        drag_to(mut s, 2, half_of(s, 4, true))
+        assert layout(s) == "A(BC)DEF"
+        // The lower half of the group's own row is inside, the upper is before it.
+        drag_to(mut s, 5, s.track_top(1) - GROUP_H * 0.25)
+        assert layout(s) == "A(FBC)DE"
+        drag_to(mut s, 1, s.track_top(1) - GROUP_H * 0.75)
+        assert layout(s) == "AF(BC)DE"
+        // Folded, what is dropped on it goes to its end. Its tracks take no room.
+        update(mut s, .Tracks(.FoldGroup { group: 0 }))
+        assert s.track_h(2) == 0.0 && s.track_top(4) == 2.0 * LANE_H + GROUP_H
+        drag_to(mut s, 5, s.track_top(2) - GROUP_H * 0.25)
+        assert layout(s) == "AF(BCE)D"
+        // The whole group goes beside other tracks, and never into itself.
+        drag_to(mut s, 2, half_of(s, 5, true), true)
+        assert layout(s) == "AFD(BCE)"
+        drag_to(mut s, 3, 10.0, true)
+        assert layout(s) == "(BCE)AFD" && s.focus == GROUP_BUS
+        drag_to(mut s, 0, GROUP_H * 0.9, true)
+        assert layout(s) == "(BCE)AFD"
+        // Several that are selected go together.
+        click(mut s, 3)
+        click(mut s, 5, true)
+        drag_to(mut s, 5, GROUP_H * 0.9)
+        assert layout(s) == "(BCEAD)F"
+        // Under the last row is outside, whatever is above it.
+        drag_to(mut s, 5, GROUP_H * 0.9)
+        update(mut s, .Tracks(.FoldGroup { group: 0 }))
+        drag_to(mut s, 0, s.all_lanes_h() + 30.0)
+        assert layout(s) == "(CEADF)B"
+    }
+}
+
+test "the group is chosen from the inspector's list, and the mixer has a strip for it" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = six()
+        click(mut s, 1)
+        click(mut s, 2, true)
+        update(mut s, .Do { act: .Group })
+        assert s.desk() == [0, GROUP_BUS, 1, 2, 3, 4, 5]
+        update(mut s, .Tracks(.FoldGroup { group: 0 }))
+        assert s.desk() == [0, GROUP_BUS, 3, 4, 5]
+        let rows = s.menu_rows(.TrackGroup { track: 4 })
+        assert [r.text.clone() for r in rows] == ["None", "Group 1", "New group"] && rows[0].picked
+        click(mut s, 4)
+        update(mut s, rows[1].msg.clone())
+        assert layout(s) == "A(BCE)DF" && s.selected_track == 3
+        update(mut s, .Tracks(.PutInGroup { track: 2, group: .None }))
+        assert layout(s) == "A(BE)CDF"
+        // The commands for a strip are about the group while that is in the inspector.
+        update(mut s, .Tracks(.SelectGroup { group: 0 }))
+        update(mut s, .Do { act: .Mute })
+        assert s.session.groups[0].mute && !s.session.tracks[1].mute && s.quiet(1)
+        update(mut s, .Do { act: .RenameTrack })
+        update(mut s, .Tracks(.TypeName { text: "Drums" }))
+        update(mut s, .Tracks(.EndRename { keep: true }))
+        assert s.session.groups[0].name == "Drums" && s.history.undo_names[s.history.undo_names.len() - 1] == "Rename Group"
+        // Several selected tracks are muted as one.
+        click(mut s, 3)
+        click(mut s, 4, true)
+        update(mut s, .Do { act: .Mute })
+        assert s.session.tracks[3].mute && s.session.tracks[4].mute
+    }
+}
+
+test "a group's lanes unfold under its own row" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = six()
+        click(mut s, 1)
+        update(mut s, .Do { act: .Group })
+        let top = s.track_top(1)
+        update(mut s, .Do { act: .Automation })
+        assert s.session.groups[0].show_auto && s.track_top(1) == top + AUTO_H && s.under_tracks().is_empty()
+    }
+}
+
+test "the stems are what goes into the master" {
+    let s = six()
+    for i in 0..5u64 { s.session.clips.push(Clip.of(i, 0, 0, 0, 1000)) }
+    let g = s.session.add_group() ?? 9
+    let bus = GROUP_BUS + g
+    for i in 1..4u64 { s.session.tracks[i].enter(.Some(g)) }
+    s.session.tracks[2].direct = true
+    assert s.stem_buses() == [0, bus, 2, 4]
+    s.session.groups[g].sends[1].db = -6.0
+    assert s.stem_buses() == [0, bus, 2, 4, AUX_BUS + 1]
+    s.session.groups[g].mute = true
+    assert s.stem_buses() == [0, 2, 4]
+    s.session.groups[g].mute = false
+    s.session.groups[g].solo = true
+    assert s.stem_buses() == [bus, 2, AUX_BUS + 1]
+    s.session.groups[g].solo = false
+    s.session.tracks[3].solo = true
+    assert s.stem_buses() == [bus, AUX_BUS + 1]
+    // With the return soloed, only what is soloed itself is heard beside it.
+    s.session.auxes[1].solo = true
+    s.session.tracks[3].solo = false
+    assert s.stem_buses() == [AUX_BUS + 1]
+}
+
+test "a header that is held while its group goes, goes nowhere" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = six()
+        click(mut s, 1)
+        click(mut s, 2, true)
+        update(mut s, .Tracks(.Group))
+        let top = s.track_top(5)
+        update(mut s, .Tracks(.Head { track: 5, p: Pointer { kind: .Down, x: 100.0, y: 40.0 } }))
+        update(mut s, .Tracks(.Head { track: 5, p: Pointer { kind: .Move, x: 100.0, y: half_of(s, 1, true) - top } }))
+        assert s.drag is .Head { to, .. } && to is .Some(d) && d.group.is_some()
+        select_group(mut s, 0)
+        update(mut s, .Tracks(.Ungroup))
+        assert s.drag is .Nothing
+        update(mut s, .Tracks(.Head { track: 5, p: Pointer { kind: .Up, x: 100.0, y: 40.0 } }))
+        assert layout(s) == "ABCDEF"
+
+        click(mut s, 1)
+        click(mut s, 2, true)
+        update(mut s, .Tracks(.Group))
+        let before: Vec<(PointerKind, f32)> = [(.Down, 10.0), (.Move, 300.0)]
+        for (kind, y) in before { update(mut s, .Tracks(.GroupHead { group: 0, p: Pointer { kind, x: 100.0, y } })) }
+        update(mut s, .Tracks(.Ungroup))
+        let after: Vec<(PointerKind, f32)> = [(.Move, 310.0), (.Up, 310.0)]
+        for (kind, y) in after { update(mut s, .Tracks(.GroupHead { group: 0, p: Pointer { kind, x: 100.0, y } })) }
+        assert layout(s) == "ABCDEF"
+    }
+}

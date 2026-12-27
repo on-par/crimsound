@@ -1,0 +1,97 @@
+namespace daw
+
+/// Six tracks: two ungrouped, three in a group and one more ungrouped.
+priv fn band() -> Session {
+    let s = Session.new()
+    while s.tracks.len() < 6 { s.tracks.push(new_track(.Midi, s.tracks.len(), s.auxes.len())) }
+    number_tracks(mut s)
+    let g = s.add_group() ?? 99
+    for i in 2..5u64 { s.tracks[i].enter(.Some(g)) }
+    s
+}
+
+priv fn homes(s: Session) -> Vec<Option<u64>> { [t.group for t in s.tracks] }
+
+test "a group is written with the project in version 10 and read back" {
+    let s = band()
+    assert s.members(0) == [2, 3, 4] && s.group_at(2) == .Some(0) && s.group_at(3) == .None && s.group_at(5) == .None
+    s.tracks[3].direct = true
+    s.groups[0].name = "Drums"
+    s.groups[0].db = -3.0
+    s.groups[0].fx.comp.on = true
+    s.groups[0].folded = true
+    s.groups[0].sends[1].db = -12.0
+    let p = project_of(s)
+    assert p.version == PROJECT_VERSION && p.valid()
+    let again = session_of(read_project(write_project(p))?)
+    assert homes(again) == homes(s) && again.tracks[3].direct && !again.tracks[2].direct
+    assert again.through(2) == .Some(0) && again.through(3) == .None && again.hides(3) && !again.hides(5)
+    let g = again.strip(GROUP_BUS)
+    assert g.name == "Drums" && g.db == -3.0 && g.fx.comp.on && g.folded && g.sends[1].db == -12.0 && g.uid == s.groups[0].uid
+    assert write_project(project_of(again)) == write_project(p)
+}
+
+test "a group keeps its place when another goes, and its number is no track's" {
+    let s = band()
+    let g = s.add_group() ?? 99
+    s.tracks[5].enter(.Some(g))
+    assert g == 1 && s.groups[1].name == "Group 2" && s.next_uid == s.groups[1].uid + 1
+    for i in 2..5u64 { s.tracks[i].enter(.None) }
+    tidy_groups(mut s)
+    assert !s.has_group(0) && s.has_group(1) && s.tracks[5].group == .Some(1)
+    assert s.buses() == [0, 1, 2, 3, 4, 5, AUX_BUS, AUX_BUS + 1, GROUP_BUS + 1, MASTER_BUS]
+    let again = session_of(read_project(write_project(project_of(s)))?)
+    assert homes(again) == homes(s) && !again.has_group(0) && again.next_uid == s.next_uid
+    // The free place is taken again, and none is left behind the last group.
+    assert s.add_group() == .Some(0)
+    s.tracks[0].enter(.Some(0))
+    s.tracks[5].enter(.None)
+    tidy_groups(mut s)
+    assert s.groups.len() == 1
+    s.tracks[0].enter(.None)
+    tidy_groups(mut s)
+    assert s.groups.is_empty() && project_of(s).version < PROJECT_VERSION
+}
+
+test "a track that stands apart from its group leaves it" {
+    let s = band()
+    s.tracks[0].enter(.Some(0))
+    s.tracks[0].direct = true
+    tidy_groups(mut s)
+    // The first one keeps the group, the three behind another track lose it.
+    assert homes(s) == [.Some(0), .None, .None, .None, .None, .None]
+}
+
+test "tracks gather at the first of them, but not inside another group" {
+    let s = band()
+    assert s.gathered([1, 5]) == [0, 1, 5, 2, 3, 4]
+    assert s.gathered([2, 5]) == [0, 1, 2, 5, 3, 4]
+    assert s.gathered([3, 5]) == [0, 1, 2, 4, 3, 5]
+    assert s.gathered([0, 3]) == [0, 3, 1, 2, 4, 5]
+}
+
+test "a project with a track in a group that is not there is refused" {
+    let s = band()
+    let p = project_of(s)
+    p.tracks[0].group = 2
+    assert !p.valid()
+    p.tracks[0].group = 0
+    p.groups[0].uid = 0
+    assert !p.valid()
+}
+
+test "there are no more groups than the engine has" {
+    let s = Session.new()
+    for _ in 0..MAX_GROUPS { assert s.add_group().is_some() }
+    assert s.add_group() == .None
+}
+
+test "tracks enter a group at its end, and leave it to beside it" {
+    let s = band()
+    assert s.entering([0, 5], 0) == [1, 2, 3, 4, 0, 5]
+    assert s.entering([0, 3], 0) == [1, 2, 4, 0, 3, 5]
+    assert s.leaving([3]) == [0, 1, 2, 4, 3, 5]
+    assert s.leaving([2]) == [0, 1, 2, 3, 4, 5] && s.leaving([4]) == [0, 1, 2, 3, 4, 5]
+    assert s.leaving([2, 3, 4]) == [0, 1, 2, 3, 4, 5]
+    assert s.leaving([1, 3, 5]) == [0, 1, 2, 4, 3, 5]
+}

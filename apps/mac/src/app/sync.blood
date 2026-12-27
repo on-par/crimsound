@@ -7,9 +7,16 @@ pub fn sync_strip(t: Track, bus: u64) needs { Audio } {
     Audio.set_bus(bus.to_u32(), gain_of(t.db), t.pan, flag(t.mute), flag(t.solo))
 }
 
-pub fn sync_send(s: State, track: u64, aux: u64) needs { Audio } {
-    let send = s.session.tracks[track].sends[aux]
-    Audio.set_send(track.to_u32(), aux.to_u32(), gain_of(send.db), flag(send.pre))
+/// Whether a track is heard through its group.
+pub fn sync_route(s: State, track: u64) needs { Audio } {
+    let t = s.session.tracks[track]
+    Audio.set_route(track.to_u32(), engine_group(t), flag(!t.direct))
+}
+
+/// Of a track or a group.
+pub fn sync_send(s: State, bus: u64, aux: u64) needs { Audio } {
+    let send = s.strip(bus).sends[aux]
+    Audio.set_send(bus.to_u32(), aux.to_u32(), gain_of(send.db), flag(send.pre))
 }
 
 /// Returns the status of giving the bus memory for its tuning, delay and reverb; without it those do nothing.
@@ -46,16 +53,32 @@ pub fn sync_tempo(s: State) needs { Audio, std.sys.Stdio } {
 
 /// All of a bus but what plays on it. Its automation follows with the tempo, unless there is none.
 pub fn sync_whole_strip(s: State, unused: Track, bus: u64) needs { Audio, std.sys.Stdio } {
-    let used = if bus < AUX_BUS { bus < s.session.tracks.len() } else { bus == MASTER_BUS || bus - AUX_BUS < s.session.auxes.len() }
+    let used = s.buses().contains(bus)
     if !used { let _ = Audio.set_autos(bus.to_u32(), [], []) }
     if bus >= AUX_BUS {
         if used { sync_bus(s.strip(bus), bus, s.session.bpm) } else { sync_bus(unused, bus, s.session.bpm) }
+        if is_group(bus) { sync_sends(s, bus, used) }
         return
     }
     sync_track(if used { s.session.tracks[bus] } else { unused }, bus, s.session.bpm)
+    sync_sends(s, bus, used)
+    if used { sync_route(s, bus) } else { Audio.set_route(bus.to_u32(), NO_GROUP, 0) }
+}
+
+priv fn sync_sends(s: State, bus: u64, used: bool) needs { Audio } {
     for a in 0..MAX_AUXES {
         if used && a < s.session.auxes.len() { sync_send(s, bus, a) } else { Audio.set_send(bus.to_u32(), a.to_u32(), 0.0, 0) }
     }
+}
+
+/// All buses, in the order in which none is heard through a strip that is not ready: groups before their tracks, and
+/// those that are no longer there after them.
+priv fn State.sync_order(s: State) -> Vec<u64> {
+    let there = [GROUP_BUS + g for g in 0..MAX_GROUPS if s.session.has_group(g)]
+    let all = there.clone()
+    for bus in 0..MASTER_BUS + 1 { if !is_group(bus) { all.push(bus) } }
+    for g in 0..MAX_GROUPS { if !there.contains(GROUP_BUS + g) { all.push(GROUP_BUS + g) } }
+    all
 }
 
 /// The audio and the notes of a track, also of one that is not there any more.
@@ -69,7 +92,7 @@ pub fn sync_track_clips(s: State, track: u64) needs { Audio, std.sys.Stdio } {
 pub fn sync_changes(s: State, was: Parts) needs { Audio, std.sys.Stdio } {
     let now = parts_of(s)
     let unused = Track { name: "" }
-    for bus in 0..now.strips.len() {
+    for bus in s.sync_order() {
         if now.strips[bus] == was.strips[bus] { continue }
         sync_whole_strip(s, unused, bus)
         if now.strips[bus] != "" { sync_autos(s, bus) }
@@ -85,12 +108,10 @@ pub fn sync_changes(s: State, was: Parts) needs { Audio, std.sys.Stdio } {
 pub fn sync_engine(s: State) needs { Audio, std.sys.Stdio } {
     // Buses past the session's own must not keep a solo, a send or a rack from an earlier project.
     let unused = Track { name: "" }
-    for i in 0..MAX_TRACKS {
-        sync_whole_strip(s, unused, i)
-        sync_track_clips(s, i)
+    for bus in s.sync_order() {
+        sync_whole_strip(s, unused, bus)
+        if bus < AUX_BUS { sync_track_clips(s, bus) }
     }
-    for a in 0..MAX_AUXES { sync_whole_strip(s, unused, AUX_BUS + a) }
-    sync_bus(s.session.master, MASTER_BUS, s.session.bpm)
     Audio.set_limiter(s.session.limiter)
     Audio.set_metronome(flag(s.session.metronome))
     Audio.set_count_in(flag(s.session.count_in))

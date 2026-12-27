@@ -1,0 +1,223 @@
+/// Tracks together: selecting several, putting them into groups and taking them out, and where a dragged header goes.
+///
+/// `State.selected_track` is the one that everything else is about. `Arrange.beside` has the others that are selected with
+/// it. While a group is in the inspector, all its tracks are selected.
+namespace daw
+
+/// Between which tracks something would go: before the one at `place`, and into a group or none.
+@derive(Copy, Eq)
+pub struct Drop { place: u64, group: Option<u64> = .None }
+
+/// What is at a height of the arrange view.
+@derive(Copy, Eq)
+pub enum LaneRow { Above, Track { ix: u64, low: bool }, Group { ix: u64, low: bool }, Beyond }
+
+/// The places of all selected tracks, in order.
+pub fn State.chosen_tracks(s: State) -> Vec<u64> { [i for i in 0..s.session.tracks.len() if i == s.selected_track || s.arrange.beside.contains(i)] }
+
+/// A track, and if it is among the selected ones all of them.
+pub fn State.with_chosen(s: State, track: u64) -> Vec<u64> { let all = s.chosen_tracks(); if all.contains(track) && !is_group(s.focus) { all } else { [track] } }
+
+/// The group in the inspector.
+pub fn State.group_shown(s: State) -> Option<u64> { if is_group(s.focus) { .Some(s.focus - GROUP_BUS) } else { .None } }
+
+/// The strip that commands about a track are about: a group in the inspector, or the selected track.
+pub fn State.strip_shown(s: State) -> u64 { if is_group(s.focus) { s.focus } else { s.selected_track } }
+
+pub fn select_group(mut s: State, group: u64) {
+    let all = s.session.members(group)
+    if all.is_empty() { return }
+    s.selected_track = all[0]
+    s.arrange.beside = [i for i in all if i != all[0]]
+    s.focus = GROUP_BUS + group
+    reveal_strip(mut s, s.focus)
+}
+
+/// Command adds a track to the selected ones or takes it away, Shift adds all up to it.
+pub fn pick_track(mut s: State, track: u64, more: bool, through: bool) {
+    let chosen = s.chosen_tracks()
+    if through {
+        let (from, to) = (std.num.min(s.selected_track, track), std.num.max(s.selected_track, track))
+        s.arrange.beside = [i for i in from..to + 1 if i != s.selected_track]
+        s.focus = s.selected_track
+        return
+    }
+    if !more { select_track(mut s, track); return }
+    if !chosen.contains(track) {
+        select_track(mut s, track)
+        s.arrange.beside = chosen
+        return
+    }
+    let left = [i for i in chosen if i != track]
+    if left.is_empty() { return }
+    let first = if track == s.selected_track { left[0] } else { s.selected_track }
+    s.arrange.beside = [i for i in left if i != first]
+    s.selected_track = first
+    s.focus = first
+}
+
+/// How high what is above a track's own lane is: its group's row, with the group's automation, if it is the first in it.
+pub fn State.head_h(s: State, i: u64) -> f32 {
+    if i >= s.session.tracks.len() { return 0.0 }
+    let .Some(g) = s.session.group_at(i) else { return 0.0 }
+    GROUP_H + s.group_autos(g).to_f32() * AUTO_H
+}
+
+pub fn State.group_autos(s: State, g: u64) -> u64 { if s.session.groups[g].show_auto { s.session.groups[g].autos.len() } else { 0 } }
+
+pub fn State.row_at(s: State, y: f32) -> LaneRow {
+    if y < 0.0 { return .Above }
+    let top: f32 = 0.0
+    for i in 0..s.session.tracks.len() {
+        let head = s.head_h(i)
+        if y < top + head { return .Group { ix: s.session.tracks[i].group ?? 0, low: y >= top + head * 0.5 } }
+        top += head
+        let h = s.track_h(i)
+        if y < top + h { return .Track { ix: i, low: y >= top + h * 0.5 } }
+        top += h
+    }
+    .Beyond
+}
+
+/// Where a header goes that is dragged to a height. Beside a track of a group it goes into that group, and so it does in
+/// the lower half of the group's own row. Above that, and beside any other track, it goes into none.
+pub fn State.drop_at(s: State, y: f32, whole: bool) -> Drop {
+    let n = s.session.tracks.len()
+    let to = match s.row_at(y) {
+        .Above => Drop { place: 0 }
+        .Beyond => Drop { place: n }
+        .Track { ix, low } => Drop { place: if low { ix + 1 } else { ix }, group: s.session.tracks[ix].group }
+        .Group { ix, low } => {
+            let all = s.session.members(ix)
+            if !low { Drop { place: all[0] } } else { Drop { place: if s.session.groups[ix].folded { all[all.len() - 1] + 1 } else { all[0] }, group: .Some(ix) } }
+        }
+    }
+    if whole && to.group is .Some(g) {
+        // Groups are not put into groups: it goes before or after this one.
+        let all = s.session.members(g)
+        return Drop { place: if (to.place - all[0]) * 2 < all.len() { all[0] } else { all[all.len() - 1] + 1 } }
+    }
+    to
+}
+
+/// The height of the line that shows where a header goes.
+pub fn State.drop_y(s: State, d: Drop) -> f32 {
+    if d.group is .Some(g) {
+        let first = s.session.members(g)[0]
+        return if d.place == first || s.session.groups[g].folded { s.track_top(first) } else { s.track_top(d.place - 1) + s.track_h(d.place - 1) }
+    }
+    s.track_top(d.place) - s.head_h(d.place)
+}
+
+/// Puts tracks at a place, in the order they have. `whole` keeps them in the group they are in.
+pub fn drop_tracks(mut s: State, these: Vec<u64>, to: Drop, whole: bool) needs { Audio, std.sys.Stdio } {
+    let order = [i for i in 0..to.place if !these.contains(i)]
+    for i in these { order.push(i) }
+    for i in to.place..s.session.tracks.len() { if !these.contains(i) { order.push(i) } }
+    let _ = regroup(mut s, order, these, if whole { s.session.tracks[these[0]].group } else { to.group })
+}
+
+/// The order with one step of the `Move Track` commands made, or nothing at the end of the way. A track in a group stays
+/// in it, and all others go past whole groups.
+pub fn State.stepped(s: State, by: i64) -> Option<Vec<u64>> {
+    let n = s.session.tracks.len()
+    let own: Vec<u64> = if s.group_shown() is .Some(g) { s.session.members(g) } else { [s.selected_track] }
+    let inside = if s.group_shown() is .Some(_) { Option<u64>.None } else { s.session.tracks[s.selected_track].group }
+    let (from, to) = (own[0], own[own.len() - 1] + 1)
+    if (by < 0 && from == 0) || (by > 0 && to == n) { return .None }
+    let next = if by < 0 { from - 1 } else { to }
+    if inside.is_some() && s.session.tracks[next].group != inside { return .None }
+    let passed: Vec<u64> = if inside is .None && s.session.tracks[next].group is .Some(g) { s.session.members(g) } else { [next] }
+    let rest = [i for i in 0..n if !own.contains(i)]
+    let out: Vec<u64> = []
+    for i in rest {
+        if by < 0 && i == passed[0] { for k in own { out.push(k) } }
+        out.push(i)
+        if by > 0 && i == passed[passed.len() - 1] { for k in own { out.push(k) } }
+    }
+    .Some(out)
+}
+
+/// Puts the tracks in an order, given by their places now, and `these` into a group or none. Whatever changes, the
+/// tracks of each group stand together afterwards, and the selection stays on the tracks it was on. False if nothing
+/// would change, or nothing may.
+priv fn regroup(mut s: State, order: Vec<u64>, these: Vec<u64>, group: Option<u64>) -> bool needs { Audio, std.sys.Stdio } {
+    let still = true
+    for i in 0..order.len() { still = still && order[i] == i }
+    let same = true
+    for i in these { same = same && s.session.tracks[i].group == group }
+    if (still && same) || !ready(mut s) { return false }
+    arrange_groups(mut s, order, these, group)
+    true
+}
+
+/// The same after `ready`.
+priv fn arrange_groups(mut s: State, order: Vec<u64>, these: Vec<u64>, group: Option<u64>) needs { Audio, std.sys.Stdio } {
+    let still = true
+    for i in 0..order.len() { still = still && order[i] == i }
+    for i in these { s.session.tracks[i].enter(group) }
+    if still { settle_groups(mut s); sync_engine(s) } else { reorder(mut s, order, Track { name: "" }) }
+}
+
+/// Takes the groups away that have no track any more, with their plugins.
+pub fn settle_groups(mut s: State) needs { Audio } {
+    for g in 0..s.session.groups.len() {
+        if !s.session.has_group(g) || !s.session.members(g).is_empty() { continue }
+        for x in s.session.groups[g].inserts { Audio.plugin_remove((GROUP_BUS + g).to_u32(), x.slot.to_u32()) }
+        s.meters[GROUP_BUS + g] = StripMeter {}
+    }
+    tidy_groups(mut s.session)
+    // A header held meanwhile, as when a key ungroups, may have been on its way into one of them.
+    if s.drag is .Head { .. } { s.drag = .Nothing }
+    if s.group_shown() is .Some(g) { if !s.session.has_group(g) { s.focus = s.selected_track } }
+}
+
+/// Puts tracks into a new group where the first of them is. Those that were in other groups leave them.
+pub fn group_tracks(mut s: State, these: Vec<u64>) needs { Audio, std.sys.Stdio } {
+    if s.session.tracks[these[0]].group is .Some(g) && s.session.members(g) == these {
+        s.message = "These tracks are a group already"
+        return
+    }
+    // First, as it ends the step before this one.
+    if !ready(mut s) { return }
+    let .Some(g) = s.session.add_group() else {
+        s.message = "$MAX_GROUPS groups is the limit"
+        return
+    }
+    arrange_groups(mut s, s.session.gathered(these), these, .Some(g))
+    select_group(mut s, g)
+    s.message = "${s.session.groups[g].name}: ${these.len()} ${if these.len() == 1 { "track" } else { "tracks" }}"
+}
+
+/// Puts tracks at the end of a group, or takes them out of the ones they are in, beside which they stay.
+pub fn put_in_group(mut s: State, these: Vec<u64>, group: Option<u64>) needs { Audio, std.sys.Stdio } {
+    let came = [i for i in these if s.session.tracks[i].group != group]
+    if came.is_empty() { return }
+    let name = s.session.tracks[came[0]].name.clone()
+    let order = if group is .Some(g) { s.session.entering(came, g) } else { s.session.leaving(came) }
+    if !regroup(mut s, order, came, group) { return }
+    let who = if came.len() == 1 { name } else { "${came.len()} tracks" }
+    s.message = if group is .Some(g) { "$who: now in ${s.session.groups[g].name}" } else { "$who: no longer in a group" }
+}
+
+/// Dissolves the group in the inspector, or takes the selected tracks out of theirs.
+pub fn ungroup(mut s: State) needs { Audio, std.sys.Stdio } {
+    let these = if s.group_shown() is .Some(g) { s.session.members(g) } else { s.chosen_tracks() }
+    put_in_group(mut s, these, .None)
+}
+
+/// Sends tracks past their group's strip straight to the master, or through it again.
+pub fn set_direct(mut s: State, these: Vec<u64>, on: bool) needs { Audio } {
+    for i in these {
+        if s.session.tracks[i].group is .None { continue }
+        s.session.tracks[i].direct = on
+        sync_route(s, i)
+    }
+}
+
+/// Switches all selected tracks, or the group in the inspector, to what the first of them is not.
+pub fn switch_chosen(mut s: State, solo: bool) needs { Audio } {
+    let on = if solo { !s.strip(s.strip_shown()).solo } else { !s.strip(s.strip_shown()).mute }
+    let these: Vec<u64> = if is_group(s.focus) { [s.focus] } else { s.chosen_tracks() }
+    for bus in these { edit_strip(mut s, bus) { mut t => if solo { t.solo = on } else { t.mute = on } } }
+}

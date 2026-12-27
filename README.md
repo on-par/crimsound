@@ -85,7 +85,7 @@ Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a
 | Space, Enter | Play or stop; go to the start |
 | R | Start or finish a take on every armed track (or the selected one) |
 | C, K | Loop, metronome |
-| M, S, A | Mute, solo and show the automation of the selected track |
+| M, S, A | Mute or solo the selected tracks or group, show the automation |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
@@ -97,6 +97,7 @@ Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a
 | Backspace, Delete | Delete the selected breakpoints or notes, or else the selected clips |
 | Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
+| Cmd+G, Shift+Cmd+G, Option+Cmd+G | Group the selected tracks, ungroup, fold or unfold the group |
 | Cmd+K | Musical typing on or off |
 | Cmd+J, V | With **Labs > Compose** on: type a request; talk while V is held |
 | Cmd+. | Panic: silence every note and controller |
@@ -121,7 +122,7 @@ Drag the bars between the inspector, the arrange view, the rack and the bottom p
 
 ## Racks and plugins
 
-Every strip has an effects rack, shown for the selected one: EQ, compressor, stereo delay and reverb, in that order. Each track has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
+Every strip has an effects rack, shown for the selected one: EQ, compressor, stereo delay and reverb, in that order. Each track and each [group](#groups) has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
 
 - **EQ**: low shelf, mid bell, high shelf and a high-pass (**HPF**) of 12 or 24 dB per octave. Drag the nodes on the curve for frequency and gain, with Shift or the wheel for Q. Double-click a node to flatten its band, or to switch the high-pass.
 - **Delay**: **Link L+R** off gives each side its own time, and the note button beside a time makes it follow the tempo, from 1/32 to 1/2 with dotted and triplet lengths. **Hi Cut** darkens the repeats.
@@ -144,6 +145,22 @@ Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). P
 ## Tracks
 
 Double-click a track's name to rename it, and drag its header to another place. The buttons in the header of the selected track move, duplicate and delete it, together with its clips, sends, automation and plugins; each is one undo step. The last track cannot be deleted.
+
+Click a header to select its track. Cmd-click adds or takes away one, Shift-click selects all up to there. Mute, solo, dragging and grouping then act on all of them.
+
+### Groups
+
+**Track > Group Tracks** (Cmd+G) puts the selected tracks, audio and MIDI alike, into a group with a strip of its own: fader, pan, mute, solo, meter, rack, plugins, sends and automation. Compress the group and you compress the sum of its tracks, while each keeps its own notes, clips and effects.
+
+- The arrow in the group's row folds its tracks away, in the timeline and in the mixer. That changes only what you see.
+- Click the group's row or its strip to see it in the inspector and the rack. Double-click its name to rename it, drag its row to move all of it.
+- To add a track, drag it between the group's tracks, or choose the group in the track's inspector under **Group**. To take it out, drag it away or choose **None**.
+- **Output** in a track's inspector says where it goes: through the **Group**, or straight to the **Master**. A track that goes to the master stays in the group's place on screen, but the group's fader, effects and mute do not touch it.
+- A track's own sends to the returns work either way, and leave before the group's fader and effects. Muting the group silences the tracks that go through it, their sends too.
+- Solo on a track lets it be heard through its group. Solo on a group plays all its tracks, also those that go straight to the master.
+- **Ungroup** (Shift+Cmd+G) keeps the tracks and sends them to the master again. The group's own settings go with it.
+
+There can be 16 groups, and none inside another.
 
 A clip of more than 10 seconds is played from its file, read ahead of the playhead, so its length costs no memory; shorter ones are held in memory. Keep the files where they are while the project is open.
 
@@ -174,7 +191,7 @@ Drag along the strip above the ruler to set the loop, and the ruler itself to mo
 
 ## Automation
 
-**Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
+**Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. A group's lanes lie below its row. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 
 - Click in a lane to add a breakpoint, double-click one to delete it. Drag it to move it, on the grid unless Shift is held.
 - Drag over an empty part to select several breakpoints, or Shift-click them, then drag, delete or, with Option, copy them together.

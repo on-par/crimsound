@@ -1,0 +1,103 @@
+/// Groups of tracks. A group is a strip and a bus of its own between its tracks and the master. Its tracks keep all they
+/// have, and each goes through the group or, if it is `direct`, straight to the master.
+///
+/// The tracks of a group stand side by side in `Session.tracks`, and every group has at least one. Whatever moves tracks
+/// or takes them away calls `tidy_groups`.
+namespace daw
+
+pub fn is_group(bus: u64) -> bool { bus >= GROUP_BUS && bus < MASTER_BUS }
+
+pub fn Session.has_group(s: Session, g: u64) -> bool { g < s.groups.len() && s.groups[g].uid != 0 }
+
+/// The places of a group's tracks.
+pub fn Session.members(s: Session, g: u64) -> Vec<u64> { [i for i in 0..s.tracks.len() if s.tracks[i].group == .Some(g)] }
+
+/// The group whose first track this is.
+pub fn Session.group_at(s: Session, track: u64) -> Option<u64> {
+    let own = s.tracks[track].group
+    if track > 0 && own.is_some() && s.tracks[track - 1].group == own { .None } else { own }
+}
+
+/// The group a track is heard through.
+pub fn Session.through(s: Session, track: u64) -> Option<u64> { if s.tracks[track].direct { .None } else { s.tracks[track].group } }
+
+/// Whether a track is out of sight because its group is folded.
+pub fn Session.hides(s: Session, track: u64) -> bool { if s.tracks[track].group is .Some(g) { s.groups[g].folded } else { false } }
+
+/// A new group without tracks yet, or nothing if there are too many.
+pub fn Session.add_group(mut s: Session) -> Option<u64> {
+    let place = s.groups.len()
+    for g in 0..s.groups.len() { if !s.has_group(g) { place = g; break } }
+    if place >= MAX_GROUPS { return .None }
+    let n: u64 = 1
+    let names = [g.name.clone() for g in s.groups if g.uid != 0]
+    while names.contains("Group $n") { n += 1 }
+    let fresh = Track { name: "Group $n", uid: s.next_uid, sends: Vec.filled<Send>(s.auxes.len(), Send {}) }
+    s.next_uid += 1
+    if place == s.groups.len() { s.groups.push(fresh) } else { s.groups[place] = fresh }
+    .Some(place)
+}
+
+/// Puts a track into a group, through which it is heard then, or takes it out of the one it is in.
+pub fn Track.enter(mut t: Track, group: Option<u64>) {
+    if t.group == group { return }
+    t.group = group
+    t.direct = false
+}
+
+/// Tracks that stand apart from the others of their group leave it, and a group without tracks goes.
+pub fn tidy_groups(mut s: Session) {
+    let seen: Vec<u64> = []
+    let last: Option<u64> = .None
+    for t in mut s.tracks {
+        if t.group is .Some(g) {
+            if last != t.group {
+                if seen.contains(g) || g >= s.groups.len() || s.groups[g].uid == 0 { t.enter(.None) } else { seen.push(g) }
+            }
+        }
+        last = t.group
+    }
+    for g in 0..s.groups.len() { if !seen.contains(g) { s.groups[g] = Track { name: "" } } }
+    while !s.groups.is_empty() && s.groups[s.groups.len() - 1].uid == 0 { let _ = s.groups.pop() ?? Track { name: "" } }
+}
+
+/// The order of tracks, by their places now, in which `these` follow each other, the first where it is. None of them is
+/// between two tracks of another group then: they go after it.
+pub fn Session.gathered(s: Session, these: Vec<u64>) -> Vec<u64> {
+    let own = [i for i in 0..s.tracks.len() if these.contains(i)]
+    if own.is_empty() { return [i for i in 0..s.tracks.len()] }
+    let at = own[0]
+    if s.tracks[at].group is .Some(g) {
+        let all = s.members(g)
+        if all[0] < at { at = all[all.len() - 1] + 1 }
+    }
+    let out = [i for i in 0..at if !own.contains(i)]
+    for i in own { out.push(i) }
+    for i in at..s.tracks.len() { if !own.contains(i) { out.push(i) } }
+    out
+}
+
+/// The same with tracks at the end of a group.
+pub fn Session.entering(s: Session, these: Vec<u64>, group: u64) -> Vec<u64> {
+    let own = [i for i in s.members(group) if !these.contains(i)]
+    let out: Vec<u64> = []
+    for i in 0..s.tracks.len() {
+        if !these.contains(i) { out.push(i) }
+        if !own.is_empty() && i == own[own.len() - 1] { for k in these { out.push(k) } }
+    }
+    // They are all the group has.
+    if own.is_empty() { s.gathered(these) } else { out }
+}
+
+/// The same with tracks taken out of their groups: one that had others of its group on both sides goes behind them.
+pub fn Session.leaving(s: Session, these: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.tracks.len() {
+        let .Some(g) = s.tracks[i].group else { out.push(i); continue }
+        let left = [k for k in s.members(g) if !these.contains(k)]
+        let amid = !left.is_empty() && these.contains(i) && i > left[0] && i < left[left.len() - 1]
+        if !amid { out.push(i) }
+        if !left.is_empty() && i == left[left.len() - 1] { for k in these { if k > left[0] && k < i && s.tracks[k].group == .Some(g) { out.push(k) } } }
+    }
+    out
+}

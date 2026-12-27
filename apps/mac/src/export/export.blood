@@ -48,21 +48,37 @@ priv fn State.has_clips(s: State, track: u64) -> bool {
     false
 }
 
-/// The buses worth a file of their own: tracks with clips, and the returns they feed, as far as mute
-/// and solo let them be heard. They sum to what goes into the master: with a return soloed, its
-/// tracks still feed it but are not heard themselves, so they get no file.
-priv fn State.stem_buses(s: State) -> Vec<u64> {
+/// The buses worth a file of their own: tracks with clips, the groups that some go through, which stand for those, and
+/// the returns they feed, as far as mute and solo let them be heard. They sum to what goes into the master: with a return
+/// soloed, its tracks still feed it but are not heard themselves, so they get no file. `hear` in the engine's buses.c
+/// has the same rules.
+pub fn State.stem_buses(s: State) -> Vec<u64> {
     let solo = false
     for t in s.session.tracks { solo = solo || t.solo }
-    let open = [i for i in 0..s.session.tracks.len() if !s.session.tracks[i].mute && (!solo || s.session.tracks[i].solo) && s.has_clips(i)]
+    for g in s.session.groups { solo = solo || g.solo }
+    // Whether a track is soloed, by itself or with its group.
+    let own = [t.solo || if t.group is .Some(g) { s.session.groups[g].solo } else { false } for t in s.session.tracks]
+    let muted = [t.mute || (!t.direct && if t.group is .Some(g) { s.session.groups[g].mute } else { false }) for t in s.session.tracks]
+    let open = [i for i in 0..s.session.tracks.len() if !muted[i] && (!solo || own[i]) && s.has_clips(i)]
     let aux_solo = false
     for a in s.session.auxes { aux_solo = aux_solo || a.solo }
-    let found = [i for i in open if !aux_solo || s.session.tracks[i].solo]
+    let found: Vec<u64> = []
+    // What feeds the returns: the open tracks, and the groups they go through.
+    let feeds = open.clone()
+    for i in open {
+        let .Some(g) = s.session.through(i) else { if !aux_solo || own[i] { found.push(i) }; continue }
+        let bus = GROUP_BUS + g
+        if !feeds.contains(bus) { feeds.push(bus) }
+        // A solo of one of its tracks, heard or not, keeps a group going to the master beside a soloed return.
+        let picked = s.session.groups[g].solo
+        for k in s.session.members(g) { picked = picked || (s.session.tracks[k].solo && !s.session.tracks[k].direct) }
+        if (!aux_solo || picked) && !found.contains(bus) { found.push(bus) }
+    }
     for a in 0..s.session.auxes.len() {
         if s.session.auxes[a].mute || (aux_solo && !s.session.auxes[a].solo) { continue }
         let fed = false
-        for k in open {
-            let t = s.session.tracks[k]
+        for k in feeds {
+            let t = s.strip(k)
             fed = fed || t.sends[a].db > DB_FLOOR || t.lane_of(Target { kind: SEND, param: a.to_u32() }).is_some()
         }
         if fed { found.push(AUX_BUS + a) }

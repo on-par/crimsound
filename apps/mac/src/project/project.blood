@@ -33,6 +33,10 @@ pub fn session_text(s: State) -> str {
     p.snap = ""
     p.master_show_auto = false
     for t in mut p.auxes { t.show_auto = false }
+    for t in mut p.groups {
+        t.show_auto = false
+        t.folded = false
+    }
     p.roll = RollFile {}
     for t in mut p.tracks {
         t.show_auto = false
@@ -40,6 +44,7 @@ pub fn session_text(s: State) -> str {
     }
     for i in 0..p.tracks.len() { name_states(mut p.tracks[i].inserts, s.session.tracks[i].inserts) }
     for i in 0..p.auxes.len() { name_states(mut p.auxes[i].inserts, s.session.auxes[i].inserts) }
+    for g in 0..p.groups.len() { name_states(mut p.groups[g].inserts, s.session.groups[g].inserts) }
     name_states(mut p.master_inserts, s.session.master.inserts)
     std.json.encode(p)
 }
@@ -57,6 +62,7 @@ pub fn project_text(s: State) -> str {
     // A pass that is still being recorded is saved as far as it has come, and goes on.
     for i in 0..s.session.tracks.len() { save_passes(mut p.tracks[i].autos, s.session.tracks[i].autos) }
     for i in 0..s.session.auxes.len() { save_passes(mut p.auxes[i].autos, s.session.auxes[i].autos) }
+    for g in 0..s.session.groups.len() { save_passes(mut p.groups[g].autos, s.session.groups[g].autos) }
     save_passes(mut p.master_autos, s.session.master.autos)
     write_project(p)
 }
@@ -76,6 +82,7 @@ pub fn parts_of(s: State) -> Parts {
         t.name = ""
         t.show_auto = false
         t.show_takes = false
+        t.folded = false
         // Plugins see to themselves; only whether there is an instrument counts here.
         for x in mut t.inserts { x.state = "" }
         strips[bus] = std.json.encode(t)
@@ -108,6 +115,7 @@ priv fn take_project(mut s: State, p: ProjectFile, move place: Project) -> u64 n
     s.loaded.clear()
     s.meters = new_meters()
     s.selected_track = 0
+    s.arrange.beside.clear()
     select_clip(mut s, .None)
     s.arrange.board = Board {}
     s.session.take_transport(p)
@@ -134,7 +142,9 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } f
     cancel_arrivals(mut s)
     let old = std.mem.take(mut s.session.tracks)
     let picked_uid = old[s.selected_track].uid
-    let focus_uid = if s.focus < AUX_BUS { old[s.focus].uid } else { 0 }
+    let focus_uid = if s.focus < AUX_BUS || is_group(s.focus) { if s.focus < AUX_BUS { old[s.focus].uid } else { s.session.groups[s.focus - GROUP_BUS].uid } } else { 0 }
+    let beside = [old[i].uid for i in s.arrange.beside if i < old.len()]
+    let groups = std.mem.take(mut s.session.groups)
     let returns = std.mem.take(mut s.session.auxes)
     let master = std.mem.replace(mut s.session.master, Track { name: "Master" })
     take_strips(mut s, p)
@@ -144,6 +154,11 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } f
     for i in 0..s.session.tracks.len() {
         if s.session.tracks[i].uid == picked_uid { s.selected_track = i }
         if s.session.tracks[i].uid == focus_uid { s.focus = i }
+    }
+    s.arrange.beside = [i for i in 0..s.session.tracks.len() if i != s.selected_track && beside.contains(s.session.tracks[i].uid)]
+    if is_group(s.focus) {
+        s.focus = s.selected_track
+        for g in 0..s.session.groups.len() { if s.session.groups[g].uid == focus_uid { s.focus = GROUP_BUS + g } }
     }
     for i in 0..s.session.tracks.len() {
         s.session.tracks[i].arm = before[i].arm
@@ -156,6 +171,14 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } f
         s.session.auxes[i].show_auto = returns[i].show_auto
         take_seats(mut seats, returns[i], AUX_BUS + i)
     }
+    for g in 0..groups.len() {
+        // A group keeps its place, so another one there is a new one.
+        if s.session.has_group(g) && s.session.groups[g].uid == groups[g].uid {
+            s.session.groups[g].show_auto = groups[g].show_auto
+            s.session.groups[g].folded = groups[g].folded
+        }
+        take_seats(mut seats, groups[g], GROUP_BUS + g)
+    }
     s.session.master.show_auto = master.show_auto
     take_seats(mut seats, master, MASTER_BUS)
     let _ = take_clips(mut s, p)
@@ -165,7 +188,6 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } f
 
     s.selected_track = std.num.min(s.selected_track, s.session.tracks.len() - 1)
     if s.focus < AUX_BUS && s.focus >= s.session.tracks.len() { s.focus = s.selected_track }
-    s.first_strip = std.num.min(s.first_strip, s.session.tracks.len() - 1)
     let kept = match s.arrange.selected {
         .Some(.Audio { ix }) => ix < s.session.clips.len()
         .Some(.Midi { ix }) => ix < s.session.midi_clips.len()

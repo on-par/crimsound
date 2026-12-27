@@ -32,7 +32,7 @@ pub fn draw_inspector(s: State, mut v: ui.View<Msg>) {
         draw_pan(s, bus, s.inner(), mut v)
         if bus != MASTER_BUS { v.row("buttons", ui.Box { h: .Fixed { pt: 18.0 }, gap: 2.0 }) { mut v => strip_buttons(t, bus, s.inner(), mut v) } }
         // Whatever height is left, up to a fader's most useful length.
-        let above = 26.0 + ROUTING_H + if bus < AUX_BUS { 20.0 } else { 0.0 } + slots_height(SLOT_TALL) + 26.0 + PAN_H + if bus == MASTER_BUS { MASTERING_H } else { t.sends.len().to_f32() * (SEND_TALL + 4.0) + 14.0 + 18.0 }
+        let above = 26.0 + ROUTING_H + if bus < AUX_BUS { TRACK_ROUTING_H } else { 0.0 } + slots_height(SLOT_TALL) + 26.0 + PAN_H + if bus == MASTER_BUS { MASTERING_H } else { t.sends.len().to_f32() * (SEND_TALL + 4.0) + 14.0 + 18.0 }
         let h = std.f32.clamp(s.window_h - TOP_H - STATUS_H - 2.0 - 20.0 - 13.0 - above - 66.0, 60.0, 260.0)
         v.row("strip", ui.Box { h: .Fixed { pt: h } }) { mut v =>
             v.space()
@@ -44,11 +44,13 @@ pub fn draw_inspector(s: State, mut v: ui.View<Msg>) {
 }
 
 priv const ROUTING_H: f32 = 3.0 * 18.0 + 4.0
+/// The record offset and the group, which only tracks have.
+priv const TRACK_ROUTING_H: f32 = 40.0
 
 /// Where the strip's sound comes from and goes.
 priv fn draw_routing(s: State, t: Track, bus: u64, mut v: ui.View<Msg>) {
     v.col("routing", ui.Box { gap: 2.0 }) { mut v =>
-        let input = if bus == MASTER_BUS { "Tracks and returns" } else if bus >= AUX_BUS { "Sends" } else { "" }
+        let input = if bus == MASTER_BUS { "Tracks, groups, returns" } else if is_group(bus) { s.tracks_said(bus - GROUP_BUS) } else if bus >= AUX_BUS { "Sends" } else { "" }
         if t.is_midi() { draw_midi_input(s, t, bus, mut v) } else if bus < AUX_BUS { draw_audio_input(s, t, bus, mut v) } else { route(mut v, "input", "Input", input) }
         if t.is_midi() {
             let name = if t.insert_in(INSTRUMENT_SLOT) is .Some(ix) { t.inserts[ix].name.clone() } else { "CrimSound Poly16" }
@@ -56,12 +58,38 @@ priv fn draw_routing(s: State, t: Track, bus: u64, mut v: ui.View<Msg>) {
         } else if bus >= AUX_BUS {
             route(mut v, "format", "Format", "Stereo, 32-bit float")
         }
-        route(mut v, "output", "Output", if bus == MASTER_BUS { "Default device" } else { "Master" })
         if bus < AUX_BUS {
+            draw_group_choice(s, t, bus, mut v)
             let ms = s.record.offset_ms
             let text = if ms == 0.0 { "0 ms" } else { "${std.text.fmt_f32_fixed(ms.abs(), 0)} ms ${if ms > 0.0 { "earlier" } else { "later" }}" }
             value_bar(mut v, "offset", "Record offset", "Record offset", text, Bar { ratio: (ms / OFFSET_MOST + 1.0) * 0.5, home: 0.5, from: 0.5, w: s.inner() }) { r => Msg.Record(.RecordOffset { ms: std.f32.round((r * 2.0 - 1.0) * OFFSET_MOST) }) }
-        }
+        } else { route(mut v, "output", "Output", if bus == MASTER_BUS { "Default device" } else { "Master" }) }
+    }
+}
+
+/// What goes into a group: "3 tracks, 1 past it".
+priv fn State.tracks_said(s: State, group: u64) -> str {
+    let all = s.session.members(group)
+    let past: u64 = 0
+    for i in all { if s.session.tracks[i].direct { past += 1 } }
+    let through = all.len() - past
+    "$through ${if through == 1 { "track" } else { "tracks" }}${if past > 0 { ", $past past it" } else { "" }}"
+}
+
+/// The group a track is in, and whether its sound goes through it or straight to the master.
+priv fn draw_group_choice(s: State, t: Track, track: u64, mut v: ui.View<Msg>) {
+    let label = v.style(ink(10.5, ui.FACE_MEDIUM, MUTED, .Left))
+    let w = s.inner() - 51.0
+    v.row("group", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
+        v.text_box("label", "Group", .Fixed { pt: 48.0 }, .Fixed { pt: 14.0 }, label)
+        dropdown(s, mut v, "which", "Group", if t.group is .Some(g) { s.session.groups[g].name.clone() } else { "None" }, false, w, 17.0, .TrackGroup { track })
+    }
+    let .Some(g) = t.group else { route(mut v, "output", "Output", "Master"); return }
+    v.row("output", ui.Box { h: .Fixed { pt: 18.0 }, gap: 3.0, align: .Center }) { mut v =>
+        v.text_box("label", "Output", .Fixed { pt: 48.0 }, .Fixed { pt: 14.0 }, label)
+        let half = (w - 3.0) * 0.5
+        small_chip(mut v, "through", "Group", !t.direct, group_color(g), half, 16.0, .Tracks(.Direct { track, on: false }))
+        small_chip(mut v, "direct", "Master", t.direct, LIT, half, 16.0, .Tracks(.Direct { track, on: true }))
     }
 }
 

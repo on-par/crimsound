@@ -17,13 +17,18 @@ pub fn sync_regions(s: daw.Session, ids: Vec<i32>, i: u64) needs { Engine } {
     let _ = Engine.set_regions(i.to_u32(), regions.view_of(), ramps.view_of())
 }
 
+priv fn sync_sends(t: daw.Track, bus: u64) needs { Engine } {
+    for a in 0..daw.MAX_AUXES {
+        if a < t.sends.len() { Engine.set_send(bus.to_u32(), a.to_u32(), daw.gain_of(t.sends[a].db), flag(t.sends[a].pre)) } else { Engine.set_send(bus.to_u32(), a.to_u32(), 0.0, 0) }
+    }
+}
+
 priv fn sync_track(s: daw.Session, ids: Vec<i32>, i: u64) needs { Engine } {
     let bus = i.to_u32()
     let t = s.tracks[i]
     sync_bus(t, i, s.bpm)
-    for a in 0..daw.MAX_AUXES {
-        if a < t.sends.len() { Engine.set_send(bus, a.to_u32(), daw.gain_of(t.sends[a].db), flag(t.sends[a].pre)) } else { Engine.set_send(bus, a.to_u32(), 0.0, 0) }
-    }
+    sync_sends(t, i)
+    Engine.set_route(bus, daw.engine_group(t), flag(!t.direct))
     Engine.set_synth(bus, t.synth)
     let _ = Engine.set_instrument(bus, daw.instrument_of(t))
     sync_regions(s, ids, i)
@@ -37,8 +42,9 @@ priv fn clear_bus(bus: u64) needs { Engine } {
     let unused = daw.Track { name: "" }
     sync_bus(unused, bus, 120.0)
     let _ = Engine.set_autos(bus.to_u32(), [], [])
+    if bus < daw.AUX_BUS || daw.is_group(bus) { sync_sends(unused, bus) }
     if bus >= daw.AUX_BUS { return }
-    for a in 0..daw.MAX_AUXES { Engine.set_send(bus.to_u32(), a.to_u32(), 0.0, 0) }
+    Engine.set_route(bus.to_u32(), daw.NO_GROUP, 0)
     let _ = Engine.set_instrument(bus.to_u32(), daw.NO_INSTRUMENT)
     let _ = Engine.set_regions(bus.to_u32(), [], [])
     let _ = Engine.set_notes(bus.to_u32(), [], [])
@@ -53,6 +59,12 @@ pub fn sync_engine(s: daw.Session, ids: Vec<i32>) needs { Engine } {
     let _ = Engine.set_tempos(daw.engine_tempos(s).view_of())
     for i in 0..daw.MAX_TRACKS { if i < s.tracks.len() { sync_track(s, ids, i) } else { clear_bus(i) } }
     for a in 0..daw.MAX_AUXES { if a < s.auxes.len() { sync_bus(s.auxes[a], daw.AUX_BUS + a, s.bpm) } else { clear_bus(daw.AUX_BUS + a) } }
+    for g in 0..daw.MAX_GROUPS {
+        if s.has_group(g) {
+            sync_bus(s.groups[g], daw.GROUP_BUS + g, s.bpm)
+            sync_sends(s.groups[g], daw.GROUP_BUS + g)
+        } else { clear_bus(daw.GROUP_BUS + g) }
+    }
     sync_bus(s.master, daw.MASTER_BUS, s.bpm)
     Engine.set_limiter(s.limiter)
     sync_loop(s)

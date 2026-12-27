@@ -1,0 +1,79 @@
+/// Punching in and out: which part of a take is kept, and where the transport begins and ends around it.
+namespace daw
+
+/// What a take keeps, in frames on the timeline, and where it stops by itself. Only pre-roll without a punch leaves
+/// `to` open.
+@derive(Copy, Eq)
+pub struct Punch { from: u64, to: u64 = std.u64.MAX, stop: u64 = std.u64.MAX }
+
+/// The lengths of pre-roll and post-roll that are offered, in bars.
+pub const ROLL_BARS: [u64; 4] = [0, 1, 2, 4]
+
+/// What a take that starts now keeps, and where the transport has to begin for it.
+pub fn State.take_plan(s: State) -> (u64, Option<Punch>) {
+    let here = s.engine.position
+    let playing = s.engine.playing != 0
+    let before = s.session.preroll * BAR_TICKS
+    if !s.session.punch_on {
+        if before == 0 || playing || here == 0 { return (here, .None) }
+        return (s.frames_of(s.ticks_at(here).saturating_sub(before)), .Some(Punch { from: here }))
+    }
+    let (from, to) = (s.bar_start(s.session.punch_from), s.bar_start(s.session.punch_to))
+    // A recording that is put earlier has to go on for as much longer.
+    let late = std.num.max((s.record.offset_ms * 48.0).round().to_i64(), 0).to_u64()
+    let punch = Punch { from, to, stop: std.num.max(s.bar_start(s.session.punch_to + s.session.postroll), to + late) }
+    let at = if playing && here < to { here } else if before > 0 { s.bar_start(s.session.punch_from.saturating_sub(s.session.preroll)) } else if here < to { here } else { from }
+    (at, .Some(punch))
+}
+
+/// Whether a take goes round in the loop. A punch that reaches out of the loop is recorded straight through.
+pub fn State.punch_fits_loop(s: State) -> bool { !s.session.punch_on || (s.session.punch_from >= s.session.loop_from && s.session.punch_to <= s.session.loop_to) }
+
+/// The part of a pass at `place` and `frames` long that is kept, as from and to on the timeline. A take without a
+/// punch keeps all of it, but for the pre-roll of the first pass.
+pub fn Punch.keeps(p: Punch, place: u64, frames: u64, first: bool) -> Option<(u64, u64)> {
+    let from = if first || p.to != std.u64.MAX { std.num.max(place, p.from) } else { place }
+    let to = std.num.min(place + frames, p.to)
+    if to < from + MIN_FRAMES { .None } else { .Some((from, to)) }
+}
+
+/// True if the take stopped before anything of it was to be kept.
+pub fn State.stopped_early(s: State) -> bool {
+    let .Some(p) = s.record.punch else { return false }
+    let (place, skip) = s.placed(s.engine.rec_start, s.engine.cycle_from, s.engine.cycle_to)
+    p.keeps(place, s.engine.rec_frames.saturating_sub(skip), true).is_none()
+}
+
+/// True once a take is past its punch and the post-roll. In a loop it goes on until it is stopped.
+pub fn State.punch_over(s: State) -> bool {
+    let .Some(p) = s.record.punch else { return false }
+    let e = s.engine
+    e.recording != 0 && e.count_in == 0 && e.cycle_to <= e.cycle_from && e.position >= p.stop
+}
+
+pub fn set_punch(mut s: State, from: u64, to: u64) {
+    if s.engine.recording != 0 {
+        s.message = "Stop recording before changing the punch"
+        return
+    }
+    s.session.punch_from = from
+    s.session.punch_to = to
+    s.session.punch_on = true
+    s.message = "Punch: ${bars_said(from, to)}"
+}
+
+pub fn bars_said(from: u64, to: u64) -> str { if to > from + 1 { "bars ${from + 1} to $to" } else { "bar $to" } }
+
+priv fn length_said(bars: u64) -> str { if bars == 0 { "None" } else if bars == 1 { "1 bar" } else { "$bars bars" } }
+
+/// The list on the punch strip.
+pub fn State.punch_rows(s: State) -> Vec<MenuRow> {
+    let p = s.session
+    let rows = [
+        MenuRow { text: "Punch In and Out", picked: p.punch_on, msg: .Transport(.TogglePunch) }
+        MenuRow { text: "Punch Where the Loop Is", picked: false, msg: .Transport(.PunchBars { from: p.loop_from, to: p.loop_to }) }
+    ]
+    for n in ROLL_BARS { rows.push(MenuRow { text: "Pre-roll: ${length_said(n)}", picked: p.preroll == n, msg: .Transport(.PreRoll { bars: n }), rule: n == 0 }) }
+    for n in ROLL_BARS { rows.push(MenuRow { text: "Post-roll: ${length_said(n)}", picked: p.postroll == n, msg: .Transport(.PostRoll { bars: n }), rule: n == 0 }) }
+    rows
+}

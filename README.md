@@ -97,7 +97,7 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 |---|---|
 | Space, Enter | Play or stop; go to the start |
 | R | Start or finish a take on every armed track (or the selected one) |
-| C, K | Loop, metronome |
+| C, O, K | Loop, punch, metronome |
 | B | Hear the reference song instead of the mix, and back |
 | M, S, A | Mute or solo the selected tracks or group, show the automation |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
@@ -247,6 +247,10 @@ When the output device goes away, changes its settings or another one becomes th
 Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations, lost input and lost events should all stay at 0.
 
 Drag along the strip above the ruler to set the loop, and the ruler itself to move the playhead. Drag an edge of the loop to move only that edge, or its middle to move all of it. With Shift held, a drag draws a new loop, also over the old one. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
+
+**Punch** (O) keeps only part of a take: the bars marked in red on the strip under the loop, which is dragged the same way. Start as early as you like; what you play there becomes a clip of just those bars, or a take of the clip that was there, crossfaded at both ends. The recorded file has all you played, so a clip's left edge, or the change between two takes, can be dragged out over what came before. MIDI is cut the same way: punched over a clip it becomes a take with the other bars as they were, and a note you hold into the punch sounds from there.
+
+A right click on the red strip, or the Transport menu, sets **pre-roll** and **post-roll**: playback begins up to four bars before the punch, or without one before the playhead, and goes on after the punch before it stops by itself. A punch inside the loop is recorded on every round, until you stop. One that reaches out of it is recorded straight through. The old clip is heard until the new take replaces it.
 
 ## Automation
 

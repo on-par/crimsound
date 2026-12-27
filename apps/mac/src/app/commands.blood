@@ -11,7 +11,7 @@ pub enum Act {
     Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Markers, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
     Freeze, BounceInPlace
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
-    Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, RemoveTempo, Typing, Panic, Compose, Talk
+    Play, Stop, Record, Rewind, Cycle, Punch, PreRoll, PostRoll, Click, CountIn, Compare, AddTempo, RemoveTempo, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
     Pointer, Scissors, Fade, Pencil
     NudgeLeft, NudgeRight, NudgeUp, NudgeDown, BarLeft, BarRight, OctaveUp, OctaveDown
@@ -21,7 +21,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 87] = [
+pub const COMMANDS: [Command; 90] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -76,6 +76,9 @@ pub const COMMANDS: [Command; 87] = [
     Command { act: .Record, id: "record", title: "Record", menu: "Transport", key: "r" }
     Command { act: .Rewind, id: "rewind", title: "Go to Start", menu: "Transport", key: "return" }
     Command { act: .Cycle, id: "loop", title: "Loop", menu: "Transport", key: "c", rule: true }
+    Command { act: .Punch, id: "punch", title: "Punch In and Out", menu: "Transport", key: "o" }
+    Command { act: .PreRoll, id: "pre-roll", title: "Pre-Roll", menu: "Transport" }
+    Command { act: .PostRoll, id: "post-roll", title: "Post-Roll", menu: "Transport" }
     Command { act: .Click, id: "metronome", title: "Metronome", menu: "Transport", key: "k" }
     Command { act: .CountIn, id: "count-in", title: "Count-In", menu: "Transport" }
     Command { act: .Compare, id: "compare", title: "Hear the Reference Song", menu: "Transport", key: "b" }
@@ -285,7 +288,7 @@ pub fn State.applies(s: State, act: Act) -> bool {
         .Freeze => !recording && s.group_shown().is_none()
         .BounceInPlace => !recording && s.session.tracks.len() < MAX_TRACKS
         .AddAudio | .AddMidi => !recording && s.session.tracks.len() < MAX_TRACKS
-        .Arm | .Cycle | .AddTempo => !recording
+        .Arm | .Cycle | .Punch | .AddTempo => !recording
         .Talk => !recording
         .Compare => s.session.reference.is_some()
         .RemoveTempo => !recording && s.session.tempo_mark(s.ticks_at(s.engine.position)).is_some()
@@ -303,7 +306,7 @@ pub fn State.ticked(s: State, act: Act) -> bool {
         .Markers => s.arrange.markers.shown
         .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes
         .Freeze => t.frozen != ""
-        .Cycle => s.session.loop_on, .Click => s.session.metronome, .CountIn => s.session.count_in, .Compare => s.compare.on, .Typing => s.typing
+        .Cycle => s.session.loop_on, .Punch => s.session.punch_on, .PreRoll => s.session.preroll > 0, .PostRoll => s.session.postroll > 0, .Click => s.session.metronome, .CountIn => s.session.count_in, .Compare => s.compare.on, .Typing => s.typing
         .Inspector => s.show_inspector, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .Diagnostics => s.show_hud
         _ => false
     }
@@ -324,7 +327,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })
         .Mute => .Tracks(.MuteChosen), .Solo => .Tracks(.SoloChosen), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track: s.strip_shown() }), .Takes => .Tracks(.ToggleTakes { track })
-        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
+        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Punch => .Transport(.TogglePunch), .PreRoll => .Transport(.PreRoll { bars: if s.session.preroll > 0 { 0 } else { 2 } }), .PostRoll => .Transport(.PostRoll { bars: if s.session.postroll > 0 { 0 } else { 2 } }), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
         .Compose => .Compose(.Write), .Talk => .Compose(.Talk { by_key: true })
         .Inspector => .Panels(.ToggleInspector), .Rack => .Panels(.ToggleRack), .Mixer => .Panels(.ToggleMixer), .Roll => .Roll(.Toggle), .Diagnostics => .Panels(.ToggleHud), .ResetPanes => .Panels(.ResetPanes)
         .ZoomIn => .Arrange(.Zoom { factor: 1.25 }), .ZoomOut => .Arrange(.Zoom { factor: 0.8 }), .ZoomFit => .Arrange(.ZoomFit)

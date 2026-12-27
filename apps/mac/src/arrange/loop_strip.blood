@@ -1,4 +1,4 @@
-/// The strip above the ruler: where the pointer takes hold of the loop, and what dragging does to it.
+/// The strips above the ruler: where the pointer takes hold of the loop or of the punch, and what dragging does to them.
 namespace daw
 
 /// What a press on the strip takes hold of. `New` is a loop drawn from there.
@@ -22,27 +22,42 @@ pub fn State.loop_grip_at(s: State, x: f32, draws: bool) -> LoopGrip {
     loop_grip(s.x_of(s.bar_start(s.session.loop_from)), s.x_of(s.bar_start(s.session.loop_to)), x)
 }
 
+/// Likewise for the punch.
+pub fn State.punch_grip_at(s: State, x: f32, draws: bool) -> LoopGrip {
+    if draws { return .New }
+    loop_grip(s.x_of(s.bar_start(s.session.punch_from)), s.x_of(s.bar_start(s.session.punch_to)), x)
+}
+
 /// What is being dragged, or else what is under the pointer.
-pub fn State.loop_held(s: State) -> Option<LoopGrip> { if s.drag is .Loop { grip, .. } { .Some(grip) } else { s.arrange.loop_hover } }
+pub fn State.loop_held(s: State) -> Option<LoopGrip> { if s.drag is .Loop { grip, punch, .. } && !punch { .Some(grip) } else { s.arrange.loop_hover } }
+pub fn State.punch_held(s: State) -> Option<LoopGrip> { if s.drag is .Loop { grip, punch, .. } && punch { .Some(grip) } else { s.arrange.punch_hover } }
 
 /// Takes a pointer event on the strip. Returns the bars the loop should have now, or nothing if it stays.
-pub fn loop_pointer(mut s: State, p: Pointer) -> Option<(u64, u64)> {
+pub fn loop_pointer(mut s: State, p: Pointer) -> Option<(u64, u64)> { strip_pointer(mut s, p, false) }
+
+/// Likewise on the punch strip.
+pub fn punch_pointer(mut s: State, p: Pointer) -> Option<(u64, u64)> { strip_pointer(mut s, p, true) }
+
+priv fn strip_pointer(mut s: State, p: Pointer, punch: bool) -> Option<(u64, u64)> {
+    let was = if punch { (s.session.punch_from, s.session.punch_to) } else { (s.session.loop_from, s.session.loop_to) }
+    let under = if punch { s.punch_grip_at(p.x, p.shift) } else { s.loop_grip_at(p.x, p.shift) }
     match p.kind {
         .Down => {
-            s.drag = .Loop { grip: s.loop_grip_at(p.x, p.shift), at: s.session.ticks_exact(s.frame_at(p.x)), from_x: p.x, from: s.session.loop_from, to: s.session.loop_to, moved: false }
+            s.drag = .Loop { grip: under, at: s.session.ticks_exact(s.frame_at(p.x)), from_x: p.x, from: was.0, to: was.1, moved: false, punch }
             .None
         }
         .Move => {
-            let .Loop { grip, at, from_x, from, to, moved } = s.drag else { return .None }
+            let .Loop { grip, at, from_x, from, to, moved, .. } = s.drag else { return .None }
             if !moved && (p.x - from_x).abs() <= DRAG_START { return .None }
-            s.drag = .Loop { grip, at, from_x, from, to, moved: true }
+            s.drag = .Loop { grip, at, from_x, from, to, moved: true, punch }
             let bars = dragged_loop(grip, from, to, at, s.session.ticks_exact(s.frame_at(p.x)), s.ticks_at(s.last_place()) / BAR_TICKS)
-            if s.session.loop_on && bars == (s.session.loop_from, s.session.loop_to) { .None } else { .Some(bars) }
+            if (if punch { s.session.punch_on } else { s.session.loop_on }) && bars == was { .None } else { .Some(bars) }
         }
         .Up => {
             s.drag = .Nothing
-            let inside = p.x >= 0.0 && p.x < s.arrange.lane_w && p.y >= 0.0 && p.y < LOOP_H
-            s.arrange.loop_hover = if inside { .Some(s.loop_grip_at(p.x, p.shift)) } else { .None }
+            let inside = p.x >= 0.0 && p.x < s.arrange.lane_w && p.y >= 0.0 && p.y < if punch { PUNCH_H } else { LOOP_H }
+            let hover: Option<LoopGrip> = if inside { .Some(under) } else { .None }
+            if punch { s.arrange.punch_hover = hover } else { s.arrange.loop_hover = hover }
             .None
         }
     }
@@ -71,20 +86,24 @@ pub fn dragged_loop(grip: LoopGrip, from: u64, to: u64, at: f64, now: f64, last:
 priv fn moved_bar(bar: u64, by: f64) -> u64 { nearest((bar * BAR_TICKS).to_f64() + by, BAR_TICKS) / BAR_TICKS }
 
 /// The loop, a line inside each edge to take hold of, and what is under the pointer in white.
-pub fn draw_loop(s: State, mut v: ui.View<Msg>) {
+pub fn draw_loop(s: State, mut v: ui.View<Msg>) { draw_region(s, (s.session.loop_from, s.session.loop_to), 0.0, LOOP_H, if s.session.loop_on { AMBER } else { 0x4b515c }, s.loop_held(), mut v) }
+
+/// The punch likewise, in red under it.
+pub fn draw_punch(s: State, mut v: ui.View<Msg>) { draw_region(s, (s.session.punch_from, s.session.punch_to), LOOP_H, PUNCH_H, if s.session.punch_on { CRIMSON } else { 0x3a3f48 }, s.punch_held(), mut v) }
+
+priv fn draw_region(s: State, bars: (u64, u64), top: f32, h: f32, tint: u32, held: Option<LoopGrip>, mut v: ui.View<Msg>) {
     // Bounded to just outside the view, as clips are.
-    let from = std.f32.max(s.x_of(s.bar_start(s.session.loop_from)), -8.0)
-    let to = std.f32.min(s.x_of(s.bar_start(s.session.loop_to)), s.arrange.lane_w + 8.0)
+    let from = std.f32.max(s.x_of(s.bar_start(bars.0)), -8.0)
+    let to = std.f32.min(s.x_of(s.bar_start(bars.1)), s.arrange.lane_w + 8.0)
     if to <= from { return }
-    let held = s.loop_held()
-    let color = rgb(if s.session.loop_on { AMBER } else { 0x4b515c })
-    fill(mut v, from, 1.0, to - from, LOOP_H - 2.0, if held == .Some(.Body) { ui.Color.over_srgb(color, rgb(0xffffff), 0.25) } else { color }, 3.0)
+    let color = rgb(tint)
+    fill(mut v, from, top + 1.0, to - from, h - 2.0, if held == .Some(.Body) { ui.Color.over_srgb(color, rgb(0xffffff), 0.25) } else { color }, 3.0)
     if to - from >= 14.0 {
-        fill(mut v, from + 3.0, 4.0, 1.5, LOOP_H - 8.0, rgb(WELL).with_alpha(0.7))
-        fill(mut v, to - 4.5, 4.0, 1.5, LOOP_H - 8.0, rgb(WELL).with_alpha(0.7))
+        fill(mut v, from + 3.0, top + h * 0.3, 1.5, h * 0.4, rgb(WELL).with_alpha(0.7))
+        fill(mut v, to - 4.5, top + h * 0.3, 1.5, h * 0.4, rgb(WELL).with_alpha(0.7))
     }
-    if held == .Some(.Left) { fill(mut v, from - 1.0, 0.0, 3.0, LOOP_H, rgb(0xffffff), 1.0) }
-    if held == .Some(.Right) { fill(mut v, to - 2.0, 0.0, 3.0, LOOP_H, rgb(0xffffff), 1.0) }
+    if held == .Some(.Left) { fill(mut v, from - 1.0, top, 3.0, h, rgb(0xffffff), 1.0) }
+    if held == .Some(.Right) { fill(mut v, to - 2.0, top, 3.0, h, rgb(0xffffff), 1.0) }
 }
 
 /// What hears the pointer on the strip. The clear surface is needed: an empty box is never hit.
@@ -100,4 +119,19 @@ priv fn loop_reply(s: State, ev: ui.InputEvent) -> ui.Reply<Msg> {
     let under: Option<LoopGrip> = match ev.kind { .Move => .Some(s.loop_grip_at(ev.x, ev.mods.shift)), .Leave => .None, _ => return .Pass }
     // Only when it changes, as with breakpoints.
     if under == s.arrange.loop_hover { .Pass } else { .Send(.Arrange(.HoverLoop { grip: under })) }
+}
+
+/// The same for the punch. A right click opens its list.
+pub fn draw_punch_hit(s: State, mut v: ui.View<Msg>) {
+    v.col("punch", ui.Box { h: .Fixed { pt: PUNCH_H } }) { mut v =>
+        v.rect("surface", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) })
+        v.on_input { move ev => punch_reply(s, ev) }
+    }
+}
+
+priv fn punch_reply(s: State, ev: ui.InputEvent) -> ui.Reply<Msg> {
+    if right_click(ev, .Punch) is .Some(m) { return .Send(m) }
+    if pointer_of(s, ev) is .Some(p) { return .Send(.Arrange(.PunchStrip { p })) }
+    let under: Option<LoopGrip> = match ev.kind { .Move => .Some(s.punch_grip_at(ev.x, ev.mods.shift)), .Leave => .None, _ => return .Pass }
+    if under == s.arrange.punch_hover { .Pass } else { .Send(.Arrange(.HoverPunch { grip: under })) }
 }

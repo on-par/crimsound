@@ -11,6 +11,11 @@ pub enum TransportMsg {
     ToggleCountIn
     Seek { frame: u64 }
     LoopBars { from: u64, to: u64 }
+    /// What a take keeps, and how many bars are played before and after it.
+    TogglePunch
+    PunchBars { from: u64, to: u64 }
+    PreRoll { bars: u64 }
+    PostRoll { bars: u64 }
     Bpm { value: f32 }
     /// A drag on the tempo, and by how many beats per minute it is from where it began.
     DragBpm { begins: bool, by: f32 }
@@ -40,7 +45,7 @@ priv fn set_bpm(mut s: State, mark: Option<u64>, value: f32) needs { Audio, std.
 /// True for messages that change nothing undo covers, or see to it themselves.
 pub fn TransportMsg.aside(m: TransportMsg) -> bool {
     match m {
-        .ToggleCountIn | .Seek { .. } => true
+        .ToggleCountIn | .Seek { .. } | .TogglePunch | .PunchBars { .. } | .PreRoll { .. } | .PostRoll { .. } => true
         _ => false
     }
 }
@@ -86,6 +91,19 @@ pub fn update_transport(mut s: State, move m: TransportMsg) needs { Audio, std.s
         }
         .Seek { frame } => seek(mut s, frame)
         .LoopBars { from, to } => if recording { s.message = "Stop recording before changing the loop" } else { s.session.loop_from = from; s.session.loop_to = to; s.session.loop_on = true; sync_loop(s) }
+        .TogglePunch => if recording { s.message = "Stop recording before changing the punch" } else {
+            s.session.punch_on = !s.session.punch_on
+            s.message = if s.session.punch_on { "Punch on: a take keeps ${bars_said(s.session.punch_from, s.session.punch_to)}" } else { "Punch off" }
+        }
+        .PunchBars { from, to } => set_punch(mut s, from, to)
+        .PreRoll { bars } => {
+            s.session.preroll = std.num.min(bars, MAX_ROLL_BARS)
+            s.message = if bars == 0 { "Pre-roll off" } else { "Pre-roll: a take begins $bars bar(s) before the punch, or before the playhead" }
+        }
+        .PostRoll { bars } => {
+            s.session.postroll = std.num.min(bars, MAX_ROLL_BARS)
+            s.message = if bars == 0 { "Post-roll off" } else { "Post-roll: a take plays on for $bars bar(s) after the punch" }
+        }
         .Bpm { value } => set_bpm(mut s, s.session.tempo_mark(s.ticks_at(s.engine.position)), value)
         .DragBpm { begins, by } => {
             if begins { s.dragged_bpm = s.tempo_here(); s.dragged_mark = s.session.tempo_mark(s.ticks_at(s.engine.position)) }

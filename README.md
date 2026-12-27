@@ -154,7 +154,9 @@ Double-click a track's name to rename it, and drag its header to another place. 
 
 Click a header to select its track. Cmd-click adds or takes away one, Shift-click selects all up to there. Mute, solo, dragging and grouping then act on all of them.
 
-Right-click, two-finger click or Control-click a header or a strip in the mixer for a menu of what applies to that track or [group](#groups): rename, duplicate, move, mute, solo, arm, its group, input, monitoring, automation and takes, or for a group ungroup and fold. The click selects the track, so the inspector and the rack show the rest of its settings. On one of several selected tracks, the menu has what acts on all of them.
+Right-click, two-finger click or Control-click a header or a strip in the mixer for a menu of what applies to that track or [group](#groups): rename, duplicate, move, mute, solo, arm, its colour and group, input, monitoring, automation and takes, or for a group ungroup, colour and fold. The click selects the track, so the inspector and the rack show the rest of its settings. On one of several selected tracks, the menu has what acts on all of them.
+
+The number in a track's header is on the track's colour. Click it, or the colour beside the name of a track or group in the inspector, to choose another one. With several tracks selected they all get it. The colour stays with the track wherever it moves, is saved with the project, and shows on the iPhone too.
 
 ### Groups
 

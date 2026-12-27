@@ -1,0 +1,59 @@
+namespace daw
+
+/// Compose, listening for a while already.
+priv fn listening() -> State {
+    let s = State.new()
+    s.settings.compose_on = true
+    s.compose.listening = true
+    s.engine.now_ms = 5000
+    assert !s.listened_enough()
+    s
+}
+
+test "what was heard is sent when the person stops, if they want that" {
+    let s = listening()
+    hear_words(mut s, "four bars at 92 BPM")
+    assert end_listening(mut s, 0) && !s.compose.listening && s.compose.text == "four bars at 92 BPM"
+    s.settings.compose_send = false
+    assert !end_listening(mut s, 0) && s.compose.typing
+}
+
+test "when its time is up the words stay, nothing is sent, and one can go on" {
+    let s = listening()
+    hear_words(mut s, "four bars")
+    s.engine.now_ms += LISTEN_MINUTES * 60_000 - 1
+    assert !s.listened_enough()
+    s.engine.now_ms += 1
+    assert s.listened_enough() && !s.listened_enough()
+    // The last words still come.
+    hear_words(mut s, "four bars at 92 BPM")
+    assert !end_listening(mut s, 0)
+    assert s.compose.text == "four bars at 92 BPM" && s.compose.goes_on && !s.compose.typing && s.message.contains("10 minutes")
+    s.compose.before = s.compose.text.clone()
+    hear_words(mut s, "with a bass")
+    assert s.compose.text == "four bars at 92 BPM with a bass"
+}
+
+test "without a limit it goes on listening" {
+    let s = listening()
+    s.settings.compose_listen = 0
+    s.engine.now_ms += 24 * 3_600_000
+    assert !s.listened_enough()
+}
+
+test "listening that breaks off keeps the words and sends nothing" {
+    for status in [ERR_SPEECH_CUT, ERR_NO_INPUT] {
+        let s = listening()
+        hear_words(mut s, "four bars")
+        assert !end_listening(mut s, status) && s.compose.text == "four bars" && s.compose.goes_on && s.message != ""
+    }
+    let s = listening()
+    assert !end_listening(mut s, ERR_SPEECH_MODEL) && s.compose.trouble && !s.compose.goes_on
+}
+
+test "the setting for how long is kept" {
+    let s = State.new()
+    assert s.settings.compose_listen == LISTEN_MINUTES
+    s.settings.compose_listen = 0
+    assert std.json.decode<Settings>(std.json.encode(s.settings))?.compose_listen == 0
+}

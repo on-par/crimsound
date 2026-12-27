@@ -1,0 +1,74 @@
+namespace daw
+
+/// A long request as a recognizer writes it, without a mark in it, that names a tempo at one of three places.
+priv fn long_request(start: str, middle: str, end: str) -> str {
+    "I want $start a warm lo-fi hip hop track with dusty drums that feel a little behind the beat and a mellow electric piano playing seventh chords in D minor $middle and a round bass that follows the kick for eight bars with 808s and four on the floor in the second part and then a simple melody on top that comes in after 4 bars something you could study to for 30 minutes with a little variation at the end of every four bars and maybe some reverb on the keys so it feels like a late night room $end"
+}
+
+test "a tempo in a long request is found at its start, in its middle and at its end" {
+    for said in ["at 92 BPM", "at ninety two BPM", "at 92 beats per minute", "with a tempo of 92", "92bpm", "at a tempo of around 92 BPM", "at 92 B P M", "BPM 92"] {
+        for text in [long_request(said, "", ""), long_request("", said, ""), long_request("", "", "and all of it $said")] {
+            let all = tempos_named(text)
+            assert all.len() == 1 && all[0].bpm == 92.0
+            assert tempo_said(text) == .Some(92.0)
+        }
+    }
+    assert tempos_named(long_request("", "", "")).is_empty()
+}
+
+test "tempos are read as people say and write them" {
+    let cases: Vec<(str, f64)> = [
+        ("set the tempo to one twenty", 120.0), ("one hundred and twenty BPM", 120.0), ("a hundred BPM", 100.0), ("one oh five bpm", 105.0), ("one twenty four BPM", 124.0), ("eighty-five BPM", 85.0)
+        ("a groove at 92.5 BPM.", 92.5), ("Tempo: 96", 96.0), ("tempo should be 140 BPM", 140.0), ("a 174 bpm jungle break", 174.0), ("90 BPM, 8 bars, in A minor", 90.0), ("a beat, 92-bpm", 92.0)
+        ("make it slower, 80 BPM", 80.0), ("not too fast, 80 BPM", 80.0), ("a bass over a 92 BPM beat", 92.0), ("eight bars of house at 124 BPM. The tempo is 124", 124.0), ("fifteen bars at 70 BPM", 70.0)
+    ]
+    for (text, bpm) in cases { assert tempo_said(text) == .Some(bpm) }
+}
+
+test "other numbers are no tempo" {
+    for text in ["808 drums for 64 bars", "a sad progression, 120 bars", "loop bars 41 to 48", "cut at 200 Hz", "tempo for 60 bars", "keep the tempo", "tempo 300", "12 BPM", "an 80s beat", "tempo 64 bars", ""] { assert tempos_named(text).is_empty() }
+}
+
+test "a tempo for a later place, one of several or one that is not wanted is left to the model" {
+    for text in [
+        "a slow verse and a chorus at 140 BPM", "tempo 140 at bar 9", "from bar 5 at 100 BPM", "start at 90 BPM and go to 120 BPM", "then speed up to 130 BPM", "it slows down to 70 BPM", "the outro 60 BPM"
+        "not 120 BPM", "don't make it 120 BPM", "it was 120 BPM", "faster than 120 BPM", "40 BPM faster", "80 or 90 BPM", "three versions, 80 BPM and 90 BPM"
+    ] { assert tempo_said(text).is_none() && !tempos_named(text).is_empty() }
+}
+
+test "a plan gets the tempo it misses, and one that was thought about stays" {
+    let missed = read_plan(r#"{"parts":[{"track":"Keys","bar":1,"bars":4,"chords":"Am"}]}"#)?
+    missed.with_tempo(120.0, 92.0)
+    assert missed.tempo == .Some(92.0)
+    let kept = read_plan(r#"{"tempo":120,"tempos":[{"bar":9,"bpm":100}],"parts":[{"track":"Keys","bars":4,"chords":"Am"}]}"#)?
+    kept.with_tempo(120.3, 92.0)
+    assert kept.tempo == .Some(92.0) && kept.tempos.len() == 1 && kept.tempos[0].bpm == 100.0
+    let halved = Plan { tempo: .Some(70.0) }
+    halved.with_tempo(120.0, 140.0)
+    assert halved.tempo == .Some(70.0)
+    let later = read_plan(r#"{"tempos":[{"bar":9,"bpm":140}]}"#)?
+    later.with_tempo(120.0, 140.0)
+    assert later.tempo.is_none()
+    let nothing = Plan { say: "It is in A minor." }
+    nothing.with_tempo(120.0, 92.0)
+    assert nothing.is_empty()
+    let two = Plan { versions: [Plan { tempo: .Some(120.0) }, Plan { tempo: .Some(80.0) }] }
+    two.with_tempo(120.0, 92.0)
+    assert two.versions[0].tempo == .Some(92.0) && two.versions[1].tempo == .Some(80.0) && two.tempo.is_none()
+}
+
+test "without a model a tempo in a long phrase is set too, and at a bar only there" {
+    assert read_phrase(long_request("", "at ninety two BPM", ""), "") is .Make { plan } && plan.tempo == .Some(92.0)
+    assert read_phrase("tempo ninety at bar 9", "") is .Make { plan } && plan.tempo.is_none() && plan.tempos[0].bar == 9.0 && plan.tempos[0].bpm == 90.0
+}
+
+test "both ways of asking tell the model to set a tempo that is named, and none is cut off" {
+    for rules in [compose_rules(), compose_tool_rules()] { assert rules.contains("A tempo that the request names is such a change") }
+    let long = "${"warm chords ".repeat(1000)}at 92 BPM"
+    assert long.len() < MAX_ASK && compose_request(Session.new(), Here { bar: 0 }, [], long).ends_with("at 92 BPM")
+}
+
+test "listening is over after its minutes, or never" {
+    assert !listen_over(10, 599_999) && listen_over(10, 600_000) && !listen_over(0, 100_000_000)
+    assert listen_choices().contains(LISTEN_MINUTES) && listen_choices().contains(0)
+}

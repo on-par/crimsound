@@ -143,6 +143,30 @@ uint32_t daw_app_take_pinch(DawPinch *out) {
     return out->scale != 1;
 }
 
+// Of the UI package, whose views know the right button, but whose window tells them of the left one only.
+uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+float blood_ui_ui_scale(uint64_t host);
+
+void daw_app_take_right_clicks(uint64_t window) {
+    static bool taken;
+    if (taken) return;
+    taken = true;
+    enum { DOWN = 4, UP = 5, RIGHT = 1 << 16 }; // as its host/ui_host_abi.h and window/core.blood have them
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+        if (e.type == NSEventTypeLeftMouseDown && !(e.modifierFlags & NSEventModifierFlagControl)) return e;
+        NSView *view = app_view(e.window);
+        // The window's own buttons lie over the view, and stay with macOS.
+        if (!view || ![[e.window.contentView.superview hitTest:e.locationInWindow] isDescendantOf:e.window.contentView]) return e;
+        DawPlace at = place_of(view, e.locationInWindow);
+        double unit = 16.0 / blood_ui_ui_scale(window);
+        // Let go at once: a menu opens on the press, and nothing is dragged with this button.
+        for (uint64_t kind = DOWN; kind <= UP; kind++) {
+            if (!blood_ui_post_event(window, kind, RIGHT, lround(at.x * unit), lround(at.y * unit))) daw_log("warn", "app.click", 0, "a right click was lost");
+        }
+        return nil;
+    }];
+}
+
 // Not modal, like the folder chooser.
 void daw_app_choose_audio(void) {
     @autoreleasepool {

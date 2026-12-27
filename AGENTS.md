@@ -37,8 +37,9 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `packages/remote-link` | The connection of a remote control, for the iPhone app and the test client: finding Macs, the keys, the encrypted link. It knows nothing of what the messages say | its own: `ffi/link.m` |
 | `packages/compose` | From words to music: what a model is told, how each provider is asked and answers, the plan that comes back, and putting it into a `Session`. No service, no keys, no C, no UI | |
 | `packages/mcp` | What an AI program and the Mac app say to each other over the Model Context Protocol: the messages, the list of tools, and what a call asks for. Text in, values out. No service, no C, no UI | |
+| `packages/listen` | What a speech recognizer has understood, kept over pauses and restarts. No Blood code: a header for the `speech.m` of both apps, tested by `make test-heard` | its own: `ffi/heard.h` |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_mac.h`, `mac.h`, `output.c`, `resample.c` |
-| `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
+| `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `strip_menu` (what a right click on a track or a group offers), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
 | `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing. `group_edit` has groups of tracks: choosing several, dragging, grouping | |
@@ -104,4 +105,5 @@ Tests go beside the code as `*_tests.blood`.
 - A `pub` method on another package's type cannot be called with a dot. Write a plain function.
 - Blood's UIKit host, `ui.ios.Surface` with `BloodViewController`, follows one finger. `View.on_drag` gets its moves in both directions, `v.scroll` only the vertical ones. `apps/ios/host/main.m` adds the pinch, as an event of its own.
 - The repository's root has no package, so there `blood build` needs the entry: `blood build daw.main`. `blood check` and `blood test` cover every app and package.
+- Blood's Mac window tells its views of the left button only. `daw_app_take_right_clicks` in `apps/mac/ffi/window.m` passes on right clicks, and clicks with Control as if they were right ones; in a view, `right_click` opens a list where the pointer is.
 - `blood guide list` has the language's documentation, offline. `blood map PATH --sig` prints what a file offers.

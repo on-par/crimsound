@@ -127,8 +127,9 @@ Drag the bars between the inspector, the arrange view, the rack and the bottom p
 
 ## Racks and plugins
 
-Every strip has an effects rack, shown for the selected one: EQ, compressor, stereo delay and reverb, in that order. Each track and each [group](#groups) has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
+Every strip has an effects rack, shown for the selected one: a guitar amp, EQ, compressor, stereo delay and reverb, in that order. The amp has a page of its own, behind **Amp** at the rack's left. Each track and each [group](#groups) has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
 
+- **Amp**: a guitar amp for audio and MIDI tracks alike, off at first. A click on a **Start** (Clean, Edge of Breakup, Crunch, Lead, Bass) gives a whole sound to turn from. **Drive** is a pedal in front of the amp, **Gain** drives its first tubes and **Master** its last. As they rise the sound breaks up more but stays about as loud: **Level** is for that. **Bass**, **Mid** and **Treble** lie before the last tubes and depend on each other, as in a real one. **Spring** is the amp's own reverb. A voice brings its usual cabinet unless you chose another; **Off** is for a cabinet of your own in a plugin after it. The voices are modelled, not captured from amps. Set the track's level so that it peaks around -12 dB: a louder guitar breaks up sooner.
 - **EQ**: eight bands: a high-pass (**HPF**) and a low-pass (**LPF**) of 12 or 24 dB per octave, a low and a high shelf, and four bells between them. Drag the nodes on the curve for frequency and gain, with Shift or the wheel for Q. Double-click a node to flatten its band, or to switch the high-pass or low-pass. The bars below the curve belong to the band whose chip is lit; a click on a chip or a node chooses another. **Preset** has a starting point for each kind of instrument, from **Lead Vocal** and **Kick** to **Distorted Guitar**, **Piano** and **Strings**. It sets every band, switches the EQ on and leaves the other effects alone; **Flat** undoes them all. Behind the curve is the sound itself: the grey line is what comes into the EQ, the blue area what goes out, so what lies between them is what the EQ does. Both are raised by 3 dB per octave towards the highs, so that music, which falls by about as much, lies level.
 - **Delay**: **Link L+R** off gives each side its own time, and the note button beside a time makes it follow the tempo, from 1/32 to 1/2 with dotted and triplet lengths. **Hi Cut** darkens the repeats.
 - **Reverb**: Room, Chamber, Hall, Cathedral, Plate or Spring. Choosing one switches the reverb on and gives it the decay, size, pre-delay and damping that belong to it; **Mix** stays, and a click on the lit one brings them back. **Decay** is the time to fall by 60 dB, **Size** the length of the reflections. In projects from before Decay existed, Size and its automation are turned into the decay they stood for.
@@ -152,6 +153,8 @@ Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). P
 Double-click a track's name to rename it, and drag its header to another place. The buttons in the header of the selected track move, duplicate and delete it, together with its clips, sends, automation and plugins; each is one undo step. The last track cannot be deleted.
 
 Click a header to select its track. Cmd-click adds or takes away one, Shift-click selects all up to there. Mute, solo, dragging and grouping then act on all of them.
+
+Right-click, two-finger click or Control-click a header or a strip in the mixer for a menu of what applies to that track or [group](#groups): rename, duplicate, move, mute, solo, arm, its group, input, monitoring, automation and takes, or for a group ungroup and fold. The click selects the track, so the inspector and the rack show the rest of its settings. On one of several selected tracks, the menu has what acts on all of them.
 
 ### Groups
 
@@ -300,7 +303,7 @@ With **MCP server** on too, Compose's page has **Let it work step by step**. The
 
 With **Compose from paired devices** on, the [iPhone app](#the-iphone-app) can send requests as well. Each uses your plan or key.
 
-Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
+Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Hold or tap V to talk, at most** on Compose's page. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
 
 Whoever composes is sent your words, the last few requests, and the track names, tempo and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 

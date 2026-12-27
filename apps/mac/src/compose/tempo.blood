@@ -1,0 +1,42 @@
+/// A tempo that the person has named is set, even if whoever composes has missed it.
+namespace daw
+
+/// The tempo that `said` names, if the song still has the one it had when that was asked. An answer to a question stands
+/// with what was asked before it. `from` is where the music begins, in ticks: behind a change of tempo it is that change
+/// which counts there, and which of the two was meant nobody can say.
+pub fn State.tempo_missed(s: State, said: str, from: u64) -> Option<f64> {
+    if s.session.bpm != s.compose.bpm_was { return .None }
+    for m in s.session.tempos { if m.at <= from { return .None } }
+    let words = said.clone()
+    if tempos_named(said).is_empty() {
+        let i = s.exchange_now() ?? return .None
+        if i == 0 || s.compose.log[i].fresh || s.compose.log[i - 1].stage != .Question { return .None }
+        words = s.compose.log[i - 1].said.clone()
+    }
+    let named = tempo_said(words) ?? return .None
+    if named.to_f32() == s.session.bpm { return .None }
+    for m in s.session.tempos { if m.bpm == named.to_f32() { return .None } }
+    .Some(named)
+}
+
+/// The first bar that a plan writes to, from 0.
+pub fn State.first_bar(s: State, plan: Plan) -> u64 {
+    if !plan.versions.is_empty() { return s.first_bar(plan.versions[0]) }
+    let first: Option<u64> = .None
+    for p in plan.parts {
+        let at = if p.bar >= 1.0 { std.f64.floor(p.bar).to_u64() - 1 } else { s.compose.bar }
+        first = .Some(std.num.min(first ?? at, at))
+    }
+    first ?? 0
+}
+
+/// The same for a program with tools, which has written its music by now. It is part of its step of undo.
+priv fn set_missed_tempo(mut s: State, said: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.compose.tools.step == 0 { return }
+    let bpm = s.tempo_missed(said, s.compose.wrote_from ?? 0) ?? return
+    let plan = Plan { tempo: .Some(bpm) }
+    let (before, shown) = (s.history.now_id, s.arrange.selected.clone())
+    if carry_out(mut s, s.compose.work, "Compose", .Write { plan: plan.clone(), bar: .Some(0) }).is_some() { return }
+    select_clip(mut s, shown)
+    if s.history.now_id != before { note_tool(mut s, plan_changes(plan, 0), false) }
+}

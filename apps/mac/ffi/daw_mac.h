@@ -12,6 +12,7 @@ enum {
     DAW_ERR_SPEECH_DENIED = -20050, // speech recognition is not allowed
     DAW_ERR_SPEECH_MODEL = -20051,  // this Mac cannot recognize speech by itself, or not now
     DAW_ERR_SPEECH_BUNDLE = -20052, // only the bundled app may ask to
+    DAW_ERR_SPEECH_CUT = -20053,    // it could not go on listening. What was heard until then is kept
     DAW_ERR_GATE_FOLDER = -20060, // the MCP socket's folder is not the user's own, or something else is in its place
     DAW_ERR_GATE_PATH = -20061,   // a socket's path has at most 103 bytes
     DAW_ERR_GATE_TAKEN = -20062,  // another CrimSound has it
@@ -43,6 +44,8 @@ typedef struct {
 int32_t daw_app_wake_fd(void);
 // How far fingers were spread since the last call, and where. False if they were not.
 uint32_t daw_app_take_pinch(DawPinch *out);
+// From now on the views of the window hear of right clicks, and of clicks with Control as if they were right ones.
+void daw_app_take_right_clicks(uint64_t window);
 void daw_app_lyric_open(const uint8_t *data, size_t len);
 int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
 void daw_app_sing_phrases(const uint8_t *data, size_t len);
@@ -160,6 +163,7 @@ int32_t daw_ask_key_has(const uint8_t *name, size_t name_len);
 // Speech to text on this Mac (speech.m). `terms` are words to expect, one to a line.
 enum { DAW_SPEECH_IDLE, DAW_SPEECH_ASKING, DAW_SPEECH_LISTENING, DAW_SPEECH_ENDING, DAW_SPEECH_DONE };
 int32_t daw_speech_start(const uint8_t *terms, size_t len);
+// It listens until it is told to stop, however long the person pauses.
 void daw_speech_stop(void);   // the last words are still understood, then it is done
 void daw_speech_cancel(void); // and forgets them
 int32_t daw_speech_hold(void); // stops when the key that is down now is let go, unless that is at once. 0 if the key only repeats

@@ -16,19 +16,22 @@ pub struct StripDsp {
     delay: DelayState = DelayState {}
     reverb: ReverbState = ReverbState {}
     tune: TuneState = TuneState {}
+    amp: AmpState = AmpState {}
     /// The EQ's other three bells, and its low-pass.
     bells: [Band; 3] = [Band {}, Band {}, Band {}]
     top: [Band; 2] = [Band {}, Band {}]
 }
 
 /// Runs one strip's rack in place on a block and returns the most gain reduction, in dB.
-/// `space` holds the lines of the tuning, delay and reverb, or is empty while the strip has never used them.
+/// `space` holds the lines of the tuning, the amp's spring, delay and reverb, or is empty while the strip has never used them.
 /// `scope` is empty, or takes both sides' mean before the EQ and then, `l.len()` further on, after it.
 /// Returns NaN after silencing the block and resetting the strip if the audio was not finite.
 pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f32], mut r: [f32], mut scope: [f32]) -> f32 {
     let p = rack.fx
     let eq = p.eq
-    if space.len() >= SPACE_LEN { run_tune(mut st.tune, p.tune, mut space[TUNE_AT..SPACE_LEN], mut l, mut r) }
+    if space.len() >= SPACE_LEN { run_tune(mut st.tune, p.tune, mut space[TUNE_AT..SPRING_AT], mut l, mut r) }
+    // The amp stands for what was recorded, so all that a mixer does to a recording comes after it.
+    run_amp(mut st.amp, p.amp, mut space, mut l, mut r)
     let n = l.len()
     let seen = scope.len() >= 2 * n
     if seen { for i in 0..n { scope[i] = (l[i] + r[i]) * 0.5 } }
@@ -76,8 +79,8 @@ priv struct Svf { a: f32 = 0.0, b: f32 = 0.0 }
 @repr(C) @derive(Copy)
 pub struct Band { hz: f32 = 0.0, db: f32 = 0.0, q: f32 = 0.0, l: Svf = Svf {}, r: Svf = Svf {} }
 
-@derive(Copy)
-priv struct Coefs { a1: f32, a2: f32, a3: f32, m0: f32, m1: f32, m2: f32 }
+@repr(C) @derive(Copy)
+priv struct Coefs { a1: f32 = 0.0, a2: f32 = 0.0, a3: f32 = 0.0, m0: f32 = 0.0, m1: f32 = 0.0, m2: f32 = 0.0 }
 
 /// Settings move once per this many frames.
 priv const EQ_STEP: u64 = 32
@@ -104,7 +107,7 @@ priv fn coefs(shape: Shape, hz: f32, db: f32, q: f32) -> Coefs {
 }
 
 /// How much a filter with these coefficients raises a frequency, in dB. For the UI, which draws it.
-priv fn Coefs.response_db(c: Coefs, hz: f32) -> f32 {
+priv fn raised_db(c: Coefs, hz: f32) -> f32 {
     let g = c.a2 / c.a1
     let k = (1.0 / c.a1 - 1.0) / g - g
     let w = std.f32.tan(std.f32.PI * hz / SAMPLE_RATE.to_f32()) / g
@@ -123,11 +126,11 @@ priv fn cut_q(stage: u64, slope: u32) -> f32 { if slope < 2 { 0.70710678 } else 
 pub fn FxParams.response_db(fx: FxParams, hz: f32) -> f32 {
     let p = fx.eq
     let cut: f32 = 0.0
-    for i in 0..fx.cut.slope.to_u64() { cut += coefs(.HighPass, fx.cut.hz, 0.0, cut_q(i, fx.cut.slope)).response_db(hz) }
-    for i in 0..fx.top.slope.to_u64() { cut += coefs(.LowPass, fx.top.hz, 0.0, cut_q(i, fx.top.slope)).response_db(hz) }
+    for i in 0..fx.cut.slope.to_u64() { cut += raised_db(coefs(.HighPass, fx.cut.hz, 0.0, cut_q(i, fx.cut.slope)), hz) }
+    for i in 0..fx.top.slope.to_u64() { cut += raised_db(coefs(.LowPass, fx.top.hz, 0.0, cut_q(i, fx.top.slope)), hz) }
     let b = fx.bells
-    for (at, db, q) in [(b.low_mid_hz, b.low_mid_db, b.low_mid_q), (b.high_mid_hz, b.high_mid_db, b.high_mid_q), (b.presence_hz, b.presence_db, b.presence_q)] { cut += coefs(.Peak, at, db, q).response_db(hz) }
-    cut + coefs(.LowShelf, p.low_hz, p.low_db, p.low_q).response_db(hz) + coefs(.Peak, p.mid_hz, p.mid_db, p.mid_q).response_db(hz) + coefs(.HighShelf, p.high_hz, p.high_db, p.high_q).response_db(hz)
+    for (at, db, q) in [(b.low_mid_hz, b.low_mid_db, b.low_mid_q), (b.high_mid_hz, b.high_mid_db, b.high_mid_q), (b.presence_hz, b.presence_db, b.presence_q)] { cut += raised_db(coefs(.Peak, at, db, q), hz) }
+    cut + raised_db(coefs(.LowShelf, p.low_hz, p.low_db, p.low_q), hz) + raised_db(coefs(.Peak, p.mid_hz, p.mid_db, p.mid_q), hz) + raised_db(coefs(.HighShelf, p.high_hz, p.high_db, p.high_q), hz)
 }
 
 @inline

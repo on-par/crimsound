@@ -52,6 +52,10 @@ pub struct Compose {
     held: bool = false
     held_at: u64 = 0
     let_go_at: u64 = 0
+    /// Since when it listens, or 0, for how many minutes it may, and whether they were over.
+    listens_at: u64 = 0
+    listens_for: u64 = daw.LISTEN_MINUTES
+    time_up: bool = false
     /// Send it as soon as the last words are there.
     send_after: bool = false
     /// Why it cannot listen, until it can.
@@ -188,11 +192,8 @@ priv fn Compose.new_req(mut c: Compose) -> str {
     "ph-${c.seed}-${c.count}"
 }
 
-/// `text` on one line, and no longer than the Mac takes.
-priv fn one_request(text: str) -> str {
-    let line = std.text.trim(text.replace("\n", " "))
-    if line.len() <= daw.MAX_REMOTE_WORDS { line } else { std.text.trim(line[0..line.floor_char_boundary(daw.MAX_REMOTE_WORDS)]) }
-}
+/// `text` on one line.
+priv fn one_request(text: str) -> str { std.text.trim(text.replace("\n", " ")) }
 
 priv fn Compose.send(mut c: Compose, mut r: Remote) {
     if c.talks() {
@@ -202,6 +203,8 @@ priv fn Compose.send(mut c: Compose, mut r: Remote) {
     }
     let text = one_request(c.draft)
     if text == "" { c.say("Say or type what you want to hear first."); return }
+    // Cut, it might lose the very thing that matters.
+    if text.len() > daw.MAX_REMOTE_WORDS { c.say(words_refusal("too long")); return }
     if c.pending is .Some(_) { c.say("Wait until this request is done, or cancel it."); return }
     if missing(r) is .Some(m) { c.say(m.text); return }
     if c.waits_for_other(r) { c.say(words_refusal("working")); return }
@@ -316,6 +319,9 @@ priv fn Compose.listen(mut c: Compose, r: Remote) {
     c.deaf = ""
     c.note = ""
     c.send_after = false
+    c.listens_at = 0
+    c.listens_for = if r.composing() is .Some(s) { s.listen } else { daw.LISTEN_MINUTES }
+    c.time_up = false
     c.talk = .Asking
     c.todo.push(.Listen { terms: terms_for(r) })
 }
@@ -347,8 +353,13 @@ pub fn Compose.hears(mut c: Compose, talk: Talk, why: i32, level: f32, text: str
     if !c.talks() { return }
     if talk == .Listening || talk == .Ending || talk == .Done { c.draft = joined(c.before, std.text.trim(text)) }
     c.talk = if talk == .Done { .Idle } else { talk }
+    if talk == .Listening {
+        if c.listens_at == 0 { c.listens_at = std.num.max(c.now, 1) }
+        if !c.time_up && daw.listen_over(c.listens_for, c.now.saturating_sub(c.listens_at)) { c.time_up = true; c.todo.push(.Finish) }
+    }
     if c.talks() { return }
     c.held = false
+    if c.time_up && c.draft != "" { c.say("That was ${daw.listen_words(c.listens_for)}, the most it listens for. Send it, or hold the button to go on."); return }
     if why != 0 { c.deaf = deaf_text(why) } else if std.text.trim(text) == "" && !c.send_after { c.say("Nothing was understood. Hold the button while you talk, or tap it once and tap again at the end.") }
 }
 

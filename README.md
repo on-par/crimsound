@@ -298,7 +298,7 @@ With **MCP server** on too, Compose's page has **Let it work step by step**. The
 
 With **Compose from paired devices** on, the [iPhone app](#the-iphone-app) can send requests as well. Each uses your plan or key.
 
-Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
+Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Hold or tap V to talk, at most** on Compose's page. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
 
 Whoever composes is sent your words, the last few requests, and the track names, tempo and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 

@@ -37,6 +37,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `packages/remote-link` | The connection of a remote control, for the iPhone app and the test client: finding Macs, the keys, the encrypted link. It knows nothing of what the messages say | its own: `ffi/link.m` |
 | `packages/compose` | From words to music: what a model is told, how each provider is asked and answers, the plan that comes back, and putting it into a `Session`. No service, no keys, no C, no UI | |
 | `packages/mcp` | What an AI program and the Mac app say to each other over the Model Context Protocol: the messages, the list of tools, and what a call asks for. Text in, values out. No service, no C, no UI | |
+| `packages/listen` | What a speech recognizer has understood, kept over pauses and restarts. No Blood code: a header for the `speech.m` of both apps, tested by `make test-heard` | its own: `ffi/heard.h` |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_mac.h`, `mac.h`, `output.c`, `resample.c` |
 | `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |

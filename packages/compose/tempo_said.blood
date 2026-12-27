@@ -1,0 +1,137 @@
+/// A tempo that a request names, read from its words. A model is told to set it, but in a long request it may miss it, so
+/// the app looks too. It only counts what is certain: one tempo, for the song, and not for a place in it.
+namespace daw
+
+/// A tempo that was named. `sure` if nothing around it says that it is for a later place, or not wanted.
+pub struct TempoNamed { bpm: f64, sure: bool }
+
+/// Between two clauses. Speech has none of these marks.
+priv const TEMPO_BREAK: str = "|"
+
+priv fn tempo_words(text: str) -> Vec<str> {
+    let plain = std.text.lower(text).replace("’", "'").replace("\n", " | ").replace("tempo:", "tempo ").replace("bpm:", "bpm ")
+    for mark in [",", ";", ":", "!", "?", "(", ")"] { plain = plain.replace(mark, " | ") }
+    plain = plain.replace("-bpm", " bpm").replace("b.p.m.", "bpm").replace("b.p.m", "bpm").replace("beats-per-minute", "bpm")
+    let out: Vec<str> = []
+    for word in words_of(plain) {
+        let w = word.clone()
+        let ends = false
+        while w.ends_with(".") { w = w[0..w.len() - 1].clone(); ends = true }
+        // "92bpm", and "ninety-two".
+        if w.len() > 3 && w.ends_with("bpm") { out.push(w[0..w.len() - 3].clone()); out.push("bpm") }
+        else if w.contains("-") && [spoken(p) for p in w.split("-") if spoken(p) == 0].is_empty() { for p in w.split("-") { out.push(p.clone()) } }
+        else if w != "" { out.push(w) }
+        if ends { out.push(TEMPO_BREAK.clone()) }
+    }
+    // "Beats per minute" and "B P M" are one word too.
+    let all: Vec<str> = []
+    let i: u64 = 0
+    while i < out.len() {
+        let three = i + 2 < out.len()
+        if three && (out[i] == "beats" && (out[i + 1] == "per" || out[i + 1] == "a") && out[i + 2] == "minute" || out[i] == "b" && out[i + 1] == "p" && out[i + 2] == "m") { all.push("bpm"); i += 3; continue }
+        all.push(out[i].clone())
+        i += 1
+    }
+    all
+}
+
+/// The number that begins at `at`, and the place after it: "92", "92.5", "ninety two", "one twenty", "a hundred and ten".
+priv fn tempo_number(w: Vec<str>, at: u64) -> Option<(f64, u64)> {
+    if at >= w.len() { return .None }
+    let first = w[at].byte(0)
+    if first >= 48 && first <= 57 { return try { .Some((std.num.parse_f64(w[at])?, at + 1)) } catch { _ => .None } }
+    let sum: u64 = 0
+    let i = at
+    while i < w.len() {
+        let n = spoken(w[i])
+        if n == 0 {
+            if i == at { return .None }
+            if w[i] == "and" && sum >= 100 && i + 1 < w.len() && spoken(w[i + 1]) != 0 { i += 1; continue }
+            if (w[i] == "oh" || w[i] == "o") && sum < 10 { sum *= 100; i += 1; continue }
+            break
+        }
+        if n == 100 { sum = std.num.max(sum, 1) * 100 } else if sum > 0 && sum < 10 && n >= 10 { sum = sum * 100 + n } else { sum += n }
+        i += 1
+    }
+    .Some((sum.to_f64(), i))
+}
+
+/// The number that ends right before `end`, and where it begins.
+priv fn tempo_number_before(w: Vec<str>, end: u64) -> Option<(f64, u64)> {
+    let from = end
+    while from > 0 && (spoken(w[from - 1]) != 0 || from < end && (w[from - 1] == "and" || w[from - 1] == "oh" || w[from - 1] == "o")) { from -= 1 }
+    if from == end { from = end.saturating_sub(1) }
+    // What is counted before it, as in "eight bars one twenty BPM", is no part of it.
+    for k in from..end { if tempo_number(w, k) is .Some(n) && n.1 == end { return .Some((n.0, k)) } }
+    .None
+}
+
+priv fn near(w: Vec<str>, from: u64, to: u64, any: [str]) -> bool {
+    for i in from..to { if among(any, w[i]) { return true } }
+    false
+}
+
+/// Whether the tempo in the words from `from` to `to` is for the song. The clause around it says so, a few words of it.
+priv fn is_for_song(w: Vec<str>, from: u64, to: u64) -> bool {
+    let start = from
+    while start > 0 && from - start < 6 && w[start - 1] != TEMPO_BREAK { start -= 1 }
+    let end = to
+    while end < w.len() && end - to < 5 && w[end] != TEMPO_BREAK { end += 1 }
+    let close = std.num.max(start, from.saturating_sub(3))
+    let not = near(w, close, from, ["not", "don't", "dont", "isn't", "never", "without"]) && !near(w, close, from, ["too"])
+    if not || near(w, close, from, ["was", "were", "currently", "already"]) { return false }
+    if from > start && among(["over", "under", "above", "below", "by", "from", "than", "between", "or"], w[from - 1]) { return false }
+    if to < end && among(["faster", "slower", "more", "less", "up", "down", "or"], w[to]) { return false }
+    let places = ["chorus", "choruses", "verse", "verses", "bridge", "outro", "intro", "breakdown", "hook", "section", "part", "half", "halfway", "ending", "end", "later", "eventually", "gradually", "suddenly", "after"]
+    if near(w, start, from, places) || near(w, to, end, places) { return false }
+    if near(w, start, from, ["slows", "speeds", "jumps", "switches", "changes", "goes", "drops", "rises", "builds"]) { return false }
+    if near(w, start, from, ["then"]) && near(w, start, from, ["slow", "speed", "jump", "switch", "change", "go", "drop", "rise", "build"]) { return false }
+    for i in start..end { if among(["bar", "bars", "measure", "measures"], w[i]) { if tempo_number(w, i + 1) is .Some(n) && n.0 > 1.0 { return false } } }
+    true
+}
+
+/// Every tempo that is named, in order. A number counts only with "BPM", "beats per minute" or "tempo" beside it.
+pub fn tempos_named(text: str) -> Vec<TempoNamed> {
+    let w = tempo_words(text)
+    let out: Vec<TempoNamed> = []
+    let told: u64 = 0 // where the last one ended
+    for i in 0..w.len() {
+        if i < told || w[i] != "bpm" && w[i] != "tempo" { continue }
+        let found: Option<(f64, u64, u64)> = .None
+        if tempo_number_before(w, i) is .Some(n) && n.1 >= told { found = .Some((n.0, n.1, i + 1)) } else {
+            let at = i + 1
+            while at < w.len() && at < i + 5 && among(["to", "of", "is", "at", "be", "should", "around", "about", "roughly", "maybe", "like", "bpm", "the", "a"], w[at]) && tempo_number(w, at).is_none() { at += 1 }
+            if tempo_number(w, at) is .Some(n) {
+                let after = if n.1 < w.len() { w[n.1].clone() } else { "" }
+                if !among(["bar", "bars", "measure", "measures", "beats", "percent", "tracks", "chords", "seconds", "minutes"], after) { found = .Some((n.0, i, if after == "bpm" { n.1 + 1 } else { n.1 })) }
+            }
+        }
+        let .Some(f) = found else { continue }
+        if !(f.0 >= BPM_MIN.to_f64() && f.0 <= BPM_MAX.to_f64()) { continue }
+        out.push(TempoNamed { bpm: f.0, sure: is_for_song(w, f.1, f.2) })
+        told = f.2
+    }
+    out
+}
+
+/// The one tempo that a request names for the song, or nothing if it names none, several, or one for a place in it.
+pub fn tempo_said(text: str) -> Option<f64> {
+    let all = tempos_named(text)
+    if all.is_empty() { return .None }
+    for t in all { if !t.sure || t.bpm != all[0].bpm { return .None } }
+    .Some(all[0].bpm)
+}
+
+/// Gives a plan the tempo that was named, if it leaves the song at `now`. A plan that sets another one, or has this one
+/// later on, was thought about, as in half time, and stays as it is.
+pub fn Plan.with_tempo(mut p: Plan, now: f64, named: f64) {
+    if !p.versions.is_empty() {
+        for one in mut p.versions { one.with_tempo(now, named) }
+        return
+    }
+    if p.is_empty() { return }
+    // A model is told the tempo without its fraction.
+    if p.tempo is .Some(t) && std.f64.round(t) != std.f64.round(now) { return }
+    for t in p.tempos { if t.bpm == named || t.bar < 2.0 { return } }
+    p.tempo = .Some(named)
+}

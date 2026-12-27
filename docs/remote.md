@@ -28,7 +28,7 @@ What this does not cover: the identity is a random number, but it is sent in the
 
 ## Messages
 
-Each is its length in four bytes, the highest first, and then one JSON object in UTF-8. At most 16384 bytes go to the Mac and 65536 to the device; whoever announces more is disconnected. `v` is the version, 1. Fields that are not known are ignored. A higher version is refused, whatever else is in the message.
+Each is its length in four bytes, the highest first, and then one JSON object in UTF-8. At most 40960 bytes go to the Mac and 65536 to the device; whoever announces more is disconnected. `v` is the version, 1. Fields that are not known are ignored. A higher version is refused, whatever else is in the message.
 
 **To the Mac.** `id` is the sender's number for it, and comes back with the answer. Tracks go by the `id` in the state.
 
@@ -49,7 +49,7 @@ Requests in words are for Compose, and only `packages/remote/words.blood` reads 
 
 | `cmd` | Fields | |
 |---|---|---|
-| `compose` | `req`, `text` | `text` is at most 4000 bytes, and loses its control characters |
+| `compose` | `req`, `text` | `text` is at most 16000 bytes, and loses its control characters |
 | `compose_cancel` | `req` | |
 | `compose_new` | | A new conversation |
 | `compose_pick` | `req`, `version` | One of the versions a request offered, from 1 to 3 |
@@ -62,7 +62,7 @@ There is nothing else: no files, no projects, no plugins. The Mac's own rules ho
 
 **From the Mac**, told apart by `news`:
 
-- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`. Also `compose`: `on`, `allowed` (devices may use it), `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200. Without the permission there is only `on`: no `who`, and nothing of the conversation.
+- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`. Also `compose`: `on`, `allowed` (devices may use it), `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty), `listen` (for how many minutes it may be listened to, 0 for no limit) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200. Without the permission there is only `on`: no `who`, and nothing of the conversation.
 
   A device gets the words of the conversation, also what was said at the Mac itself, and never how it was done: no plan, no notes, no model's name, no key, nothing of an account, no path. What a provider says when it fails may hold any of these, so a device gets `reply` in general words then, and the Mac's bar has the rest. `apps/mac/src/remote/remote_compose.blood` sees to that, and its tests prove it.
 - `meters`: `position`, and `meters` with `id` (0 for the master), `l` and `r`, about 15 times a second while they move. A device that is slow gets fewer, never old ones.

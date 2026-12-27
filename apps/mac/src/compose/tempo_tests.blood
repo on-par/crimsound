@@ -1,0 +1,47 @@
+namespace daw
+
+priv fn asked(said: str) -> State {
+    let s = State.new()
+    s.settings.compose_on = true
+    forget_history(mut s)
+    open_exchange(mut s, .Bar, "", said)
+    s.compose.bpm_was = s.session.bpm
+    s
+}
+
+test "a tempo that was missed is known, unless it is there or somebody changed it since" {
+    let said = "a long lo-fi track at 92 BPM with dusty drums"
+    let s = asked(said)
+    assert s.tempo_missed(said, 0) == .Some(92.0) && s.tempo_missed("dusty drums", 0).is_none()
+    s.session.bpm = 100.0
+    assert s.tempo_missed(said, 0).is_none()
+    s.session.bpm = 92.0
+    s.compose.bpm_was = 92.0
+    assert s.tempo_missed(said, 0).is_none()
+}
+
+test "changes of tempo in the song are left alone" {
+    let said = "a bass at 92 BPM"
+    let s = asked(said)
+    assert s.session.set_tempo(8 * BAR_TICKS, 140.0)
+    assert s.tempo_missed(said, 0) == .Some(92.0) && s.tempo_missed(said, 8 * BAR_TICKS).is_none()
+    assert s.session.set_tempo(8 * BAR_TICKS, 92.0)
+    assert s.tempo_missed(said, 0).is_none()
+}
+
+test "an answer to a question stands with the tempo that was named before it" {
+    let s = asked("a beat at 92 BPM")
+    end_exchange(mut s, .Question, 0, "")
+    open_exchange(mut s, .Bar, "", "for the verse")
+    assert s.tempo_missed("for the verse", 0) == .Some(92.0) && s.tempo_missed("at 100 BPM", 0) == .Some(100.0)
+    end_exchange(mut s, .Done, 0, "")
+    open_exchange(mut s, .Bar, "", "darker")
+    assert s.tempo_missed("darker", 0).is_none()
+}
+
+test "a song's first bar is that of its first part" {
+    let s = State.new()
+    s.compose.bar = 4
+    let plan = read_plan(r#"{"parts":[{"track":"A","bar":9,"chords":"Am"},{"track":"B","chords":"Am"}]}"#)?
+    assert s.first_bar(plan) == 4 && s.first_bar(Plan {}) == 0
+}

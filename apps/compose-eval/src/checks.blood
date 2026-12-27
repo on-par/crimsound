@@ -175,6 +175,7 @@ pub fn judge(c: Case, before: Vec<Before>, answer: str) -> Vec<str> {
     check_bars(e, o.after, all, mut bad)
     check_tones(e, o.after, all, mut bad)
     check_parts(e, was, o.after, all, mut bad)
+    check_playing(e, o.after, all, mut bad)
     if e.tempo is .Some(bpm) { if std.f64.abs(o.after.bpm.to_f64() - bpm) > 1.0 { bad.push("tempo is ${std.text.fmt_f32_fixed(o.after.bpm, 0)}, not ${std.text.fmt_f64_fixed(bpm, 0)}") } }
     else if o.after.bpm != was.bpm && !before.is_empty() { bad.push("changed the tempo to ${std.text.fmt_f32_fixed(o.after.bpm, 0)}") }
     for t in e.tempos {
@@ -325,6 +326,50 @@ priv fn check_parts(e: Expect, was: daw.Session, now: daw.Session, all: Vec<Chan
         if !found { bad.push("sounds are ${std.text.join(names, ", ")}, not ${std.text.join(e.sounds, " or ")}") }
     }
     for b in e.beside { check_beside(b, was, now, mut bad) }
+}
+
+/// Bars that hold the same notes in the same places are one, whatever their velocities.
+priv fn distinct_bars(notes: Vec<daw.Sound>) -> u64 {
+    let bars: Map<u64, str> = Map.new()
+    for x in notes { let b = x.start / daw.BAR_TICKS; bars.insert(b, "${bars.lookup(b) ?? ""} ${x.start % daw.BAR_TICKS}:${x.pitch}") }
+    let seen: Vec<str> = []
+    for k in bars.keys_view() { let t = bars.lookup(k) ?? ""; if !seen.contains(t) { seen.push(t) } }
+    seen.len()
+}
+
+priv fn check_playing(e: Expect, now: daw.Session, all: Vec<Changed>, mut bad: Vec<str>) {
+    let written: Vec<daw.Sound> = []
+    let drums: Vec<daw.Sound> = []
+    let tones: Vec<daw.Sound> = []
+    for c in all { for x in c.written(now) { written.push(x); if is_kit(now.tracks[c.track]) { drums.push(x) } else { tones.push(x) } } }
+    if e.agrees {
+        // All that is held long enough to be heard as harmony, on any track.
+        let held: Vec<daw.Sound> = []
+        for i in 0..now.tracks.len() { if now.tracks[i].is_midi() && !is_kit(now.tracks[i]) { for x in notes_on(now, i) { if x.end - x.start >= daw.PPQ / 2 { held.push(x) } } } }
+        let (good, met) = (0u64, 0u64)
+        for x in tones {
+            // What passes by between the beats may clash.
+            if x.start % daw.PPQ != 0 || x.end - x.start < daw.PPQ / 2 { continue }
+            met += 1
+            let clash = false
+            for y in held { if y.start < x.start + daw.PPQ / 2 && y.end > x.start { let apart = (x.pitch + 12 - y.pitch % 12) % 12; if apart == 1 || apart == 11 && y.pitch > x.pitch { clash = true } } }
+            if !clash { good += 1 }
+        }
+        if met > 0 && good.to_f64() / met.to_f64() < 0.85 { bad.push("${percent(1.0 - good.to_f64() / met.to_f64())} of the notes on the beat clash") }
+    }
+    if e.distinct > 0 { let n = distinct_bars(if drums.is_empty() { written.clone() } else { drums.clone() }); if n < e.distinct { bad.push("$n different bars, not ${e.distinct}") } }
+    if e.forces > 0 {
+        let seen: Vec<u32> = []
+        for x in written { if !seen.contains(x.velocity) { seen.push(x.velocity) } }
+        if seen.len() < e.forces { bad.push("${seen.len()} velocities, not ${e.forces}") }
+    }
+    if e.grows && !written.is_empty() {
+        let (first, last) = (1_000_000_000u64, 0u64)
+        for x in written { first = std.num.min(first, x.start); last = std.num.max(last, x.start) }
+        let quarter = std.num.max((last - first) / 4, 1)
+        let more = force([x for x in written if x.start + quarter >= last]) - force([x for x in written if x.start < first + quarter])
+        if more < 15.0 { bad.push("does not grow (${std.text.fmt_f64_fixed(more, 0)} louder at the end)") }
+    }
 }
 
 priv fn check_beside(b: Beside, was: daw.Session, now: daw.Session, mut bad: Vec<str>) {

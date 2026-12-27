@@ -1,0 +1,52 @@
+namespace daw
+
+priv const SONG_ANSWER: str = r#"{"parts":[{"track":"Keys","bars":2,"lyrics":"[Verse]\nLet it glow +","notes":"C4 0.25 0.5; D4 0.75 0.5; E4 1.5 1; D4 2.5 0.5"}]}"#
+
+test "song plans use a fresh track and save words and timing in one undo step" {
+    let s = State.new()
+    s.settings.compose_on = true
+    s.settings.songwriting_on = true
+    s.compose.writing_song = true
+    forget_history(mut s)
+    assert prepare_song(mut s) && song_current(s)
+    let plan = checked_reply(s, SONG_ANSWER)?
+    assert plan.parts[0].track == "Vocal 1"
+    let _ = plan_session(mut s.session, plan, 0)
+    commit(mut s)
+    assert !song_current(s) && s.history.undo.len() == 1
+    let project = read_project(project_text(s))?
+    assert project.version == PROJECT_VERSION
+    let c = session_of(project).midi_clips[0]
+    assert c.lyrics == "[Verse]\nLet it glow +" && c.notes[2].start == PPQ * 3 / 2
+    assert song_phrase(s, c, 2, 4) == "6000 30000 64\n30000 42000 62\n"
+    s.arrange.selected = .Some(.Midi { ix: 0 })
+    assert prepare_song(mut s) && song_context(s).contains("Let it glow")
+    let revised = checked_reply(s, SONG_ANSWER.replace("glow", "shine"))?
+    let _ = plan_session(mut s.session, revised, 0)
+    assert s.session.midi_clips.len() == 1 && s.session.midi_clips[0].lyrics.contains("shine")
+}
+
+test "render window accounts for tempo changes and leaves long songs intact" {
+    let s = State.new()
+    let c = MidiClip { track: 2, start: 0, len: 64 * PPQ, notes: [
+        Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }
+        Note { start: 58 * PPQ, len: PPQ, pitch: 62, velocity: 90 }
+    ] }
+    assert !song_phrase(s, c, 0, 2).is_empty()
+    s.session.tempos = [TempoMark { at: BAR_TICKS, bpm: 60.0 }]
+    assert song_phrase(s, c, 0, 2).is_empty()
+    assert song_phrase(s, c, 1, 2) == "12000 60000 62\n"
+}
+
+test "vocal batches split at rests without separating held vowels" {
+    let s = State.new()
+    let c = MidiClip { track: 2, start: 0, len: 64 * PPQ, lyrics: "let go +", notes: [
+        Note { start: PPQ, len: PPQ, pitch: 60, velocity: 90 }
+        Note { start: 59 * PPQ, len: PPQ, pitch: 62, velocity: 90 }
+        Note { start: 60 * PPQ, len: PPQ, pitch: 64, velocity: 90 }
+    ] }
+    let batch = vocal_phrases(s, c, 0, 3)
+    assert batch.len() == 2 && batch[0].words == "let" && batch[1].words == "go +"
+    assert batch[1].frame == 1410000
+    assert vocal_phrases(s, c, 2, 3).is_empty()
+}

@@ -1,0 +1,177 @@
+namespace daw
+
+@derive(std.Json)
+pub struct LyricSheet {
+    lyrics: str = ""
+    notes: Vec<NoteFile> = []
+    vocals: bool = false
+    first: u64 = 0
+    stop: u64 = 0
+    ppq: u64 = PPQ
+}
+
+/// Freeze the destination while the editor or the provider has the score.
+pub fn prepare_song(mut s: State) -> bool {
+    s.compose.song_base = s.history.now_id
+    s.compose.song_dir = s.project.dir.clone()
+    s.compose.song_target = .None
+    if s.arrange.selected is .Some(.Midi { ix }) {
+        let c = s.session.midi_clips[ix]
+        if c.loop_len != 0 || c.offset != 0 || !c.takes.is_empty() || c.notes.len() > 1024 || !c.controls.is_empty() { return false }
+        let end: u64 = 0
+        for n in c.notes {
+            if n.mute || n.start < end || n.start + n.len > c.len { return false }
+            end = n.start + n.len
+        }
+        s.compose.song_target = .Some(ix)
+    } else if s.session.tracks.len() >= MAX_TRACKS { return false }
+    true
+}
+
+pub fn song_current(s: State) -> bool {
+    if s.compose.song_target is .Some(i) { if i >= s.session.midi_clips.len() { return false } }
+    s.lab(.Songwriting) && s.lab(.Compose) && s.compose.song_base == s.history.now_id && s.compose.song_dir == s.project.dir
+}
+
+priv fn song_sheet(s: State) -> LyricSheet {
+    let sheet = LyricSheet { vocals: s.lab(.Vocals) }
+    if s.compose.song_target is .Some(i) {
+        let c = s.session.midi_clips[i]
+        sheet.lyrics = c.lyrics.clone()
+        for n in c.notes { sheet.notes.push(NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel }) }
+    }
+    sheet
+}
+
+pub fn song_context(s: State) -> str {
+    if s.compose.song_target.is_none() { return "Write a new song." }
+    "Revise this selected melody (times in ticks, ${PPQ} ticks per beat): ${std.json.encode(song_sheet(s))}"
+}
+
+priv fn vocal_name(s: State) -> str {
+    let k: u64 = 1
+    let taken = [std.text.lower(t.name.trim()) for t in s.session.tracks]
+    while taken.contains("vocal $k") { k += 1 }
+    "Vocal $k"
+}
+
+pub fn checked_reply(s: State, answer: str) -> Plan fails { BadPlan } {
+    let p = read_plan(answer, s.compose.writing_song)?
+    if !s.compose.writing_song || p.is_question() { return p }
+    check_song(p)?
+    let part = p.parts[0]
+    let name = vocal_name(s)
+    let bar = s.compose.bar
+    if s.compose.song_target is .Some(i) {
+        let c = s.session.midi_clips[i]
+        name = s.session.tracks[c.track].name.clone()
+        bar = c.start / BAR_TICKS
+        let span = part.render()?.len
+        if c.start % BAR_TICKS != 0 || span < c.len { fail BadPlan { why: "Revise from a bar boundary and include all original bars." } }
+        for t in 0..s.session.tracks.len() { if t != c.track && same_name(s.session.tracks[t].name, name) { fail BadPlan { why: "Give the melody track a unique name." } } }
+        for j in 0..s.session.midi_clips.len() {
+            let other = s.session.midi_clips[j]
+            if j != i && other.track == c.track && other.start < c.start + span && other.end() > c.start { fail BadPlan { why: "Leave room for the next clip." } }
+        }
+    }
+    p.parts[0] = PlanPart { track: name, bar: bar.to_f64() + 1.0, bars: part.bars, notes: part.notes.clone(), lyrics: part.lyrics.clone(), velocity: part.velocity }
+    p.check()?
+    check_song(p)?
+    p
+}
+
+pub fn open_lyrics(mut s: State) needs { Audio } {
+    if !s.lab(.Compose) || !s.lab(.Songwriting) || s.asks() || s.compose.editing_sheet || s.shut().is_some() { return }
+    if !prepare_song(mut s) { s.message = "Select a single melody without loops, takes, controls or hidden notes"; return }
+    s.compose.bar = s.bar_here()
+    s.compose.editing_sheet = true
+    Audio.lyric_open(std.bytes.of_str(std.json.encode(song_sheet(s))))
+}
+
+pub fn poll_lyrics(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let room = Vec.filled<u8>(262144, 0)
+    let n = Audio.lyric_result(mut room.items.slice_mut(0, 262144))
+    if n == 0 { return }
+    s.compose.editing_sheet = false
+    if n < 0 { return }
+    if !song_current(s) || s.shut().is_some() { s.message = "Project changed while editing lyrics"; return }
+    let sheet = try { std.json.decode<LyricSheet>(std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()]))? } catch { _ => { s.message = "Cannot read lyrics"; return } }
+    update(mut s, .Compose(.SaveLyrics { sheet }))
+}
+
+pub fn save_lyrics(mut s: State, sheet: LyricSheet) needs { Audio, std.sys.Stdio } {
+    let words = syllables(sheet.lyrics)
+    if words.is_empty() || words.len() != sheet.notes.len() || words.len() > 1024 { s.message = "Match each syllable to a note"; return }
+    let notes: Vec<Note> = []
+    let end: u64 = 0
+    for n in sheet.notes {
+        if n.start < end || n.start > MAX_BARS * BAR_TICKS || n.len == 0 || n.len > MAX_BARS * BAR_TICKS || n.pitch > 127 || n.velocity < 1 || n.velocity > 127 || n.channel > 15 { s.message = "Invalid melody"; return }
+        notes.push(Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel })
+        end = n.start + n.len
+    }
+    if end > MAX_BARS * BAR_TICKS { s.message = "Melody is too long"; return }
+    let was = parts_of(s)
+    let ix = s.compose.song_target ?? s.session.midi_clips.len()
+    if ix == s.session.midi_clips.len() {
+        let t = new_track(.Midi, s.session.next_number(.Midi), s.session.auxes.len())
+        t.name = vocal_name(s)
+        s.session.midi_clips.push(MidiClip { track: s.session.tracks.len(), start: s.compose.bar * BAR_TICKS, len: 0 })
+        s.session.tracks.push(t)
+        number_tracks(mut s.session)
+    }
+    let c = s.session.midi_clips[ix].clone()
+    c.notes = notes
+    c.lyrics = sheet.lyrics.clone()
+    if end > c.len { c.len = (end + BAR_TICKS - 1) / BAR_TICKS * BAR_TICKS }
+    c.tidy()
+    s.session.midi_clips[ix] = c.clone()
+    sync_changes(s, was)
+    select_track(mut s, c.track)
+    reveal_track(mut s, c.track)
+    select_clip(mut s, .Some(.Midi { ix }))
+    s.message = "Lyrics and melody updated"
+    if s.lab(.Vocals) && sheet.first < sheet.stop && sheet.stop <= words.len() {
+        let batch = vocal_phrases(s, c, sheet.first, sheet.stop)
+        if batch.is_empty() { s.message = "Check note lengths (50 ms to 30 s) and start each phrase with a syllable"; return }
+        Audio.sing_phrases(std.bytes.of_str(std.json.encode(batch)))
+        s.message = "Rendering ${batch.len()} vocal phrases locally"
+    }
+}
+
+@derive(std.Json)
+pub struct VocalPhrase { score: str, words: str, frame: u64 }
+
+/// Cut only between syllables. Never start a new render in the middle of a held vowel.
+pub fn vocal_phrases(s: State, c: MidiClip, first: u64, stop: u64) -> Vec<VocalPhrase> {
+    let words = syllables(c.lyrics)
+    let batch: Vec<VocalPhrase> = []
+    if stop > c.notes.len() || stop > words.len() { return [] }
+    let i = first
+    while i < stop {
+        if words[i] == "+" { return [] }
+        let base = c.notes[i].start.saturating_sub(PPQ / 4)
+        let frame = s.frames_of(c.start + base)
+        let j = i
+        while j < stop && j - i < 128 {
+            let n = c.notes[j]
+            if s.frames_of(c.start + n.start + n.len) - frame > 30 * 48000 { break }
+            j += 1
+        }
+        while j > i && j < stop && words[j] == "+" { j -= 1 }
+        if j == i { return [] }
+        let score = song_phrase(s, c, i, j)
+        if score == "" { return [] }
+        batch.push(VocalPhrase { score, words: std.text.join([words[k].clone() for k in i..j], " "), frame })
+        i = j
+    }
+    batch
+}
+
+pub fn song_phrase(s: State, c: MidiClip, first: u64, stop: u64) -> str {
+    let base = c.notes[first].start.saturating_sub(PPQ / 4)
+    let last = c.notes[stop - 1]
+    let phrase = MidiClip { track: c.track, start: c.start + base, len: last.start + last.len - base }
+    for i in first..stop { phrase.notes.push(Note { start: c.notes[i].start - base, ..c.notes[i] }) }
+    phrase.tidy()
+    vocal_score(s, phrase)
+}

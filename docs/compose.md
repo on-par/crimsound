@@ -142,3 +142,13 @@ A built-in program that writes a plan is given its text and nothing else: as few
 - 4/4 only, as the rest of the app. Tempo changes jump.
 - 32 parts a plan, 512 bars a part, 4 minutes for an answer, 8 step by step.
 - It is one of the labs: `State.lab` says whether it is there, and is the one place for it, if that should ever depend on more than a setting.
+
+## Songwriting on Mac
+
+Enable **Compose by talking or typing** and **Songwriting** in Settings > Labs. Open Compose and press **Song**. With no MIDI clip selected, ask for an original verse and chorus, or press **Lyrics…** to start by hand. The new vocal melody gets its own MIDI track at the current bar or loop start. Select that clip to revise it. Try “keep the verse and rhythm, give the chorus a higher ending”.
+
+Song uses the configured Compose provider and the checked JSON plan path, even when step-by-step tools are enabled. Sending a Song request includes the selected melody and its complete lyric text alongside normal project and conversation context. Recent answers can travel with subsequent requests. Use **New** to clear conversation context before switching providers. Typing in the lyric editor alone requires no provider. Local rendering is separate.
+
+A Song answer supplies one original vocal part, with one note per syllable, C3–C5 and at least a quarter beat per note. The app chooses the destination, checks for other clips in the way and refuses a stale answer if the project changed. Ask for a complete revised part. The provider can change timing, so check the result and use Undo if needed. AI revisions require a bar-aligned clip on a uniquely named track. Use a single unlooped melody without takes, controllers, hidden or overlapping notes. The editor accepts up to 1024 syllables and 32 KB of text.
+
+The editor keeps the words on the MIDI clip in project format 12. The notes in time order supply pitch, onset and duration. Each Apply or accepted plan makes one undo step when it changes the project. Projects without lyrics still use the earlier format they need. Turning the lab off hides the controls and keeps the melody playable. See [Local vocals](vocal-generation.md#sing-from-the-lyrics-editor) for editing and rendering.

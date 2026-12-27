@@ -8,6 +8,8 @@ pub struct Range { min: f32, max: f32, log: bool = false }
 pub const LOW_HZ: Range = Range { min: 30.0, max: 600.0, log: true }
 pub const MID_HZ: Range = Range { min: 100.0, max: 10000.0, log: true }
 pub const HIGH_HZ: Range = Range { min: 1000.0, max: 18000.0, log: true }
+/// The bells between the two shelves, but for the middle one.
+pub const BELL_HZ: Range = Range { min: 40.0, max: 16000.0, log: true }
 pub const EQ_DB: Range = Range { min: -18.0, max: 18.0 }
 pub const EQ_Q: Range = Range { min: 0.3, max: 8.0, log: true }
 pub const THRESHOLD_DB: Range = Range { min: -60.0, max: 0.0 }
@@ -20,6 +22,7 @@ pub const FEEDBACK: Range = Range { min: 0.0, max: 0.95 }
 pub const FILTER_HZ: Range = Range { min: 200.0, max: 18000.0, log: true }
 pub const UNIT: Range = Range { min: 0.0, max: 1.0 }
 pub const CUT_HZ: Range = Range { min: 20.0, max: 1000.0, log: true }
+pub const TOP_HZ: Range = Range { min: 1000.0, max: 20000.0, log: true }
 pub const DECAY_S: Range = Range { min: 0.2, max: 20.0, log: true }
 pub const PRE_MS: Range = Range { min: 0.0, max: 250.0 }
 pub const TUNE_MS: Range = Range { min: 1.0, max: 500.0, log: true }
@@ -36,7 +39,7 @@ pub fn Range.at(r: Range, ratio: f32) -> f32 {
     r.clamp(if r.log { r.min * std.f32.pow(r.max / r.min, ratio) } else { r.min + (r.max - r.min) * ratio })
 }
 
-@repr(C) @derive(Copy, std.Json)
+@repr(C) @derive(Copy, Eq, std.Json)
 pub struct EqParams {
     on: bool = false
     low_hz: f32 = 120.0
@@ -79,7 +82,7 @@ pub struct ReverbParams {
 }
 
 /// The EQ's high-pass. `slope` is 0 for off, 1 for 12 and 2 for 24 dB per octave.
-@repr(C) @derive(Copy, std.Json)
+@repr(C) @derive(Copy, Eq, std.Json)
 pub struct CutParams { slope: u32 = 0, hz: f32 = 80.0 }
 
 /// The delay's sides. The right one has a time of its own once they are `split`. A `sync` that is not
@@ -90,6 +93,10 @@ pub struct EchoParams { split: bool = false, right_ms: f32 = 375.0, sync_l: u32 
 pub const ROOM: u32 = 0
 pub const HALL: u32 = 1
 pub const PLATE: u32 = 2
+pub const CHAMBER: u32 = 3
+pub const CATHEDRAL: u32 = 4
+pub const SPRING: u32 = 5
+pub const REVERBS: u32 = 6
 
 /// What the reverb is, and how long it takes to fall by 60 dB.
 @repr(C) @derive(Copy, std.Json)
@@ -99,6 +106,24 @@ pub struct RoomParams { kind: u32 = ROOM, decay_s: f32 = 1.6062, pre_ms: f32 = 0
 /// `MINOR`. `amount` is how much of the way to the note it goes, `speed_ms` how long it takes.
 @repr(C) @derive(Copy, Eq, std.Json)
 pub struct TuneParams { on: bool = false, key: u32 = 0, scale: u32 = CHROMATIC, amount: f32 = 1.0, speed_ms: f32 = 30.0 }
+
+/// The EQ's bells beside `EqParams.mid`: one below it and two above.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct BellParams {
+    low_mid_hz: f32 = 300.0
+    low_mid_db: f32 = 0.0
+    low_mid_q: f32 = 1.0
+    high_mid_hz: f32 = 2500.0
+    high_mid_db: f32 = 0.0
+    high_mid_q: f32 = 1.0
+    presence_hz: f32 = 5000.0
+    presence_db: f32 = 0.0
+    presence_q: f32 = 1.0
+}
+
+/// The EQ's low-pass, with the slopes of `CutParams`.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct TopParams { slope: u32 = 0, hz: f32 = 16000.0 }
 
 /// One strip's rack. The shim copies it as 32-bit words without looking inside, and automation knows a
 /// setting by the number of its word: what is new goes to the end.
@@ -112,6 +137,8 @@ pub struct FxParams {
     echo: EchoParams = EchoParams {}
     room: RoomParams = RoomParams {}
     tune: TuneParams = TuneParams {}
+    bells: BellParams = BellParams {}
+    top: TopParams = TopParams {}
 }
 
 /// What the engine gets: the rack, and what its note lengths come to at the present tempo, in
@@ -187,7 +214,13 @@ pub fn FxParams.clamped(p: FxParams) -> FxParams {
             sync_l: if p.echo.sync_l > NOTES { 0 } else { p.echo.sync_l }
             sync_r: if p.echo.sync_r > NOTES { 0 } else { p.echo.sync_r }
         }
-        room: RoomParams { kind: if p.room.kind > PLATE { ROOM } else { p.room.kind }, decay_s: DECAY_S.clamp(p.room.decay_s), pre_ms: PRE_MS.clamp(p.room.pre_ms) }
+        room: RoomParams { kind: if p.room.kind >= REVERBS { ROOM } else { p.room.kind }, decay_s: DECAY_S.clamp(p.room.decay_s), pre_ms: PRE_MS.clamp(p.room.pre_ms) }
         tune: TuneParams { on: p.tune.on, key: if p.tune.key > 11 { 0 } else { p.tune.key }, scale: if p.tune.scale > MINOR { CHROMATIC } else { p.tune.scale }, amount: UNIT.clamp(p.tune.amount), speed_ms: TUNE_MS.clamp(p.tune.speed_ms) }
+        bells: BellParams {
+            low_mid_hz: BELL_HZ.clamp(p.bells.low_mid_hz), low_mid_db: EQ_DB.clamp(p.bells.low_mid_db), low_mid_q: EQ_Q.clamp(p.bells.low_mid_q)
+            high_mid_hz: BELL_HZ.clamp(p.bells.high_mid_hz), high_mid_db: EQ_DB.clamp(p.bells.high_mid_db), high_mid_q: EQ_Q.clamp(p.bells.high_mid_q)
+            presence_hz: BELL_HZ.clamp(p.bells.presence_hz), presence_db: EQ_DB.clamp(p.bells.presence_db), presence_q: EQ_Q.clamp(p.bells.presence_q)
+        }
+        top: TopParams { slope: if p.top.slope > 2 { 0 } else { p.top.slope }, hz: TOP_HZ.clamp(p.top.hz) }
     }
 }

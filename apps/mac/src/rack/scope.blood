@@ -1,0 +1,37 @@
+/// What goes into the EQ on the screen and what comes out of it, read from the engine with every tick.
+namespace daw
+
+/// `heard` is how many frames of `bus` the engine had seen at the last look, and `still_ms` for how long no more came.
+@derive(Copy)
+pub struct Scope { bus: u64 = NO_SCOPE, shown: Spectrum = Spectrum {}, heard: u64 = 0, still_ms: u64 = 0 }
+/// Instead of a bus.
+pub const NO_SCOPE: u64 = std.u64.MAX
+
+/// Blocks may be further apart than ticks. Nothing for longer than this is silence.
+priv const STILL_MS: u64 = 150
+
+/// The bus whose EQ is on the screen.
+pub fn State.scoped(s: State) -> u64 {
+    let bus = s.focus
+    if !s.show_rack || (s.strip(bus).is_midi() && !s.show_fx) || (s.show_tune && s.tunes(bus)) { NO_SCOPE } else { bus }
+}
+
+pub fn read_scope(mut s: State, ms: u64) needs { Audio } {
+    let bus = s.scoped()
+    if bus != s.scope.bus {
+        s.scope = Scope { bus }
+        Audio.set_scope(if bus == NO_SCOPE { NO_BUS } else { bus.to_u32() })
+    }
+    if bus == NO_SCOPE || ms == 0 { return }
+    let before = Vec.filled<f32>(SPECTRUM_FRAMES, 0.0)
+    let after = Vec.filled<f32>(SPECTRUM_FRAMES, 0.0)
+    let heard = Audio.take_scope(mut before, mut after)
+    if heard != s.scope.heard {
+        s.scope.heard = heard
+        s.scope.still_ms = 0
+        s.scope.shown.follow(spectrum_of(before, after), ms)
+        return
+    }
+    s.scope.still_ms = std.num.min(s.scope.still_ms + ms, STILL_MS)
+    if s.scope.still_ms == STILL_MS { s.scope.shown.follow(Spectrum {}, ms) }
+}

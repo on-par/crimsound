@@ -46,6 +46,16 @@ static uint64_t space_len, strip_bytes;
 static void *nobodys; // rack state for `buses_greet`
 static _Atomic bool hush;
 
+// What goes into and out of the EQ of the one bus that is looked at, for the picture of it. The audio thread writes and
+// the UI thread reads; what is overwritten while it reads only blurs one picture. Buses count from 1 here, 0 is none.
+#define SCOPE_RING 16384
+#define SCOPE_MOST (SCOPE_RING / 2)
+static struct {
+    _Atomic uint32_t wanted, seen;
+    _Atomic uint64_t count; // frames since `seen` was taken up
+    _Atomic float before[SCOPE_RING], after[SCOPE_RING];
+} scope;
+
 #define GET(x) atomic_load_explicit(&(x), memory_order_relaxed)
 
 static void raise_peak(_Atomic float *slot, float v) {
@@ -105,6 +115,25 @@ static void scale_over(uint32_t least, float *x, float *cur, float target, uint3
 
 static void scale_ramped(float *x, float *cur, float target, uint32_t n) { scale_over(RAMP, x, cur, target, n); }
 
+// Audio thread: whether this bus is looked at. One that is new begins with nothing.
+static bool scoped(uint32_t bus) {
+    if (GET(scope.wanted) != bus + 1) return false;
+    if (GET(scope.seen) != bus + 1) {
+        atomic_store_explicit(&scope.count, 0, memory_order_relaxed);
+        atomic_store_explicit(&scope.seen, bus + 1, memory_order_release);
+    }
+    return true;
+}
+
+static void scope_add(const float *before, const float *after, uint32_t n) {
+    uint64_t at = GET(scope.count);
+    for (uint32_t i = 0; i < n; i++) {
+        atomic_store_explicit(&scope.before[(at + i) % SCOPE_RING], before[i], memory_order_relaxed);
+        atomic_store_explicit(&scope.after[(at + i) % SCOPE_RING], after[i], memory_order_relaxed);
+    }
+    atomic_store_explicit(&scope.count, at + n, memory_order_release);
+}
+
 // `lag` is how late the audio already is.
 static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) {
     Bus *b = &buses[bus];
@@ -113,6 +142,8 @@ static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, const Autos *au
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(b->params[i]);
     float *space = atomic_load_explicit(&b->space, memory_order_acquire);
     const Autos *a = now->autos && now->autos->kinds & 1u << DAW_AUTO_FX ? now->autos : NULL;
+    const bool seen = !c->offline && scoped(bus);
+    float heard[2 * CHUNK];
     for (uint32_t from = 0, to; from < n; from = to) {
         to = autos_step(a, now->pos, now->rolling, from, n);
         for (uint32_t i = 0; a && i < a->count; i++) {
@@ -121,7 +152,8 @@ static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, const Autos *au
             float value = daw_auto_value(DAW_AUTO_FX, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
             memcpy(&params[lane->param], &value, sizeof value);
         }
-        float reduction = daw_dsp_strip(b->state, params, (float)now->tempo, space, space ? space_len : 0, l + from, to - from, r + from, to - from);
+        float reduction = daw_dsp_strip(b->state, params, (float)now->tempo, space, space ? space_len : 0, l + from, to - from, r + from, to - from, seen ? heard : NULL, seen ? 2 * (to - from) : 0);
+        if (seen) scope_add(heard, heard + (to - from), to - from);
         if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
         else raise_peak(&meters[bus].reduction, reduction);
     }
@@ -138,7 +170,7 @@ void buses_greet(void) {
     float l[1] = {0}, r[1] = {0};
     uint32_t params[MAX_PARAM_WORDS];
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(buses[DAW_BUS_MASTER].params[i]);
-    if (nobodys) daw_dsp_strip(nobodys, params, 120, NULL, 0, l, 1, r, 1);
+    if (nobodys) daw_dsp_strip(nobodys, params, 120, NULL, 0, l, 1, r, 1, NULL, 0);
 }
 
 static void run_fader(Bus *b, uint32_t least, float gain, float pan, float *l, float *r, uint32_t n) {
@@ -425,6 +457,28 @@ int32_t daw_audio_prepare_space(uint32_t bus) {
     }
     atomic_store_explicit(&buses[bus].space, fresh, memory_order_release);
     return 0;
+}
+
+void daw_audio_set_scope(uint32_t bus) {
+    uint32_t wanted = bus < DAW_BUSES ? bus + 1 : 0;
+    // Forgotten here, so that a bus chosen again does not begin with what it played long ago.
+    if (atomic_exchange(&scope.wanted, wanted) != wanted) atomic_store(&scope.seen, 0);
+}
+
+uint64_t daw_audio_take_scope(float *before, size_t before_len, float *after, size_t after_len) {
+    size_t n = before_len < after_len ? before_len : after_len;
+    memset(before, 0, before_len * sizeof *before);
+    memset(after, 0, after_len * sizeof *after);
+    uint32_t wanted = GET(scope.wanted);
+    if (!wanted || atomic_load_explicit(&scope.seen, memory_order_acquire) != wanted) return 0;
+    uint64_t count = atomic_load_explicit(&scope.count, memory_order_acquire);
+    uint64_t have = count < n ? count : n;
+    if (have > SCOPE_MOST) have = SCOPE_MOST;
+    for (uint64_t i = 0; i < have; i++) {
+        before[n - have + i] = GET(scope.before[(count - have + i) % SCOPE_RING]);
+        after[n - have + i] = GET(scope.after[(count - have + i) % SCOPE_RING]);
+    }
+    return count;
 }
 
 void daw_audio_take_levels(uint32_t meter, DawLevels *out) {

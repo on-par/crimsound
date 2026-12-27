@@ -29,8 +29,9 @@ void diag_end_render(uint64_t ns, float load);
 void *alloc_touched(size_t bytes);
 
 // packages/dsp/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
+// So may `scope`, which else takes 2 * `l_len` floats: the audio before the EQ, then after it, in mono.
 float daw_dsp_strip(void *state, const void *params, float tempo, float *space, size_t space_len,
-                    float *l, size_t l_len, float *r, size_t r_len);
+                    float *l, size_t l_len, float *r, size_t r_len, float *scope, size_t scope_len);
 // What the tuning in a rack hears and the note it moves that to, as MIDI notes, or 0. On the audio thread.
 void daw_dsp_pitch(const void *state, float *pitch, float *note);
 // packages/dsp/tune.blood: the delay a rack's settings cause, if it has its `space`.

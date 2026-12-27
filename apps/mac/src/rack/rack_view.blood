@@ -6,8 +6,10 @@ pub const NAME_W: f32 = 84.0
 pub const ROW_H: f32 = 22.0
 pub const GAP: f32 = 6.0
 pub const PAD: f32 = 8.0
-/// The EQ takes three columns of bars, the other modules two each.
-priv const COLUMNS: f32 = 9.0
+/// The EQ and the reverb take three columns of bars, the other modules two each. The kinds of reverb
+/// have a wider one, for their names.
+priv const COLUMNS: f32 = 9.0 + KINDS_COLUMN
+priv const KINDS_COLUMN: f32 = 1.4
 /// A MIDI track's instrument has seven, and its first panel a wider one.
 priv const LAST_COLUMN: f32 = 1.6
 
@@ -27,6 +29,8 @@ pub fn State.has_previews(s: State) -> bool { s.metrics().gap == 6.0 }
 pub fn State.preview_height(s: State) -> f32 { s.metrics().picture }
 
 priv const HEAD_ROW: f32 = 18.0
+/// The colour of what comes out of the EQ.
+priv const SPECTRUM: u32 = 0x38bdf8
 priv fn Metrics.bars(m: Metrics) -> f32 { 3.0 * m.row + 8.0 }
 
 pub fn draw_rack(s: State, mut v: ui.View<Msg>) {
@@ -46,7 +50,7 @@ pub fn draw_rack(s: State, mut v: ui.View<Msg>) {
             draw_tune(s, bus, bars, mut v)
             return
         }
-        let w = std.f32.floor(std.f32.min((bars - 5.0 * GAP) / COLUMNS, 190.0))
+        let w = std.f32.floor(std.f32.min((bars - 6.0 * GAP) / COLUMNS, 190.0))
         let shown = s.shown_fx(bus)
         draw_eq(s, t.fx, shown, bus, w, mut v)
         draw_comp(s, t.fx, shown.comp, s.meters[bus].levels.reduction_db, bus, w, mut v)
@@ -147,17 +151,39 @@ priv fn draw_response(fx: FxParams, mut c: ui.canvas.Ctx, w: f32, h: f32) {
     plot(mut c, w, h, 0xf87171) { x => fx.response_db(plot_hz(x)) / 36.0 + 0.5 }
 }
 
+/// The sound behind the curve: a grey line for what comes into the EQ, and a filled one for what goes out.
+priv fn draw_spectrum(p: Spectrum, mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let after = rgb(SPECTRUM)
+    let area = after.with_alpha(0.16)
+    let step = w / (SPECTRUM_COLUMNS - 1).to_f32()
+    for i in 1..SPECTRUM_COLUMNS {
+        let (x0, x1) = ((i - 1).to_f32() * step, i.to_f32() * step)
+        let (a, b) = (plot_y(spectrum_height(p.after[i - 1]), h), plot_y(spectrum_height(p.after[i]), h))
+        c.tri_solid(ui.canvas.Pt.new(x0, h), ui.canvas.Pt.new(x0, a), ui.canvas.Pt.new(x1, b), area, 0)
+        c.tri_solid(ui.canvas.Pt.new(x0, h), ui.canvas.Pt.new(x1, b), ui.canvas.Pt.new(x1, h), area, 0)
+        c.line(ui.canvas.Pt.new(x0, plot_y(spectrum_height(p.before[i - 1]), h)), ui.canvas.Pt.new(x1, plot_y(spectrum_height(p.before[i]), h)), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(MUTED).with_alpha(0.8), caps: 1u32 })
+        c.line(ui.canvas.Pt.new(x0, a), ui.canvas.Pt.new(x1, b), ui.canvas.StrokeStyle { width: 1.0, ink: after, caps: 1u32 })
+    }
+}
+
+/// What the two lines of the spectrum are, beside the EQ's title.
+priv fn draw_legend(mut v: ui.View<Msg>) {
+    v.text_box("before", "In", .Fixed { pt: 14.0 }, .Fixed { pt: 13.0 }, v.style(ink(9.0, ui.FACE_SEMIBOLD, MUTED, .Right)))
+    v.text_box("after", "Out", .Fixed { pt: 22.0 }, .Fixed { pt: 13.0 }, v.style(ink(9.0, ui.FACE_SEMIBOLD, SPECTRUM, .Left)))
+}
+
 /// The curve with a node per band to drag.
 priv fn draw_eq_curve(s: State, fx: FxParams, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
     v.stack("preview", fixed(w, h)) { mut v =>
         fill(mut v, 0.0, 0.0, w, h, rgb(WELL), 3.0)
+        if s.scope.bus == bus && s.scope.shown.sounds() { v.canvas_static("spectrum", ui.Size { w, h }) { mut c => draw_spectrum(s.scope.shown, mut c, w, h) } }
         v.canvas_static("lines", ui.Size { w, h }) { mut c =>
             draw_response(fx, mut c, w, h)
             for i in 0..NODES {
                 let (x, y) = node_at(fx, i, w, h)
                 let held = if s.curve is .Some(d) { d.bus == bus && d.node == i } else { false }
-                let color = if held { 0xffffff } else if i == 0 && fx.cut.slope == 0 { EDGE } else { 0xf87171 }
-                c.arc(ui.canvas.Pt.new(x, y), 3.0, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 2.0, ink: rgb(color) })
+                let color = if held { 0xffffff } else if node_cuts(i) && band_slope(fx, i) == 0 { if i == s.eq_node { MUTED } else { EDGE } } else { 0xf87171 }
+                c.arc(ui.canvas.Pt.new(x, y), if i == s.eq_node { 4.5 } else { 3.0 }, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 2.0, ink: rgb(color) })
             }
         }
     }
@@ -207,36 +233,46 @@ priv fn draw_decay(p: RoomParams, mut c: ui.canvas.Ctx, w: f32, h: f32) {
     c.line(ui.canvas.Pt.new(begin, 3.0), ui.canvas.Pt.new(std.f32.max(end / span * w, begin + 1.0), h - 3.0), line)
 }
 
-/// The high-pass beside the EQ's title: its frequency, and its slope, which a click changes.
-priv fn draw_cut(s: State, fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
-    let target = Target.fx(CUT_IX)
-    let at = s.shown(bus, target)
-    let bar = Bar { ratio: at, home: CUT_HZ.ratio(CutParams {}.hz), w: std.f32.min(w, 110.0), h: HEAD_ROW, color: if fx.cut.slope > 0 { CRIMSON } else { FAINT } }
-    value_bar(mut v, "cut", "High-pass frequency", "HPF", target_text(target, at), bar) { h => Msg.Mixer(.Set { bus, target, height: h }) }
-    let label = match fx.cut.slope { 1 => "12 dB", 2 => "24 dB", _ => "Cut off" }
-    small_chip(mut v, "slope", label, fx.cut.slope > 0, GREEN, 40.0, HEAD_ROW, .Rack(.Fx { bus, fx: FxParams { cut: CutParams { slope: (fx.cut.slope + 1) % 3, ..fx.cut }, ..fx } }))
+/// A chip per band of the EQ, the bars of the one that is lit, and the presets.
+priv fn draw_bands(s: State, fx: FxParams, bus: u64, w: f32, wide: f32, mut v: ui.View<Msg>) {
+    let h = s.metrics().row
+    let node = s.eq_node
+    v.row("bands", ui.Box { h: .Fixed { pt: h }, gap: 2.0, align: .Center }) { mut v =>
+        // Two have longer names than the rest.
+        let part = (wide - 2.0 * (NODES - 1).to_f32()) / (NODES.to_f32() + 0.8)
+        for i in 0..NODES {
+            small_chip(mut v, node_short(i), node_short(i), i == node, LIT, if node_short(i).len() > 4 { 1.4 * part } else { part }, 18.0, .Rack(.ShowBand { node: i }))
+            v.describe(if i == node { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, node_name(i))
+        }
+    }
+    v.row("band", ui.Box { h: .Fixed { pt: h }, gap: GAP }) { mut v =>
+        let new = FxParams {}
+        let hz = node_hz(node)
+        fx_knob(s, bus, hz, w, new.get(hz), fx_range(hz).min, mut v)
+        if node_cuts(node) {
+            for slope in 0..3u32 {
+                let label = match slope { 1 => "12 dB", 2 => "24 dB", _ => "Off" }
+                small_chip(mut v, label, label, band_slope(fx, node) == slope, GREEN, (2.0 * w - GAP) / 3.0, h, .Rack(.Fx { bus, fx: with_slope(fx, node, slope) }))
+                v.describe(if band_slope(fx, node) == slope { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if slope == 0 { "${node_name(node)} off" } else { "${node_name(node)} $label per octave" })
+            }
+        } else {
+            fx_knob(s, bus, node_db(node), w, 0.0, 0.0, mut v)
+            fx_knob(s, bus, node_q(node), w, new.get(node_q(node)), EQ_Q.min, mut v)
+        }
+    }
+    v.row("choose", ui.Box { h: .Fixed { pt: h }, gap: GAP }) { mut v =>
+        let text = if fx.eq_preset() is .Some(ix) { eq_preset_name(ix) } else { "Custom" }
+        dropdown(s, mut v, "preset", "EQ preset", "Preset: $text", false, 2.0 * w + GAP, h, .EqPreset { bus })
+        small_chip(mut v, "reset", "Reset band", false, GREEN, w, h, .Rack(.ResetBand { bus, node }))
+    }
 }
 
 priv fn draw_eq(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let p = fx.eq
-    let d = EqParams {}
     let m = s.metrics()
-    panel(mut v, "eq", "CrimSound EQ", p.on, 3.0, w, m, .Rack(.Fx { bus, fx: FxParams { eq: EqParams { on: !p.on, ..p }, ..fx } }), |mut v| { draw_cut(s, fx, bus, w, mut v) }, |mut v, wide| { draw_eq_curve(s, shown, bus, wide, m.picture, mut v) }) { mut v =>
-        column(mut v, "low", w) { mut v =>
-            fx_knob(s, bus, 1, w, d.low_hz, LOW_HZ.min, mut v)
-            fx_knob(s, bus, 2, w, 0.0, 0.0, mut v)
-            fx_knob(s, bus, 3, w, d.low_q, EQ_Q.min, mut v)
-        }
-        column(mut v, "mid", w) { mut v =>
-            fx_knob(s, bus, 4, w, d.mid_hz, MID_HZ.min, mut v)
-            fx_knob(s, bus, 5, w, 0.0, 0.0, mut v)
-            fx_knob(s, bus, 6, w, d.mid_q, EQ_Q.min, mut v)
-        }
-        column(mut v, "high", w) { mut v =>
-            fx_knob(s, bus, 7, w, d.high_hz, HIGH_HZ.min, mut v)
-            fx_knob(s, bus, 8, w, 0.0, 0.0, mut v)
-            fx_knob(s, bus, 9, w, d.high_q, EQ_Q.min, mut v)
-        }
+    let wide = 3.0 * w + 2.0 * GAP
+    panel(mut v, "eq", "CrimSound EQ", p.on, 3.0, w, m, .Rack(.Fx { bus, fx: FxParams { eq: EqParams { on: !p.on, ..p }, ..fx } }), |mut v| { draw_legend(mut v) }, |mut v, wide| { draw_eq_curve(s, shown, bus, wide, m.picture, mut v) }) { mut v =>
+        column(mut v, "bands", wide) { mut v => draw_bands(s, fx, bus, w, wide, mut v) }
     }
 }
 
@@ -328,28 +364,33 @@ priv fn draw_delay(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mu
     }
 }
 
+/// Every kind of reverb, two to a row.
 priv fn draw_kinds(fx: FxParams, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
-    v.row("kind", ui.Box { h: .Fixed { pt: h }, gap: 2.0 }) { mut v =>
-        for kind in ROOM..PLATE + 1 {
-            let name = match kind { HALL => "Hall", PLATE => "Plate", _ => "Room" }
-            small_chip(mut v, name, name, fx.room.kind == kind, LIT, (w - 4.0) / 3.0, h, .Rack(.Fx { bus, fx: FxParams { room: RoomParams { kind, ..fx.room }, ..fx } }))
+    for (row, pair) in [("small", [ROOM, CHAMBER]), ("large", [HALL, CATHEDRAL]), ("metal", [PLATE, SPRING])] {
+        v.row(row, ui.Box { h: .Fixed { pt: h }, gap: 2.0, align: .Center }) { mut v =>
+            for kind in pair {
+                let name = reverb_name(kind)
+                small_chip(mut v, name, name, fx.room.kind == kind, LIT, (w - 2.0) / 2.0, 18.0, .Rack(.ReverbKind { bus, kind }))
+                v.describe(if fx.room.kind == kind { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$name reverb")
+            }
         }
     }
 }
 
 priv fn draw_reverb(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let p = fx.reverb
-    let d = ReverbParams {}
+    // A click takes a setting back to what its kind has.
+    let d = fx.with_reverb(fx.room.kind)
     let m = s.metrics()
-    panel(mut v, "reverb", "CrimSound Reverb", p.on, 2.0, w, m, .Rack(.Fx { bus, fx: FxParams { reverb: ReverbParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_decay(shown.room, mut c, wide, m.picture) } }) { mut v =>
+    panel(mut v, "reverb", "CrimSound Reverb", p.on, 2.0 + KINDS_COLUMN, w, m, .Rack(.Fx { bus, fx: FxParams { reverb: ReverbParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_decay(shown.room, mut c, wide, m.picture) } }) { mut v =>
+        column(mut v, "kinds", KINDS_COLUMN * w) { mut v => draw_kinds(fx, bus, KINDS_COLUMN * w, m.row, mut v) }
         column(mut v, "room", w) { mut v =>
-            draw_kinds(fx, bus, w, m.row, mut v)
-            fx_knob(s, bus, SIZE_IX, w, d.size, 0.0, mut v)
-            fx_knob(s, bus, DECAY_IX, w, RoomParams {}.decay_s, DECAY_S.min, mut v)
+            fx_knob(s, bus, DECAY_IX, w, d.room.decay_s, DECAY_S.min, mut v)
+            fx_knob(s, bus, SIZE_IX, w, d.reverb.size, 0.0, mut v)
+            fx_knob(s, bus, PRE_IX, w, d.room.pre_ms, 0.0, mut v)
         }
         column(mut v, "tail", w) { mut v =>
-            fx_knob(s, bus, PRE_IX, w, 0.0, 0.0, mut v)
-            fx_knob(s, bus, 23, w, d.damping, 0.0, mut v)
+            fx_knob(s, bus, 23, w, d.reverb.damping, 0.0, mut v)
             fx_knob(s, bus, 24, w, 1.0, 0.0, mut v)
         }
     }

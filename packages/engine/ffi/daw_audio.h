@@ -193,6 +193,12 @@ void daw_audio_set_fx(uint32_t bus, const void *params);
 int32_t daw_audio_prepare_space(uint32_t bus);
 // Peaks are the maximum since the previous call for the same meter.
 void daw_audio_take_levels(uint32_t meter, DawLevels *out);
+// Chooses the one bus whose EQ is looked at, or DAW_NO_BUS. It is one until another is chosen.
+#define DAW_NO_BUS UINT32_MAX
+void daw_audio_set_scope(uint32_t bus);
+// The newest audio before and after that EQ, in mono and with silence in front if there is less, up to 8192 frames.
+// Returns how many frames went through since the bus was chosen: as many as before means that nothing plays.
+uint64_t daw_audio_take_scope(float *before, size_t before_len, float *after, size_t after_len);
 
 void daw_audio_set_limiter(const void *params);
 void daw_audio_take_master(DawMaster *out);

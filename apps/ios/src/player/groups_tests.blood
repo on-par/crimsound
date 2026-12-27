@@ -1,0 +1,226 @@
+/// Groups in the real engine: what is bounced with tracks in a group is compared, sample by sample, with what is bounced
+/// without one.
+namespace companion
+
+priv extern service Lab {
+    fn quietest(blocks: u32) -> f32 = "crimsound_test_quietest"
+    fn plugin(bus: u32, slot: u32, frames: u32, gain: f32) = "crimsound_test_plugin"
+    fn bounced() -> i32 = "crimsound_test_bounced"
+    fn read(path: [u8], mut out: [f32]) -> i64 = "crimsound_test_read"
+    fn noise(path: [u8], seed: u32, frames: u32) -> i32 = "crimsound_test_noise"
+}
+
+priv const LENGTH: u64 = 12000
+/// Two steps of a sample of 24 bits, which is what rounding may come to.
+priv const HAIR: f32 = 0.0000003
+
+/// Tracks with noise of their own. The first two are in a group.
+priv struct Bench { dir: str, session: daw.Session, ids: Vec<i32> }
+
+priv fn bench(dir: str) -> Bench needs { Engine, Lab } {
+    let s = daw.Session.new()
+    let ids: Vec<i32> = []
+    let clips: Vec<daw.Clip> = []
+    s.tracks = []
+    for i in 0..4u64 {
+        let path = "$dir/noise-$i.wav"
+        assert Lab.noise(std.bytes.of_str(path), 77 + i.to_u32(), LENGTH.to_u32()) == 0
+        let clip = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str(path), mut clip) == 0
+        ids.push(clip.id)
+        s.tracks.push(daw.new_track(.Audio, i + 1, s.auxes.len()))
+        s.sources.push(daw.Source { file: "noise-$i.wav", frames: LENGTH })
+        clips.push(daw.Clip.of(i, 0, i, 0, LENGTH))
+    }
+    s.clips = clips
+    daw.number_tracks(mut s)
+    let _ = s.add_group()
+    for i in 0..2u64 { s.tracks[i].enter(.Some(0)) }
+    Bench { dir: dir.clone(), session: s, ids }
+}
+
+/// The same tracks without the group.
+priv fn plain(b: Bench) -> daw.Session {
+    let s = b.session.clone()
+    for t in mut s.tracks { t.enter(.None) }
+    daw.tidy_groups(mut s)
+    s
+}
+
+/// Without the group, and of the tracks only `these`.
+priv fn only(b: Bench, these: Vec<u64>) -> daw.Session {
+    let s = plain(b)
+    for i in 0..4u64 { s.tracks[i].mute = !these.contains(i) }
+    s
+}
+
+/// What each of `buses` writes to its file.
+priv fn stems(b: Bench, s: daw.Session, buses: Vec<u64>) -> Vec<Vec<f32>> needs { Engine, Lab } {
+    sync_engine(s, b.ids)
+    Engine.bounce_clear()
+    for bus in buses { assert Engine.bounce_add(bus.to_u32(), std.bytes.of_str("${b.dir}/out-$bus.wav")) == 0 }
+    assert Engine.bounce_start(daw.BounceSpec { from: 0, to: LENGTH, tail: daw.TAIL_NONE }) == 0
+    assert Lab.bounced() == 0
+    let all: Vec<Vec<f32>> = []
+    for bus in buses {
+        let heard = Vec.filled<f32>(LENGTH, 9.0)
+        assert Lab.read(std.bytes.of_str("${b.dir}/out-$bus.wav"), mut heard.items.slice_mut(0, LENGTH)) == LENGTH.to_i64()
+        all.push(heard)
+    }
+    all
+}
+
+priv fn mix(b: Bench, s: daw.Session) -> Vec<f32> needs { Engine, Lab } { stems(b, s, [daw.MASTER_BUS])[0].clone() }
+
+/// The most that two renderings differ.
+priv fn apart(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..a.len() { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+    most
+}
+
+priv fn silent(a: Vec<f32>) -> bool { a.len() > 0 && apart(a, Vec.filled<f32>(a.len(), 0.0)) == 0.0 }
+
+priv fn starts() needs { Engine, Lab } {
+    let _ = Engine.init(daw.engine_sizes())
+}
+
+test "tracks sound the same through a neutral group, and its settings reach only what goes through it" {
+    provide { std.sys.Host, Engine, Lab } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        let without = mix(b, plain(b))
+        assert !silent(without)
+        assert apart(mix(b, b.session), without) <= HAIR
+        // One alone comes through to the last bit.
+        let one = b.session.clone()
+        for i in 1..4u64 { one.tracks[i].mute = true }
+        let one_without = one.clone()
+        one_without.tracks[0].enter(.None)
+        one_without.tracks[1].enter(.None)
+        daw.tidy_groups(mut one_without)
+        assert apart(mix(b, one), mix(b, one_without)) == 0.0
+
+        // The group's fader turns down its tracks and no others, and one that goes straight out is not among them.
+        let turned = b.session.clone()
+        turned.groups[0].db = -6.0
+        let by_hand = plain(b)
+        for i in 0..2u64 { by_hand.tracks[i].db = -6.0 }
+        assert apart(mix(b, turned), mix(b, by_hand)) <= HAIR
+        turned.tracks[1].direct = true
+        by_hand.tracks[1].db = 0.0
+        assert apart(mix(b, turned), mix(b, by_hand)) <= HAIR
+
+        // So with an effect: the group's stem changes, and the mix is that and the tracks that go past it.
+        let squeezed = b.session.clone()
+        squeezed.tracks[1].direct = true
+        let before = stems(b, squeezed, [daw.GROUP_BUS, 0])
+        assert apart(before[0], before[1]) == 0.0
+        squeezed.groups[0].fx.comp.on = true
+        squeezed.groups[0].fx.comp.threshold_db = -40.0
+        let after = stems(b, squeezed, [daw.GROUP_BUS, 0, 1, 2, 3, daw.MASTER_BUS])
+        assert apart(after[0], before[0]) > 0.01 && apart(after[1], before[1]) == 0.0
+        let sum = [after[0][i] + after[2][i] + after[3][i] + after[4][i] for i in 0..LENGTH]
+        assert apart(sum, after[5]) <= HAIR
+    }
+}
+
+test "solo and mute of a group and of its tracks" {
+    provide { std.sys.Host, Engine, Lab } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        b.session.tracks[1].direct = true
+        // A track in a group is heard through it, one that goes past the group without it.
+        for track in [0u64, 1, 2] {
+            let s = b.session.clone()
+            s.tracks[track].solo = true
+            assert apart(mix(b, s), mix(b, only(b, [track]))) <= HAIR
+        }
+        let s = b.session.clone()
+        s.groups[0].solo = true
+        assert apart(mix(b, s), mix(b, only(b, [0, 1]))) <= HAIR
+        s.tracks[3].solo = true
+        assert apart(mix(b, s), mix(b, only(b, [0, 1, 3]))) <= HAIR
+        s.tracks[0].mute = true
+        assert apart(mix(b, s), mix(b, only(b, [1, 3]))) <= HAIR
+
+        let muted = b.session.clone()
+        muted.groups[0].mute = true
+        assert apart(mix(b, muted), mix(b, only(b, [1, 2, 3]))) <= HAIR
+        // Nothing of a muted group is left on a return, and nothing of it comes back with a solo.
+        muted.tracks[0].sends[1] = daw.Send { db: 0.0, pre: true }
+        muted.tracks[0].solo = true
+        assert silent(mix(b, muted))
+        // A soloed return takes the direct sound away, through the group or not, but not what feeds it.
+        let returned = b.session.clone()
+        returned.tracks[0].sends[0] = daw.Send { db: 0.0 }
+        returned.auxes[0].solo = true
+        for a in mut returned.auxes { a.fx = daw.FxParams {} }
+        assert apart(mix(b, returned), mix(b, only(b, [0]))) <= HAIR
+    }
+}
+
+test "everything meets in time, whatever plugins delay on tracks, groups and returns" {
+    provide { std.sys.Host, Engine, Lab } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        let s = b.session.clone()
+        for a in mut s.auxes { a.fx = daw.FxParams {} }
+        s.tracks[1].direct = true
+        let second = s.add_group() ?? 99
+        s.tracks[3].enter(.Some(second))
+        // Sends of a track in a group, of one that goes past it, of one in no group, and of a group.
+        s.tracks[0].sends[0] = daw.Send { db: -3.0, pre: true }
+        s.tracks[1].sends[0] = daw.Send { db: -6.0 }
+        s.tracks[2].sends[1] = daw.Send { db: -9.0 }
+        s.groups[0].sends[1] = daw.Send { db: -4.0 }
+        let all: Vec<u64> = [0, 1, 2, 3, daw.AUX_BUS, daw.AUX_BUS + 1, daw.GROUP_BUS, daw.GROUP_BUS + second, daw.MASTER_BUS]
+        let on_time = stems(b, s, all)
+        assert !silent(on_time[4]) && !silent(on_time[5]) && !silent(on_time[6])
+        let late: Vec<(u64, u32, u32)> = [(0, 0, 300), (2, 1, 1000), (daw.GROUP_BUS, 0, 700), (daw.GROUP_BUS, 2, 64), (daw.AUX_BUS + 1, 0, 2049), (daw.MASTER_BUS, 0, 100)]
+        for (bus, slot, frames) in late { Lab.plugin(bus.to_u32(), slot, frames, 1.0) }
+        let compensated = stems(b, s, all)
+        for i in 0..all.len() { assert apart(compensated[i], on_time[i]) <= HAIR }
+        // The plugin on a group is heard on what goes through it.
+        Lab.plugin(daw.GROUP_BUS.to_u32(), 0, 700, 0.5)
+        let halved = stems(b, s, [0, 1, daw.GROUP_BUS])
+        assert apart(halved[0], on_time[0]) <= HAIR && apart(halved[1], on_time[1]) <= HAIR
+        assert apart(halved[2], [x * 0.5 for x in on_time[6]]) <= HAIR
+        for (bus, slot, _) in late { Lab.plugin(bus.to_u32(), slot, 0, 1.0) }
+    }
+}
+
+test "a new route is heard without a gap while it plays" {
+    provide { std.sys.Host, Engine, Lab, Ear } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        assert Ear.started() != 0
+        let b = bench(dir.path())
+        let s = b.session.clone()
+        // One track of a steady level. The others rest.
+        assert Ear.tone(std.bytes.of_str("${dir.path()}/steady.wav"), 0.25, 480000) == 0
+        let steady = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str("${dir.path()}/steady.wav"), mut steady) == 0
+        b.ids[0] = steady.id
+        s.sources[0].frames = 480000
+        s.clips[0].frames = 480000
+        s.clips[0].takes[0].frames = 480000
+        for i in 1..4u64 { s.tracks[i].mute = true }
+        sync_engine(s, b.ids)
+        Engine.seek(0)
+        assert Engine.play() == 0
+        let _ = Ear.render(20)
+        for (group, through) in [(0u32, 0u32), (0, 1), (daw.NO_GROUP, 0), (3, 1), (0, 1), (0, 0)] {
+            Engine.set_route(0, group, through)
+            assert near(Lab.quietest(4), 0.25)
+        }
+        Engine.stop()
+    }
+}

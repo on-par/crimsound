@@ -107,7 +107,8 @@ static void render(Clock *c, uint32_t n) {
     for (uint32_t i = 0; i < file_count; i++) {
         File *f = files[i];
         bool mix = f->bus == DAW_BUS_MASTER;
-        if (!mix) line_run(&f->wait, plan->total - (f->bus < DAW_BUS_AUX ? plan->tracks : plan->returns), f->l, f->r, n);
+        uint32_t late = f->bus < DAW_BUS_AUX ? plan->tracks : f->bus < DAW_BUS_GROUP ? plan->returns : plan->groups;
+        if (!mix) line_run(&f->wait, plan->total - late, f->l, f->r, n);
         for (uint32_t k = 0; k < n; k++) {
             f->stereo[2 * k] = mix ? l[k] : f->l[k];
             f->stereo[2 * k + 1] = mix ? r[k] : f->r[k];

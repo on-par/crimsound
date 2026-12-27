@@ -8,12 +8,15 @@
 #define DAW_SAMPLE_RATE 48000
 #define DAW_MAX_TRACKS 64
 #define DAW_MAX_AUX 4
-// A bus is a track, an aux return or the master. Meters use the same numbers.
+#define DAW_MAX_GROUPS 16
+// A bus is a track, an aux return, a group of tracks or the master. Meters use the same numbers.
 #define DAW_BUS_AUX DAW_MAX_TRACKS
-#define DAW_BUS_MASTER (DAW_BUS_AUX + DAW_MAX_AUX)
+#define DAW_BUS_GROUP (DAW_BUS_AUX + DAW_MAX_AUX)
+#define DAW_BUS_MASTER (DAW_BUS_GROUP + DAW_MAX_GROUPS)
 #define DAW_BUSES (DAW_BUS_MASTER + 1)
 #define DAW_INSERTS 4 // effect plugin slots per bus
 #define DAW_INSTRUMENT_SLOT DAW_INSERTS // one more slot, for the plugin instrument of a MIDI track
+#define DAW_NO_GROUP UINT32_MAX
 #define DAW_LIVE UINT32_MAX // as a track number: the one live input goes to, or none
 #define DAW_PEAK_FRAMES 512 // frames summarised by one waveform bin
 
@@ -154,7 +157,7 @@ typedef struct {
     uint64_t synth, synth_params;
     uint64_t limiter, limiter_params;
     uint64_t loudness_tap, loudness_stats;
-    uint64_t tracks, returns; // what it takes bus numbers to mean, checked against the defines above
+    uint64_t tracks, returns, groups; // what it takes bus numbers to mean, checked against the defines above
 } DawSizes;
 
 int32_t daw_audio_init(const DawSizes *sizes);
@@ -177,7 +180,11 @@ void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
 void daw_audio_set_count_in(uint32_t on);
 void daw_audio_set_bus(uint32_t bus, float gain, float pan, uint32_t mute, uint32_t solo);
-void daw_audio_set_send(uint32_t track, uint32_t aux, float gain, uint32_t pre);
+// The sends of a track or a group.
+void daw_audio_set_send(uint32_t bus, uint32_t aux, float gain, uint32_t pre);
+// The group a track is in, or DAW_NO_GROUP, and whether it is heard through that group's bus or goes straight to the
+// master. Either way it is heard when the group is soloed. While it plays, a change of route crossfades.
+void daw_audio_set_route(uint32_t track, uint32_t group, uint32_t through);
 void daw_audio_set_fx(uint32_t bus, const void *params);
 // Gives a bus the memory its delay and reverb need. Call it before switching either on.
 int32_t daw_audio_prepare_space(uint32_t bus);
@@ -220,7 +227,7 @@ typedef struct {
     float momentary, short_term, integrated, true_peak, sample_peak; // of the first file, as written
 } DawBounce;
 
-// Also forgets files added earlier but never started. `bus` DAW_BUS_MASTER is the full mix; a track or
+// Also forgets files added earlier but never started. `bus` DAW_BUS_MASTER is the full mix; a track, a group or
 // return is taken after its fader, before the master.
 void daw_bounce_clear(void);
 int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len);

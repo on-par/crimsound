@@ -124,28 +124,30 @@ void buses_reset(void);          // to silence, while nothing renders
 void buses_greet(void);          // on a thread that is about to render for the first time
 void buses_hush(void);           // to silence, while it renders: the racks forget what still rings
 void buses_report_faults(void);
-// Where a bounce wants tracks and returns copied to, as they leave their faders. NULL for the others.
+// Where a bounce wants tracks, returns and groups copied to, as they leave their faders. NULL for the others.
 typedef struct {
     float *l[DAW_BUSES], *r[DAW_BUSES];
 } Taps;
-// Mixes `n` <= CHUNK frames of every track, return and the master into `l` and `r`. Real-time safe.
+// Mixes `n` <= CHUNK frames of every track, return, group and the master into `l` and `r`. Real-time safe.
 void buses_render(const Clock *c, bool click, const Taps *taps, float *l, float *r, uint32_t n);
 float buses_master_gain(void);
 void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames);
 
 // delays.c: delay compensation. Whatever a plugin or the limiter delays, the paths beside it are
-// delayed as well, so that everything meets in time: tracks before their faders, and the direct sound
-// and the returns before the master.
+// delayed as well, so that everything meets in time: tracks before their faders, groups before theirs beside the tracks
+// that go past them, and the direct sound and the returns before the master.
 #define SLOTS (DAW_INSTRUMENT_SLOT + 1)
 #define MAX_DELAY 65024 // a line's 65536 frames less a chunk
 typedef struct Plan {
     struct Plan *next_retired;
     uint64_t retired_at;
     uint32_t slots[DAW_BUSES][SLOTS]; // what each plugin delays
-    uint32_t pads[DAW_BUS_MASTER];    // what a track or return waits after its rack and plugins
-    uint32_t direct;                  // what the tracks' direct sound waits for the returns
-    // How late the signal is at the faders of tracks, returns and the master, and at the output.
-    uint32_t tracks, returns, master, total;
+    uint32_t pads[DAW_BUS_MASTER];    // what a track, return or group waits after its rack and plugins
+    uint32_t gather;                  // what goes past the groups, to the master or a return, waits for them
+    uint32_t direct;                  // what the direct sound of tracks and groups waits for the returns
+    // How late the signal is at the faders of tracks and groups, as the returns come in, at the master's fader, and at
+    // the output.
+    uint32_t tracks, groups, returns, master, total;
 } Plan;
 const Plan *plan_now(void);  // valid until the end of the block
 // Main thread: works out a new plan if a latency has changed, and puts it in place.
@@ -158,7 +160,7 @@ typedef struct {
     _Atomic(float *) frames; // interleaved; published once, freed at shutdown
     uint32_t at, delay;      // audio thread only
 } Line;
-extern Line pad_lines[DAW_BUS_MASTER], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
+extern Line pad_lines[DAW_BUS_MASTER], past_line, feed_lines[DAW_MAX_AUX], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
 bool line_prepare(Line *line);
 // Delays `n` <= CHUNK frames in place, crossfading if the delay has changed. A line that was never
 // prepared passes them on.

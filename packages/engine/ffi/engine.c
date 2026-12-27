@@ -124,8 +124,8 @@ Clock clock_behind(const Clock *c, uint32_t lag) {
 // the frame.
 uint32_t engine_chunk(const Clock *c, uint32_t n) {
     const Plan *plan = plan_now();
-    const uint32_t lags[] = {plan->tracks, plan->returns, plan->master, plan->total};
-    for (int i = 0; i < 4; i++)
+    const uint32_t lags[] = {plan->tracks, plan->groups, plan->returns, plan->master, plan->total};
+    for (int i = 0; i < 5; i++)
         if (lags[i] > c->since && lags[i] - c->since < n) n = (uint32_t)(lags[i] - c->since);
     return n;
 }
@@ -350,7 +350,7 @@ void engine_interrupt(void) {
 }
 
 int32_t daw_audio_init(const DawSizes *sizes) {
-    if (sizes->tracks != DAW_MAX_TRACKS || sizes->returns != DAW_MAX_AUX) {
+    if (sizes->tracks != DAW_MAX_TRACKS || sizes->returns != DAW_MAX_AUX || sizes->groups != DAW_MAX_GROUPS) {
         daw_log("error", "audio.init", DAW_ERR_LIMIT, "packages/engine/engine.blood and daw_audio.h disagree about bus numbers");
         return DAW_ERR_LIMIT;
     }

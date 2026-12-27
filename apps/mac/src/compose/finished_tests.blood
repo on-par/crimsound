@@ -1,0 +1,149 @@
+namespace daw
+
+/// Compose on, and a request in flight.
+priv fn composing(said: str) -> State {
+    let s = State.new()
+    s.settings.compose_on = true
+    forget_history(mut s)
+    open_exchange(mut s, .Bar, "", said)
+    s
+}
+
+/// A request that is done and has made a step, and is told of, as `finish_request` does it without the engine.
+priv fn composed(plays: bool) -> State {
+    let s = composing("a bass")
+    s.window_w = 1280.0
+    s.session.bpm = 90.0
+    commit(mut s)
+    s.compose.reply = "A bass."
+    let req = s.compose.req.clone()
+    end_exchange(mut s, .Done, 0, "Bass bars 1-4")
+    note_finished(mut s, req, plays)
+    s
+}
+
+test "new music does not play, even if the model wants it to, unless autoplay is on" {
+    let s = composing("four bars of chords")
+    assert !s.settings.compose_autoplay
+    assert !s.plays_after("four bars of chords", true, .Some(true)) && !s.plays_after("four bars of chords", true, .None)
+    s.settings.compose_autoplay = true
+    assert s.plays_after("four bars of chords", true, .Some(true)) && s.plays_after("four bars of chords", true, .None)
+    assert !s.plays_after("four bars of chords and stop", true, .Some(false))
+    assert !s.plays_after("four bars of chords but don't play it", true, .Some(true))
+}
+
+test "whoever asks to hear it does, whatever the switch and the model say" {
+    let s = composing("a bass and play it")
+    assert s.plays_after("a bass and play it", true, .None) && s.plays_after("a bass and play it", true, .Some(true))
+    // Nothing came of it, so there is nothing to hear.
+    assert !s.plays_after("a bass and play it", false, .None)
+}
+
+test "a request that is only about playing plays, with autoplay on or off" {
+    let s = composing("play me the chorus")
+    for on in [false, true] {
+        s.settings.compose_autoplay = on
+        assert s.plays_after("play me the chorus", false, .Some(true)) && !s.plays_after("what key is this in", false, .None) && !s.plays_after("quiet please", false, .Some(false))
+        // These never get to a model.
+        assert read_acts("play") == [.Play] && read_acts("loop bars 1 to 4 and play") == [.LoopBars { from: 0, to: 4 }, .Play]
+        assert match s.way_of(.Play) { .Command { command } => command == .Play, _ => false }
+    }
+}
+
+test "an answer to a question stands with what was asked before it" {
+    let s = composing("add a bass and play it")
+    end_exchange(mut s, .Question, 0, "")
+    open_exchange(mut s, .Bar, "", "under the verse")
+    assert s.plays_after("under the verse", true, .None)
+    end_exchange(mut s, .Done, 0, "")
+    open_exchange(mut s, .Bar, "", "darker")
+    assert !s.plays_after("darker", true, .Some(true))
+}
+
+test "playing is taken out of what a plan has the app do, and the rest stays in order" {
+    let (others, ordered) = without_play([.GoTo { bar: 4 }, .Play, .Mute { track: "Bass", on: true }], .None)
+    assert others == [.GoTo { bar: 4 }, .Mute { track: "Bass", on: true }] && ordered == .Some(true)
+    assert without_play([.Play, .Stop], .None).1 == .Some(false) && without_play([], .None).1.is_none() && without_play([], .Some(true)).1 == .Some(true)
+}
+
+test "a program with tools does not start playing itself" {
+    let s = composing("a bass")
+    assert hold_play(mut s, .Locate { bar: 1, beat: 1.0 }).is_none() && s.compose.tools.plays.is_none()
+    assert hold_play(mut s, .Play).is_some() && s.compose.tools.plays == .Some(true)
+    assert hold_play(mut s, .Stop).is_none() && s.compose.tools.plays == .Some(false)
+    end_exchange(mut s, .Cancelled, 0, "")
+    assert s.compose.tools.plays.is_none()
+}
+
+test "the message stays until something plays, and goes and comes with undo and redo" {
+    let s = composed(false)
+    assert s.finished() == .Some(0)
+    s.engine.now_ms = 3_600_000
+    watch_finished(mut s)
+    assert s.finished() == .Some(0)
+    unwind(mut s)
+    assert s.finished().is_none()
+    let again = composed(false)
+    again.session.bpm = 91.0
+    commit(mut again)
+    assert again.finished() == .Some(0)
+    again.engine.playing = 1
+    watch_finished(mut again)
+    assert again.finished().is_none()
+}
+
+test "music that was playing all along does not take the message away, and autoplay does after a while" {
+    let s = composed(false)
+    s.engine.playing = 1
+    note_finished(mut s, "mac-1", false)
+    watch_finished(mut s)
+    assert s.finished().is_some()
+    s.engine.playing = 0
+    watch_finished(mut s)
+    s.engine.playing = 1
+    watch_finished(mut s)
+    assert s.finished().is_none()
+    let loud = composed(true)
+    loud.engine.playing = 1
+    watch_finished(mut loud)
+    assert loud.finished().is_some()
+    loud.engine.now_ms += 60_000
+    watch_finished(mut loud)
+    assert loud.finished().is_none()
+}
+
+test "only a request that is done and changed the song is told of" {
+    for stage in [Stage.Failed, .Cancelled, .Question, .Done] {
+        let s = composing("a bass")
+        let req = s.compose.req.clone()
+        end_exchange(mut s, stage, 0, "")
+        note_finished(mut s, req, false)
+        assert s.finished().is_none()
+    }
+    let s = composed(false)
+    s.settings.compose_on = false
+    assert s.finished().is_none()
+}
+
+priv fn told(s: State, mut v: ui.View<Msg>) { v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_finished(s, mut v) } }
+
+priv fn told_nodes(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 860.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, told)
+    w.node_count()
+}
+
+test "the message is drawn with a way to hear it, and without one if it plays" {
+    let s = composed(false)
+    let quiet = told_nodes(s)
+    assert quiet > told_nodes(composed(true))
+    s.compose.finished = .None
+    assert told_nodes(s) + 6 < quiet
+}
+
+test "the autoplay switch is kept with the settings" {
+    let s = State.new()
+    s.settings.compose_autoplay = true
+    assert std.json.decode<Settings>(std.json.encode(s.settings))?.compose_autoplay
+}

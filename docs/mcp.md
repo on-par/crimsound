@@ -57,6 +57,7 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 - It is let in only with the token of the request that is in flight. The token is 32 random letters, new each time a program is started. It goes to the program in its environment, not among its arguments, and is never logged. Any other token is refused.
 - Once the request is over, cancelled ones too, the token is worth nothing and the connection is closed, even if the program lives on.
 - All it changes is the request's step of undo, called "Compose". `begin_step` changes nothing about that, and `undo` takes back only what was changed for the request, never a step of the person's.
+- `play` waits until the request is done, and then new music plays only if the person wants that: see [compose.md](compose.md#when-it-is-done).
 
 ## Tools
 

@@ -1,0 +1,110 @@
+/// What happens when a composition is done: whether it plays, which is decided here and by no model, and the message that
+/// tells whoever is at this Mac, over the timeline until it is acted on.
+namespace daw
+
+pub struct Finished {
+    /// Its exchange in the log.
+    req: str
+    /// Where its music begins, in ticks, if it wrote any.
+    from: Option<u64> = .None
+    /// It played by itself.
+    plays: bool = false
+    /// When the message goes by itself, or 0 if it stays. It does only if the music can be heard.
+    until_ms: u64 = 0
+    /// Nothing has played since, so once something does, the person is there and knows.
+    quiet: bool = false
+}
+
+priv const TOLD_MS: u64 = 12_000
+priv const TOLD_W: f32 = 540.0
+
+// Whether it plays
+
+/// Whether the person's words ask to hear it, or not to. An answer to a question stands with what was asked before it.
+priv fn State.told_to_play(s: State, said: str) -> Option<bool> {
+    if hearing_asked(said) is .Some(yes) { return .Some(yes) }
+    let i = s.exchange_now() ?? return .None
+    if i == 0 || s.compose.log[i].fresh || s.compose.log[i - 1].stage != .Question { return .None }
+    hearing_asked(s.compose.log[i - 1].said)
+}
+
+/// Whether to play when a request is done. `wrote` if it changed the song, and `ordered` is what the model wants: to
+/// play, to stop, or nothing. A request that wrote nothing was about playing, so the model has read it right. New music
+/// plays if the person's own words or their setting say so, and never because a model does.
+pub fn State.plays_after(s: State, said: str, wrote: bool, ordered: Option<bool>) -> bool {
+    let told = s.told_to_play(said)
+    if ordered == .Some(false) || told == .Some(false) { return false }
+    if wrote { told == .Some(true) || s.settings.compose_autoplay } else { ordered == .Some(true) }
+}
+
+/// What a plan has the app do without its playing and stopping, and which of these came last. `tools` is what a program
+/// with tools wanted of the kind before it.
+pub fn without_play(acts: Vec<PhraseAct>, tools: Option<bool>) -> (Vec<PhraseAct>, Option<bool>) {
+    let ordered = tools
+    for a in acts { if a == .Play { ordered = .Some(true) } else if a == .Stop { ordered = .Some(false) } }
+    ([a.clone() for a in acts if a != .Play], ordered)
+}
+
+// The message
+
+/// Tells that a request is done, if it has changed the song. Call when its exchange has ended.
+priv fn tell_finished(mut s: State, req: str, plays: bool) needs { Audio } {
+    note_finished(mut s, req, plays)
+    // Bounces the icon in the Dock if another app is in front.
+    if s.finished().is_some() { Audio.app_attention() }
+}
+
+pub fn note_finished(mut s: State, req: str, plays: bool) {
+    s.compose.finished = .Some(Finished { req: req.clone(), from: s.compose.wrote_from, plays, until_ms: if plays { s.engine.now_ms + TOLD_MS } else { 0 }, quiet: !plays && s.engine.playing == 0 })
+}
+
+/// The exchange that the message is about, as long as what it made is in the song. Undo takes the message along.
+pub fn State.finished(s: State) -> Option<u64> {
+    if !s.lab(.Compose) { return .None }
+    let .Some(f) = s.compose.finished else { return .None }
+    let i = s.exchange_of(f.req) ?? return .None
+    let step = s.compose.log[i].step
+    if s.compose.log[i].stage != .Done || step == 0 { return .None }
+    if s.history.now_id == step || s.history.undo_ids.contains(step) { .Some(i) } else { .None }
+}
+
+/// With every tick: puts the message away once it has done its work.
+pub fn watch_finished(mut s: State) {
+    let .Some(f) = s.compose.finished else { return }
+    if f.until_ms != 0 { if s.engine.now_ms >= f.until_ms { s.compose.finished = .None }; return }
+    if s.engine.playing == 0 { if !f.quiet { s.compose.finished = .Some(Finished { quiet: true, ..f.clone() }) } } else if f.quiet { s.compose.finished = .None }
+}
+
+/// Plays from where the music begins, or in the loop.
+priv fn hear_finished(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let from: Option<u64> = if s.compose.finished is .Some(f) { f.from } else { .None }
+    s.compose.finished = .None
+    if s.shut().is_some() { return }
+    if from is .Some(at) && !s.session.loop_on { seek(mut s, s.frames_of(at)) }
+    if s.engine.playing == 0 { update_transport(mut s, .TogglePlay) }
+}
+
+/// The message, over the top of the timeline.
+pub fn draw_finished(s: State, mut v: ui.View<Msg>) {
+    let .Some(i) = s.finished() else { return }
+    let .Some(f) = s.compose.finished else { return }
+    let e = s.compose.log[i]
+    let title = "Composition finished${if f.plays { ", now playing" } else { "" }}${if e.from == .Device { " (asked from a device)" } else { "" }}"
+    let wide = TOLD_W - 200.0
+    let reply_h = std.f32.min(log_lines(e.reply, wide), 2.0 * LOG_LINE_H)
+    let changed_h = if e.changed == "" { 0.0 } else { std.f32.min(log_lines("Changed: ${e.changed}", wide), 2.0 * LOG_LINE_H) }
+    let place = v.style(ui.Style { pad: ui.Insets { left: std.f32.max((s.window_w - TOLD_W) * 0.5, 0.0), top: TOP_H + EDIT_H + RULER_H + 12.0 } })
+    v.col("finished_place", ui.Box { style: place }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(0x14351f)), radius: 8.0, border_w: 2.0, border: .Some(rgb(GREEN)), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.5, pad: ui.Insets.xy(14.0, 10.0), overlay: true, blocks_input: true, clip_children: true })
+        v.row("finished", ui.Box { w: .Fixed { pt: TOLD_W }, h: .Fixed { pt: 40.0 + reply_h + changed_h }, gap: 12.0, align: .Center, style: st }) { mut v =>
+            v.system_symbol("done", "checkmark.circle.fill", 28.0, 24.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: rgb(GREEN) })
+            v.col("words", ui.Box { h: .Fixed { pt: 20.0 + reply_h + changed_h } }) { mut v =>
+                v.text_box("title", title, .Fill, .Fixed { pt: 20.0 }, v.style(ink(14.0, ui.FACE_BOLD, 0xffffff, .Left)))
+                v.text_box("reply", e.reply, .Fill, .Fixed { pt: reply_h }, v.style(ink(12.0, ui.FACE_MEDIUM, TEXT, .Left)))
+                if changed_h > 0.0 { v.text_box("changed", "Changed: ${e.changed}", .Fill, .Fixed { pt: changed_h }, v.style(ink(11.0, ui.FACE_REGULAR, 0x86efac, .Left))) }
+            }
+            if !f.plays { chip(mut v, "hear", "Play", true, GREEN, 56.0, .Compose(.Hear)) }
+            chip(mut v, "away", "OK", false, LIT, 36.0, .Compose(.PutAway))
+        }
+    }
+}

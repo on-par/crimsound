@@ -77,7 +77,7 @@ There is nothing else: no files, no projects, no plugins. The Mac's own rules ho
 - It resolves the Mac's Bonjour name and connects to the address: a connection to the name itself goes on looking after TLS has failed, and never says that the key was refused.
 - Its keys are in the iPhone's keychain, for this device alone and only while it is unlocked, one for each Mac by its name.
 
-**Compose** sends requests in words to the Mac it is connected to, and shows what the Mac's `log` says of them. The iPhone composes nothing itself.
+**Compose** sends requests in words to the Mac it is connected to, and shows what the Mac's `log` says of them. The iPhone composes nothing itself. The last request, once it is `done` with something in `changed`, is marked green as a finished composition.
 
 - It checks what is missing in this order, and says the first thing that is: a paired Mac, a connection, `on`, `allowed`, `ready`. Until nothing is missing it sends nothing, and keeps the words in the field.
 - One request is under way at a time. It has a `req` of its own, `ph-` with the time, a random number and a count, and it keeps that name until it is over: after 3 seconds without an answer, and after a new connection, it goes out again under the same name, unless the Mac took it or the `log` has it. The Mac carries out a name once. So a lost connection neither loses a request nor runs it twice. Only the answer to the last try counts.

@@ -250,6 +250,8 @@ Say or type what you want to hear, and it is written as MIDI notes on tracks: "f
 
 "Play", "stop", "undo", "loop bars 3 to 6", "mute the bass" and the like are done at once, whoever composes.
 
+When a composition is done, a green message over the timeline says so, with a button to play it. It does not play by itself, unless you say so, as in "a house beat, and play it", or turn on **Play what was composed as soon as it is done (autoplay)** on Compose's page in the settings.
+
 If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation. **Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
 
 With **MCP server** on too, Compose's page has **Let it work step by step**. Then Claude Code looks at the tracks and notes itself and changes them bit by bit, with CrimSound's tools and no others: it cannot run commands, read files or use the web. All it changes for one request is still one step of undo. The other programs cannot be limited like that, and write a whole plan at once.

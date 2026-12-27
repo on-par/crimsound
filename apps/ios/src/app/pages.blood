@@ -1,10 +1,14 @@
 /// The switch between the app's pages, at the bottom of the screen.
 namespace companion
 
+/// `Timeline` and `Mixer` are about the project on this iPhone, `Remote` and `Compose` about a Mac.
 @derive(Copy, Eq)
-pub enum Page { Timeline, Remote, Compose }
+pub enum Page { Home, Timeline, Mixer, Remote, Compose }
 
-pub const PAGES_H: f32 = 50.0
+pub const PAGES_H: f32 = 54.0
+
+/// Whether the player's transport is on it.
+pub fn Page.plays(p: Page) -> bool { p is .Timeline | .Mixer }
 
 /// What the switch leaves of the window. While someone types, the keyboard has its place.
 pub fn page_height(h: f32) -> f32 { std.f32.max(h - PAGES_H, 1.0) }
@@ -17,22 +21,51 @@ pub fn Remote.resize(mut r: Remote, w: f32, h: f32) {
 
 pub fn draw_pages_bar(a: App, mut v: ui.View<Msg>) {
     v.row("pages", ui.Box { h: .Fixed { pt: PAGES_H }, style: v.style(filled(0x191c22)) }) { mut v =>
-        let each = std.f32.max(a.remote.w / 3.0, 1.0)
-        for (page, name, ix) in [(Page.Timeline, "Timeline", 0u64), (.Remote, "Remote", 1), (.Compose, "Compose", 2)] {
+        let each = std.f32.max(a.remote.w / 5.0, 1.0)
+        for (page, name, symbol, ix) in [(Page.Home, "Home", "house.fill", 0u64), (.Mixer, "Mixer", "slider.vertical.3", 1), (.Timeline, "Timeline", "waveform", 2), (.Remote, "Remote", "dot.radiowaves.left.and.right", 3), (.Compose, "Compose", "mic.fill", 4)] {
             let on = a.page == page
-            v.col_ix(ix, ui.Box { h: .Fill }) { mut v =>
-                fill(mut v, 0.0, 0.0, each, if on { 2.0 } else { 1.0 }, rgb(if on { 0xe53935 } else { 0x0a0b0d }))
-                let st = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center), color: .Some(rgb(if on { 0xe6e8ec } else { 0x9aa0aa })), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 16.0) })
-                v.button_box("show", name, .Fill, .Fill, st, .Show { page })
+            v.stack_ix(ix, ui.Box { h: .Fill }) { mut v =>
+                fill(mut v, 0.0, 0.0, each, 1.0, rgb(0x0a0b0d))
+                if on { fill(mut v, each * 0.5 - 16.0, 0.0, 32.0, 3.0, rgb(CRIMSON), 1.5) }
+                v.button_box("show", name, .Fill, .Fill, unseen(mut v), .Show { page })
+                v.col("face", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: (each - 24.0) * 0.5, top: 9.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+                    v.decorative()
+                    v.system_symbol("symbol", symbol, 24.0, 18.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: rgb(if on { 0xf87171 } else { SOFT }) })
+                }
+                v.col("under", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+                    v.decorative()
+                    v.text_box("name", name, .Fill, pt(15.0), v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(rgb(if on { REMOTE_TEXT } else { SOFT })), pad: ui.Insets.zero() }))
+                }
             }
         }
     }
 }
 
-/// Moves the list under a finger that began on a fader and goes up or down. UIKit sends such a drag to the fader alone.
-pub fn scroll_strips(mut r: Remote, mut w: ui.Scene<Msg>) {
-    let by = std.mem.replace(mut r.scroll, 0.0)
-    if by == 0.0 { return }
-    let .Some(range) = w.scroll_range(r.scroll_x, r.scroll_y) else { return }
-    if w.eph.scroll_by(ui.Id { bits: range.key }, -by, range.most, w.now_ns) { w.invalidate() }
+/// The style of a button that only takes the finger. What it looks like is drawn around it.
+pub fn unseen(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) }
+
+/// A button with one of the system's symbols. `label` is for a screen reader.
+pub fn icon_key(mut v: ui.View<Msg>, name: str, label: str, symbol: str, ready: bool, move msg: Msg) { icon_box(mut v, name, label, symbol, 38.0, 38.0, if ready { REMOTE_TEXT } else { 0x4b515c }, move msg) }
+
+pub fn icon_box(mut v: ui.View<Msg>, name: str, label: str, symbol: str, w: f32, h: f32, color: u32, move msg: Msg) {
+    v.stack(name, ui.Box { w: pt(w), h: pt(h) }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), bg: .Some(rgb(0x272c35)), pressed_bg: .Some(rgb(0x454c59)), radius: 9.0, pad: ui.Insets.zero() })
+        v.button_box("action", label, .Fill, .Fill, st, move msg)
+        v.col("face", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets.xy((w - 24.0) * 0.5, (h - 24.0) * 0.5) }) }) { mut v =>
+            v.decorative()
+            v.system_symbol("icon", symbol, 24.0, 16.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: rgb(color) })
+        }
+    }
+}
+
+/// Scrolling that a finger on a control asks for, and where it is.
+@derive(Copy)
+pub struct Nudge { by: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0 }
+
+/// Moves the list under a finger that began on a control and goes up or down. UIKit sends such a drag to the control alone.
+pub fn scroll_under(mut n: Nudge, mut w: ui.Scene<Msg>) {
+    let now = std.mem.replace(mut n, Nudge {})
+    if now.by == 0.0 { return }
+    let .Some(range) = w.scroll_range(now.x, now.y) else { return }
+    if w.eph.scroll_by(ui.Id { bits: range.key }, -now.by, range.most, w.now_ns) { w.invalidate() }
 }

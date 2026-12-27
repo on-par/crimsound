@@ -6,6 +6,7 @@
 #import "player.h"
 #import "remote.h"
 #import "speech.h"
+#import "splash.h"
 
 // As in src/app/app.blood and src/files/files.blood.
 enum { Pinch = 1024, Remote = 1025, Speech = 1026, FileNews = 1280, PlayerNews = 1536 };
@@ -63,6 +64,7 @@ enum { Pinch = 1024, Remote = 1025, Speech = 1026, FileNews = 1280, PlayerNews =
     // Blood gets the bytes of this file in blood_ios_open. The app never asks to write them.
     self.window.rootViewController = [[ProjectController alloc] initWithSnapshotURL:player_project()];
     [self.window makeKeyAndVisible];
+    splash_over(self.window);
 }
 @end
 

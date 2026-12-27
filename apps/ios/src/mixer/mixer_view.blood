@@ -1,0 +1,123 @@
+/// The mixer's page: every strip lying on its side, so that its fader is as long as the screen is wide, and the master
+/// below them. Drawn from the player's own session, with the same faders as the remote control's.
+namespace companion
+
+pub const MIX_HEAD_H: f32 = 52.0
+priv const TOP_ROW: f32 = 38.0
+priv const LANE_ROW: f32 = 46.0
+priv const MIX_STRIP_H: f32 = TOP_ROW + LANE_ROW + 10.0
+priv const MIX_MASTER_H: f32 = LANE_ROW + 40.0
+priv const MIX_PAN_W: f32 = 84.0
+
+pub fn mixer_key(mut v: ui.View<Msg>, name: str, text: str, k: Key, move msg: MixerMsg) { any_key(mut v, name, text, k, .Mixer(msg)) }
+
+/// `h` is what the player's transport leaves.
+pub fn draw_mixer_page(a: App, h: f32, mut v: ui.View<Msg>) {
+    v.col("mixer", ui.Box { h: .Fill, style: v.style(filled(REMOTE_BG)) }) { mut v =>
+        let s = a.player.session
+        if s.tracks.is_empty() { v.text_box("none", "Opening the project...", .Fill, pt(60.0), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(rgb(SOFT)), pad: ui.Insets.all(20.0) })); return }
+        if a.mixer.open is .Some(bus) { draw_channel(a, bus, h, mut v); return }
+        draw_mix_head(a, mut v)
+        let w = a.remote.w - 2.0 * MARGIN
+        // With the phone on its side there is no room for a master that stays.
+        let stays = h - MIX_HEAD_H - MIX_MASTER_H >= 2.0 * (MIX_STRIP_H + GAP)
+        v.scroll("strips", ui.Box { h: pt(std.f32.max(h - MIX_HEAD_H - (if stays { MIX_MASTER_H } else { 0.0 }), 1.0)), gap: GAP, style: v.style(ui.Style { pad: ui.Insets.xy(MARGIN, GAP) }) }) { mut v =>
+            for bus in strip_order(s) { draw_mix_strip(a, bus, w, mut v) }
+            if !stays { draw_mix_master(a, w - 20.0, 12.0, mut v) }
+        }
+        if stays { draw_mix_master(a, w - 20.0, MARGIN + 12.0, mut v) }
+    }
+}
+
+/// `left` is what it stands in by, to be in line with the strips.
+priv fn draw_mix_master(a: App, w: f32, left: f32, mut v: ui.View<Msg>) {
+    v.col("master", ui.Box { h: pt(MIX_MASTER_H), style: v.style(ui.Style { bg: .Some(rgb(BOX)), radius: if left > 12.0 { 0.0 } else { 10.0 }, pad: ui.Insets { left, top: 6.0, right: left - 4.0, bottom: 0.0 } }) }) { mut v =>
+        v.row("top", ui.Box { h: pt(30.0), gap: GAP, align: .Center }) { mut v =>
+            let s = a.player.session
+            line(mut v, "name", "Master", 15.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+            v.text_box("db", db_text(s.master.db), pt(80.0), pt(17.0), v.style(right_ink(12.0)))
+            mixer_key(mut v, "more", more_text(s, daw.MASTER_BUS), Key { w: pt(96.0), h: 28.0, size: 12.0 }, .Open { bus: daw.MASTER_BUS })
+        }
+        mix_fader(a, mut v, daw.MASTER_BUS, w)
+    }
+}
+
+priv fn right_ink(size: f32) -> ui.Style { ui.Style { font: ui.Font.aligned(size, ui.FACE_TABULAR_MONO, .Right), color: .Some(rgb(SOFT)), pad: ui.Insets.zero() } }
+
+/// Whether there is anything in the strip's rack is on the button that opens it.
+priv fn more_text(s: daw.Session, bus: u64) -> str {
+    let n = units_text(s, bus).split("·").len()
+    if units_text(s, bus) == "" { "FX" } else { "FX · $n" }
+}
+
+priv fn draw_mix_head(a: App, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { h: pt(MIX_HEAD_H), gap: 6.0, align: .Center, style: v.style(ui.Style { bg: .Some(rgb(BOX)), pad: ui.Insets.xy(MARGIN, 0.0) }) }) { mut v =>
+        draw_files_name(a.files, "Mixer", mut v)
+        let ready = a.can_mix()
+        icon_key(mut v, "undo", "Undo", "arrow.uturn.backward", ready && !a.mixer.undo.is_empty(), .Mixer(.Undo))
+        icon_key(mut v, "redo", "Redo", "arrow.uturn.forward", ready && !a.mixer.redo.is_empty(), .Mixer(.Redo))
+        if a.player.bouncing is .Some(done) {
+            v.text_box("done", "${std.f32.round(done * 100.0).to_u64()} %", pt(44.0), pt(17.0), v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Center), color: .Some(rgb(AMBER)), pad: ui.Insets.zero() }))
+        } else { icon_key(mut v, "export", "Export and share the mix", "square.and.arrow.up", ready && a.player.phase == .Ready, .Mixer(.Export)) }
+        if a.files.edited { file_button(mut v, "save", "Save", 0xe53935, .Save) }
+    }
+}
+
+pub fn strip_color(s: daw.Session, bus: u64) -> u32 {
+    let t = s.strip(bus)
+    if bus == daw.MASTER_BUS { 0xd3d7de } else if t.color != 0 { t.color } else if bus < daw.AUX_BUS { daw.color_or(0, bus) } else { SOFT }
+}
+
+priv fn draw_mix_strip(a: App, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let s = a.player.session
+    let t = s.strip(bus)
+    // A group's tracks stand in a little, under it.
+    let inset: f32 = if bus < daw.AUX_BUS && t.group is .Some(_) { 14.0 } else { 0.0 }
+    v.row_ix(bus, ui.Box { h: pt(MIX_STRIP_H) }) { mut v =>
+        if inset > 0.0 { v.spacer("inset", pt(inset), pt(1.0)) }
+        let inner = w - inset - 20.0
+        v.col("strip", ui.Box { h: pt(MIX_STRIP_H), gap: 0.0, style: v.style(ui.Style { bg: .Some(rgb(if daw.is_group(bus) { 0x222733 } else { BOX })), radius: 10.0, pad: ui.Insets { left: 12.0, top: 5.0, right: 8.0, bottom: 5.0 } }) }) { mut v =>
+            fill(mut v, 0.0, 8.0, 4.0, MIX_STRIP_H - 16.0, rgb(strip_color(s, bus)), 2.0)
+            v.row("top", ui.Box { h: pt(TOP_ROW), gap: 6.0, align: .Center }) { mut v =>
+                v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                    v.on_click(.Mixer(.Open { bus }))
+                    line(mut v, "name", t.name, 15.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+                    let kind = if daw.is_group(bus) { "Group" } else if bus >= daw.AUX_BUS { "Return" } else { "" }
+                    let auto = driven(t, daw.Target { kind: daw.VOLUME })
+                    line(mut v, "db", "${db_text(t.db)}${if auto { ", automated" } else if kind != "" { "  $kind" } else { "" }}", 11.5, ui.FACE_TABULAR_MONO, SOFT)
+                }
+                let small = Key { w: pt(38.0), h: 34.0, size: 14.0 }
+                mixer_key(mut v, "mute", "M", Key { on: t.mute, lit: BLUE, ..small }, .Switch { bus, unit: .Mute })
+                mixer_key(mut v, "solo", "S", Key { on: t.solo, lit: AMBER, ..small }, .Switch { bus, unit: .Solo })
+                mixer_key(mut v, "more", more_text(s, bus), Key { w: pt(58.0), size: 12.0, ..small }, .Open { bus })
+            }
+            v.row("knobs", ui.Box { h: pt(LANE_ROW), gap: 10.0, align: .Center }) { mut v =>
+                mix_fader(a, mut v, bus, inner - MIX_PAN_W - 10.0)
+                mix_pan(a, mut v, bus, MIX_PAN_W)
+            }
+        }
+    }
+}
+
+pub fn mix_fader(a: App, mut v: ui.View<Msg>, bus: u64, w: f32) {
+    let t = a.player.session.strip(bus)
+    v.stack("fader", ui.Box { w: pt(w), h: pt(FADER_H) }) { mut v =>
+        fader_face(mut v, t.db, .None, a.player.levels_of(bus), w)
+        mix_touch(mut v, "${t.name} volume", db_text(t.db), bus, daw.Target { kind: daw.VOLUME }, daw.db_ratio(0.0), w - CAP_W)
+    }
+}
+
+pub fn mix_pan(a: App, mut v: ui.View<Msg>, bus: u64, w: f32) {
+    let t = a.player.session.strip(bus)
+    v.stack("pan", ui.Box { w: pt(w), h: pt(FADER_H) }) { mut v =>
+        pan_face(mut v, t.pan, .None, w)
+        mix_touch(mut v, "${t.name} pan", pan_text(t.pan), bus, daw.Target { kind: daw.PAN }, 0.5, w - 14.0)
+    }
+}
+
+/// Takes the finger. A screen reader, which cannot drag here, hears the value and can set it back to `home`.
+pub fn mix_touch(mut v: ui.View<Msg>, label: str, value: str, bus: u64, target: daw.Target, home: f32, way: f32) {
+    v.button_box("hit", label, .Fill, .Fill, unseen(mut v), .Mixer(.Set { bus, target, height: home }))
+    v.describe(0, value)
+    v.on_drag { ev => .Some(.Mixer(.Drag { bus, target, ev, w: way })) }
+}

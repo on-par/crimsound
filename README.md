@@ -31,9 +31,11 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 ## The iPhone app
 
-`apps/ios` is the beginning of a companion app, for iOS 17 or later. It has three pages:
+`apps/ios` mixes a project on an iPhone, and controls CrimSound on a Mac, for iOS 17 or later. It has five pages:
 
-- **Timeline** shows the tracks, clips and notes of a project, and opens, plays and saves it without a Mac: drag to scroll, pinch to zoom. Tempo changes are marked on its ruler. It begins with the example in `apps/ios/example`.
+- **Home** is where it begins: mix on this iPhone, control a Mac, or compose. **Try the Demo** opens the example in `apps/ios/example`, which plays the app's own instruments, and **Back to** the project from before.
+- **Mixer** mixes the open project without a Mac: see [Mixing on the iPhone](#mixing-on-the-iphone).
+- **Timeline** shows the tracks, clips and notes of the project, and opens, plays and saves it: drag to scroll, pinch to zoom. Tempo changes are marked on its ruler.
 - **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
 - **Compose** sends the Mac what you say or type, such as "four bars of mellow chords in D minor", and shows the conversation: see [Compose](#compose). The Mac composes. **Hold to Talk** listens while you hold it. The iPhone turns speech into text itself and sends only that, once you press **Send**. If the connection is lost, the request goes on, and runs once.
 
@@ -41,7 +43,13 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 **Open** chooses a project's folder in the Files picker: from iCloud Drive, from **On My iPhone**, or from another provider that lets apps open folders. Google Drive is reported not to. The app opens that folder again next time. It downloads the audio that is heard and marks clips whose audio is missing.
 
-**Mute** is the only edit so far. It is heard at once, and **Save** writes it. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
+What you mix is heard at once, and **Save** writes it. The demo has no folder, so saving it makes a project of your own of it, where you choose. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
+
+### Mixing on the iPhone
+
+Every track, group and return has a fader, pan, mute, solo and meter, and the master stays below them. Controls move with the finger from where they are, so touching one never makes it jump, and a finger that goes up or down scrolls. A tap on a strip's name, or on **FX**, opens all of it: the instrument's sound, sends, tuning, amp, EQ with its curve and presets, compressor with its gain reduction, echo and reverb, and the limiter on the master. The arrows at the top go to the next strip. A control that automation moves cannot be dragged.
+
+Undo and redo take back up to 100 steps, until another project is opened. The button beside them writes the mix to a WAV file, as the project's export settings say, and offers to share it. Recording, editing clips and notes, automation and plugins need the Mac.
 
 `make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
 

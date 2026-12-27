@@ -1,0 +1,148 @@
+namespace companion
+
+priv const LEVEL: daw.Target = daw.Target { kind: daw.VOLUME }
+
+priv fn mix_finger(mut a: App, kind: ui.DragKind, dx: f32, dy: f32 = 0.0, bus: u64 = 0, target: daw.Target = LEVEL) {
+    update_mixer(mut a, .Drag { bus, target, w: 200.0, ev: ui.DragEvent { kind, x: dx, y: dy, start_x: 0.0, start_y: 0.0, dx, dy, rect: ui.Rect.zero() } })
+}
+
+/// Touches a control, moves and lets go.
+priv fn mix_swipe(mut a: App, dx: f32, bus: u64 = 0, target: daw.Target = LEVEL) {
+    mix_finger(mut a, .Start, 0.0, 0.0, bus, target)
+    // The slack comes first, and does not count.
+    mix_finger(mut a, .Move, if dx < 0.0 { -GRIP_SLACK } else { GRIP_SLACK }, 0.0, bus, target)
+    mix_finger(mut a, .Move, dx + (if dx < 0.0 { -GRIP_SLACK } else { GRIP_SLACK }), 0.0, bus, target)
+    mix_finger(mut a, .End, dx + (if dx < 0.0 { -GRIP_SLACK } else { GRIP_SLACK }), 0.0, bus, target)
+}
+
+priv fn decimal() -> str { text_of("Voice").replace("\"db\":0,", "\"db\":0.0,") }
+
+priv fn saved_db(a: App) -> f32 fails { std.Malformed, std.json.Bad, daw.Newer } { daw.read_project(a.files.text)?.tracks[0].db }
+
+test "a fader follows the finger from where it is, and the drag is one step to undo" {
+    let a = opened_song()
+    // As an app of ours writes it: with a point.
+    hear(mut a, OPENED, 0, "Song\0${decimal()}")
+    let from = mix_height(a.player.session, 0, LEVEL)
+    mix_swipe(mut a, -40.0)
+    let db = a.player.session.tracks[0].db
+    assert (mix_height(a.player.session, 0, LEVEL) - (from - 0.2)).abs() < 0.002
+    assert saved_db(a)? == db && a.files.edited && a.mixer.undo.len() == 1
+    update_mixer(mut a, .Undo)
+    assert a.player.session.tracks[0].db == 0.0 && a.files.text == decimal() && !a.files.edited
+    update_mixer(mut a, .Undo)
+    update_mixer(mut a, .Redo)
+    assert a.player.session.tracks[0].db == db && saved_db(a)? == db && a.files.edited
+    // Something new leaves nothing to do again.
+    update_mixer(mut a, .Undo)
+    update_mixer(mut a, .Switch { bus: 0, unit: .Solo })
+    update_mixer(mut a, .Redo)
+    assert a.player.session.tracks[0].db == 0.0 && a.player.session.tracks[0].solo
+}
+
+test "a touch or a scroll that begins on a fader leaves it alone" {
+    let a = opened_song()
+    mix_finger(mut a, .Start, 0.0)
+    mix_finger(mut a, .End, 2.0)
+    mix_finger(mut a, .Start, 0.0)
+    mix_finger(mut a, .Move, 1.0, 20.0)
+    // Sideways after that is still the scroll.
+    mix_finger(mut a, .Move, 90.0, 30.0)
+    assert a.mixer.nudge.by == 10.0
+    mix_finger(mut a, .End, 90.0, 30.0)
+    assert !a.files.edited && a.mixer.undo.is_empty() && a.player.session.tracks[0].db == 0.0
+}
+
+test "a drag that is interrupted keeps what it did, and can be undone" {
+    let a = opened_song()
+    mix_finger(mut a, .Start, 0.0)
+    mix_finger(mut a, .Move, -30.0)
+    mix_finger(mut a, .Move, -60.0)
+    assert !a.files.edited
+    update_mixer(mut a, .Open { bus: 0 })
+    assert a.files.edited && a.mixer.undo.len() == 1 && a.mixer.grip is .None
+    mix_finger(mut a, .Move, -90.0)
+    assert saved_db(a)? == a.player.session.tracks[0].db
+}
+
+test "what automation drives cannot be dragged" {
+    let a = open_project(text_of("Example"))
+    let lane = "\"solo\":false,\"autos\":[{\"kind\":0,\"points\":[{\"at\":0,\"value\":0.5}]}]"
+    hear(mut a, OPENED, 0, "Song\0${text_of("Voice").replace("\"solo\":false", lane)}")
+    assert driven(a.player.session.tracks[0], LEVEL)
+    mix_swipe(mut a, -40.0)
+    assert !a.files.edited
+    mix_swipe(mut a, -40.0, 0, daw.Target { kind: daw.PAN })
+    assert a.files.edited
+}
+
+priv fn with_return() -> str { text_of("Voice").replace("\"clips\":", "\"auxes\":[{\"name\":\"Room\",\"db\":0,\"pan\":0,\"mute\":false,\"solo\":false}],\"clips\":") }
+
+test "every switch and every choice is written, read back the same, and undone" {
+    for bus in [0u64, daw.AUX_BUS, daw.MASTER_BUS] {
+        for unit in [Unit.Mute, .Solo, .Eq, .LowCut, .Comp, .Delay, .Reverb, .Tune, .Amp, .Limiter] {
+            // The master has neither, the others no limiter.
+            if (bus == daw.MASTER_BUS && unit is .Mute | .Solo) || (bus != daw.MASTER_BUS && unit == .Limiter) { continue }
+            let a = opened_song()
+            hear(mut a, OPENED, 0, "Song\0${with_return()}")
+            let was = unit_on(a.player.session, bus, unit)
+            update_mixer(mut a, .Switch { bus, unit })
+            assert unit_on(a.player.session, bus, unit) != was
+            assert unit_on(daw.session_of(daw.read_project(a.files.text)?), bus, unit) != was
+            update_mixer(mut a, .Undo)
+            assert unit_on(a.player.session, bus, unit) == was
+        }
+        for choice in [Choice.EqPreset, .ReverbKind, .DelayNote, .TuneKey, .TuneScale, .AmpVoice] {
+            let a = opened_song()
+            hear(mut a, OPENED, 0, "Song\0${with_return()}")
+            let was = choice_text(a.player.session.strip(bus), choice)
+            update_mixer(mut a, .Step { bus, choice, by: 1 })
+            let now = choice_text(a.player.session.strip(bus), choice)
+            let saved = daw.session_of(daw.read_project(a.files.text)?)
+            let written = choice_text(saved.strip(bus), choice)
+            assert now != was && written == now
+            update_mixer(mut a, .Step { bus, choice, by: -1 })
+            assert choice_text(a.player.session.strip(bus), choice) == was
+        }
+    }
+}
+
+test "the strips go around, each group before its tracks" {
+    let s = daw.Session { tracks: [daw.Track { name: "A" }, daw.Track { name: "B", group: .Some(0) }], groups: [daw.Track { name: "G", uid: 1 }], ..daw.Session.new() }
+    let first = strip_order(s)
+    assert first[0] == 0 && first[1] == daw.GROUP_BUS && first[2] == 1
+    assert next_strip(s, daw.MASTER_BUS, 1) == 0 && next_strip(s, 0, -1) == daw.MASTER_BUS
+}
+
+test "the demo can be mixed, but is saved as a project of its own, and its changes are asked about" {
+    let a = open_project(text_of("Example"))
+    hear(mut a, STARTED, 0)
+    a.play_from("")
+    update_mixer(mut a, .Switch { bus: 0, unit: .Mute })
+    assert a.files.edited
+    let _ = asked(mut a)
+    update_files(mut a, .Open)
+    assert asked(mut a) == [ASK]
+    hear(mut a, ANSWERED, 2)
+    update_files(mut a, .Save)
+    assert a.files.wishes[0].b == a.files.text && asked(mut a) == [COPY]
+}
+
+test "from a project to the demo and back" {
+    let a = opened_song()
+    let _ = asked(mut a)
+    update_files(mut a, .Demo)
+    assert a.files.name == "" && a.files.text == text_of("Example") && a.files.last == "Song"
+    assert asked(mut a).contains(LEAVE)
+    update_files(mut a, .Last)
+    assert asked(mut a) == [LAST]
+}
+
+test "the demo plays instruments, not the sound a new track begins with" {
+    provide { std.sys.Host } {
+        let p = daw.read_project(std.sys.Fs.read_text("apps/ios/example/Harbour/project.json")?)?
+        let sounds = [daw.preset_name(t.synth.preset() ?? 0) for t in p.tracks if t.kind == "midi"]
+        assert std.text.join(sounds, ", ") == "Maple Kit, Maple Kit, Bass Guitar, Electric Guitar, Lap Steel, Grand Piano, Tine Keys, Bowed Strings, Slow Bloom"
+        for c in p.clips { assert std.sys.Fs.exists("apps/ios/example/Harbour/audio/${c.file}")? }
+    }
+}

@@ -67,6 +67,17 @@ pub const COPY: u32 = 9
 pub const DRAFT: u32 = 10
 /// iCloud's other version has become a project of its own.
 pub const RESOLVED: u32 = 11
+/// Offer the file at the path `a` to other apps.
+pub const SHARE: u32 = 12
+/// The example is worked on now, and no folder.
+pub const LEAVE: u32 = 13
+
+/// What the app comes with is called.
+pub const EXAMPLE: str = "Harbour"
+
+/// What to go on to once the open project may be left.
+@derive(Copy, Eq)
+pub enum Next { Pick, Demo, Last }
 
 /// Names as the Mac app gives them.
 pub const KEPT_OWN: str = "project.json.bak"
@@ -123,8 +134,11 @@ pub struct Files {
     step: Step = .Idle
     /// What is on its way to the file while more may be changed.
     writing: str = ""
-    /// Choose another project once this one is saved.
-    pick_after: bool = false
+    /// Go on to `next` once this project is saved.
+    next_after: bool = false
+    next: Next = .Pick
+    /// The project of a folder that was open last, also while the example is.
+    last: str = ""
     /// Changes the app was ended with, until their project is open again.
     draft: Option<Draft> = .None
     /// iCloud's other version while the user is asked about it, and who saved it.
@@ -136,6 +150,9 @@ pub struct Files {
 @derive(Copy)
 pub enum FilesMsg {
     Open
+    /// The example, or from there back to the project of the last time.
+    Demo
+    Last
     Save
     Mute { track: u64 }
     /// Says what the title bar has no room for.
@@ -156,8 +173,11 @@ priv fn Files.ask(mut f: Files, what: Question, title: str, text: str, answers: 
     f.wish(ASK, all)
 }
 
+/// The project's name on screen and in names of files.
+pub fn Files.title(f: Files) -> str { if f.name == "" { "$EXAMPLE" } else { f.name.clone() } }
+
 /// Says something that needs no answer.
-priv fn Files.tell(mut f: Files, title: str, text: str) { f.wish(ASK, "$title\0$text\0OK") }
+pub fn Files.tell(mut f: Files, title: str, text: str) { f.wish(ASK, "$title\0$text\0OK") }
 
 /// Where a zero byte ends the first part.
 priv fn parts(text: [u8]) -> (str, [u8]) {
@@ -169,25 +189,52 @@ pub fn update_files(mut a: App, msg: FilesMsg) {
     let idle = a.files.step is .Idle | .Refreshing
     match msg {
         // Also while a folder is still being downloaded, which the user may not want to wait for.
-        .Open => if idle || a.files.step is .Opening {
-            let _ = take_draft(mut a)
-            if a.files.edited {
-                a.files.ask(.Unsaved, "Save the changes to ${a.files.name}?", "They are lost if another project is opened and you do not save them.", ["Save", "!Don't Save", "Cancel"])
-            } else { pick(mut a.files) }
-        }
-        .Save => if a.files.edited {
+        .Open => if idle || a.files.step is .Opening { go_to(mut a, .Pick) }
+        .Demo => if (idle || a.files.step is .Opening) && a.files.name != "" { go_to(mut a, .Demo) }
+        .Last => if idle && a.files.name == "" && a.files.last != "" { go_to(mut a, .Last) }
+        .Save => if a.files.edited && a.files.name == "" { if idle { save_example(mut a.files) } } else if a.files.edited {
             // While refreshing, the answer that is on its way will do.
             if a.files.step is .Idle { check(mut a.files) } else if idle { a.files.step = .Checking }
         }
-        .Mute { track } => mute(mut a, track)
+        .Mute { track } => a.switch_unit(track, .Mute)
         .About => about(mut a.files)
         .Show => {}
     }
 }
 
-priv fn pick(mut f: Files) {
-    f.step = .Opening
-    f.wish(PICK)
+/// Leaves the open project, but asks first if anything would be lost.
+priv fn go_to(mut a: App, next: Next) {
+    let _ = take_draft(mut a)
+    a.files.next = next
+    if a.files.edited {
+        a.files.ask(.Unsaved, "Save the changes to ${a.files.title()}?", "They are lost if another project is opened and you do not save them.", ["Save", "!Don't Save", "Cancel"])
+    } else { go_on(mut a) }
+}
+
+priv fn go_on(mut a: App) {
+    match a.files.next {
+        .Pick => { a.files.step = .Opening; a.files.wish(PICK) }
+        .Last => { a.files.step = .Opening; a.files.wish(LAST) }
+        .Demo => show_example(mut a)
+    }
+}
+
+/// The player loads it anew after this: see `App.example_stays`.
+priv fn show_example(mut a: App) {
+    let text = a.example.clone()
+    let p = try { daw.read_project(text)? } catch { _ => return }
+    a.files.wish(DRAFT)
+    a.files.wish(LEAVE)
+    a.show(p, false)
+    a.player.phase = .Nothing
+    let wishes = std.mem.take(mut a.files.wishes)
+    a.files = Files { started: true, last: a.files.last.clone(), seen: daw.mark_of(std.bytes.of_str(text)), text, wishes }
+}
+
+/// The example has no folder, so it becomes a project of its own, where the user wants it.
+priv fn save_example(mut f: Files) {
+    let text = f.text.clone()
+    copy(mut f, EXAMPLE, text, true)
 }
 
 priv fn check(mut f: Files) {
@@ -195,27 +242,12 @@ priv fn check(mut f: Files) {
     f.wish(LOOK)
 }
 
-priv fn mute(mut a: App, track: u64) {
-    if a.files.name == "" {
-        a.files.tell("This is the example", "Open a project of yours to change it.")
-        return
-    }
-    // Another project is about to take this one's place, and would take the change with it.
-    if a.files.step is .Opening | .Copying { .. } { return }
-    let .Some(on) = a.muted(track) else { return }
-    let text = try { daw.with_mute(a.files.text, track, !on)? } catch { _ => {
-        a.files.tell("The track was not changed", "Its project.json is written in a way this app cannot change safely.")
-        return
-    } }
-    a.files.text = text
-    a.set_muted(track, !on)
-    a.files.note_edits()
-}
-
 /// After `text` or `seen` has changed.
-priv fn Files.note_edits(mut f: Files) {
+pub fn Files.note_edits(mut f: Files) {
     let was = f.edited
     f.edited = daw.mark_of(std.bytes.of_str(f.text)) != f.seen
+    // What was tried with the example is not worth a question at the next start.
+    if f.name == "" { return }
     if f.edited { f.wish(DRAFT, "", std.json.encode(Draft { name: f.name.clone(), seen: f.seen, text: f.text.clone() })) }
     else if was { f.wish(DRAFT) }
 }
@@ -282,17 +314,17 @@ pub fn hear_files(mut a: App, what: u32, n: i32, text: [u8]) {
             a.files.seen = daw.mark_of(std.bytes.of_str(std.mem.take(mut a.files.writing)))
             a.files.note_edits()
             if a.files.count(.Failed) > 0 { get_audio(mut a.files) }
-            if a.files.pick_after {
+            if a.files.next_after {
                 // More was changed while this was written.
                 if a.files.edited { check(mut a.files); return }
-                a.files.pick_after = false
-                pick(mut a.files)
+                a.files.next_after = false
+                go_on(mut a)
             }
         }
         CHANGED => check(mut a.files)
         FAILED => {
             a.files.step = .Idle
-            a.files.pick_after = false
+            a.files.next_after = false
             let why = std.text.from_utf8_lossy(text)
             if step is .Copying { .. } { a.files.tell("The new project was not made", "$why Nothing was changed.") }
             else if step is .Checking | .Writing { a.files.tell("The project was not saved", "$why What was saved before is as it was. Your change stays on this iPhone.") }
@@ -356,16 +388,16 @@ priv fn answered(mut a: App, what: Question, n: i32) {
     a.files.step = .Idle
     let (name, text) = (a.files.name.clone(), a.files.text.clone())
     match what {
-        .Unsaved => if n == 0 {
-            a.files.pick_after = true
+        .Unsaved => if n == 0 && name == "" { save_example(mut a.files) } else if n == 0 {
+            a.files.next_after = true
             check(mut a.files)
-        } else if n == 1 { pick(mut a.files) }
+        } else if n == 1 { go_on(mut a) }
         .Replace { known } => {
-            a.files.pick_after = a.files.pick_after && n == 1 && known
+            a.files.next_after = a.files.next_after && n == 1 && known
             if n == 0 { copy(mut a.files, "$name iPhone", text, true) } else if n == 1 && known { write(mut a.files, KEPT_OTHER) }
         }
         .Lost => {
-            a.files.pick_after = false
+            a.files.next_after = false
             if n == 0 { copy(mut a.files, "$name iPhone", text, true) }
         }
         .Version => if n == 0 {
@@ -425,6 +457,7 @@ priv fn take(mut a: App, name: str, text: str, seen: u64) -> bool {
     a.files.audio = audio
     a.files.folder = ""
     a.files.name = name.clone()
+    a.files.last = name.clone()
     a.files.text = text.clone()
     a.files.seen = seen
     a.files.edited = daw.mark_of(std.bytes.of_str(text)) != seen

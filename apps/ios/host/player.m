@@ -252,3 +252,11 @@ static int64_t copy_path(NSString *path, uint8_t *out, size_t cap) {
 
 int64_t crimsound_player_folder(uint8_t *out, size_t cap) { return copy_path(folder(), out, cap); }
 int64_t crimsound_player_export(uint8_t *out, size_t cap) { return copy_path(setting(@"CRIMSOUND_EXPORT"), out, cap); }
+
+int64_t crimsound_player_mix_path(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) {
+    NSString *title = [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding];
+    title = [title stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
+    NSURL *file = [[NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:title.length ? title : @"Mix"] URLByAppendingPathExtension:@"wav"];
+    [NSFileManager.defaultManager removeItemAtURL:file error:NULL];
+    return copy_path(file.path, out, cap);
+}

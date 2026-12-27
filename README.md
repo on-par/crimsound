@@ -15,6 +15,9 @@ make bundle                          # builds build/CrimSound.app
 make app                             # builds and opens the app
 make ios                             # builds the iPhone app for the simulator; needs Xcode
 make ios-device                      # checks that it builds for an iPhone, unsigned
+make mac-release                     # signs and notarizes the Mac app for others: a .dmg and a .zip
+make ios-archive                     # the iPhone app's signed .ipa; make ios-testflight uploads it too
+make release                         # both, and uploads to TestFlight: see docs/release.md first
 make clean                           # removes build/
 ```
 
@@ -23,6 +26,8 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 `make` looks for Blood in `~/.blood/bin` first, then on your `PATH`. To do without `make`: `blood build daw.main -o build/crimsound`, then `./build/crimsound path/to/project`.
 
 `apps/mac/scripts/bundle.sh` compiles the program and puts it into an app with its icon, signed ad hoc for this Mac (macOS 15 or later). If Homebrew has LAME (`brew install lame`), it goes into the app with its licences, so that MP3 export no longer needs Homebrew. Homebrew's build of LAME may ask for a newer macOS than the app does.
+
+[docs/release.md](docs/release.md) has how to release both apps with one command, and which certificates that needs.
 
 ## The iPhone app
 
@@ -56,7 +61,7 @@ On an iPhone:
 
 1. Turn on **Settings > Privacy & Security > Developer Mode** on the iPhone, and connect it to the Mac.
 2. Run `make setup` once, then `open apps/ios/CrimSound.xcodeproj`.
-3. Under **Signing & Capabilities** of the target **CrimSound**, choose your team. If the bundle identifier is taken, change it. Do not commit either change.
+3. Under **Signing & Capabilities** of the target **CrimSound**, choose your team, unless you are in ours. If the bundle identifier is taken, change it. Do not commit either change.
 4. Choose the iPhone as the destination and press **Run**.
 5. With a free Apple account, the iPhone asks you to trust the developer first, under **Settings > General > VPN & Device Management**.
 

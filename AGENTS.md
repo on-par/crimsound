@@ -18,6 +18,8 @@ It builds, tests, bundles and starts the app as it was at `BASE` and as it is at
 
 `make verify` checks and tests the Blood code of the iPhone app, but does not build that app, which needs Xcode with the iOS SDK. After a change to `apps/ios` or to a package, run `make ios` and `make ios-device` too.
 
+[docs/release.md](docs/release.md) has how both apps are signed and released. `make release` uploads to TestFlight unless told not to: run it only when asked for a release.
+
 What is drawn or heard has no tests: say so in the pull request, and say what you tried in the app (`make run`).
 
 ## Modules

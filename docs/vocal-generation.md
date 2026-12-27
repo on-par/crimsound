@@ -1,0 +1,39 @@
+# Local vocals in CrimSound (Mac Labs)
+
+Run `apps/mac/vocals/setup.sh` with [uv](https://docs.astral.sh/uv/) and the Mac build tools installed. Setup downloads [Warble](https://github.com/erz0r/warble), [CHiAKi](https://huggingface.co/chiakic/chiaki-diffsinger), and a [ContentVec encoder](https://huggingface.co/ozada/onnx_rvc) into `~/Library/Application Support/CrimSound/Vocals`. Allow about 2 GB. Rendering runs locally in a separate process. No recording or lyrics need to be uploaded.
+
+Enable **Settings > Labs > Local vocals**. Choose **File > Render Local Vocal…**.
+
+- With a MIDI clip selected, enter one English syllable per note, separated by spaces. Use `+` for a held vowel, or leave the field empty for “la”. Try “let the light come through” on five notes. Use a single melody up to 30 seconds, with 1–128 non-overlapping notes of at least 50 ms each. Leave a little space before the first note for consonants.
+- **Sing** renders CHiAKi directly. **Sing + Convert** also asks for a trusted, authorized RVC v2 ONNX voice. Use a single-speaker pitch-aware export at 32, 40 or 48 kHz. This preview uses speaker 0 without a retrieval index. It cannot train voices or load PyTorch checkpoints.
+- Without a MIDI clip selected, choose a dry mono or stereo WAV (0.2–30 seconds) and a voice to convert it.
+- Reopen the command to cancel a running render. Finder reveals the result under `Vocals/Renders`. Audition with Space, then drag the WAV onto an audio track at the original clip start. The project keeps its own copy when the lab is turned off. Remove unwanted renders and logs manually.
+
+For published work, [CHiAKi’s terms](https://huggingface.co/chiakic/chiaki-diffsinger#terms-of-use-summary) require “Vocal: CHiAKi (DiffSinger)” or “Guide Vocal: CHiAKi (DiffSinger)” after conversion. Check the target voice’s terms separately.
+
+## Research and alternatives
+
+Start with a dry solo vocal if you have one. Voice conversion changes the singer’s tone while following the guide’s words, pitch and phrasing. If you have only MIDI and lyrics, synthesize the guide first. The following are other ways to prepare voices and guides. Hosted account access remains untested.
+
+## From notes and lyrics to a guide
+
+1. In [OpenUtau](https://github.com/openutau/OpenUtau), import a single melody line, check the tempo and assign syllables to notes. Check sustained vowels across several notes and listen for misplaced consonants. Render harmonies separately.
+2. Choose a DiffSinger voicebank for the language and its recommended phonemizer, which turns lyrics into speech sounds. Install the required vocoder, which produces the waveform. [OpenUtau’s DiffSinger guide](https://github.com/openutau/OpenUtau/wiki/DiffSinger-support) describes Core ML on macOS. Export a dry WAV with the leading silence intact.
+3. This is **inference** with an existing singer. To sing directly in your own voice, you would need a personal DiffSinger bank. [Training one](https://github.com/openvpi/DiffSinger/blob/main/docs/BestPractices.md) requires preparing singing recordings with timed phoneme labels and score information. For a first trial, convert the guide instead, provided the bank permits that use.
+
+## Local conversion on Apple silicon
+
+[Retrieval-based Voice Conversion (RVC)](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) has a [community Mac fork](https://github.com/NevilPatel01/RVC-WebUI-MacOS) documenting both steps. Test them separately on the target Mac before promising speed or GPU support.
+
+- **Train once.** Record your own isolated voice without backing, doubles, reverb or tuning. The fork suggests at least ten minutes of low-noise speech. For singing, include the registers and vowels you expect to use. Train a pitch-aware model and keep its checkpoint and retrieval index private.
+- **Convert each take.** Load the model and index, supply the guide WAV and start with zero pitch shift. Compare a short phrase against the guide for octave jumps, blurred consonants and changes in timing. Fix phrasing in the guide before retrying.
+
+## Hosted conversion with Kits AI
+
+Train a custom voice in Kits first. Its [dataset guide](https://docs.kits.ai/train/high-quality-datasets) recommends 30–60 minutes of varied clean audio. Check that the account’s [model list](https://docs.kits.ai/api-reference/api-endpoints/voice-model-api/fetch-voice-models) exposes that specific voice before uploading a guide. The [public API index](https://docs.kits.ai/llms.txt) documents conversion and model lookup. I found no public endpoint for training a clone from recordings.
+
+With explicit upload consent, [submit the solo file and voiceModelId](https://docs.kits.ai/api-reference/introduction/quick-start) using a bearer token, then [poll by job ID](https://docs.kits.ai/api-reference/api-endpoints/voice-conversion-api/fetch-conversion-by-id) and download the completed audio. Training recordings and subsequent guides both leave the Mac. Check plan limits and retention before use.
+
+[Kits’ terms](https://www.kits.ai/terms-of-service) grant personal and commercial use of custom-model output and assign ownership of the custom model to Kits. For local tools, RVC and OpenUtau use MIT licenses and [OpenVPI DiffSinger](https://github.com/openvpi/DiffSinger) uses Apache 2.0. Check weights, voicebank, vocoder and guide rights separately, including permission for conversion, commercial release and redistribution.
+
+For either route, import the result as a new take at the guide’s original start. Keep the guide, check sync at both ends and add effects after conversion.

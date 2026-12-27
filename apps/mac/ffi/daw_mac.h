@@ -50,6 +50,11 @@ void daw_app_lyric_open(const uint8_t *data, size_t len);
 int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
 void daw_app_sing_phrases(const uint8_t *data, size_t len);
 void daw_app_vocal(const uint8_t *score, size_t len);
+// Whether what local vocals need is installed.
+enum { DAW_VOCALS_MISSING = 0, DAW_VOCALS_INSTALLING = 1, DAW_VOCALS_READY = 2 };
+uint32_t daw_app_vocals_state(void);
+// Asks the user whether to install it, or shows how far that is. Does nothing if it is there.
+void daw_app_vocals_setup(void);
 void daw_app_choose_audio(void);
 // The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);

@@ -25,6 +25,9 @@ plutil -replace CFBundleVersion -string "$(git rev-list --count HEAD 2>/dev/null
 plutil -lint -s $new/Contents/Info.plist
 printf 'APPL????' > $new/Contents/PkgInfo
 
+# What installs local vocals when the user asks for them: see ffi/vocals_setup.m.
+ditto $mac/vocals $new/Contents/Resources/Vocals
+
 icons=build/CrimSound.iconset
 rm -rf $icons
 mkdir $icons

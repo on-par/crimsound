@@ -160,10 +160,20 @@ A built-in program that writes a plan is given its text and nothing else: as few
 
 ## Songwriting on Mac
 
-Enable **Compose by talking or typing** and **Songwriting** in Settings > Labs. Open Compose and press **Song**. With no MIDI clip selected, ask for an original verse and chorus, or press **Lyrics…** to start by hand. The new vocal melody gets its own MIDI track at the current bar or loop start. Select that clip to revise it. Try “keep the verse and rhythm, give the chorus a higher ending”.
+Enable **Compose by talking or typing** and **Songwriting** in Settings > Labs. Open Compose and press **Song**. With no MIDI clip selected, ask for an original verse and chorus, or press **Edit…** to start by hand. The new vocal melody gets its own MIDI track at the current bar or loop start. Select that clip to revise it. Try “keep the verse and rhythm, give the chorus a higher ending”.
 
 Song uses the configured Compose provider and the checked JSON plan path, even when step-by-step tools are enabled. Sending a Song request includes the selected melody and its complete lyric text alongside normal project and conversation context. Recent answers can travel with subsequent requests. Use **New** to clear conversation context before switching providers. Typing in the lyric editor alone requires no provider. Local rendering is separate.
 
 A Song answer supplies one original vocal part, with one note per syllable, C3–C5 and at least a quarter beat per note. The app chooses the destination, checks for other clips in the way and refuses a stale answer if the project changed. Ask for a complete revised part. The provider can change timing, so check the result and use Undo if needed. AI revisions require a bar-aligned clip on a uniquely named track. Use a single unlooped melody without takes, controllers, hidden or overlapping notes. The editor accepts up to 1024 syllables and 32 KB of text.
 
 The editor keeps the words on the MIDI clip in project format 12. The notes in time order supply pitch, onset and duration. Each Apply or accepted plan makes one undo step when it changes the project. Projects without lyrics still use the earlier format they need. Turning the lab off hides the controls and keeps the melody playable. See [Local vocals](vocal-generation.md#sing-from-the-lyrics-editor) for editing and rendering.
+
+### Lyrics from a description
+
+Press **Lyrics** instead of **Song** and describe the song: “a slow country song about leaving home, with a hopeful chorus”. The provider writes a title and words with sections, split into syllables, and no music (`packages/compose/lyrics.blood`). They open in the lyrics editor, which gives each syllable a plain note to start from.
+
+- **Apply** puts them on a new vocal track, as one step of undo. If the selected clip has lyrics already, they take the place of its words, and lines that stay keep their notes. A selected clip without lyrics is never written over. Then **Song** can write the melody: “write a melody for these words”.
+- Until then they are a draft, which changes nothing in the project. After **Cancel**, **Draft…** in the bar opens it again as it was written. The next lyrics replace it, **New** throws it away, and it is not saved with the project.
+- “Make the second verse sadder” changes the draft or the selected clip's lyrics. A lyrics request sends those words, the track names and tempo, and the recent conversation, but no notes.
+
+It needs a provider, and works at the Mac's bar only, not from paired devices.

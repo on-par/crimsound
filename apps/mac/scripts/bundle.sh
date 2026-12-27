@@ -55,6 +55,10 @@ bring() { # bring LIBRARY: copies it with its licence and finds its own librarie
         install_name_tool -change $other @loader_path/${other:t} $frameworks/$file 2>/dev/null
     done
 }
+# Where the built-in instruments' recordings come from.
+mkdir -p $notices/Instruments
+install -m 644 packages/engine/ffi/{FluidR3,FreePatsGuitar,SalamanderGrandPiano}.txt $notices/Instruments/
+
 if [[ -f $LAME/lib/libmp3lame.0.dylib ]]; then
     bring $LAME/lib/libmp3lame.0.dylib
     cp $mac/scripts/lgpl-notice.txt $notices/NOTICE.txt

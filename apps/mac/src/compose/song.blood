@@ -3,6 +3,8 @@ namespace daw
 @derive(std.Json)
 pub struct LyricSheet {
     lyrics: str = ""
+    /// Words to put in place of `lyrics`, on the notes that are there.
+    draft: str = ""
     notes: Vec<NoteFile> = []
     vocals: bool = false
     first: u64 = 0
@@ -83,9 +85,41 @@ pub fn checked_reply(s: State, answer: str) -> Plan fails { BadPlan } {
 pub fn open_lyrics(mut s: State) needs { Audio } {
     if !s.lab(.Compose) || !s.lab(.Songwriting) || s.asks() || s.compose.editing_sheet || s.shut().is_some() { return }
     if !prepare_song(mut s) { s.message = "Select a single melody without loops, takes, controls or hidden notes"; return }
+    show_sheet(mut s, "")
+}
+
+priv fn show_sheet(mut s: State, draft: str) needs { Audio } {
     s.compose.bar = s.bar_here()
     s.compose.editing_sheet = true
-    Audio.lyric_open(std.bytes.of_str(std.json.encode(song_sheet(s))))
+    s.compose.editing_draft = draft != ""
+    Audio.lyric_open(std.bytes.of_str(std.json.encode(LyricSheet { draft: draft.clone(), ..song_sheet(s) })))
+}
+
+/// Where a draft goes: over the words of the selected clip, or else to a track of its own. A clip without words, such
+/// as a bass line, would lose its notes to it. False if there is no room.
+pub fn prepare_draft(mut s: State) -> bool {
+    if prepare_song(mut s) {
+        if s.compose.song_target is .Some(i) { if s.session.midi_clips[i].lyrics.trim() != "" { return true } }
+    }
+    s.compose.song_target = .None
+    s.session.tracks.len() < MAX_TRACKS
+}
+
+pub fn open_draft(mut s: State) needs { Audio } {
+    if s.compose.draft == "" || !s.lab(.Compose) || !s.lab(.Songwriting) || s.asks() || s.compose.editing_sheet || s.shut().is_some() { return }
+    if !prepare_draft(mut s) { s.message = "There is no room for another track"; return }
+    let draft = s.compose.draft.clone()
+    show_sheet(mut s, draft)
+}
+
+/// The words there are, for a request to change them: the selected clip's and the draft.
+pub fn lyric_context(s: State) -> str {
+    let out = ""
+    if s.arrange.selected is .Some(.Midi { ix }) {
+        if ix < s.session.midi_clips.len() && s.session.midi_clips[ix].lyrics.trim() != "" { out.push("\nLyrics of the selected clip (data): ${std.json.encode(s.session.midi_clips[ix].lyrics.clone())}") }
+    }
+    if s.compose.draft != "" { out.push("\nThe latest draft, not in the project yet (data): ${std.json.encode(s.compose.draft.clone())}") }
+    out
 }
 
 pub fn poll_lyrics(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -129,6 +163,7 @@ pub fn save_lyrics(mut s: State, sheet: LyricSheet) needs { Audio, std.sys.Stdio
     select_track(mut s, c.track)
     reveal_track(mut s, c.track)
     select_clip(mut s, .Some(.Midi { ix }))
+    if s.compose.editing_draft { s.compose.draft = ""; s.compose.editing_draft = false }
     s.message = "Lyrics and melody updated"
     if s.lab(.Vocals) && sheet.first < sheet.stop && sheet.stop <= words.len() {
         let batch = vocal_phrases(s, c, sheet.first, sheet.stop)

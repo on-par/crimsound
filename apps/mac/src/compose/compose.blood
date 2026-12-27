@@ -9,6 +9,12 @@ namespace daw
 pub struct Compose {
     song: bool = false
     writing_song: bool = false
+    /// The bar asks for words alone, and the request in flight does.
+    lyrics: bool = false
+    writing_lyrics: bool = false
+    /// Words that were written and are in no clip yet, and whether the editor has them open.
+    draft: str = ""
+    editing_draft: bool = false
     song_base: u64 = 0
     song_dir: str = ""
     song_target: Option<u64> = .None
@@ -142,6 +148,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     s.compose.finished = .None
     // What can be done at once needs no model.
     s.compose.writing_song = here && s.compose.song && s.lab(.Songwriting)
+    s.compose.writing_lyrics = here && s.compose.lyrics && s.lab(.Songwriting)
     let acts = read_acts(said)
     if !acts.is_empty() {
         if here { s.compose.text = "" }
@@ -157,9 +164,10 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     let p = s.composer()
     s.compose.bar = s.bar_here()
     if s.compose.writing_song {
-        if p.wire == .Offline { fail_request(mut s, "Choose a Compose provider for songwriting, or open Lyrics to write by hand."); return }
+        if p.wire == .Offline { fail_request(mut s, "Choose a Compose provider for songwriting, or press Edit… to write by hand."); return }
         if !prepare_song(mut s) { fail_request(mut s, "Select a single unlooped melody or deselect to start a new song."); return }
     }
+    if s.compose.writing_lyrics && p.wire == .Offline { fail_request(mut s, "Choose a Compose provider to write lyrics."); return }
     if p.wire == .Offline {
         match read_phrase(said, s.compose.chords) {
             .Make { plan } => {
@@ -173,8 +181,9 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     let at = Here { bar: s.compose.bar, selected: s.session.tracks[s.selected_track].name.clone(), clip: s.clip_bars() }
     if s.settings.compose_tools && s.lab(.Mcp) { find_helper(mut s) }
     // With tools it looks at the notes itself.
-    s.compose.request = compose_request(s.session, at, s.compose.turns, said, !s.uses_tools(p))
+    s.compose.request = compose_request(s.session, at, s.compose.turns, said, !s.uses_tools(p) && !s.compose.writing_lyrics)
     if s.compose.writing_song { s.compose.request = "${s.compose.request}\n${song_context(s)}" }
+    if s.compose.writing_lyrics { s.compose.request = "${s.compose.request}${lyric_context(s)}" }
     s.compose.again = false
     s.compose.asked = said.clone()
     let request = s.compose.request.clone()
@@ -206,7 +215,17 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         return
     }
     if s.compose.writing_song && !song_current(s) { fail_request(mut s, "The project changed. Send again to revise the latest melody."); return }
-    let plan = try { checked_reply(s, answer)? } catch {
+    let plan = try {
+        if s.compose.writing_lyrics {
+            let words = read_lyrics(answer)?
+            if words.ask.trim() == "" {
+                log("info", "compose.lyrics", "status=0 provider=${p.id} seconds=$seconds")
+                finish_lyrics(mut s, words, said, answer)
+                return
+            }
+            Plan { ask: words.ask.clone() }
+        } else { checked_reply(s, answer)? }
+    } catch {
         BadPlan { why } => {
             log("warn", "compose.plan", "status=1 provider=${p.id} seconds=$seconds again=${s.compose.again}")
             if !s.compose.again {
@@ -216,7 +235,7 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
                 if !start_ask(mut s, p, request) { end_exchange(mut s, .Failed, s.history.now_id, "") }
                 return
             }
-            fail_request(mut s, "${p.name} answered, but not with music I can read. $why")
+            fail_request(mut s, "${p.name} answered, but not with ${if s.compose.writing_lyrics { "lyrics" } else { "music" }} I can read. $why")
             return
         }
     }
@@ -277,6 +296,22 @@ priv fn finish_request(mut s: State, plan: Plan, said: str, answer: str) needs {
     end_exchange(mut s, .Done, before, both(plan_changes(music, s.compose.bar), changed))
     tell_finished(mut s, req, plays)
     speak(mut s, here)
+}
+
+/// The words are a draft until the person applies them, so the song has not changed and there is nothing to undo.
+pub fn finish_lyrics(mut s: State, l: Lyrics, said: str, answer: str) needs { Audio } {
+    let here = s.asked_here()
+    s.compose.draft = l.lyrics.clone()
+    s.compose.asked = ""
+    s.compose.request = ""
+    let line = if l.say.trim() == "" { "Lyrics are ready." } else { l.say.trim() }
+    s.compose.reply = if l.title == "" { line } else { "${l.title}: $line" }
+    s.compose.trouble = false
+    keep_turn(mut s, said, answer)
+    end_exchange(mut s, .Done, s.history.now_id, "")
+    speak(mut s, here)
+    // Anything else that is open or being typed goes first. The bar keeps a button for the draft.
+    if !s.in_dialog() && s.arrange.rename.is_none() && !s.compose.typing { open_draft(mut s) }
 }
 
 /// Forgotten in the meantime, it is no part of the new conversation.

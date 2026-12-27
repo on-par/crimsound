@@ -1,0 +1,223 @@
+/// What the Clip menu does to clips: their names and colours, muting, playing them backwards, bringing them to a level,
+/// moving them by the grid, and making one file of several. As with warping, no recording is ever changed.
+namespace daw
+
+/// What normalizing offers, in dBFS for the highest peak and in LUFS for the loudness.
+priv const PEAKS: [f32; 3] = [0.0, -1.0, -3.0]
+priv const LOUDNESSES: [f32; 3] = [-14.0, -16.0, -23.0]
+
+/// What a clip is called: its own name, or that of what it plays.
+pub fn State.audio_title(s: State, ix: u64) -> str {
+    let c = s.session.clips[ix]
+    if c.name != "" { c.name.clone() } else if c.takes.len() > 1 { "Comp of ${c.takes.len()} takes" } else { recording_of(s.session.sources[c.takes[0].source].file) }
+}
+
+pub fn State.midi_title(s: State, ix: u64) -> str {
+    let c = s.session.midi_clips[ix]
+    if c.name != "" { c.name.clone() } else { s.session.tracks[c.track].name.clone() }
+}
+
+pub fn State.clip_title(s: State, clip: ClipRef) -> str { match clip { .Audio { ix } => s.audio_title(ix), .Midi { ix } => s.midi_title(ix) } }
+
+pub fn State.mutes(s: State, clip: ClipRef) -> bool { match clip { .Audio { ix } => s.session.clips[ix].mute, .Midi { ix } => s.session.midi_clips[ix].mute } }
+
+/// Its own colour, or 0.
+priv fn State.painted(s: State, clip: ClipRef) -> u32 { match clip { .Audio { ix } => s.session.clips[ix].color, .Midi { ix } => s.session.midi_clips[ix].color } }
+
+/// The colour a clip is drawn in.
+pub fn State.clip_color(s: State, clip: ClipRef) -> u32 {
+    let own = s.painted(clip)
+    if own != 0 { own } else { s.color_of(s.track_of(clip)) }
+}
+
+pub fn begin_clip_name(mut s: State) {
+    let .Some(clip) = s.arrange.selected else { s.message = "Select a clip to rename it"; return }
+    s.drag = .Nothing
+    s.arrange.rename = .Some(Rename { bus: std.u64.MAX, clip: .Some(clip), text: s.clip_title(clip) })
+}
+
+/// Gives a clip a name. An empty one, or that of what it plays, means that it has none of its own.
+pub fn name_clip(mut s: State, clip: ClipRef, name: str) {
+    if !s.has_clip(clip) { return }
+    let was = s.clip_title(clip)
+    match clip { .Audio { ix } => s.session.clips[ix].name = "", .Midi { ix } => s.session.midi_clips[ix].name = "" }
+    let own = if name == s.clip_title(clip) { "" } else { name.clone() }
+    match clip { .Audio { ix } => s.session.clips[ix].name = own.clone(), .Midi { ix } => s.session.midi_clips[ix].name = own.clone() }
+    if name != "" && name != was { s.message = "The clip is now $name" }
+}
+
+/// Mutes all selected clips, or if the first is muted, lets them be heard again.
+pub fn mute_clips(mut s: State) needs { Audio, std.sys.Stdio } {
+    let clips = s.picked()
+    if clips.is_empty() { s.message = "Select a clip to mute it"; return }
+    let on = !s.mutes(clips[0])
+    for c in clips { match c { .Audio { ix } => s.session.clips[ix].mute = on, .Midi { ix } => s.session.midi_clips[ix].mute = on } }
+    sync_tracks(s, [s.track_of(c) for c in clips])
+    s.message = if on { "Muted" } else { "No longer muted" }
+}
+
+/// Colours the selected clips. 0 gives them their track's colour again.
+pub fn paint_clips(mut s: State, color: u32) {
+    for c in s.picked() { match c { .Audio { ix } => s.session.clips[ix].color = color, .Midi { ix } => s.session.midi_clips[ix].color = color } }
+}
+
+/// Plays the selected clips backwards, or forwards again. Their edges stay.
+pub fn reverse_clips(mut s: State) needs { Audio } {
+    let clips = s.picked_audio()
+    if clips.is_empty() { s.message = "Select an audio clip to reverse it"; return }
+    let tracks: Vec<u64> = []
+    for ix in clips {
+        let shape = s.session.clips[ix].shape()
+        shape.reversed = !shape.reversed
+        s.session.reshape(ix, shape)
+        tracks.push(s.session.clips[ix].track)
+    }
+    heard_again(mut s, tracks)
+    s.message = if s.session.clips[clips[0]].reversed { "The clip plays backwards" } else { "The clip plays forwards again" }
+}
+
+/// Brings each of the selected clips to a peak in dBFS, or with `loudness` to an integrated loudness in LUFS. Its gain goes
+/// back to 0, so that it is heard at that level.
+pub fn normalize_clips(mut s: State, db: f32, loudness: bool) needs { Audio } {
+    let clips = s.picked_audio()
+    if clips.is_empty() { s.message = "Select an audio clip to normalize it"; return }
+    let tracks: Vec<u64> = []
+    let highest: f32 = 0.0
+    let why = ""
+    for ix in clips {
+        let c = s.session.clips[ix].clone()
+        let (peak, lufs) = (0.0f32, NO_LOUDNESS)
+        let status: i32 = 0
+        let first: u32 = 1
+        for r in c.runs() {
+            let t = c.takes[r.take]
+            let id = s.loaded[t.source].id
+            if id < 0 { why = "The clip's sound is not there yet: try again in a moment"; status = -1; break }
+            if status == 0 { status = Audio.source_measure(id, t.src + r.from - t.at, r.to - r.from, gain_of_clip(0.0, t.gain_db), first, flag(loudness), mut peak, mut lufs) }
+            first = 0
+        }
+        if status != 0 { if why == "" { why = "The clip could not be measured (status $status)" }; continue }
+        if peak <= 0.000001 { why = "There is only silence in the clip"; continue }
+        if loudness && lufs <= NO_LOUDNESS { why = "The clip is too short or too soft to have a loudness"; continue }
+        let now = 20.0 * std.f32.log10(peak)
+        let by = db - if loudness { lufs } else { now }
+        let shape = c.shape()
+        shape.level = std.num.clamp(shape.level + std.f32.round(by * 1000.0).to_i32(), -LEVEL_MOST, LEVEL_MOST)
+        highest = std.f32.max(highest, now + (shape.level - c.level).to_f32() / 1000.0)
+        s.session.reshape(ix, shape)
+        s.session.clips[ix].gain_db = 0.0
+        tracks.push(c.track)
+    }
+    heard_again(mut s, tracks)
+    let to = std.text.fmt_f32_fixed(db, 1)
+    s.message = if why != "" { why } else if !loudness { "Normalized to a peak of $to dBFS" } else { "Normalized to $to LUFS${if highest > 0.0 { ", with peaks ${std.text.fmt_f32_fixed(highest, 1)} dB over full scale" } else { "" }}" }
+}
+
+/// Moves the selected clips by some ticks, all as far as the first of them can go.
+pub fn nudge_clips(mut s: State, ticks: i64) needs { Audio, std.sys.Stdio } {
+    let clips = s.picked()
+    let by = ticks.to_f64()
+    for c in clips { by = std.f64.max(by, -(match c { .Audio { ix } => s.session.ticks_exact(s.session.clips[ix].start), .Midi { ix } => s.session.midi_clips[ix].start.to_f64() })) }
+    if by == 0.0 { return }
+    for c in clips {
+        match c {
+            .Audio { ix } => s.session.clips[ix].start = std.f64.round(frames_over(s.session.bpm, s.session.tempos.view_of(), s.session.ticks_exact(s.session.clips[ix].start) + by)).to_u64()
+            .Midi { ix } => s.session.midi_clips[ix].start = std.f64.round(s.session.midi_clips[ix].start.to_f64() + by).to_u64()
+        }
+    }
+    refit_clips(mut s)
+    sync_tracks(s, [s.track_of(c) for c in clips])
+}
+
+/// What the arrow keys move clips by.
+pub fn State.nudge_ticks(s: State) -> i64 { std.num.max(s.grid_ticks(), 10).to_i64() }
+
+/// Makes one file and one clip of the selected audio clips of each track, with their gains, fades and crossfades. Muted
+/// ones stay as they are.
+pub fn consolidate_clips(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let clips = [ix for ix in s.picked_audio() if !s.session.clips[ix].mute]
+    if clips.is_empty() { s.message = "Select audio clips to make one of them"; return }
+    if !s.project_there() { gone_notice(mut s); return }
+    let tracks: Vec<u64> = []
+    for ix in clips { if !tracks.contains(s.session.clips[ix].track) { tracks.push(s.session.clips[ix].track) } }
+    let gone: Vec<u64> = []
+    let made: Vec<Clip> = []
+    for track in tracks {
+        let these = [ix for ix in clips if s.session.clips[ix].track == track]
+        if s.rendered(these) is .Some(c) { made.push(c); for ix in these { gone.push(ix) } }
+    }
+    if made.is_empty() { return }
+    s.session.clips = [s.session.clips[i].clone() for i in 0..s.session.clips.len() if !gone.contains(i)]
+    let new: Vec<ClipRef> = []
+    for c in made { s.session.clips.push(c.clone()); new.push(.Audio { ix: s.session.clips.len() - 1 }) }
+    select_clips(mut s, new)
+    for t in tracks { sync_regions(s, t) }
+    s.message = if gone.len() == 1 { "The clip is a file of its own now" } else { "${gone.len()} clips are ${if made.len() == 1 { "one" } else { "${made.len()}" }} now" }
+}
+
+/// A clip with a new file that sounds as these clips of one track do together.
+priv fn State.rendered(mut s: State, these: Vec<u64>) -> Option<Clip> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let head = s.session.clips[these[0]].clone()
+    let (from, to, wide) = (head.start, head.end(), false)
+    for ix in these {
+        let c = s.session.clips[ix]
+        if c.start < from { head = c.clone() }
+        from = std.num.min(from, c.start)
+        to = std.num.max(to, c.end())
+        for r in c.runs() {
+            let l = s.loaded[c.takes[r.take].source]
+            if l.id < 0 { s.message = "The sound of a clip is not there yet: try again in a moment"; return .None }
+            wide = wide || l.wave.channels > 1
+        }
+    }
+    let alone = s.session.clone()
+    alone.clips = [s.session.clips[ix].clone() for ix in these]
+    let (regions, ramps) = engine_regions(alone, [x.id for x in s.loaded], head.track)
+    let file = new_file_name(s, "${s.audio_title(these[0])}.wav")
+    let path = s.audio_path(file)
+    let status = Audio.regions_write(regions.view_of(), ramps.view_of(), from, to, if wide { 2 } else { 1 }, std.bytes.of_str(path))
+    let got = EngineClip {}
+    if status == 0 { status = Audio.source_load(std.bytes.of_str(path), mut got) }
+    if status != 0 || got.id < 0 { s.message = "The clips could not be written to one file (status $status)"; return .None }
+    let source = add_source(mut s, file, got)
+    .Some(Clip { name: head.name.clone(), color: head.color, ..Clip.of(head.track, from, source, 0, got.frames) })
+}
+
+/// A right click in a lane: selects the clip there, unless it is one of several that are, and opens its menu.
+pub fn open_clip_menu(mut s: State, track: u64, x: f32, at: ui.Rect) {
+    let .Some(clip) = clip_at(s, track, s.frame_at(x)) else { return }
+    if !s.picked().contains(clip) { select_track(mut s, track); select_clip(mut s, .Some(clip)) }
+    open_menu(mut s, .Clip, at)
+}
+
+/// What the Clip menu offers for the selected clips.
+pub fn State.clip_rows(s: State) -> Vec<MenuRow> {
+    let .Some(clip) = s.arrange.selected else { return [] }
+    let rows: Vec<MenuRow> = [s.command_row(.RenameClip), s.command_row(.MuteClip)]
+    let own = s.painted(clip)
+    let now = if own == 0 { "Track's" } else { "Other" }
+    for c in STRIP_COLORS { if c.rgb == own { now = c.name.clone() } }
+    rows.push(s.list_row("Color", now, .ClipColor))
+    if clip is .Midi { .. } { rows.push(s.command_row(.Loop, true)); rows.push(s.command_row(.Split)); rows.push(s.command_row(.Duplicate)); rows.push(s.command_row(.Delete)); return rows }
+    rows.push(s.command_row(.Reverse, true))
+    rows.push(s.list_row("Normalize", "", .Normalize))
+    rows.push(s.command_row(.StripSilence))
+    rows.push(s.command_row(.Consolidate))
+    if s.arrange.also.is_empty() { rows.push(MenuRow { text: "Flatten Takes", picked: false, msg: .Arrange(.Flatten) }) } else { rows.push(MenuRow { text: "Pack into Takes", picked: false, msg: .Arrange(.Pack) }) }
+    for (act, rule) in [(Act.Split, true), (Act.Duplicate, false), (Act.Delete, false)] { rows.push(s.command_row(act, rule)) }
+    rows
+}
+
+pub fn State.clip_color_rows(s: State) -> Vec<MenuRow> {
+    let own = if s.arrange.selected is .Some(clip) { s.painted(clip) } else { 0 }
+    let rows = [MenuRow { text: "Track's color", picked: own == 0, msg: .Arrange(.PaintClips { color: 0 }) }]
+    for c in STRIP_COLORS { rows.push(MenuRow { text: c.name.clone(), picked: own == c.rgb, msg: .Arrange(.PaintClips { color: c.rgb }), swatch: .Some(c.rgb) }) }
+    rows
+}
+
+pub fn normalize_rows() -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = []
+    for db in PEAKS { rows.push(MenuRow { text: "Peak at ${std.text.fmt_f32_fixed(db, 0)} dBFS", picked: false, msg: .Arrange(.Normalize { db, loudness: false }) }) }
+    for i in 0..LOUDNESSES.len() { rows.push(MenuRow { text: "Loudness of ${std.text.fmt_f32_fixed(LOUDNESSES[i], 0)} LUFS", picked: false, msg: .Arrange(.Normalize { db: LOUDNESSES[i], loudness: true }), rule: i == 0 }) }
+    rows
+}

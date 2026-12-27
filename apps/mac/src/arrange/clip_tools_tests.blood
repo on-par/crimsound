@@ -1,0 +1,191 @@
+namespace daw
+
+priv extern service ClipBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv fn put(mut b: std.bytes.Bytes, x: u64, n: u64) { for i in 0..n { b.push_byte((x >> (8 * i) & 255).to_u8()) } }
+
+/// Three seconds with a burst of 0.2 s at 0.5, 1.4 and 2.3 s, each louder than the one before.
+priv fn bursts() -> std.bytes.Bytes {
+    let frames: u64 = 144000
+    let out = std.bytes.Bytes.with_capacity(44 + frames * 2)
+    out.push_str("RIFF")
+    put(mut out, 36 + frames * 2, 4)
+    out.push_str("WAVEfmt ")
+    for (x, n) in [(16u64, 4u64), (1, 2), (1, 2), (48000, 4), (96000, 4), (2, 2), (16, 2)] { put(mut out, x, n) }
+    out.push_str("data")
+    put(mut out, frames * 2, 4)
+    for i in 0..frames {
+        let x: f64 = 0.0
+        for k in 0..3u64 { if i >= 24000 + k * 43200 && i < 33600 + k * 43200 { x = std.f64.sin((i - 24000 - k * 43200).to_f64() * 0.13) * 4000.0 * (k + 1).to_f64() } }
+        put(mut out, (x.to_i64() + 65536).to_u64() & 65535, 2)
+    }
+    out
+}
+
+/// A project in a folder of its own, with that file as the one clip of the first track.
+priv fn with_bursts(name: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = "build/$name"
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all("$dir/audio")?
+    std.sys.Fs.write_atomic("$dir/audio/bursts.wav", bursts().view_of())?
+    let s = State.new()
+    s.project.dir = dir.clone()
+    s.project.untitled = false
+    let got = EngineClip {}
+    assert Audio.source_load(std.bytes.of_str("$dir/audio/bursts.wav"), mut got) == 0
+    let source = add_source(mut s, "bursts.wav", got)
+    s.session.clips.push(Clip.of(0, 48000, source, 0, got.frames))
+    s.arrange.selected = .Some(.Audio { ix: 0 })
+    forget_history(mut s)
+    s
+}
+
+priv fn made(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let rounds: u64 = 0
+    while s.shapes_wait() && rounds < 2000 {
+        poll_shapes(mut s)
+        std.time.sleep(std.time.millis(5))
+        rounds += 1
+    }
+}
+
+/// The highest sample of a clip's first take from one frame of it to another.
+priv fn peak_in(s: State, ix: u64, from: u64, to: u64) -> f32 needs { Audio } {
+    let c = s.session.clips[ix]
+    let (peak, lufs) = (0.0f32, 0.0f32)
+    assert Audio.source_measure(s.loaded[c.takes[0].source].id, c.takes[0].src + c.offset + from, to - from, 1.0, 1, 0, mut peak, mut lufs) == 0
+    peak
+}
+
+test "a clip is reversed, comes back, and peaks where it is told" {
+    provide { std.sys.Host, Audio, ClipBench } {
+        assert ClipBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("reverse-test")?
+        assert (peak_in(s, 0, 24000, 33600) - 4000.0 / 32768.0).abs() < 0.001
+        update(mut s, .Arrange(.Reverse))
+        assert s.history.undo.len() == 1 && s.undo_label() == "Undo Reverse Clip"
+        made(mut s)
+        let c = s.session.clips[0]
+        assert c.start == 48000 && c.frames == 144000 && s.loaded[c.takes[0].source].id >= 0
+        // The last burst ended 0.5 s before the end, and is the first now.
+        assert (peak_in(s, 0, 24000, 33600) - 12000.0 / 32768.0).abs() < 0.001 && peak_in(s, 0, 0, 24000) == 0.0 && peak_in(s, 0, 33601, 67200) == 0.0
+        update(mut s, .Arrange(.Normalize { db: -3.0, loudness: false }))
+        made(mut s)
+        assert (20.0 * std.f32.log10(peak_in(s, 0, 0, 144000)) + 3.0).abs() < 0.002
+        update(mut s, .Arrange(.Normalize { db: 0.0, loudness: false }))
+        made(mut s)
+        assert (peak_in(s, 0, 0, 144000) - 1.0).abs() < 0.0005
+        update(mut s, .Undo)
+        update(mut s, .Undo)
+        update(mut s, .Undo)
+        assert s.session.clips[0].takes[0].source == 0 && s.session.clips[0].shape().plain()
+        assert std.sys.Fs.exists("build/reverse-test/audio/bursts.wav")? && std.sys.Fs.exists("build/reverse-test/audio/bursts.wav~1000000~0~r.wav")?
+    }
+}
+
+test "a clip is brought to a loudness, which it then has" {
+    provide { std.sys.Host, Audio, ClipBench } {
+        assert ClipBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("loudness-test")?
+        update(mut s, .Arrange(.Normalize { db: -20.0, loudness: true }))
+        assert s.session.clips[0].level != 0
+        made(mut s)
+        let c = s.session.clips[0]
+        let (peak, lufs) = (0.0f32, 0.0f32)
+        assert Audio.source_measure(s.loaded[c.takes[0].source].id, 0, 144000, 1.0, 1, 1, mut peak, mut lufs) == 0
+        assert (lufs + 20.0).abs() < 0.05
+    }
+}
+
+test "strip silence leaves a clip for each of three bursts, in place, as one step" {
+    provide { std.sys.Host, Audio, ClipBench } {
+        assert ClipBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("silence-test")?
+        update(mut s, .Arrange(.ShowSilence { open: true }))
+        assert s.stripped_of(0).len() == 4 && s.history.undo.is_empty()
+        update(mut s, .Arrange(.StripSilence))
+        assert s.session.clips.len() == 3 && !s.arrange.silence.open && s.picked().len() == 3
+        for k in 0..3u64 {
+            let c = s.session.clips[k]
+            let from = 48000 + 24000 + k * 43200
+            // All of the burst, little more, and still the same samples at the same time.
+            assert c.start <= from && c.start + 2000 > from && c.end() >= from + 9600 && c.end() < from + 9600 + 4000
+            assert c.start == 48000 + c.offset && c.fade_in > 0 && c.fade_out > 0
+        }
+        // The softest is about -18 dB.
+        update(mut s, .Undo)
+        assert s.session.clips.len() == 1 && s.session.clips[0].frames == 144000
+        update(mut s, .Arrange(.SilenceLevel { db: -15.0 }))
+        update(mut s, .Arrange(.StripSilence))
+        assert s.session.clips.len() == 2
+        update(mut s, .Undo)
+        // Longer than the gaps between them: only the ends go.
+        update(mut s, .Arrange(.SilenceLevel { db: -45.0 }))
+        update(mut s, .Arrange(.SilenceTime { ms: 800.0 }))
+        update(mut s, .Arrange(.StripSilence))
+        assert s.session.clips.len() == 1
+    }
+}
+
+test "clips become one that sounds the same, and undo brings them back" {
+    provide { std.sys.Host, Audio, ClipBench } {
+        assert ClipBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("consolidate-test")?
+        s.session.clips[0].name = "Verse"
+        s.session.clips[0].gain_db = -6.0206
+        s.session.clips.push(Clip.of(0, 48000 + 200000, 0, 24000, 9600))
+        s.arrange.also = [.Audio { ix: 1 }]
+        forget_history(mut s)
+        update(mut s, .Arrange(.Consolidate))
+        assert s.session.clips.len() == 1
+        let c = s.session.clips[0]
+        assert c.name == "Verse" && c.start == 48000 && c.end() == 48000 + 209600 && s.session.sources[c.takes[0].source].file == "Verse.wav"
+        assert (peak_in(s, 0, 24000, 33600) - 2000.0 / 32768.0).abs() < 0.001 && peak_in(s, 0, 144000, 200000) == 0.0
+        assert (peak_in(s, 0, 200000, 209600) - 4000.0 / 32768.0).abs() < 0.001
+        update(mut s, .Undo)
+        assert s.session.clips.len() == 2 && std.sys.Fs.exists("build/consolidate-test/audio/Verse.wav")?
+    }
+}
+
+test "a clip is named by a double click, muted and painted, and slips under Command" {
+    provide { std.sys.Host, Audio, ClipBench } {
+        assert ClipBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("name-test")?
+        let x = s.x_of(48000 + 72000)
+        update(mut s, .Arrange(.Lane { track: 0, p: Pointer { kind: .Down, x, y: 40.0, clicks: 2 } }))
+        update(mut s, .Arrange(.Lane { track: 0, p: Pointer { kind: .Up, x, y: 40.0 } }))
+        assert s.arrange.rename.is_some()
+        update(mut s, .Tracks(.TypeName { text: "Chorus" }))
+        update(mut s, .Tracks(.EndRename { keep: true }))
+        assert s.audio_title(0) == "Chorus" && s.undo_label() == "Undo Rename Clip"
+        update(mut s, .Arrange(.MuteClips))
+        assert track_pieces(s, 0).is_empty()
+        update(mut s, .Arrange(.PaintClips { color: 0xe53935 }))
+        assert s.clip_color(.Audio { ix: 0 }) == 0xe53935
+        s.session.clips[0].trim_start(48000 + 24000)
+        s.session.clips[0].trim_end(48000 + 96000)
+        commit(mut s)
+        let steps = s.history.undo.len()
+        update(mut s, .Arrange(.Lane { track: 0, p: Pointer { kind: .Down, x, y: 40.0, cmd: true } }))
+        update(mut s, .Arrange(.Lane { track: 0, p: Pointer { kind: .Move, x: x + s.arrange.pps * 0.25, y: 40.0 } }))
+        update(mut s, .Arrange(.Lane { track: 0, p: Pointer { kind: .Up, x, y: 40.0 } }))
+        let c = s.session.clips[0]
+        assert c.start == 72000 && c.end() == 144000 && c.offset == 12000 && s.history.undo.len() == steps + 1 && s.undo_label() == "Undo Slip Clip"
+    }
+}
+
+test "the arrow keys move clips by the grid, and no clip before the beginning" {
+    provide { std.sys.Host, Audio, ClipBench } {
+        assert ClipBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("nudge-test")?
+        s.session.bpm = 120.0
+        s.arrange.snap = .Beat
+        assert s.can(.NudgeRight)
+        update(mut s, .Do { act: .NudgeRight })
+        assert s.session.clips[0].start == 72000
+        update(mut s, .Do { act: .BarLeft })
+        assert s.session.clips[0].start == 0
+    }
+}

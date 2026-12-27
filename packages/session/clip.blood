@@ -39,6 +39,14 @@ pub struct Clip {
     warp: f32 = 0.0
     stretch: u64 = UNSTRETCHED
     pitch: i32 = 0
+    reversed: bool = false
+    /// Thousandths of a decibel that normalizing added.
+    level: i32 = 0
+    /// What the user calls it, or empty for the name of its file.
+    name: str = ""
+    mute: bool = false
+    /// As 0xRRGGBB, or 0 for its track's.
+    color: u32 = 0
     takes: Vec<Take>
     /// By `from`; the first is always at 0.
     comp: Vec<Seg>
@@ -233,6 +241,48 @@ pub fn Clip.share_fades(mut c: Clip, whole: Clip) {
     c.in_skip = if c.fade_in > 0 { after } else { 0 }
     c.fade_out = if before < whole.fade_out { whole.fade_out } else { 0 }
     c.out_skip = if c.fade_out > 0 { before } else { 0 }
+}
+
+/// The part of the clip between two frames of the timeline inside it, with short fades where it was cut.
+pub fn Clip.piece(c: Clip, from: u64, to: u64, fade_in: u64, fade_out: u64) -> Clip {
+    let p = c.clone()
+    p.start = from
+    p.offset += from - c.start
+    p.frames = to - from
+    p.share_fades(c)
+    p.fit_fades(p.in_skip > 0, p.out_skip > 0)
+    if from > c.start { p.set_fade(false, fade_in) }
+    if to < c.end() { p.set_fade(true, fade_out) }
+    p
+}
+
+/// Moves what is inside the clip by some frames, later if above 0, while its edges stay: as far as there is content.
+pub fn Clip.slip(mut c: Clip, by: i64) {
+    let most = c.length().saturating_sub(c.frames)
+    c.offset = std.num.clamp(c.offset.to_i64() - by, 0, std.num.max(most, c.offset).to_i64()).to_u64()
+}
+
+/// Turns the clip's content and its fades back to front. Its takes still have to be turned in their sources.
+pub fn Clip.mirror(mut c: Clip) {
+    let whole = std.num.max(c.length(), c.offset + c.frames)
+    for t in mut c.takes { t.at = whole - t.at - t.frames }
+    let comp: Vec<Seg> = []
+    let end = whole
+    for k in 0..c.comp.len() {
+        let g = c.comp[c.comp.len() - 1 - k]
+        if g.from >= end { continue }
+        comp.push(Seg { from: whole - end, take: g.take })
+        end = g.from
+    }
+    c.comp = comp
+    c.offset = whole - c.offset - c.frames
+    let (fade, skip, curve) = (c.fade_in, c.in_skip, c.in_curve)
+    c.fade_in = c.fade_out
+    c.in_skip = c.out_skip
+    c.in_curve = c.out_curve
+    c.fade_out = fade
+    c.out_skip = skip
+    c.out_curve = curve
 }
 
 /// Cuts the clip at `at`, which must lie inside it, and returns the right half. Both keep every take,

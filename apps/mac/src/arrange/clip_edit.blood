@@ -6,7 +6,7 @@ pub enum ClipRef { Audio { ix: u64 }, Midi { ix: u64 } }
 
 /// Where a clip was taken hold of.
 @derive(Copy, Eq)
-pub enum Grip { Body, Left, Right, FadeIn, FadeOut }
+pub enum Grip { Body, Left, Right, FadeIn, FadeOut, Slip }
 
 /// A clip's fades, and its crossfade with the clip it starts in.
 @derive(Copy, Eq)
@@ -44,7 +44,7 @@ pub fn select_clips(mut s: State, clips: Vec<ClipRef>) {
     for i in 1..clips.len() { s.arrange.also.push(clips[i]) }
 }
 
-priv fn State.has_clip(s: State, clip: ClipRef) -> bool {
+pub fn State.has_clip(s: State, clip: ClipRef) -> bool {
     match clip { .Audio { ix } => ix < s.session.clips.len(), .Midi { ix } => ix < s.session.midi_clips.len() }
 }
 
@@ -56,7 +56,7 @@ pub fn State.picked(s: State) -> Vec<ClipRef> {
     all
 }
 
-priv fn State.track_of(s: State, clip: ClipRef) -> u64 {
+pub fn State.track_of(s: State, clip: ClipRef) -> u64 {
     match clip { .Audio { ix } => s.session.clips[ix].track, .Midi { ix } => s.session.midi_clips[ix].track }
 }
 
@@ -412,6 +412,8 @@ priv fn lane_down(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys.S
         return
     }
     let grip = if s.arrange.tool == .Fade { nearest_fade(s, clip, frame) } else { grip_at(s, clip, p) }
+    // With Command the edges stay, and what is inside moves.
+    if p.cmd && grip == .Body { if clip is .Audio { .. } { grip = .Slip } else { s.message = "Slipping is for audio clips" } }
     let chosen = s.picked()
     if p.shift && grip == .Body {
         // Shift adds a clip to the selection or takes it out.
@@ -429,6 +431,7 @@ priv fn lane_down(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys.S
         s.roll.open = true
         return
     }
+    if double && grip == .Body { begin_clip_name(mut s); return }
     if s.arrange.tool == .Fade && clip is .Midi { .. } {
         s.message = "Fades are for audio clips"
         return
@@ -436,7 +439,7 @@ priv fn lane_down(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys.S
     let (start, end) = s.span(clip)
     s.arrange.base = if clip is .Audio { ix } { .Some(s.session.clips[ix].clone()) } else { .None }
     let from = match grip {
-        .Body | .Left => start
+        .Body | .Left | .Slip => start
         .Right => end
         // The tool's fade ends under the pointer.
         .FadeIn | .FadeOut if s.arrange.tool == .Fade => frame
@@ -509,6 +512,14 @@ priv fn drag_clip(mut s: State, track: u64, p: Pointer, d: Drag) needs { Audio, 
         clip = s.arrange.selected ?? clip
     }
     s.drag = .Clip { clip, grip, from, from_x, moved: true, copy }
+    if grip == .Slip {
+        let .Audio { ix } = clip else { return }
+        let .Some(c) = s.arrange.base.clone() else { return }
+        c.slip(std.f64.round((p.x - from_x).to_f64() / s.arrange.pps.to_f64() * SAMPLE_RATE).to_i64())
+        s.session.clips[ix] = c
+        sync_regions(s, s.session.clips[ix].track)
+        return
+    }
     let raw = std.f64.round(std.f64.max(0.0, from.to_f64() + (p.x - from_x).to_f64() / s.arrange.pps.to_f64() * SAMPLE_RATE)).to_u64()
     if grip == .Body {
         // Shift lets go of the grid, and a drag straight up or down keeps the clip's place in time.
@@ -566,7 +577,7 @@ priv fn shape_clip(mut s: State, clip: ClipRef, grip: Grip, at: u64) needs { Aud
                 .Right => c.trim_end(at)
                 .FadeIn => c.set_fade(false, at.saturating_sub(c.start))
                 .FadeOut => c.set_fade(true, c.end().saturating_sub(at))
-                .Body => {}
+                .Body | .Slip => {}
             }
             let track = c.track
             s.session.clips[ix] = c

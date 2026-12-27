@@ -144,8 +144,9 @@ pub fn draw_scale_hit(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// Where the name being typed is, for the keyboard to go there.
+/// Where the name being typed is, for the keyboard to go there. That of a clip, which has no bus, is in the bar.
 pub fn rename_id(s: State, bus: u64) -> ui.Id {
+    if bus == std.u64.MAX { return ui.key("root").child("panels").child("body").child("work").child("edit").child("rename") }
     // A group's row is drawn with its first track.
     let row = if is_group(bus) { s.session.members(bus - GROUP_BUS)[0] } else { bus }
     ui.key("root").child("panels").child("body").child("work").child("arrange").child("view").child("tracks").index(row).child(if is_group(bus) { "group" } else { "main" }).child("head").child("title").child("rename")
@@ -269,7 +270,7 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
         }
         playhead(s, LANE_H, mut v)
     }
-    v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.Arrange(.Lane { track: i, p })) } else { wheel_reply(ev, 0.0) } }
+    v.on_input { move ev => if right_click(ev, .Clip) is .Some(.Menu(.OpenMenu { at, .. })) { .Send(.Arrange(.ClipMenu { track: i, x: ev.x, at })) } else if pointer_of(s, ev) is .Some(p) { .Send(.Arrange(.Lane { track: i, p })) } else { wheel_reply(ev, 0.0) } }
 }
 
 /// Bar lines, and once they are wide enough apart the lines of the grid between them.
@@ -295,10 +296,11 @@ priv fn draw_clips(s: State, i: u64, mut v: ui.View<Msg>) {
         let made = copied_from(source.file).is_some()
         let lacks = s.loaded[clip.takes[0].source].id < 0
         let missing = lacks && (!made || s.arrange.shaping.tried.contains(clip.takes[0].source)) && s.arrange.shaping.now != .Some(clip.takes[0].source)
-        let own = "${recording_of(source.file)}${if clip.warp > 0.0 { "  ${bpm_text(clip.warp)} BPM warped" } else { "" }}${if clip.pitch != 0 { "  ${pitch_text(clip.pitch)}" } else { "" }}"
-        let color = if missing { 0x4b515c } else { s.color_of(i) }
-        let name = if missing { "${recording_of(source.file)} (missing)" } else if lacks { "$own..." } else if clip.takes.len() > 1 { "Comp of ${clip.takes.len()} takes" } else { own }
-        draw_clip_box(s, clip.start, clip.frames, name, color, picked.contains(.Audio { ix: c }), mut v)
+        let own = "${s.audio_title(c)}${if clip.mute { "  muted" } else { "" }}${if clip.reversed { "  backwards" } else { "" }}${if clip.warp > 0.0 { "  ${bpm_text(clip.warp)} BPM warped" } else { "" }}${if clip.pitch != 0 { "  ${pitch_text(clip.pitch)}" } else { "" }}"
+        let color = if missing { 0x4b515c } else { s.clip_color(.Audio { ix: c }) }
+        let name = if missing { "${recording_of(source.file)} (missing)" } else if lacks { "$own..." } else { own }
+        draw_clip_box(s, clip.start, clip.frames, name, color, picked.contains(.Audio { ix: c }), mut v, clip.mute)
+        if s.arrange.silence.open && picked.contains(.Audio { ix: c }) { for (from, to) in s.stripped_of(c) { span_fill(s, from, to, 3.0, LANE_H - 7.0, rgb(LANE).with_alpha(0.78), mut v) } }
     }
     draw_crossings(s, i, mut v)
     for c in 0..s.session.midi_clips.len() { if s.session.midi_clips[c].track == i { draw_midi_clip(s, c, picked.contains(.Midi { ix: c }), mut v) } }
@@ -310,7 +312,7 @@ priv fn draw_midi_clip(s: State, ix: u64, picked: bool, mut v: ui.View<Msg>) {
     let start = s.frames_of(c.start)
     let end = s.frames_of(c.end())
     if s.x_of(end) < 0.0 || s.x_of(start) > s.arrange.lane_w { return }
-    draw_clip_box(s, start, end - start, "${s.session.tracks[c.track].name}${if c.loop_len > 0 { " (loop)" } else { "" }}${if c.take_count() > 1 { ", take ${c.take + 1}/${c.take_count()}" } else { "" }}", s.color_of(c.track), picked, mut v)
+    draw_clip_box(s, start, end - start, "${s.midi_title(ix)}${if c.mute { "  muted" } else { "" }}${if c.loop_len > 0 { " (loop)" } else { "" }}${if c.take_count() > 1 { ", take ${c.take + 1}/${c.take_count()}" } else { "" }}", s.clip_color(.Midi { ix }), picked, mut v, c.mute)
     if c.loop_len > 0 {
         let at = c.start + c.loop_len - c.offset
         while at < c.end() {
@@ -321,7 +323,7 @@ priv fn draw_midi_clip(s: State, ix: u64, picked: bool, mut v: ui.View<Msg>) {
         }
     }
     let (from, to, step) = s.ticks_shown()
-    for n in c.sounds_between(from, to, step) { draw_note(s, s.frames_of(n.start), s.frames_of(n.end), n.pitch, if n.mute { 0.3 } else { 0.9 }, mut v) }
+    for n in c.sounds_between(from, to, step) { draw_note(s, s.frames_of(n.start), s.frames_of(n.end), n.pitch, if n.mute || c.mute { 0.3 } else { 0.9 }, mut v) }
     // A dotted line along the bottom wherever controllers move.
     for at in c.moves_between(from, to, 4 * step) { fill(mut v, s.x_of(s.frames_of(at)), LANE_H - 8.0, 1.5, 1.5, rgb(0xf2f4f8).with_alpha(0.6)) }
 }
@@ -335,13 +337,13 @@ priv fn draw_note(s: State, start: u64, end: u64, pitch: u32, alpha: f32, mut v:
     fill(mut v, x0, 20.0 + (1.0 - up) * (LANE_H - 30.0), std.f32.max(x1 - x0 - 0.5, 1.5), 2.5, rgb(0xf2f4f8).with_alpha(alpha), 1.0)
 }
 
-priv fn draw_clip_box(s: State, start: u64, frames: u64, name: str, color: u32, selected: bool, mut v: ui.View<Msg>) {
+priv fn draw_clip_box(s: State, start: u64, frames: u64, name: str, color: u32, selected: bool, mut v: ui.View<Msg>, mute: bool = false) {
     // Bounded to just outside the lane, so a long clip never makes an enormous rectangle.
     let x0 = std.f32.max(s.x_of(start), -8.0)
     let x1 = std.f32.min(s.x_of(start + frames), s.arrange.lane_w + 8.0)
     if x1 <= x0 { return }
     let base = rgb(color)
-    let body = ui.Color.over_srgb(rgb(LANE), base, if selected { 0.62 } else { 0.38 })
+    let body = ui.Color.over_srgb(rgb(LANE), base, if mute { if selected { 0.28 } else { 0.12 } } else if selected { 0.62 } else { 0.38 })
     let edge = if selected { rgb(0xffffff) } else { base }
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, 3.0, x1 - x0, LANE_H - 7.0), fill: body, radius: 5.0, border_w: 1.0, border_color: edge })
     if x1 - x0 > 30.0 { write_at(mut v, name, x0 + 7.0, 5.0, x1 - x0 - 12.0, 10.0, rgb(TEXT)) }
@@ -386,9 +388,13 @@ pub fn draw_tiles(s: State, h: f32, mut v: ui.View<Msg>, paint: |Tile, mut u64, 
 priv fn draw_waves(s: State, track: u64, mut v: ui.View<Msg>) {
     if s.session.tracks[track].is_midi() { return }
     let pieces = [p.clone() for p in track_pieces(s, track) if s.x_of(p.end) > 0.0 && s.x_of(p.start) < s.arrange.lane_w]
-    if pieces.is_empty() { return }
+    // Muted clips play nothing, but one still sees what is in them.
+    let quiet: Vec<Piece> = []
+    for c in s.session.clips { if c.track == track && c.mute { for p in clip_pieces(c) { if s.x_of(p.end) > 0.0 && s.x_of(p.start) < s.arrange.lane_w { quiet.push(p.clone()) } } } }
+    if pieces.is_empty() && quiet.is_empty() { return }
     draw_tiles(s, LANE_H, mut v) { tile, mut room, mut g =>
         for p in pieces { paint_wave(s, Wave { start: p.start, frames: p.end - p.start, src: p.src, gain: p.gain }, p.ramps.view_of(), s.loaded[p.source].wave, tile, mut room, mut g) }
+        for p in quiet { paint_wave(s, Wave { start: p.start, frames: p.end - p.start, src: p.src, gain: p.gain, ink: 0.25 }, p.ramps.view_of(), s.loaded[p.source].wave, tile, mut room, mut g) }
     }
 }
 

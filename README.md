@@ -110,6 +110,8 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | Cmd+A | Select all clips, or all notes with the piano roll open |
 | Backspace, Delete | Delete the selected breakpoints or notes, or else the selected clips |
 | Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
+| Option+R, Shift+M, Option+J | Reverse the selected audio clips; mute the selected clips; make one clip of them |
+| Left, Right, Shift+Left, Shift+Right | With the piano roll closed: move the selected clips by the grid, or by a bar |
 | Option+W, Option+Up, Option+Down | Warp the selected audio clips to the tempo; transpose them by a semitone |
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
 | Cmd+G, Shift+Cmd+G, Option+Cmd+G | Group the selected tracks, ungroup, fold or unfold the group |
@@ -158,9 +160,17 @@ Every strip has four plugin slots, in the inspector and the mixer, processed aft
 
 ## Clips, fades and takes
 
-With the pointer, drag a clip to move it, or either edge to trim it; nothing in the file is lost. Hold Option to drag a copy. Edges and cuts land on the grid that **Snap** sets, unless Shift is held. Shift-click or a box drawn over empty lane space selects several clips, which then move, copy, duplicate and delete together. The scissors split where you click, the fade tool drags the fade of the nearer edge, and the pencil draws MIDI clips. The waveform of a stereo clip shows the left channel above the right one. A split never changes the sound: fades and crossfades run on across the cut.
+With the pointer, drag a clip to move it, or either edge to trim it; nothing in the file is lost. Hold Option to drag a copy. Edges and cuts land on the grid that **Snap** sets, unless Shift is held. Shift-click or a box drawn over empty lane space selects several clips, which then move, copy, duplicate and delete together. Hold Command to slip instead: the clip's edges stay, and the sound inside moves. The scissors split where you click, the fade tool drags the fade of the nearer edge, and the pencil draws MIDI clips. The waveform of a stereo clip shows the left channel above the right one. A split never changes the sound: fades and crossfades run on across the cut.
 
 The two handles at the top of a selected audio clip set its fades, and the bar under the transport has its gain (from silence to +24 dB), fades and their curves (linear or equal power). Two clips that overlap crossfade over the overlap; **Crossfade** gives the selected clip and the one that follows it an overlap of 10, 50 or 200 ms, or none.
+
+A click on the clip's name in that bar, or a right click on the clip, opens the **Clip** menu:
+
+- **Rename Clip**, also by a double click on an audio clip. **Mute Clip** silences only that clip. **Color** gives it one of its own.
+- **Reverse Clip** plays it backwards, between the same edges. **Normalize** brings its highest peak to 0, -1 or -3 dBFS, or its loudness to -14, -16 or -23 LUFS, and its gain back to 0 dB. Each plays a file beside the recording, as **Warp** does, and the recording is never changed. Reversed twice, it plays the recording itself again.
+- **Strip Silence...** cuts out what stays below a threshold for longer than a time. The bar sets both, and the timeline shades what would go. The cuts fade over 5 and 20 ms.
+- **Consolidate Clips** makes one new file and clip of the selected clips of a track, with their gains, fades and crossfades. Muted ones stay as they are.
+- **Flatten Takes** and **Pack into Takes**: see below.
 
 Recording over an audio clip adds a take to it, and recording with the loop on adds one per round. **Takes** unfolds them under the **COMP** row, which shows what is heard: swipe over a take to hear it there, click it to switch the stretch between two changes to it, drag a change to move it, and click a take's name to use all of it. Where the comp changes takes it crossfades over 10 ms. **Flatten** replaces the clip by plain clips that sound the same, **Pack** turns the selected overlapping clips of a track into takes of one clip.
 

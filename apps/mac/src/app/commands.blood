@@ -8,7 +8,7 @@ namespace daw
 pub enum Act {
     About, Settings
     New, Open, Save, SaveAs, Revert, Import, Vocal, Export
-    Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Delete, SelectAll, Quantize, MuteNotes
+    Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
     Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, RemoveTempo, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
@@ -20,7 +20,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 78] = [
+pub const COMMANDS: [Command; 84] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -44,6 +44,12 @@ pub const COMMANDS: [Command; 78] = [
     Command { act: .Warp, id: "warp-clip", title: "Warp Clip to Tempo", menu: "Edit", key: "opt+w", rule: true }
     Command { act: .PitchUp, id: "pitch-up", title: "Transpose Clip Up", menu: "Edit", key: "opt+up" }
     Command { act: .PitchDown, id: "pitch-down", title: "Transpose Clip Down", menu: "Edit", key: "opt+down" }
+    Command { act: .RenameClip, id: "rename-clip", title: "Rename Clip", menu: "Edit", rule: true }
+    Command { act: .MuteClip, id: "mute-clip", title: "Mute Clip", menu: "Edit", key: "shift+m" }
+    Command { act: .Reverse, id: "reverse-clip", title: "Reverse Clip", menu: "Edit", key: "opt+r" }
+    Command { act: .Normalize, id: "normalize-clip", title: "Normalize Clip to -1 dBFS", menu: "Edit" }
+    Command { act: .StripSilence, id: "strip-silence", title: "Strip Silence...", menu: "Edit" }
+    Command { act: .Consolidate, id: "consolidate", title: "Consolidate Clips", menu: "Edit", key: "opt+j" }
     Command { act: .Quantize, id: "quantize", title: "Quantize Notes", menu: "Edit", key: "cmd+u", rule: true }
     Command { act: .MuteNotes, id: "mute-notes", title: "Mute Notes", menu: "Edit", key: "ctrl+m" }
     Command { act: .AddAudio, id: "add-audio", title: "New Audio Track", menu: "Track", key: "cmd+opt+a" }
@@ -91,12 +97,12 @@ pub const COMMANDS: [Command; 78] = [
     Command { act: .Scissors, id: "tool-scissors", title: "Scissors Tool", menu: "", key: "2" }
     Command { act: .Fade, id: "tool-fade", title: "Fade Tool", menu: "", key: "3" }
     Command { act: .Pencil, id: "tool-pencil", title: "Pencil Tool", menu: "", key: "4" }
-    Command { act: .NudgeLeft, id: "nudge-left", title: "Notes a Step Earlier", menu: "", key: "left" }
-    Command { act: .NudgeRight, id: "nudge-right", title: "Notes a Step Later", menu: "", key: "right" }
+    Command { act: .NudgeLeft, id: "nudge-left", title: "Notes or Clips a Step Earlier", menu: "", key: "left" }
+    Command { act: .NudgeRight, id: "nudge-right", title: "Notes or Clips a Step Later", menu: "", key: "right" }
     Command { act: .NudgeUp, id: "nudge-up", title: "Notes a Step Higher", menu: "", key: "up" }
     Command { act: .NudgeDown, id: "nudge-down", title: "Notes a Step Lower", menu: "", key: "down" }
-    Command { act: .BarLeft, id: "bar-left", title: "Notes a Bar Earlier", menu: "", key: "shift+left" }
-    Command { act: .BarRight, id: "bar-right", title: "Notes a Bar Later", menu: "", key: "shift+right" }
+    Command { act: .BarLeft, id: "bar-left", title: "Notes or Clips a Bar Earlier", menu: "", key: "shift+left" }
+    Command { act: .BarRight, id: "bar-right", title: "Notes or Clips a Bar Later", menu: "", key: "shift+right" }
     Command { act: .OctaveUp, id: "octave-up", title: "Notes an Octave Higher", menu: "", key: "shift+up" }
     Command { act: .OctaveDown, id: "octave-down", title: "Notes an Octave Lower", menu: "", key: "shift+down" }
 ]
@@ -240,6 +246,9 @@ pub fn State.can(s: State, act: Act) -> bool {
     !s.in_dialog() && !s.export.running() && s.applies(act)
 }
 
+/// Whether the arrow keys are for notes. Otherwise they move the selected clips.
+priv fn State.edits_notes(s: State) -> bool { s.roll.open && s.roll_clip().is_some() }
+
 /// The same for a menu that is open itself.
 pub fn State.applies(s: State, act: Act) -> bool {
     let recording = s.engine.recording != 0
@@ -251,9 +260,12 @@ pub fn State.applies(s: State, act: Act) -> bool {
         .Cut | .Copy | .Duplicate => s.arrange.selected.is_some()
         .Paste => !s.arrange.board.audio.is_empty() || !s.arrange.board.midi.is_empty()
         .Loop => s.arrange.selected is .Some(.Midi { .. })
-        .Warp | .PitchUp | .PitchDown => s.audio_clip().is_some()
+        .RenameClip | .MuteClip => s.arrange.selected.is_some()
+        .Consolidate => !recording && s.audio_clip().is_some()
+        .Warp | .PitchUp | .PitchDown | .Reverse | .Normalize | .StripSilence => s.audio_clip().is_some()
         .Delete => s.arrange.selected.is_some() || s.arrange.chord.is_some() || s.point.is_some() || s.roll_clip().is_some()
-        .Quantize | .MuteNotes | .Taller | .Lower | .RollFit | .NudgeLeft | .NudgeRight | .NudgeUp | .NudgeDown | .BarLeft | .BarRight | .OctaveUp | .OctaveDown => s.roll.open && s.roll_clip().is_some()
+        .Quantize | .MuteNotes | .Taller | .Lower | .RollFit | .NudgeUp | .NudgeDown | .OctaveUp | .OctaveDown => s.edits_notes()
+        .NudgeLeft | .NudgeRight | .BarLeft | .BarRight => s.edits_notes() || s.arrange.selected.is_some()
         .DeleteTrack => !recording && s.chosen_tracks().len() < s.session.tracks.len()
         .TrackUp => !recording && s.stepped(-1).is_some()
         .TrackDown => !recording && s.stepped(1).is_some()
@@ -278,6 +290,9 @@ pub fn State.ticked(s: State, act: Act) -> bool {
     let t = s.session.tracks[s.selected_track]
     let shown = s.strip(s.strip_shown())
     match act {
+        .MuteClip => match s.arrange.selected { .Some(clip) => s.mutes(clip), .None => false }
+        .Reverse => match s.audio_clip() { .Some(ix) => s.session.clips[ix].reversed, .None => false }
+        .StripSilence => s.arrange.silence.open
         .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes
         .Cycle => s.session.loop_on, .Click => s.session.metronome, .CountIn => s.session.count_in, .Compare => s.compare.on, .Typing => s.typing
         .Inspector => s.show_inspector, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .Diagnostics => s.show_hud
@@ -293,6 +308,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .About => .ShowAbout, .Settings => .Settings(.ToggleSettings)
         .New => .Project(.NewProject), .Open => .Project(.OpenProject { dir: "" }), .Save => .Project(.Save), .SaveAs => .Project(.SaveAs), .Revert => .Project(.Load), .Import => .Tracks(.Import), .Vocal => .Tracks(.Vocal), .Export => .Export(.OpenExport)
         .Undo => .Undo, .Redo => .Redo, .Cut => .Arrange(.CutClips), .Copy => .Arrange(.CopyClips), .Paste => .Arrange(.PasteClips), .Duplicate => .Arrange(.DuplicateClip), .Split => .Arrange(.SplitClip), .Loop => .Arrange(.LoopClip), .Warp => .Arrange(.ToggleWarp), .PitchUp => .Arrange(.StepPitch { by: 1 }), .PitchDown => .Arrange(.StepPitch { by: -1 }), .Delete => .Delete
+        .RenameClip => .Arrange(.BeginClipName), .MuteClip => .Arrange(.MuteClips), .Reverse => .Arrange(.Reverse), .Normalize => .Arrange(.Normalize { db: -1.0, loudness: false }), .StripSilence => .Arrange(.ShowSilence { open: !s.arrange.silence.open }), .Consolidate => .Arrange(.Consolidate)
         .SelectAll => .SelectAllNotes, .Quantize => .Roll(.Quantize), .MuteNotes => .Roll(.MuteNotes)
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
@@ -304,6 +320,8 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .ZoomIn => .Arrange(.Zoom { factor: 1.25 }), .ZoomOut => .Arrange(.Zoom { factor: 0.8 }), .ZoomFit => .Arrange(.ZoomFit)
         .Taller => .Roll(.Zoom { x: 1.0, y: 1.2, at_x: 0.0, at_y: 0.0 }), .Lower => .Roll(.Zoom { x: 1.0, y: 1.0 / 1.2, at_x: 0.0, at_y: 0.0 }), .RollFit => .Roll(.Fit)
         .Pointer => .Arrange(.PickTool { tool: .Pointer }), .Scissors => .Arrange(.PickTool { tool: .Scissors }), .Fade => .Arrange(.PickTool { tool: .Fade }), .Pencil => .Arrange(.PickTool { tool: .Pencil })
+        .NudgeLeft if !s.edits_notes() => .Arrange(.NudgeClips { ticks: -s.nudge_ticks() }), .NudgeRight if !s.edits_notes() => .Arrange(.NudgeClips { ticks: s.nudge_ticks() })
+        .BarLeft if !s.edits_notes() => .Arrange(.NudgeClips { ticks: -BAR_TICKS.to_i64() }), .BarRight if !s.edits_notes() => .Arrange(.NudgeClips { ticks: BAR_TICKS.to_i64() })
         .NudgeLeft => .Roll(.Nudge { ticks: -step, rise: .Level }), .NudgeRight => .Roll(.Nudge { ticks: step, rise: .Level })
         .NudgeUp => .Roll(.Nudge { ticks: 0, rise: .Steps { n: 1 } }), .NudgeDown => .Roll(.Nudge { ticks: 0, rise: .Steps { n: -1 } })
         .BarLeft => .Roll(.Nudge { ticks: -BAR_TICKS.to_i64(), rise: .Level }), .BarRight => .Roll(.Nudge { ticks: BAR_TICKS.to_i64(), rise: .Level })
@@ -338,11 +356,12 @@ pub fn shortcuts(s: State, mut v: ui.View<Msg>) {
     for i in 0..s.bindings.len() {
         let .Some(c) = s.bindings[i].chord else { continue }
         if s.typing && is_typed(c) { continue }
-        // The arrows belong to controls and lists wherever there are no notes to move.
+        // The arrows belong to controls and lists wherever there are no notes or clips to move.
         if !s.can(COMMANDS[i].act) { continue }
         bind(mut v, c, .Do { act: COMMANDS[i].act })
         if s.bindings[i].key == "backspace" && s.key_owner("delete", i) is .None { bind(mut v, Chord { key: .Delete, mods: c.mods }, .Do { act: COMMANDS[i].act }) }
     }
+    if s.arrange.silence.open { v.key(ui.KeyIn.Escape, ui.Mods {}, .Arrange(.ShowSilence { open: false })) }
     if s.roll.open && s.roll.menu != .Closed { v.key(ui.KeyIn.Escape, ui.Mods {}, .Roll(.Menu { menu: .Closed })) }
 }
 

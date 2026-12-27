@@ -25,7 +25,7 @@
 // has no bundle to hold one, so the Info.plist is linked into the binary.
 __attribute__((used, section("__TEXT,__info_plist"))) static const char info_plist[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>"
-    "<key>CFBundleIdentifier</key><string>dev.blood.daw</string>"
+    "<key>CFBundleIdentifier</key><string>com.onpar.crimsound</string>"
     "<key>CFBundleName</key><string>CrimSound</string>"
     "<key>NSMicrophoneUsageDescription</key><string>CrimSound records your microphone or audio interface onto a track.</string>"
     "</dict></plist>";

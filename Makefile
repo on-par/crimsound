@@ -7,7 +7,7 @@ need_blood = command -v blood >/dev/null || { echo "Blood not found: run make se
 # What `make compare` compares with.
 BASE ?= origin/main
 
-.PHONY: setup check test modules test-ios-files verify verify-portable compare build mcp test-gate remote-client run bundle app ios ios-device clean
+.PHONY: setup check test modules test-ios-files verify verify-portable compare build mcp test-gate remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
 
 setup:
 	./scripts/setup.sh
@@ -61,6 +61,23 @@ bundle:
 
 app: bundle
 	open build/CrimSound.app
+
+# These four are for giving CrimSound to others: see docs/release.md. ARGS is for the script, as in
+# make release ARGS="--mac --version 1.2.3".
+# Signed with the Developer ID, notarized and stapled: build/release/CrimSound-VERSION.dmg and .zip.
+mac-release:
+	@./apps/mac/scripts/release.sh $(ARGS)
+
+# The iPhone app's .ipa for the App Store, and with ios-testflight its upload.
+ios-archive:
+	@./apps/ios/scripts/testflight.sh --skip-upload $(ARGS)
+
+ios-testflight:
+	@./apps/ios/scripts/testflight.sh $(ARGS)
+
+# Both, in one command that asks nothing.
+release:
+	@./scripts/release.sh $(ARGS)
 
 xcode_ios = $(need_blood) && xcodebuild -quiet -project apps/ios/CrimSound.xcodeproj -scheme CrimSound -configuration Release -derivedDataPath build/ios
 

@@ -20,7 +20,7 @@ pub fn State.picked_audio(s: State) -> Vec<u64> { [i for i in 0..s.session.clips
 /// Gives sources that shaping has added their place among what the engine has.
 pub fn fill_loaded(mut s: State) { while s.loaded.len() < s.session.sources.len() { s.loaded.push(Loaded { id: -1, wave: Peaks {} }) } }
 
-priv fn heard_again(mut s: State, tracks: Vec<u64>) needs { Audio } {
+pub fn heard_again(mut s: State, tracks: Vec<u64>) needs { Audio } {
     fill_loaded(mut s)
     for t in tracks { sync_regions(s, t) }
 }
@@ -65,6 +65,8 @@ pub fn toggle_warp(mut s: State) needs { Audio } {
         if on && s.session.clips[ix].warp <= 0.0 {
             let b = s.beat_of(ix)
             said = b.bpm
+            // What was recorded here is in time already, whatever the tempo does under it.
+            if b.first < 0.0 && can_pin(s.session.clips[ix]) { s.session.warp_in_place(ix); tracks.push(s.session.clips[ix].track); continue }
             s.session.clips[ix].warp = std.f32.clamp(b.bpm.to_f32(), WARP_MIN, WARP_MAX)
             s.align_beat(ix, b)
         } else if !on { s.session.clips[ix].warp = 0.0 }
@@ -76,9 +78,8 @@ pub fn toggle_warp(mut s: State) needs { Audio } {
 }
 
 priv fn fit_clip(mut s: State, ix: u64) {
-    let c = s.session.clips[ix]
-    let shape = Shape { stretch: s.session.fitted(c), ..c.shape() }
-    s.session.reshape(ix, shape)
+    if s.session.clips[ix].warp <= 0.0 { s.session.clips[ix].pins = [] }
+    let _ = s.session.refit_clip(ix)
 }
 
 /// Moves a clip to where the first beat it shows falls on one of the song's.
@@ -107,7 +108,10 @@ priv fn State.align_beat(mut s: State, ix: u64, b: Beat) {
 pub fn set_warp(mut s: State, bpm: f32) needs { Audio } {
     let tracks: Vec<u64> = []
     for ix in s.picked_audio() {
+        let was = s.session.clips[ix].warp
         s.session.clips[ix].warp = std.f32.clamp(bpm, WARP_MIN, WARP_MAX)
+        // Between its markers the clip was counted wrong by as much.
+        if was > 0.0 { for p in mut s.session.clips[ix].pins { p.tick *= (s.session.clips[ix].warp / was).to_f64() } }
         fit_clip(mut s, ix)
         tracks.push(s.session.clips[ix].track)
     }
@@ -173,20 +177,27 @@ pub fn State.warp_rows(s: State) -> Vec<MenuRow> {
         rows.push(MenuRow { text: "The clip is $bars bar${if bars > 1 { "s" } else { "" }}", picked: on && (bpm - c.warp.to_f64()).abs() < 0.01, msg: .Arrange(.WarpFrom { bpm: bpm.to_f32() }), rule: first, note: bpm_text(bpm.to_f32()) })
         first = false
     }
+    for r in s.marker_rows(c) { rows.push(r.clone()) }
     rows
 }
 
 /// Whether a clip plays a copy that is still to be made.
-pub fn State.shapes_wait(s: State) -> bool { s.arrange.shaping.now.is_some() || s.next_shape().is_some() }
+pub fn State.shapes_wait(s: State) -> bool { s.arrange.shaping.now.is_some() || s.arrange.markers.now.is_some() || s.next_shape().is_some() }
 
 priv fn State.next_shape(s: State) -> Option<u64> {
     for c in s.session.clips { for t in c.takes { if s.loaded[t.source].id < 0 && !s.arrange.shaping.tried.contains(t.source) { return .Some(t.source) } } }
     .None
 }
 
+priv fn State.clip_playing(s: State, source: u64) -> Option<u64> {
+    for i in 0..s.session.clips.len() { if s.session.clips[i].takes[0].source == source { return .Some(i) } }
+    .None
+}
+
 /// Has the copies made that clips lack, one after the other, and gives them to the engine. During a gesture it waits, as
 /// every step of it would need others.
 pub fn poll_shapes(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    poll_onsets(mut s)
     let status = Audio.shape_poll()
     if status == SHAPE_RUNNING { return }
     if std.mem.take(mut s.arrange.shaping.now) is .Some(ix) {
@@ -194,8 +205,17 @@ pub fn poll_shapes(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     }
     if s.engine.recording != 0 || s.export.running() || s.history.open.is_some() { return }
     let .Some(ix) = s.next_shape() else { return }
-    s.arrange.shaping.tried.push(ix)
     let name = s.session.sources[ix].file.clone()
+    // The bends of a copy are with the clips that play it.
+    let (bends, anchors) = (Vec<u64>.new(), Vec<u64>.new())
+    if copied_from(name) is .Some(c) && (c.shape.bend != 0 || c.shape.sharp) {
+        let .Some(clip) = s.clip_playing(ix) else { s.arrange.shaping.tried.push(ix); return }
+        let .Some(found) = s.anchors_of(clip, c.shape.sharp) else { return }
+        anchors = found
+        for b in s.session.clips[clip].bends { bends.push(b.from); bends.push(b.to) }
+        if bends.is_empty() { bends = [0, 0, s.session.recorded_frames(s.session.clips[clip]), s.session.sources[ix].frames] }
+    }
+    s.arrange.shaping.tried.push(ix)
     let path = s.audio_path(name)
     let there = std.sys.Fs.exists(path) ?? false
     let .Some(c) = copied_from(name) else {
@@ -203,7 +223,7 @@ pub fn poll_shapes(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         return
     }
     if there { load_shape(mut s, ix); return }
-    let started = Audio.shape_start(std.bytes.of_str(s.audio_path(c.file)), std.bytes.of_str(path), s.session.sources[ix].frames, c.shape.stretch.to_f64() / UNSTRETCHED.to_f64(), c.shape.pitch.to_f64(), std.f64.pow(10.0, c.shape.level.to_f64() / 20000.0), flag(c.shape.reversed))
+    let started = Audio.shape_start(std.bytes.of_str(s.audio_path(c.file)), std.bytes.of_str(path), s.session.sources[ix].frames, c.shape.stretch.to_f64() / UNSTRETCHED.to_f64(), c.shape.pitch.to_f64(), std.f64.pow(10.0, c.shape.level.to_f64() / 20000.0), flag(c.shape.reversed), bends.view_of(), anchors.view_of(), flag(c.shape.sharp))
     if started == 0 { s.arrange.shaping.now = .Some(ix) } else {
         log("error", "shape.start", "status=$started $name")
         s.message = "The clip could not be worked out (status $started)"
@@ -211,7 +231,7 @@ pub fn poll_shapes(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Gives the engine a source that had no audio until now.
-priv fn load_shape(mut s: State, ix: u64) needs { Audio, std.sys.Stdio } {
+pub fn load_shape(mut s: State, ix: u64) needs { Audio, std.sys.Stdio } {
     let got = EngineClip {}
     let status = Audio.source_load(std.bytes.of_str(s.audio_path(s.session.sources[ix].file)), mut got)
     if status != 0 || got.id < 0 {

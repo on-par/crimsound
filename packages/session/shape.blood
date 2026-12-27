@@ -19,9 +19,10 @@ pub const WARP_MAX: f32 = 480.0
 pub const LEVEL_MOST: i32 = 96_000
 
 /// How much longer than its recording something lasts, in millionths, by how many semitones it is higher, by how many
-/// thousandths of a decibel it is louder, and whether it plays backwards.
+/// thousandths of a decibel it is louder, and whether it plays backwards. If it is not stretched evenly, `bend` is the number
+/// of its bends, see markers.blood. `sharp` says that its beats were kept sharp, and is only set if it is stretched at all.
 @derive(Copy, Eq)
-pub struct Shape { stretch: u64 = UNSTRETCHED, pitch: i32 = 0, level: i32 = 0, reversed: bool = false }
+pub struct Shape { stretch: u64 = UNSTRETCHED, pitch: i32 = 0, level: i32 = 0, reversed: bool = false, bend: u64 = 0, sharp: bool = false }
 
 pub fn Shape.plain(x: Shape) -> bool { x == (Shape {}) }
 
@@ -31,7 +32,7 @@ pub struct Copied { file: str, shape: Shape }
 /// The name of a recording's copy.
 pub fn shaped_name(file: str, shape: Shape) -> str {
     if shape.plain() { return file.clone() }
-    "$file~${shape.stretch}~${shape.pitch}${if shape.level != 0 { "~g${shape.level}" } else { "" }}${if shape.reversed { "~r" } else { "" }}.wav"
+    "$file~${shape.stretch}~${shape.pitch}${if shape.level != 0 { "~g${shape.level}" } else { "" }}${if shape.bend != 0 { "~b${shape.bend}" } else { "" }}${if shape.sharp { "~s" } else { "" }}${if shape.reversed { "~r" } else { "" }}.wav"
 }
 
 /// What a file is a copy of, or nothing if it is a recording.
@@ -40,6 +41,14 @@ pub fn copied_from(name: str) -> Option<Copied> {
         let rest = std.text.strip_suffix(name, ".wav")?
         let reversed = rest.ends_with("~r")
         if reversed { rest = rest[0..rest.len() - 2].clone() }
+        let sharp = rest.ends_with("~s")
+        if sharp { rest = rest[0..rest.len() - 2].clone() }
+        let bend: u64 = 0
+        let n = std.text.rfind(rest, "~")?
+        if rest[n + 1..rest.len()].starts_with("b") {
+            bend = std.text.parse_u64(rest[n + 2..rest.len()].clone())?
+            rest = rest[0..n].clone()
+        }
         let level: i32 = 0
         let g = std.text.rfind(rest, "~")?
         if rest[g + 1..rest.len()].starts_with("g") {
@@ -48,7 +57,7 @@ pub fn copied_from(name: str) -> Option<Copied> {
         }
         let b = std.text.rfind(rest, "~")?
         let a = std.text.rfind(rest[0..b].clone(), "~")?
-        let shape = Shape { stretch: std.text.parse_u64(rest[a + 1..b].clone())?, pitch: std.text.parse_i64(rest[b + 1..rest.len()].clone())?.to_i32(), level, reversed }
+        let shape = Shape { stretch: std.text.parse_u64(rest[a + 1..b].clone())?, pitch: std.text.parse_i64(rest[b + 1..rest.len()].clone())?.to_i32(), level, reversed, bend, sharp }
         if a == 0 || shape.stretch < STRETCH_MIN || shape.stretch > STRETCH_MAX || shape.pitch.abs() > PITCH_MOST || shape.level.abs() > LEVEL_MOST { return .None }
         .Some(Copied { file: rest[0..a].clone(), shape })
     } catch { _ => .None }
@@ -57,21 +66,23 @@ pub fn copied_from(name: str) -> Option<Copied> {
 /// The recording that a file is, or is a copy of.
 pub fn recording_of(name: str) -> str { if copied_from(name) is .Some(c) { c.file.clone() } else { name.clone() } }
 
-pub fn Clip.shape(c: Clip) -> Shape { Shape { stretch: c.stretch, pitch: c.pitch, level: c.level, reversed: c.reversed } }
+pub fn Clip.shape(c: Clip) -> Shape { Shape { stretch: c.stretch, pitch: c.pitch, level: c.level, reversed: c.reversed, bend: bend_number(c.bends, c.pins), sharp: c.sharp && (c.stretch != UNSTRETCHED || !c.bends.is_empty()) } }
 
-/// Whether two clips are shaped alike, so that takes of one can go into the other.
-pub fn Clip.shaped_as(c: Clip, o: Clip) -> bool { c.shape() == o.shape() && c.warp == o.warp }
+/// Whether two clips are shaped alike, so that takes of one can go into the other. Those with markers have one take.
+pub fn Clip.shaped_as(c: Clip, o: Clip) -> bool { c.shape() == o.shape() && c.warp == o.warp && c.pins.is_empty() && o.pins.is_empty() && c.bends.is_empty() }
 
 priv fn scaled(at: u64, by: f64) -> u64 { std.f64.round(at.to_f64() * by).to_u64() }
 
-/// The source for a recording in a shape. A new one has no audio yet: that is up to the app.
-priv fn Session.shaped_source(mut s: Session, source: u64, shape: Shape) -> u64 {
+/// The source for a recording in a shape. A new one has no audio yet: that is up to the app. If it is or was bent, `ends`
+/// has the length of the recording and that of the copy.
+priv fn Session.shaped_source(mut s: Session, source: u64, shape: Shape, ends: Option<Bend> = .None) -> u64 {
     let now = copied_from(s.sources[source].file)
     let was = if now is .Some(c) { c.shape } else { Shape {} }
     if was == shape { return source }
     let file = recording_of(s.sources[source].file)
     let name = shaped_name(file, shape)
     if s.source_named(name) is .Some(ix) { return ix }
+    if ends is .Some(e) { s.sources.push(Source { file: name, frames: e.to }); return s.sources.len() - 1 }
     let frames = s.sources[source].frames
     let whole = if s.source_named(file) is .Some(ix) { s.sources[ix].frames } else { scaled(frames, UNSTRETCHED.to_f64() / was.stretch.to_f64()) }
     s.sources.push(Source { file: name, frames: scaled(whole, shape.stretch.to_f64() / UNSTRETCHED.to_f64()) })
@@ -82,6 +93,23 @@ priv fn Session.shaped_source(mut s: Session, source: u64, shape: Shape) -> u64 
 pub fn Session.reshape(mut s: Session, ix: u64, shape: Shape) {
     let c = s.clips[ix].clone()
     if c.shape() == shape { return }
+    s.shape_to(ix, shape, c.bends)
+}
+
+/// Bends a clip or stretches it evenly, as `fit` has found it should be. False if it is so already.
+pub fn Session.refit_clip(mut s: Session, ix: u64) -> bool {
+    let c = s.clips[ix].clone()
+    let fit = s.fit(c)
+    if fit.stretch == c.stretch && fit.bends == c.bends { return false }
+    s.shape_to(ix, Shape { stretch: fit.stretch, ..c.shape() }, fit.bends)
+    true
+}
+
+/// As `reshape`, with other bends. They are for the clip as it plays now, forwards or backwards.
+pub fn Session.shape_to(mut s: Session, ix: u64, want: Shape, bends: Vec<Bend>) {
+    let c = s.clips[ix].clone()
+    let shape = Shape { bend: 0, sharp: c.sharp && (want.stretch != UNSTRETCHED || !bends.is_empty()), ..want }
+    if c.takes.len() == 1 && (!bends.is_empty() || !c.bends.is_empty()) { s.bend_to(ix, shape, bends.clone()); return }
     let by = shape.stretch.to_f64() / c.stretch.to_f64()
     for t in mut c.takes {
         t.source = s.shaped_source(t.source, shape)
@@ -113,7 +141,63 @@ pub fn Session.reshape(mut s: Session, ix: u64, shape: Shape) {
     c.stretch = shape.stretch
     c.pitch = shape.pitch
     c.level = shape.level
+    if c.reversed != shape.reversed { c.pins = turned_pins(c.pins, s.recorded_frames(s.clips[ix])) }
     c.reversed = shape.reversed
+    s.clips[ix] = c
+}
+
+/// Pins for a recording of `whole` frames that plays the other way round.
+priv fn turned_pins(pins: Vec<Pin>, whole: u64) -> Vec<Pin> {
+    let out: Vec<Pin> = []
+    for k in 0..pins.len() { let p = pins[pins.len() - 1 - k]; out.push(Pin { at: whole.saturating_sub(p.at), tick: -p.tick }) }
+    out
+}
+
+/// Where in the copy of `to` is what `was`, shaped otherwise, plays at a frame of its content. It may lie before its beginning.
+priv fn placed(was: Clip, to: Clip, at: i64) -> i64 { std.f64.round(shaped_frame(to, unshaped_frame(was, (at - was.takes[0].at.to_i64() + was.takes[0].src.to_i64()).to_f64()))).to_i64() }
+
+/// Gives a clip with one take a copy that is bent, or one that no longer is.
+priv fn Session.bend_to(mut s: Session, ix: u64, move shape: Shape, move bends: Vec<Bend>) {
+    let was = s.clips[ix].clone()
+    let whole = s.recorded_frames(was)
+    let to = Clip { stretch: shape.stretch, bends: bends.clone(), ..was.clone() }
+    let ends = Bend { from: whole, to: if bends.is_empty() { scaled(whole, shape.stretch.to_f64() / UNSTRETCHED.to_f64()) } else { bends[bends.len() - 1].to } }
+    let t = was.takes[0]
+    let c = to.clone()
+    let (from, until) = (was.offset.to_i64(), (was.offset + was.frames).to_i64())
+    let src = std.num.clamp(placed(was, to, t.at.to_i64()), 0, ends.to.to_i64())
+    let end = std.num.clamp(placed(was, to, (t.at + t.frames).to_i64()), src, ends.to.to_i64())
+    let origin = std.num.min(placed(was, to, 0), src)
+    let comp: Vec<Seg> = []
+    for g in was.comp {
+        let at = std.num.max(placed(was, to, g.from.to_i64()) - origin, 0).to_u64()
+        if !comp.is_empty() && comp[comp.len() - 1].from == at { let _ = comp.pop() ?? g }
+        comp.push(Seg { from: at, take: g.take })
+    }
+    if !comp.is_empty() { comp[0].from = 0 }
+    c.comp = comp
+    c.offset = std.num.max(placed(was, to, from) - origin, 0).to_u64()
+    c.frames = std.num.max(placed(was, to, until) - placed(was, to, from), 1).to_u64()
+    let (fade_from, fade_to) = (from - was.in_skip.to_i64(), from - was.in_skip.to_i64() + was.fade_in.to_i64())
+    c.fade_in = (placed(was, to, fade_to) - placed(was, to, fade_from)).to_u64()
+    c.in_skip = std.num.min((placed(was, to, from) - placed(was, to, fade_from)).to_u64(), c.fade_in)
+    let (out_from, out_to) = (until + was.out_skip.to_i64() - was.fade_out.to_i64(), until + was.out_skip.to_i64())
+    c.fade_out = (placed(was, to, out_to) - placed(was, to, out_from)).to_u64()
+    c.out_skip = std.num.min((placed(was, to, out_to) - placed(was, to, until)).to_u64(), c.fade_out)
+    let own = Take { src: src.to_u64(), frames: (end - src).to_u64(), at: (src - origin).to_u64(), ..t }
+    if was.reversed != shape.reversed {
+        own.src = ends.to - own.src - own.frames
+        c.bends = []
+        for k in 0..bends.len() { let b = bends[bends.len() - 1 - k]; c.bends.push(Bend { from: ends.from - b.from, to: ends.to - b.to }) }
+        c.pins = turned_pins(c.pins, whole)
+    }
+    c.pitch = shape.pitch
+    c.level = shape.level
+    let turns = was.reversed != shape.reversed
+    c.reversed = shape.reversed
+    own.source = s.shaped_source(t.source, c.shape(), .Some(ends))
+    c.takes = [own]
+    if turns { c.mirror() }
     s.clips[ix] = c
 }
 
@@ -136,9 +220,7 @@ pub fn Session.refit(mut s: Session) -> Vec<u64> {
         let c = s.clips[ix]
         if c.warp <= 0.0 { continue }
         let track = c.track
-        let shape = Shape { stretch: s.fitted(c), ..c.shape() }
-        if shape == c.shape() { continue }
-        s.reshape(ix, shape)
+        if !s.refit_clip(ix) { continue }
         if !touched.contains(track) { touched.push(track) }
     }
     touched
@@ -167,10 +249,10 @@ pub fn Session.follow_tempo(mut s: Session, bpm: f32, tempos: Vec<TempoMark>) ->
         let ix = warped[k]
         let ticks = ticks_over(bpm, tempos.view_of(), s.clips[ix].start.to_f64())
         s.clips[ix].start = std.f64.round(frames_over(s.bpm, s.tempos.view_of(), ticks)).to_u64()
-        s.reshape(ix, Shape { stretch: s.fitted(s.clips[ix]), ..s.clips[ix].shape() })
+        let _ = s.refit_clip(ix)
         if behind[k] is .Some(a) {
             let (offset, start) = (s.clips[a].offset, s.clips[a].start)
-            if s.clips[a].stretch == s.clips[ix].stretch { s.clips[ix].start = start + s.clips[ix].offset - offset }
+            if s.clips[a].stretch == s.clips[ix].stretch && s.clips[a].bends == s.clips[ix].bends { s.clips[ix].start = start + s.clips[ix].offset - offset }
         }
         if !touched.contains(s.clips[ix].track) { touched.push(s.clips[ix].track) }
     }

@@ -1,0 +1,108 @@
+namespace daw
+
+/// Eight seconds that begin at the song's bar 1, in one clip that is played as it is.
+priv fn eight_seconds() -> Session {
+    let s = Session.new()
+    s.bpm = 120.0
+    s.sources.push(Source { file: "take-1.wav", frames: 384000 })
+    s.clips.push(Clip.of(0, 0, 0, 0, 384000))
+    s
+}
+
+test "a pin changes nothing until it is moved, and then only up to the pins beside it" {
+    let s = eight_seconds()
+    assert s.pin(0, 96000) == .Some(0) && s.pin(0, 192000) == .Some(1) && s.pin(0, 144500) == .Some(1)
+    assert s.pin(0, 144600).is_none()
+    let c = s.clips[0]
+    assert c.shape().plain() && c.takes[0].source == 0 && c.start == 0 && c.frames == 384000 && c.warp == 120.0
+    // Half a second is a beat: the sound at 144500 goes to beat 6, which is at 144000.
+    s.move_pin(0, 1, 6.0 * PPQ.to_f64())
+    let m = s.clips[0]
+    assert m.start == 0 && m.frames == 384000 && m.bends.len() == 5 && m.takes[0].source == 1
+    for (at, to) in [(0.0f64, 0.0f64), (96000.0, 96000.0), (144500.0, 144000.0), (192000.0, 192000.0), (300000.0, 300000.0)] { assert (heard_at(m, at) - to).abs() < 1.0 && (recorded_at(m, to.to_u64()) - at).abs() < 1.5 }
+    let copy = copied_from(s.sources[1].file) ?? Copied { file: "", shape: Shape {} }
+    assert copy.file == "take-1.wav" && copy.shape == m.shape() && copy.shape.bend != 0
+    // Taken away again, it leaves what it was.
+    s.unpin(0, 1)
+    assert s.clips[0].takes[0].source == 0 && s.clips[0].frames == 384000 && s.clips[0].pins.len() == 2
+}
+
+test "a pin stops before the ones beside it" {
+    let s = eight_seconds()
+    let _ = s.pin(0, 96000)
+    let _ = s.pin(0, 192000)
+    s.move_pin(0, 1, 0.0)
+    let c = s.clips[0]
+    assert c.pins[1].tick > c.pins[0].tick && bends_valid(c.bends) && pins_valid(c.pins)
+    assert (heard_at(c, 192000.0) - 96000.0 - 24000.0).abs() < 2.0
+}
+
+test "beats off the grid are pinned to it, with a strength, and both halves of a cut agree" {
+    let s = eight_seconds()
+    let played: Vec<u64> = [1000, 23000, 49500, 71000, 96900, 119000, 143000, 169500, 190500, 217000, 240800]
+    let half = s.clone()
+    let cut = s.clone()
+    assert s.quantize_audio(0, played, 1.0) { at => std.f64.round(at / 960.0) * 960.0 } == 11
+    for i in 0..played.len() { assert (heard_at(s.clips[0], played[i].to_f64()) - 24000.0 * i.to_f64()).abs() < 1.5 }
+    assert half.quantize_audio(0, played, 0.5) { at => std.f64.round(at / 960.0) * 960.0 } == 11
+    assert (heard_at(half.clips[0], 23000.0) - 23500.0).abs() < 1.5
+    let right = cut.clips[0].split(110000)
+    cut.clips[0].link = 1
+    right.link = 1
+    cut.clips.push(right)
+    for ix in 0..2 { assert cut.quantize_audio(ix, played, 1.0) { at => std.f64.round(at / 960.0) * 960.0 } > 4 }
+    assert (cut.clips[0].end().to_f64() - cut.clips[1].start.to_f64()).abs() <= 2.0
+}
+
+test "a clip follows a tempo that changes in its middle, and is itself again when it no longer does" {
+    let s = eight_seconds()
+    s.clips[0].warp = 120.0
+    assert !s.refit_clip(0)
+    let was = s.tempos.clone()
+    assert s.set_tempo(4 * PPQ, 60.0) && s.follow_tempo(120.0, was) == [0]
+    // Four beats of half a second, then twelve of one.
+    let c = s.clips[0]
+    assert c.bends.len() == 3 && (c.frames.to_i64() - (96000 + 12 * 48000)).abs() <= 1
+    for beat in 0..16u64 { assert (heard_at(c, beat.to_f64() * 24000.0) - s.frames_of(beat * PPQ).to_f64()).abs() < 1.5 }
+    assert s.refit().is_empty()
+    let marks = s.tempos.clone()
+    s.tempos = []
+    assert s.follow_tempo(120.0, marks) == [0]
+    assert s.clips[0].shape().plain() && s.clips[0].takes[0].source == 0 && s.clips[0].frames == 384000 && s.clips[0].bends.is_empty()
+}
+
+test "a bent clip keeps its fades and edges, is turned with its markers, and comes back" {
+    let s = eight_seconds()
+    s.clips[0].trim_start(48000)
+    s.clips[0].trim_end(336000)
+    s.clips[0].set_fade(false, 9600)
+    let _ = s.pin(0, 96000)
+    let _ = s.pin(0, 240000)
+    s.move_pin(0, 1, 9.0 * PPQ.to_f64())
+    let c = s.clips[0].clone()
+    assert c.start == 48000 && (c.frames.to_i64() - (336000 - 48000 - 24000)).abs() <= 1 && c.fade_in == 9600
+    s.reshape(0, Shape { reversed: true, ..c.shape() })
+    let back = s.clips[0].clone()
+    assert back.start == c.start && back.frames == c.frames && back.fade_out == 9600 && back.pins.len() == 2 && back.pins[0].at == 144000 && bends_valid(back.bends)
+    // What was heard a second after the start is heard a second before the end.
+    assert (recorded_at(back, back.end() - 48000) - (384000.0 - recorded_at(c, 96000))).abs() < 2.0
+    s.reshape(0, Shape { reversed: false, ..back.shape() })
+    let again = s.clips[0]
+    assert again.takes[0].source == c.takes[0].source && again.offset == c.offset && again.frames == c.frames && again.bends == c.bends && again.pins == c.pins
+}
+
+test "markers are saved, and refused where they cannot be right" {
+    let s = eight_seconds()
+    s.tracks.push(Track { name: "Drums" })
+    let _ = s.pin(0, 96000)
+    let _ = s.pin(0, 240000)
+    s.move_pin(0, 1, 9.0 * PPQ.to_f64())
+    s.set_sharp(0, true)
+    let p = project_of(s)
+    assert p.version == MARKER_VERSION
+    let again = session_of(read_project(write_project(p))?)
+    let (a, b) = (s.clips[0].clone(), again.clips[0].clone())
+    assert a.pins == b.pins && a.bends == b.bends && b.sharp && a.frames == b.frames
+    assert !pins_valid([Pin { at: 10, tick: 5.0 }, Pin { at: 20, tick: 5.0 }])
+    assert !bends_valid([Bend { from: 0, to: 0 }, Bend { from: 5, to: 0 }]) && !bends_valid([Bend { from: 0, to: 0 }])
+}

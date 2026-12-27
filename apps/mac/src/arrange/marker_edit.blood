@@ -1,0 +1,234 @@
+/// Warp markers on the timeline: hearing where sounds begin in a recording, pinning them to the music with the pointer, and
+/// quantizing audio. `packages/session/markers.blood` has what markers do to a clip.
+namespace daw
+
+/// Where sounds begin in a recording, in its frames, and the same for playing it backwards.
+pub struct Heard { file: str, forwards: Vec<u64>, backwards: Vec<u64> }
+
+/// The recording being listened to, its place in `Session.sources`, and its outline so far.
+pub struct Listening { source: u64, outline: Vec<f32> = [] }
+
+pub struct Markers {
+    /// Whether the selected clip shows its markers, and a double click sets them.
+    shown: bool = false
+    heard: Vec<Heard> = []
+    now: Option<Listening> = .None
+    /// Recordings that could not be read.
+    deaf: Vec<str> = []
+}
+
+/// The outline has the highest sample of every so many frames: a thousand to a second.
+priv const OUTLINE: u32 = 48
+/// How much of a recording is listened to at a time, so that the app goes on meanwhile: ten seconds.
+priv const AT_ONCE: u64 = 10_000
+/// How near the pointer has to be to a marker or a sound, in points.
+pub const PIN_REACH: f32 = 6.0
+
+/// Where sounds begin in the recording of a clip, as the clip plays it, or nothing if that is not known yet.
+pub fn State.onsets_of(s: State, ix: u64) -> Option<Vec<u64>> {
+    let c = s.session.clips[ix]
+    let file = recording_of(s.session.sources[c.takes[0].source].file)
+    for h in s.arrange.markers.heard { if h.file == file { return .Some(if c.reversed { h.backwards.clone() } else { h.forwards.clone() }) } }
+    .None
+}
+
+/// Begins to listen to a recording, unless that is done or under way. One that no clip plays as it is has to be loaded
+/// first. False if it cannot be read.
+priv fn listen_to(mut s: State, file: str) -> bool needs { Audio, std.sys.Stdio } {
+    if s.arrange.markers.deaf.contains(file) { return false }
+    if s.arrange.markers.now.is_some() || s.arrange.markers.heard.any({ h => h.file == file }) { return true }
+    let at = s.session.source_named(file)
+    if at is .Some(ix) && s.loaded[ix].id < 0 { load_shape(mut s, ix) }
+    if at is .None {
+        let got = EngineClip {}
+        if Audio.source_load(std.bytes.of_str(s.audio_path(file)), mut got) == 0 && got.id >= 0 { at = .Some(add_source(mut s, file.clone(), got)) }
+    }
+    let there = if at is .Some(ix) { s.loaded[ix].id >= 0 } else { false }
+    if !there { s.arrange.markers.deaf.push(file.clone()); return false }
+    s.arrange.markers.now = .Some(Listening { source: at ?? 0 })
+    true
+}
+
+/// Listens to the next ten seconds.
+pub fn poll_onsets(mut s: State) needs { Audio, std.sys.Stdio } {
+    if s.arrange.markers.now is .None {
+        if !s.arrange.markers.shown { return }
+        let .Some(ix) = s.audio_clip() else { return }
+        if !s.has_clip(.Audio { ix }) || !can_pin(s.session.clips[ix]) { return }
+        let _ = listen_to(mut s, recording_of(s.session.sources[s.session.clips[ix].takes[0].source].file))
+        return
+    }
+    let .Some(job) = std.mem.take(mut s.arrange.markers.now) else { return }
+    // Another project may have been opened.
+    if job.source >= s.session.sources.len() || s.loaded[job.source].id < 0 { return }
+    let whole = (s.session.sources[job.source].frames + OUTLINE.to_u64() - 1) / OUTLINE.to_u64()
+    let from = job.outline.len()
+    let count = std.num.min(whole - from, AT_ONCE)
+    let more = Vec.filled<f32>(count, 0.0)
+    let file = s.session.sources[job.source].file.clone()
+    if count > 0 {
+        let status = Audio.source_outline(s.loaded[job.source].id, from * OUTLINE.to_u64(), OUTLINE, mut more.items.slice_mut(0, count))
+        if status != 0 {
+            log("error", "markers.listen", "status=$status $file")
+            s.arrange.markers.deaf.push(file)
+            return
+        }
+    }
+    for x in more { job.outline.push(x) }
+    if job.outline.len() < whole { s.arrange.markers.now = .Some(job); return }
+    let rate = SAMPLE_RATE / OUTLINE.to_f64()
+    let frames = s.session.sources[job.source].frames
+    let forwards = [x * OUTLINE.to_u64() for x in find_onsets(job.outline, rate)]
+    let turned = [job.outline[job.outline.len() - 1 - k] for k in 0..job.outline.len()]
+    // The outline ends with a stretch that may not be full, and backwards begins with it.
+    let short = whole * OUTLINE.to_u64() - frames
+    let backwards = [(x * OUTLINE.to_u64()).saturating_sub(short) for x in find_onsets(turned, rate)]
+    s.arrange.markers.heard.push(Heard { file, forwards, backwards })
+}
+
+/// The same at once, for what cannot wait.
+priv fn hear_now(mut s: State, ix: u64) -> Vec<u64> needs { Audio, std.sys.Stdio } {
+    let file = recording_of(s.session.sources[s.session.clips[ix].takes[0].source].file)
+    while s.onsets_of(ix).is_none() {
+        if !listen_to(mut s, file) { return [] }
+        poll_onsets(mut s)
+    }
+    s.onsets_of(ix) ?? []
+}
+
+/// What a copy has to keep as it is: the beats that are pinned, and if it is to be sharp all others too. Nothing while
+/// that is not known yet.
+pub fn State.anchors_of(mut s: State, ix: u64, sharp: bool) -> Option<Vec<u64>> needs { Audio, std.sys.Stdio } {
+    let pins = [p.at for p in s.session.clips[ix].pins]
+    if !sharp { return .Some(pins) }
+    let file = recording_of(s.session.sources[s.session.clips[ix].takes[0].source].file)
+    let .Some(heard) = s.onsets_of(ix) else { return if listen_to(mut s, file) { .None } else { .Some(pins) } }
+    let all = pins.clone()
+    for h in heard { if !pins.any({ p => p < h + 2 * PIN_APART && h < p + 2 * PIN_APART }) { all.push(h) } }
+    all.sort_by { a, b => a.cmp(b) }
+    .Some(all)
+}
+
+pub fn toggle_markers(mut s: State) {
+    s.arrange.markers.shown = !s.arrange.markers.shown
+    s.message = if s.arrange.markers.shown { "Warp markers: double-click a beat of the selected clip to pin it, then drag it to where it should be" } else { "Warp markers hidden" }
+}
+
+/// The marker of a clip at a place in the lanes.
+pub fn State.pin_near(s: State, ix: u64, x: f32) -> Option<u64> {
+    let c = s.session.clips[ix]
+    let found: Option<u64> = .None
+    let best = PIN_REACH
+    for i in 0..c.pins.len() {
+        let off = (s.x_at(heard_at(c, c.pins[i].at.to_f64())) - x).abs()
+        if off <= best { found = .Some(i); best = off }
+    }
+    found
+}
+
+/// As `x_of`, for a place that may lie before the song.
+pub fn State.x_at(s: State, frame: f64) -> f32 { ((frame - s.arrange.view_start.to_f64()) / SAMPLE_RATE * s.arrange.pps.to_f64()).to_f32() }
+
+/// A press on the selected clip while its markers show. True if it was for one of them.
+pub fn press_marker(mut s: State, ix: u64, p: Pointer) -> bool needs { Audio, std.sys.Stdio } {
+    if !s.arrange.markers.shown || p.shift || p.cmd || p.opt { return false }
+    if !can_pin(s.session.clips[ix]) {
+        if p.clicks == 2 { s.message = "Flatten the takes first: a clip with markers has one take" }
+        return p.clicks == 2
+    }
+    if s.pin_near(ix, p.x) is .Some(pin) {
+        if p.clicks == 2 {
+            s.session.unpin(ix, pin)
+            s.history.label = "Remove Warp Marker"
+            heard_again(mut s, [s.session.clips[ix].track])
+            s.message = "Marker removed"
+        } else { s.drag = .Pin { clip: ix, pin, from_x: p.x, to: s.frame_at(p.x), moved: false } }
+        return true
+    }
+    if p.clicks != 2 { return false }
+    let c = s.session.clips[ix]
+    let at = std.f64.max(recorded_at(c, s.frame_at(p.x)), 0.0)
+    // A sound that begins near by is what was meant.
+    let best = PIN_REACH
+    for o in s.onsets_of(ix) ?? [] {
+        let off = (s.x_at(heard_at(c, o.to_f64())) - p.x).abs()
+        if off < best { best = off; at = o.to_f64() }
+    }
+    if s.session.pin(ix, std.f64.round(at).to_u64()).is_some() {
+        s.history.label = "Add Warp Marker"
+        heard_again(mut s, [s.session.clips[ix].track])
+        s.message = "Pinned: drag the marker to where the beat should be"
+    } else { s.message = "There is no room for a marker so near to another" }
+    true
+}
+
+/// Ends the drag of a marker. The sound is worked out only now.
+pub fn drop_marker(mut s: State, ix: u64, pin: u64, to: u64) needs { Audio, std.sys.Stdio } {
+    if ix >= s.session.clips.len() || pin >= s.session.clips[ix].pins.len() { return }
+    s.history.label = "Move Warp Marker"
+    s.session.move_pin(ix, pin, s.session.ticks_exact(to))
+    heard_again(mut s, [s.session.clips[ix].track])
+}
+
+/// Pins the beats of the selected audio clips to the grid, as strongly and with as much swing as the piano roll moves notes.
+/// A `grid` of 0 is the timeline's, or sixteenths if that has none of its own.
+pub fn quantize_clips(mut s: State, grid: u64) needs { Audio, std.sys.Stdio } {
+    let clips = s.picked_audio()
+    if clips.is_empty() { s.message = "Select an audio clip to quantize it"; return }
+    let step = if grid > 0 { grid } else { match s.arrange.snap { .Adaptive | .Off => PPQ / 4, _ => s.grid_ticks() } }
+    let (strength, swing) = (s.roll.strength.to_f64(), s.roll.swing.to_f64())
+    let (count, takes) = (0u64, false)
+    let tracks: Vec<u64> = []
+    for ix in clips {
+        if !can_pin(s.session.clips[ix]) { takes = true; continue }
+        let onsets = hear_now(mut s, ix)
+        count += s.session.quantize_audio(ix, onsets, strength) { at => swung_line(std.f64.round(std.f64.max(at, 0.0)).to_u64(), step, swing).to_f64() }
+        tracks.push(s.session.clips[ix].track)
+    }
+    heard_again(mut s, tracks)
+    s.message = if count > 0 { "Quantized $count beat${if count == 1 { "" } else { "s" }} to ${grid_name(step)}" } else if takes { "Flatten the takes first: a clip with markers has one take" } else { "No beats were found in the clip" }
+}
+
+/// Whether the selected clips keep their beats sharp or their tones smooth when they are stretched.
+pub fn sharpen_clips(mut s: State, sharp: bool) needs { Audio } {
+    let tracks: Vec<u64> = []
+    for ix in s.picked_audio() { s.session.set_sharp(ix, sharp); tracks.push(s.session.clips[ix].track) }
+    heard_again(mut s, tracks)
+    s.message = if sharp { "Stretching keeps beats sharp" } else { "Stretching keeps tones smooth" }
+}
+
+/// Where sounds begin in the selected clip, and its markers. One being dragged is where the pointer is.
+pub fn draw_markers(s: State, track: u64, mut v: ui.View<Msg>) {
+    let .Some(ix) = s.audio_clip() else { return }
+    if ix >= s.session.clips.len() || !s.arrange.markers.shown { return }
+    let c = s.session.clips[ix]
+    if c.track != track || !can_pin(c) { return }
+    let (left, right) = (std.f32.max(s.x_of(c.start), 0.0), std.f32.min(s.x_of(c.end()), s.arrange.lane_w))
+    v.stack("markers", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        let last: f32 = -10.0
+        for o in s.onsets_of(ix) ?? [] {
+            let x = s.x_at(heard_at(c, o.to_f64()))
+            if x < left || x > right || x - last < 4.0 { continue }
+            fill(mut v, x, 16.0, 1.0, LANE_H - 21.0, rgb(0xffffff).with_alpha(0.35))
+            last = x
+        }
+        for i in 0..c.pins.len() {
+            let x = s.x_at(heard_at(c, c.pins[i].at.to_f64()))
+            if s.drag is .Pin { pin, to, moved, .. } { if moved && pin == i { x = s.x_of(to) } }
+            if x < left - 4.0 || x > right + 4.0 { continue }
+            fill(mut v, x - 0.5, 16.0, 1.5, LANE_H - 21.0, rgb(AMBER))
+            fill(mut v, x - 3.5, 16.0, 7.0, 7.0, rgb(AMBER), 2.0)
+        }
+    }
+}
+
+/// What the Warp menu has about markers.
+pub fn State.marker_rows(s: State, c: Clip) -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = [MenuRow { text: "Show markers", picked: s.arrange.markers.shown, msg: .Arrange(.ToggleMarkers), rule: true }]
+    for (grid, name) in [(PPQ, "1/4"), (PPQ / 2, "1/8"), (PPQ / 4, "1/16")] { rows.push(MenuRow { text: "Quantize to $name", picked: false, msg: .Arrange(.QuantizeAudio { grid }), off: !can_pin(c) }) }
+    for (strength, name) in [(1.0f32, "100%"), (0.75, "75%"), (0.5, "50%")] { rows.push(MenuRow { text: "Quantize strength", picked: (s.roll.strength - strength).abs() < 0.005, msg: .Roll(.QuantizeBy { strength, swing: s.roll.swing }), rule: strength == 1.0, note: name.clone() }) }
+    rows.push(MenuRow { text: "Keep tones smooth", picked: !c.sharp, msg: .Arrange(.SharpWarp { sharp: false }), rule: true })
+    rows.push(MenuRow { text: "Keep beats sharp", picked: c.sharp, msg: .Arrange(.SharpWarp { sharp: true }) })
+    rows
+}

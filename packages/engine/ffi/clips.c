@@ -423,6 +423,26 @@ int32_t daw_audio_source_measure(int32_t id, uint64_t from, uint64_t frames, flo
     return stream_offline_error();
 }
 
+int32_t daw_audio_source_outline(int32_t id, uint64_t from, uint32_t step, float *out, size_t count) {
+    if (id < 0 || id >= MAX_SOURCES || !step || from > sources[id].frames) return DAW_ERR_LIMIT;
+    (void)stream_offline_error();
+    memset(out, 0, count * sizeof *out);
+    float ones[CHUNK];
+    for (uint32_t f = 0; f < CHUNK; f++) ones[f] = 1;
+    uint64_t frames = count * step < sources[id].frames - from ? count * step : sources[id].frames - from;
+    for (uint64_t done = 0; done < frames;) {
+        float l[CHUNK] = {0}, r[CHUNK] = {0};
+        uint32_t n = frames - done < CHUNK ? (uint32_t)(frames - done) : CHUNK;
+        add_source(&sources[id], from + done, ones, true, l, r, n);
+        for (uint32_t f = 0; f < n; f++) {
+            float *bin = &out[(done + f) / step], x = fmaxf(fabsf(l[f]), fabsf(r[f]));
+            if (x > *bin) *bin = x;
+        }
+        done += n;
+    }
+    return stream_offline_error();
+}
+
 // In pieces, so its length does not matter. What was written of a file that failed is removed again.
 int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len) {
     CFURLRef source = CFURLCreateFromFileSystemRepresentation(NULL, from, (CFIndex)from_len, false);

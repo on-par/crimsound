@@ -1,4 +1,4 @@
-/// Carries a plan out on a session: tempo, tracks, sounds and clips. No service and no UI, so that it can be tested, and
+/// Carries a plan out on a session: tempo, key, chords, tracks, sounds and clips. No service and no UI, so that it can be tested, and
 /// so that anything with a session can do it.
 namespace daw
 
@@ -12,6 +12,7 @@ pub struct Written { track: u64, start: u64 }
 pub fn plan_session(mut s: Session, plan: Plan, bar: u64) -> Option<Written> {
     if plan.tempo is .Some(bpm) { s.bpm = std.f32.clamp(bpm.to_f32(), BPM_MIN, BPM_MAX) }
     for t in plan.tempos { let _ = s.set_tempo((std.f64.floor(std.f64.max(t.bar, 1.0)).to_u64() - 1) * BAR_TICKS, std.f32.clamp(t.bpm.to_f32(), BPM_MIN, BPM_MAX)) }
+    plan.put_harmony(mut s, bar)
     let first: Option<Written> = .None
     for part in plan.parts {
         let r = try { part.render()? } catch { _ => continue }
@@ -20,17 +21,25 @@ pub fn plan_session(mut s: Session, plan: Plan, bar: u64) -> Option<Written> {
         if part.mode == "keep" { continue }
         let start = r.start ?? bar * BAR_TICKS
         if start + r.len > MAX_BARS / 2 * BAR_TICKS { continue }
+        let how: Option<Follow> = .None
+        if part.follow != "" && part.mode != "clear" {
+            let f = Follow { style: part.style.clone(), octave: part.octave, velocity: part.velocity, swing: part.swing }
+            r.notes = follow_part(s, mut f, start, r.len)
+            how = .Some(f)
+        }
         if r.notes.is_empty() && part.mode != "clear" { continue }
         if part.mode == "add" { add_notes(mut s, track, start, r) } else {
             clear_between(mut s, track, start, start + r.len)
             if !r.notes.is_empty() && part.mode != "clear" {
-                let c = MidiClip { lyrics: part.lyrics.clone(), track, start, len: r.len, loop_len: r.loop_len, notes: r.notes.clone() }
+                let c = MidiClip { lyrics: part.lyrics.clone(), track, start, len: r.len, loop_len: r.loop_len, notes: r.notes.clone(), follow: how }
                 c.tidy()
                 s.midi_clips.push(c)
             }
         }
         if first.is_none() && part.mode != "clear" { first = .Some(Written { track, start }) }
     }
+    // What was there before and follows goes along with new chords.
+    let _ = refollow(mut s)
     first
 }
 

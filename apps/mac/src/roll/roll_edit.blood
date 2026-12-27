@@ -40,6 +40,8 @@ pub struct Roll {
     /// The scale notes are kept to: its first note from 0 for C, and its number, 0 for none.
     root: u32 = 0
     scale: u32 = 0
+    /// The song's key when it was last looked at: a scale that is the key goes along with it.
+    key: Option<SongKey> = .None
     /// Pages along with the playhead, unless the user has scrolled `away` from it.
     follow: bool = true
     away: bool = false
@@ -70,20 +72,11 @@ pub fn State.grid(s: State) -> u64 {
 /// The same for a pointer, whom Shift frees from it.
 priv fn State.grid_for(s: State, p: Pointer) -> u64 { if p.shift { 1 } else { s.grid() } }
 
-pub fn scale_name(ix: u32) -> str {
-    match ix { 0 => "Chromatic", 1 => "Major", 2 => "Minor", 3 => "Harm Minor", 4 => "Dorian", 5 => "Mixolydian", 6 => "Major Penta", _ => "Minor Penta" }
-}
-
 pub fn scale_short(ix: u32) -> str {
     match ix { 0 => "Off", 1 => "Maj", 2 => "Min", 3 => "Harm", 4 => "Dor", 5 => "Mix", 6 => "MajP", _ => "MinP" }
 }
 
-/// One bit per semitone above the root.
-priv fn scale_bits(ix: u32) -> u32 {
-    match ix { 1 => 0xab5, 2 => 0x5ad, 3 => 0x9ad, 4 => 0x6ad, 5 => 0x6b5, 6 => 0x295, 7 => 0x4a9, _ => 0xfff }
-}
-
-pub fn Roll.in_scale(r: Roll, pitch: u32) -> bool { (scale_bits(r.scale) >> ((pitch + 12 - r.root) % 12)) & 1 == 1 }
+pub fn Roll.in_scale(r: Roll, pitch: u32) -> bool { (scale_steps(r.scale) >> ((pitch + 12 - r.root) % 12)) & 1 == 1 }
 
 /// The nearest pitch of the scale, of two the lower.
 pub fn Roll.snapped(r: Roll, pitch: u32) -> u32 {
@@ -717,4 +710,35 @@ priv fn erase_controls(mut s: State, ix: u64, x0: f32, x1: f32) needs { Audio, s
     let count = s.session.midi_clips[ix].controls.len()
     s.session.midi_clips[ix].controls = [e for e in s.session.midi_clips[ix].controls if !lane.holds(e) || e.at.to_f64() < from || e.at.to_f64() > to]
     if s.session.midi_clips[ix].controls.len() != count { changed(mut s, ix) }
+}
+
+/// Moves the selected notes to the nearest that fits: on a beat to a note of the chord, and between beats to one of the
+/// chord or the key. Where neither is set nothing moves.
+pub fn fit_to_chords(mut s: State) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    let c = s.session.midi_clips[ix].clone()
+    if !c.any_selected() { s.message = "Select the notes to fit"; return }
+    if s.session.chords.is_empty() && s.session.key.is_none() { s.message = "Set a key or write chords on the chord track first"; return }
+    let moved: u64 = 0
+    for i in 0..c.notes.len() {
+        let n = c.notes[i]
+        // What lies before the clip begins has no place in the song.
+        if !n.selected || (c.loop_len == 0 && n.start < c.offset) { continue }
+        let along = if n.start >= c.offset { n.start - c.offset } else { n.start + c.loop_len - c.offset }
+        let pitch = fitted_pitch(s.session, c.start + along, n.pitch)
+        if pitch != n.pitch { s.session.midi_clips[ix].notes[i].pitch = pitch; moved += 1 }
+    }
+    changed(mut s, ix)
+    s.message = if moved == 0 { "They fit already" } else { "Moved $moved note(s) to fit" }
+}
+
+/// Lets Scale Lock go along with the song's key if it was set to it. One that is off stays off, with the key's root ready.
+pub fn follow_key(mut s: State) {
+    if s.roll.key == s.session.key { return }
+    let locked = if s.roll.key is .Some(k) { s.roll.scale == k.scale && s.roll.root == k.root } else { false }
+    s.roll.key = s.session.key
+    if s.session.key is .Some(k) {
+        if locked { s.roll.scale = k.scale }
+        if locked || s.roll.scale == 0 { s.roll.root = k.root }
+    } else if locked { s.roll.scale = 0 }
 }

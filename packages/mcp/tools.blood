@@ -25,6 +25,8 @@ pub enum McpTool {
     GetAutomation { track: str, setting: str, from: u64, to: Option<u64> }
     GetChanges
     WriteMusic { plan: Plan }
+    /// A plan with a key, chords for the chord track, or both, and nothing else.
+    SetChords { plan: Plan }
     SetMixer { track: str, volume: Option<f32>, pan: Option<f32>, mute: Option<bool>, solo: Option<bool> }
     ListSettings { track: str }
     SetSetting { track: str, setting: str, value: McpValue }
@@ -52,7 +54,10 @@ priv struct McpToolRow { name: str, title: str, about: str, fields: str = "", ne
 
 priv const TRACK_FIELD: str = r#""track":{"type":"string","description":"The track's name as get_project gives it, or #2 for the second track. Master is the master."}"#
 
-priv const PART_FIELDS: str = r#""track":{"type":"string","description":"A MIDI track there is, to change it, or a new name, which makes a new MIDI track. Audio tracks cannot be written to."},"instrument":{"type":"string","description":"One of: {presets}. Use Maple Kit for acoustic drums and bright bronze cymbals. Studio Kit, Analog Kit and Hard Kit are also drums. Give one to a new track, and leave it out to keep the sound of an old one."},"mode":{"type":"string","enum":["replace","add","clear","keep"],"description":"replace writes over the bars and is the default, add puts notes on top, clear empties the bars, keep touches no notes and only changes the sound."},"bar":{"type":"number","description":"Where the part begins, from 1. Without it the part goes to the loop or the playhead."},"bars":{"type":"number","description":"How long one round is, in whole bars. 4 if left out."},"repeat":{"type":"number","description":"How often the round plays."},"chords":{"type":"string","description":"Bars with | between, such as Am9 | Fmaj7 | C/E G | E7. Chords in one bar share it evenly; % repeats."},"style":{"type":"string","description":"How the chords are played: {styles}. The bass styles play one low line."},"octave":{"type":"number","description":"Of the chords. 4 is around middle C, 2 is usual for a bass."},"velocity":{"type":"number","minimum":1,"maximum":127},"swing":{"type":"number","minimum":0,"maximum":1},"notes":{"type":"string","description":"Notes as pitch beat length velocity, with ; between, such as E4 0 1.5 96; A4+C5 2 2 100. Beats count from 0 at the start of the part, so bar 2 begins at beat 4. Middle C is C4."},"drums":{"type":"array","items":{"type":"object","properties":{"hit":{"type":"string","description":"kick, snare, rimshot, clap, rim, closed hat, pedal hat, open hat, low tom, mid tom, high tom, crash, crash 2, splash, china, ride, ride bell, ride 2, tambourine, cowbell, shaker, conga or clave"},"steps":{"type":"string","description":"x strikes, X accents, o is soft, . rests: x...x...x...x..."},"grid":{"type":"number","description":"Steps in a bar. 16 if left out, 12 for triplets."}},"required":["hit","steps"]}},"volume":{"type":"number","description":"dB, from -60 to 6"},"pan":{"type":"number","description":"-1 is left, 1 is right"},"cutoff":{"type":"number","description":"Hz, from 40 to 18000. Lower is darker."},"reverb":{"type":"number","description":"0 to 1"}"#
+priv const PART_FIELDS: str = r#""track":{"type":"string","description":"A MIDI track there is, to change it, or a new name, which makes a new MIDI track. Audio tracks cannot be written to."},"instrument":{"type":"string","description":"One of: {presets}. Use Maple Kit for acoustic drums and bright bronze cymbals. Studio Kit, Analog Kit and Hard Kit are also drums. Give one to a new track, and leave it out to keep the sound of an old one."},"mode":{"type":"string","enum":["replace","add","clear","keep"],"description":"replace writes over the bars and is the default, add puts notes on top, clear empties the bars, keep touches no notes and only changes the sound."},"bar":{"type":"number","description":"Where the part begins, from 1. Without it the part goes to the loop or the playhead."},"bars":{"type":"number","description":"How long one round is, in whole bars. 4 if left out."},"repeat":{"type":"number","description":"How often the round plays."},"chords":{"type":"string","description":"Chords of its own: bars with | between, such as Am9 | Fmaj7 | C/E G | E7. Chords in one bar share it evenly; % repeats."},"follow":{"type":"string","enum":["chords"],"description":"In place of chords, notes and drums: plays the chord track in the style, and goes along when its chords change"},"style":{"type":"string","description":"How the chords are played: {styles}. The bass styles play one low line."},"octave":{"type":"number","description":"Of the chords. 4 is around middle C, 2 is usual for a bass."},"velocity":{"type":"number","minimum":1,"maximum":127},"swing":{"type":"number","minimum":0,"maximum":1},"notes":{"type":"string","description":"Notes as pitch beat length velocity, with ; between, such as E4 0 1.5 96; A4+C5 2 2 100. Beats count from 0 at the start of the part, so bar 2 begins at beat 4. Middle C is C4."},"drums":{"type":"array","items":{"type":"object","properties":{"hit":{"type":"string","description":"kick, snare, rimshot, clap, rim, closed hat, pedal hat, open hat, low tom, mid tom, high tom, crash, crash 2, splash, china, ride, ride bell, ride 2, tambourine, cowbell, shaker, conga or clave"},"steps":{"type":"string","description":"x strikes, X accents, o is soft, . rests: x...x...x...x..."},"grid":{"type":"number","description":"Steps in a bar. 16 if left out, 12 for triplets."}},"required":["hit","steps"]}},"volume":{"type":"number","description":"dB, from -60 to 6"},"pan":{"type":"number","description":"-1 is left, 1 is right"},"cutoff":{"type":"number","description":"Hz, from 40 to 18000. Lower is darker."},"reverb":{"type":"number","description":"0 to 1"}"#
+
+/// The key and the chord track.
+priv const HARMONY_FIELDS: str = r#""key":{"type":"string","description":"The key of the song, such as D minor, F# major or A dorian"},"chords":{"type":"array","minItems":1,"description":"Chords for the chord track, in place of what it has in these bars","items":{"type":"object","properties":{"bar":{"type":"integer","minimum":1,"description":"Where they begin"},"chords":{"type":"string","description":"Bars with | between, such as Am9 | Fmaj7 | C/E G | E7. Chords in one bar share it evenly; % repeats; NC is none."},"repeat":{"type":"integer","minimum":1,"description":"How often these bars come. 1 if left out."}},"required":["bar","chords"],"additionalProperties":false}}"#
 
 priv const PLAN_FIELDS: str = r#""parts":{"type":"array","maxItems":96,"description":"What each track gets, one object for each track and stretch of bars.","items":{"type":"object","properties":{{part}},"required":["track"],"additionalProperties":false}},"tempo":{"type":"number","minimum":40,"maximum":240,"description":"The tempo at the beginning, in BPM. Give it whenever the person has named one."},"tempos":{"type":"array","description":"Changes of tempo later on.","items":{"type":"object","properties":{"bar":{"type":"number","minimum":1},"bpm":{"type":"number","minimum":40,"maximum":240}},"required":["bar","bpm"]}},"remove":{"type":"array","items":{"type":"string"},"description":"Tracks to take away, by name. Only when the person asked for it."},"say":{"type":"string","description":"One short sentence for the person, shown in the app."}"#
 
@@ -61,13 +66,16 @@ priv fn mcp_rows() -> Vec<McpToolRow> {
     let part = PART_FIELDS.replace("{presets}", std.text.join(presets, ", ")).replace("{styles}", STYLES)
     let rows = [
         McpToolRow { name: "get_project", title: "Look at the project", reads: true
-            about: "The open project in words: tempo and its changes, loop, whether it plays and where, and every track with its sound, level, pan, mute, solo, effects that are on, and which bars have something in them. No notes: get_notes has those." }
+            about: "The open project in words: tempo and its changes, key, chord track, loop, whether it plays and where, and every track with its sound, level, pan, mute, solo, effects that are on, and which bars have something in them. No notes: get_notes has those." }
         McpToolRow { name: "get_notes", title: "Look at notes", reads: true, needed: "\"track\""
             about: "A MIDI track's notes between two bars, written as write_music takes them, and the chords they make, bar by bar."
             fields: "$TRACK_FIELD,\"from_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"The first bar. 1 if left out.\"},\"to_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"The last bar. The end of the track if left out.\"},$BEAT_RANGE" }
         McpToolRow { name: "write_music", title: "Write music", destroys: true
             about: "Writes whole parts anew: notes, chords and drums on MIDI tracks, makes new tracks, chooses instruments, and changes tempo, level, pan, cutoff and reverb. Everything must agree on key, chords and tempo with what is there, unless a change was asked for. For a change, use edit_notes if only some notes change, or write again only the parts that do, at the same bars."
-            fields: PLAN_FIELDS.replace("{{part}}", "{$part}") }
+            fields: "${PLAN_FIELDS.replace("{{part}}", "{$part}")},$HARMONY_FIELDS" }
+        McpToolRow { name: "set_chords", title: "Set the key and the chords", destroys: true
+            about: "Sets the key of the song, or writes chords on its chord track. Parts that follow the chords play the new ones at once, in the bars whose chords have changed; parts with notes of their own stay as they are. Give key, chords, or both."
+            fields: HARMONY_FIELDS.clone() }
         McpToolRow { name: "set_mixer", title: "Set the mixer", needed: "\"track\""
             about: "Sets a track's level, pan, mute or solo, or the master's level. What is left out stays as it is."
             fields: "$TRACK_FIELD,\"volume\":{\"type\":\"number\",\"minimum\":-60,\"maximum\":6,\"description\":\"dB. 0 is full, -60 is silence.\"},\"pan\":{\"type\":\"number\",\"minimum\":-1,\"maximum\":1,\"description\":\"-1 is left, 1 is right\"},\"mute\":{\"type\":\"boolean\"},\"solo\":{\"type\":\"boolean\"}" }
@@ -145,7 +153,8 @@ priv fn only_known(object: std.json.Cursor, known: Vec<str>, of: str) fails { Ba
 priv fn mcp_fields(name: str) -> Vec<str> {
     match name {
         "get_notes" => ["track", "from_bar", "to_bar", "from_beat", "to_beat", "lowest", "highest"]
-        "write_music" => ["parts", "tempo", "tempos", "remove", "say"]
+        "write_music" => ["parts", "tempo", "tempos", "key", "chords", "remove", "say"]
+        "set_chords" => ["key", "chords"]
         "set_mixer" => ["track", "volume", "pan", "mute", "solo"]
         "list_settings" => ["track"]
         "set_setting" => ["track", "setting", "value"]
@@ -165,12 +174,21 @@ priv fn check_fields(name: str, args: str) fails { BadCall, std.json.Bad } {
         }
     }
     only_known(c, mcp_fields(name), name)?
+    if name != "write_music" && name != "set_chords" { return }
+    if c.opt_field("chords")? is .Some(all) && all.kind()? == .Array {
+        let entries = all
+        while entries.next_elem()? is .Some(x) {
+            if x.kind()? != .Object { fail BadCall { why: "Every entry of chords is an object with bar and chords." } }
+            only_known(x, ["bar", "chords", "repeat"], "An entry of chords")?
+            if x.opt_field("bar")?.is_none() { fail BadCall { why: "Every entry of chords needs its bar." } }
+        }
+    }
     if name != "write_music" { return }
     if c.opt_field("parts")? is .Some(all) && all.kind()? == .Array {
         let parts = all
         while parts.next_elem()? is .Some(part) {
             if part.kind()? != .Object { fail BadCall { why: "Every part is an object." } }
-            only_known(part, ["track", "instrument", "mode", "bar", "bars", "repeat", "chords", "style", "octave", "velocity", "swing", "notes", "drums", "volume", "pan", "cutoff", "reverb"], "A part")?
+            only_known(part, ["track", "instrument", "mode", "bar", "bars", "repeat", "chords", "follow", "style", "octave", "velocity", "swing", "notes", "drums", "volume", "pan", "cutoff", "reverb"], "A part")?
         }
     }
 }
@@ -218,8 +236,13 @@ pub fn read_mcp_tool(name: str, args: str) -> McpTool fails { BadCall } {
         }
         "write_music" => {
             let plan = try { read_plan(args)? } catch { BadPlan { why } => fail BadCall { why } }
-            if plan.is_empty() { fail BadCall { why: "There is nothing to write: give parts, tempo, tempos or remove." } }
+            if plan.is_empty() { fail BadCall { why: "There is nothing to write: give parts, tempo, tempos, key, chords or remove." } }
             .WriteMusic { plan }
+        }
+        "set_chords" => {
+            let plan = try { read_plan(args)? } catch { BadPlan { why } => fail BadCall { why } }
+            if plan.is_empty() { fail BadCall { why: "There is nothing to set: give key, chords, or both." } }
+            .SetChords { plan }
         }
         "set_mixer" => {
             let a = read_args<MixerArgs>(args)?

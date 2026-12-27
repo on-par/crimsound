@@ -1,0 +1,267 @@
+/// Parts that follow the chord track: writing them, and writing them again where the chords have changed. A clip keeps
+/// the chords it was written from, with the keys that were held, so what it was before can always be told apart from what
+/// a person has done to it since: a note that is not just as it was written is theirs, and stays.
+namespace daw
+
+/// The chords of the track between two ticks, counted from the first. One that has no name CrimSound knows is silence.
+pub fn chords_between(s: Session, from: u64, to: u64) -> Vec<ChordAt> {
+    let out: Vec<ChordAt> = []
+    let at = from
+    while at < to {
+        let end = std.num.min(s.chord_end(at) ?? to, to)
+        let name = s.chord_at(at)
+        if harmony_of(name) is .Some(chord) { out.push(ChordAt { at: at - from, len: end - at, chord, name }) }
+        at = end
+    }
+    out
+}
+
+/// Chords as the marks of the track from tick `from` on. `len` is how long all of them are, for the silence between.
+pub fn marks_of(chords: Vec<ChordAt>, from: u64, len: u64) -> Vec<ChordMark> {
+    let out: Vec<ChordMark> = []
+    let end: u64 = 0
+    for c in chords {
+        if c.at > end { out.push(ChordMark { at: from + end, name: "" }) }
+        out.push(ChordMark { at: from + c.at, name: c.name.clone() })
+        end = c.at + c.len
+    }
+    if end < len { out.push(ChordMark { at: from + end, name: "" }) }
+    out
+}
+
+/// Chooses the keys for chords, near those held `before`.
+priv fn clip_chords(chords: Vec<ChordAt>, f: Follow, before: Vec<u32>) -> Vec<ClipChord> {
+    let hands = hands_of(chords, f.style, f.octave, before)
+    [ClipChord { at: chords[i].at, len: chords[i].len, name: chords[i].name.clone(), keys: hands[i].keys.clone(), next: hands[i].next } for i in 0..chords.len()]
+}
+
+/// The notes of one chord of a clip, which depend on nothing but itself.
+priv fn chord_notes(c: ClipChord, f: Follow) -> Vec<Note> {
+    let out: Vec<Note> = []
+    let .Some(chord) = harmony_of(c.name) else { return out }
+    if c.keys.is_empty() { return out }
+    play_hand(ChordAt { at: c.at, len: c.len, chord, name: c.name.clone() }, Hand { keys: c.keys.clone(), next: c.next }, f.style, f.velocity, mut out)
+    if f.swing > 0.0 { swing(mut out, f.swing) }
+    out
+}
+
+/// What a part that follows plays over the chords from `start` on. `how` gets the chords, which make its clip go on
+/// following.
+pub fn follow_part(s: Session, mut how: Follow, start: u64, len: u64) -> Vec<Note> {
+    how.chords = clip_chords(chords_between(s, start, start + len), how, [])
+    let notes: Vec<Note> = []
+    for c in how.chords { for n in chord_notes(c, how) { notes.push(n) } }
+    notes
+}
+
+/// The part of a chord between two ticks of the content.
+priv fn chord_within(c: ClipChord, from: u64, to: u64) -> Option<ClipChord> {
+    let (a, b) = (std.num.max(c.at, from), std.num.min(c.at + c.len, to))
+    if a >= b { .None } else { .Some(ClipChord { at: a, len: b - a, name: c.name.clone(), keys: c.keys.clone(), next: c.next }) }
+}
+
+/// A note that is written, and which it is of those that begin with it.
+@derive(Copy)
+priv struct Ranked { n: Note, rank: u64 }
+
+priv fn ranked(notes: Vec<Note>) -> Vec<Ranked> {
+    let out: Vec<Ranked> = []
+    for n in notes {
+        let rank: u64 = 0
+        for r in out { if r.n.start == n.start { rank += 1 } }
+        out.push(Ranked { n, rank })
+    }
+    out
+}
+
+/// Works out again what clips play whose chords are no longer those of the track. Only the chords that differ are
+/// touched, each by itself: the bars beside them stay as they are. Where the track has no chord now, the notes stay too,
+/// so that taking chords away silences nothing. Returns the tracks whose notes have changed.
+pub fn refollow(mut s: Session) -> Vec<u64> {
+    let changed: Vec<u64> = []
+    for i in 0..s.midi_clips.len() {
+        let f = s.midi_clips[i].follow.clone() ?? continue
+        let (offset, len, loop_len, start) = (s.midi_clips[i].offset, s.midi_clips[i].len, s.midi_clips[i].loop_len, s.midi_clips[i].start)
+        // Of a clip that repeats, the first time through counts.
+        let (from, to) = (offset, if loop_len > 0 { std.num.min(offset + len, loop_len) } else { offset + len })
+        let now: Vec<ChordAt> = []
+        for c in chords_between(s, start, start + (to - from)) { now.push(ChordAt { at: c.at + from, len: c.len, chord: Harmony { root: c.chord.root, tones: c.chord.tones.clone(), bass: c.chord.bass }, name: c.name.clone() }) }
+        let kept: Vec<ClipChord> = []
+        let gone: Vec<ClipChord> = []
+        for old in f.chords {
+            let (there, still) = (false, false)
+            if chord_within(old, from, to) is .Some(seen) {
+                for c in now {
+                    if c.at < seen.at + seen.len && c.at + c.len > seen.at { there = true }
+                    if c.at == seen.at && c.len == seen.len && c.name == seen.name { still = true }
+                }
+            }
+            if there && !still { gone.push(old.clone()) } else { kept.push(old.clone()) }
+        }
+        let fresh: Vec<ClipChord> = []
+        for k in 0..now.len() {
+            let c = now[k]
+            let there = false
+            let before: Vec<u32> = []
+            let last: u64 = 0
+            for old in kept {
+                if chord_within(old, from, to) is .Some(seen) { if seen.at == c.at && seen.len == c.len && seen.name == c.name { there = true } }
+                if old.at < c.at && old.at + 1 > last { before = old.keys.clone(); last = old.at + 1 }
+            }
+            for new in fresh { if new.at < c.at && new.at + 1 > last { before = new.keys.clone(); last = new.at + 1 } }
+            if there { continue }
+            let hand = hands_of([ChordAt { at: c.at, len: c.len, chord: Harmony { root: c.chord.root, tones: c.chord.tones.clone(), bass: c.chord.bass }, name: c.name.clone() }], f.style, f.octave, before)[0].keys.clone()
+            fresh.push(ClipChord { at: c.at, len: c.len, name: c.name.clone(), keys: hand, next: now[(k + 1) % now.len()].chord.bass })
+        }
+        if gone.is_empty() && fresh.is_empty() { continue }
+        if !changed.contains(s.midi_clips[i].track) { changed.push(s.midi_clips[i].track) }
+        let notes = s.midi_clips[i].notes.clone()
+        // Where a note is no longer as it was written, the person has seen to it, and nothing is put in its place.
+        let theirs: Vec<(u64, u64)> = []
+        for c in gone { for w in ranked(chord_notes(c, f)) {
+            let left = [n for n in notes if !(as_written(n, w.n) || cut_from(n, w.n, from, to))]
+            if left.len() == notes.len() { theirs.push((w.n.start, w.rank)) }
+            notes = left
+        } }
+        for c in fresh { for w in ranked(chord_notes(c, f)) {
+            let own = false
+            for t in theirs { own = own || (t.0 == w.n.start && t.1 == w.rank) }
+            if !own { notes.push(w.n) }
+        } }
+        for c in fresh { kept.push(c.clone()) }
+        kept.sort_by { a, b => a.at.cmp(b.at) }
+        s.midi_clips[i].notes = notes
+        let next = f.clone()
+        next.chords = kept
+        s.midi_clips[i].follow = .Some(next)
+        s.midi_clips[i].tidy()
+    }
+    changed
+}
+
+/// Whether a note is a piece of one that was written, left where its clip was cut.
+priv fn cut_from(n: Note, by: Note, from: u64, to: u64) -> bool {
+    let (end, last) = (n.start + n.len, by.start + by.len)
+    n.pitch == by.pitch && n.velocity == by.velocity && n.channel == by.channel && n.mute == by.mute && n.start >= by.start && end <= last && (n.start == by.start || n.start == from) && (end == last || end == from || end == to)
+}
+
+priv fn as_written(n: Note, by: Note) -> bool { n.start == by.start && n.len == by.len && n.pitch == by.pitch && n.velocity == by.velocity && n.channel == by.channel && n.mute == by.mute }
+
+/// The notes of a clip that follows which are neither as they were written nor in the chord, by their places.
+pub fn strangers(c: MidiClip) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let f = c.follow.clone() ?? return out
+    for x in f.chords {
+        let .Some(chord) = harmony_of(x.name) else { continue }
+        let written: Vec<Note> = []
+        for i in c.note_from(x.at)..c.note_from(x.at + x.len) {
+            if chord.plays(c.notes[i].pitch) { continue }
+            // A walking bass has such notes of its own.
+            if written.is_empty() { written = chord_notes(x, f) }
+            let own = false
+            for w in written { if as_written(c.notes[i], w) { own = true } }
+            if !own { out.push(i) }
+        }
+    }
+    out
+}
+
+/// Whether a key belongs to a chord.
+pub fn Harmony.plays(h: Harmony, pitch: u32) -> bool {
+    let class = (pitch % 12).to_i32()
+    if class == h.bass { return true }
+    for t in h.tones { if (h.root + t) % 12 == class { return true } }
+    false
+}
+
+/// Where a note goes that is to fit: on a beat to the nearest note of the chord, between beats to the nearest of the chord
+/// or the key. Of two that are as near, the lower. It stays where there is neither chord nor key.
+pub fn fitted_pitch(s: Session, tick: u64, pitch: u32) -> u32 {
+    let chord = harmony_of(s.chord_at(tick))
+    let strong = tick % PPQ == 0
+    for by in 0..12u32 {
+        for up in [false, true] {
+            if !up && pitch < by || up && pitch + by > 127 { continue }
+            let p = if up { pitch + by } else { pitch - by }
+            let in_chord = if chord is .Some(h) { h.plays(p) } else { false }
+            let in_key = if s.key is .Some(k) { k.has(p) } else { false }
+            if in_chord || (in_key && (!strong || chord.is_none())) { return p }
+        }
+    }
+    pitch
+}
+
+/// The key that the notes of a session are most likely in. Drums and what is muted do not count.
+pub fn key_of_notes(s: Session) -> Option<SongKey> {
+    let tally = NoteTally {}
+    for c in s.midi_clips {
+        if s.tracks[c.track].synth.kit != 0 { continue }
+        for x in c.sounds() { if !x.mute { tally.seconds[(x.pitch % 12).to_u64()] += (x.end - x.start).to_f32() / PPQ.to_f32() } }
+    }
+    let (root, scale) = tally.key() ?? return .None
+    .Some(SongKey { root, scale })
+}
+
+/// A key as a person or a model writes it: `D minor`, `F# major`, `Bb dorian`, `Am`.
+pub fn song_key_named(text: str) -> Option<SongKey> {
+    let w = words_of(text.replace("-", " "))
+    if w.is_empty() { return .None }
+    let (root, at) = root_of(plain(w[0])) ?? return .None
+    let rest = std.text.lower("${plain(w[0])[at..plain(w[0]).len()]} ${std.text.join([w[i].clone() for i in 1..w.len()], " ")}").trim()
+    let scale: u32 = match rest {
+        "major" | "maj" | "ionian" | "" => 1, "minor" | "min" | "m" | "aeolian" | "natural minor" => 2, "harmonic minor" | "harm minor" => 3
+        "dorian" => 4, "mixolydian" => 5, "major pentatonic" | "major penta" => 6, "minor pentatonic" | "minor penta" | "blues" => 7, _ => return .None
+    }
+    .Some(SongKey { root: root.to_u32(), scale })
+}
+
+/// The chord track as a plan writes chords: a bar between two |, % for one that goes on, NC for none. Nothing is "".
+pub fn chords_told(s: Session) -> str {
+    if s.chords.is_empty() { return "" }
+    // Silence at the end needs no bar of its own.
+    let end = s.chords[s.chords.len() - 1].at
+    if s.chords[s.chords.len() - 1].name != "" { end += 1; for c in s.midi_clips { end = std.num.max(end, c.end()) } }
+    let first = s.chords[0].at / BAR_TICKS
+    let bars: Vec<str> = []
+    for b in first..std.num.min((end + BAR_TICKS - 1) / BAR_TICKS, first + 256) {
+        let slots: u64 = 1
+        for m in s.chords { if m.at / BAR_TICKS == b { while slots < 16 && m.at % BAR_TICKS % (BAR_TICKS / slots) != 0 { slots *= 2 } } }
+        let words: Vec<str> = []
+        for k in 0..slots {
+            let at = b * BAR_TICKS + k * BAR_TICKS / slots
+            let struck: Option<str> = .None
+            for m in s.chords { if m.at >= at && m.at < at + BAR_TICKS / slots { struck = .Some(m.name.clone()) } }
+            words.push(if struck is .Some(name) { if name == "" { "NC" } else { name.clone() } } else if s.chord_at(at) == "" { "NC" } else { "%" })
+        }
+        bars.push(std.text.join(words, " "))
+    }
+    "from bar ${first + 1}: ${std.text.join(bars, " | ")}"
+}
+
+/// Whether each part of a plan that follows has chords to follow, on the track as the plan leaves it. Parts that name no
+/// place begin at `bar`, from 0. Returns what is wrong, or "".
+pub fn follow_trouble(s: Session, plan: Plan, bar: u64) -> str {
+    for v in plan.versions { let why = follow_trouble(s, v, bar); if why != "" { return why } }
+    let some = false
+    for p in plan.parts { some = some || (p.follow != "" && p.mode != "clear" && p.mode != "keep") }
+    if !some { return "" }
+    let next = Session { tracks: [], auxes: [], master: Track { name: "Master" }, chords: s.chords.clone() }
+    plan.put_harmony(mut next, bar)
+    for p in plan.parts {
+        if p.follow == "" || p.mode == "clear" || p.mode == "keep" { continue }
+        let r = try { p.render()? } catch { _ => continue }
+        let start = r.start ?? bar * BAR_TICKS
+        if chords_between(next, start, start + r.len).is_empty() { return "${p.track.trim()} follows the chords, but there are none on the chord track in bars ${start / BAR_TICKS + 1}-${(start + r.len) / BAR_TICKS}. Write them with \"chords\" of the plan." }
+    }
+    ""
+}
+
+/// Puts the key and the chords of a plan on a session. Chords that name no place begin at `bar`, from 0.
+pub fn Plan.put_harmony(p: Plan, mut s: Session, bar: u64) {
+    if song_key_named(p.key) is .Some(k) { s.key = .Some(k) }
+    for c in p.chords {
+        let (chords, len) = try { c.read()? } catch { BadPlan { .. } => continue }
+        let from = (if c.bar >= 1.0 { std.f64.floor(c.bar).to_u64() - 1 } else { bar }) * BAR_TICKS
+        if from + len <= MAX_BARS / 2 * BAR_TICKS { let _ = s.put_chords(from, from + len, marks_of(chords, from, len)) }
+    }
+}

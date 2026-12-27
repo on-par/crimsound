@@ -6,7 +6,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-bool vocals_ready(void); // all three are for vocals.m too
+bool vocals_ready(void); // all four are for vocals.m too
+void vocals_refresh(void);
 NSURL *vocals_home(void);
 void vocals_set_up(dispatch_block_t then);
 
@@ -23,6 +24,19 @@ bool vocals_ready(void) {
     // setup.sh puts render.py there last.
     return [NSFileManager.defaultManager isExecutableFileAtPath:[home stringByAppendingPathComponent:@"env/bin/python"]]
         && [NSFileManager.defaultManager fileExistsAtPath:[home stringByAppendingPathComponent:@"render.py"]];
+}
+
+static NSString *setup_script(void);
+
+// An app that was updated brings a newer render.py than the one its setup once installed.
+void vocals_refresh(void) {
+    NSString *script = setup_script();
+    if (!script || !vocals_ready()) return;
+    NSString *there = [vocals_home().path stringByAppendingPathComponent:@"render.py"];
+    NSData *ours = [NSData dataWithContentsOfFile:[script.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"render.py"]];
+    if (!ours.length || [ours isEqualToData:[NSData dataWithContentsOfFile:there]]) return;
+    NSError *error = nil;
+    if (![ours writeToFile:there options:NSDataWritingAtomic error:&error]) daw_log("warn", "vocals.setup", (int32_t)error.code, "render.py could not be updated");
 }
 
 // In the bundle, or in the checkout that the program was built or started in.

@@ -170,7 +170,7 @@ The editor keeps the words on the MIDI clip in project format 12. The notes in t
 
 ### Lyrics from a description
 
-Press **Lyrics** instead of **Song** and describe the song: “a slow country song about leaving home, with a hopeful chorus”. The provider writes a title and words with sections, split into syllables, and no music (`packages/compose/lyrics.blood`). They open in the lyrics editor, which gives each syllable a plain note to start from.
+Press **Lyrics** instead of **Song** and describe the song: “a slow country song about leaving home, with a hopeful chorus”. The provider writes a title and words with sections, split into syllables, and no music (`packages/compose/lyrics.blood`). They open in the lyrics editor, with a melody to start from (`packages/compose/melody.blood`): a phrase for each line, in the key of the song's notes or else C major, with held notes and rests. The same line of a chorus gets the same melody each time. Words typed or pasted into the editor by hand still get plain notes in a row.
 
 - **Apply** puts them on a new vocal track, as one step of undo. If the selected clip has lyrics already, they take the place of its words, and lines that stay keep their notes. A selected clip without lyrics is never written over. Then **Song** can write the melody: “write a melody for these words”.
 - Until then they are a draft, which changes nothing in the project. After **Cancel**, **Draft…** in the bar opens it again as it was written. The next lyrics replace it, **New** throws it away, and it is not saved with the project.

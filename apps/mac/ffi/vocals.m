@@ -5,6 +5,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 bool vocals_ready(void); // vocals_setup.m
+void vocals_refresh(void);
 NSURL *vocals_home(void);
 void vocals_set_up(dispatch_block_t then);
 void app_wake_ui(void); // window.m
@@ -58,6 +59,7 @@ static void start_vocal(uint64_t job, NSString *score, NSArray *batch, NSUIntege
         vocals_set_up(^{ start_vocal(job, score, batch, index, folder, done); });
         return;
     }
+    vocals_refresh();
     NSURL *home = vocals_home();
     NSURL *python = [home URLByAppendingPathComponent:@"env/bin/python"];
     NSString *script = [home URLByAppendingPathComponent:@"render.py"].path;
@@ -69,7 +71,7 @@ static void start_vocal(uint64_t job, NSString *score, NSArray *batch, NSUIntege
     } else if (score.length) {
         NSUInteger count = [score componentsSeparatedByString:@"\n"].count - 1;
         NSAlert *ask = notice(@"Sing the selected melody", [NSString stringWithFormat:
-            @"Enter %lu English syllables separated by spaces. Use + to hold a vowel or leave blank for la.\n\nVocal: CHiAKi (DiffSinger). Credit as guide vocal if converted.", (unsigned long)count]);
+            @"Enter %lu English syllables: spaces between words, hyphens inside them (to-mor-row). Use + to hold a vowel or leave blank for la.\n\nVocal: CHiAKi (DiffSinger). Credit as guide vocal if converted.", (unsigned long)count]);
         NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 350, 24)];
         field.placeholderString = @"One syllable per note";
         ask.accessoryView = field;

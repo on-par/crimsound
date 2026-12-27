@@ -1,4 +1,5 @@
-// One local render at a time. Never attach a late result to a different project.
+// One local render at a time. What it sang waits here until the UI asks for it. The UI gave the job its number, and
+// with it tells whether the song that asked is still open. Everything here belongs to the main thread.
 #include "mac.h"
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -6,8 +7,26 @@
 bool vocals_ready(void); // vocals_setup.m
 NSURL *vocals_home(void);
 void vocals_set_up(dispatch_block_t then);
+void app_wake_ui(void); // window.m
+
+@interface SungPart : NSObject {
+  @public
+    NSString *path;
+    uint64_t job, part;
+}
+@end
+@implementation SungPart
+@end
 
 static NSTask *render;
+static NSMutableArray<SungPart *> *sung; // not collected yet
+
+// All parts of a job at once, so that they become one step of undo.
+static void hand_over(NSArray<SungPart *> *done) {
+    if (!sung) sung = [NSMutableArray array];
+    [sung addObjectsFromArray:done];
+    if (done.count) app_wake_ui();
+}
 
 static NSAlert *notice(NSString *title, NSString *detail) {
     NSAlert *alert = [NSAlert new];
@@ -24,11 +43,11 @@ static NSString *choose(NSString *message, UTType *type, NSURL *folder) {
     return panel.runModal == NSModalResponseOK ? panel.URL.path : nil;
 }
 
-static void start_vocal(NSString *score, NSArray *batch, NSUInteger index, NSURL *folder) {
+static void start_vocal(uint64_t job, NSString *score, NSArray *batch, NSUInteger index, NSURL *folder, NSArray<SungPart *> *done) {
     NSString *preset = batch[index][@"words"];
     if (batch) score = batch[index][@"score"];
     if (render) {
-        NSAlert *busy = notice(@"Rendering a local vocal", @"The WAV will open in Finder when ready.");
+        NSAlert *busy = notice(@"Rendering a local vocal", @"It goes on a track, in time with the song, when it is ready.");
         [busy addButtonWithTitle:@"Keep Rendering"];
         [busy addButtonWithTitle:@"Cancel Render"];
         if (busy.runModal == NSAlertSecondButtonReturn && render.running) [render terminate];
@@ -36,7 +55,7 @@ static void start_vocal(NSString *score, NSArray *batch, NSUInteger index, NSURL
     }
     NSFileManager *fm = NSFileManager.defaultManager;
     if (!vocals_ready()) {
-        vocals_set_up(^{ start_vocal(score, batch, index, folder); });
+        vocals_set_up(^{ start_vocal(job, score, batch, index, folder, done); });
         return;
     }
     NSURL *home = vocals_home();
@@ -63,7 +82,7 @@ static void start_vocal(NSString *score, NSArray *batch, NSUInteger index, NSURL
         lyrics = field.stringValue;
         convert = answer == NSAlertSecondButtonReturn;
     } else {
-        wav = choose(@"Select a dry vocal WAV up to 30 seconds, or cancel and select a MIDI clip to sing lyrics.", UTTypeWAV, nil);
+        wav = choose(@"Select a dry vocal WAV up to 30 seconds, or cancel and select a MIDI clip to sing lyrics. The result goes to the playhead.", UTTypeWAV, nil);
         if (!wav) return;
     }
     if (convert) {
@@ -92,15 +111,17 @@ static void start_vocal(NSString *score, NSArray *batch, NSUInteger index, NSURL
             if (task.terminationStatus || ![fm fileExistsAtPath:result.path]) {
                 NSString *reason = [NSString stringWithContentsOfURL:log encoding:NSUTF8StringEncoding error:nil];
                 if (reason.length > 600) reason = [reason substringFromIndex:reason.length - 600];
+                hand_over(done);
                 [notice(@"Vocal render failed", reason.length ? reason : @"Check the local voice installation.") runModal];
                 return;
             }
-            if (index + 1 < batch.count) {
-                start_vocal(nil, batch, index+1, root);
-                return;
-            }
-            if (batch.count > 1) [NSWorkspace.sharedWorkspace openURL:root];
-            else [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[result]];
+            SungPart *p = [SungPart new];
+            p->path = result.path;
+            p->job = job;
+            p->part = index;
+            NSArray *all = [done arrayByAddingObject:p];
+            if (index + 1 < batch.count) start_vocal(job, nil, batch, index+1, root, all);
+            else hand_over(all);
         });
     };
     if (![render launchAndReturnError:&error]) {
@@ -109,15 +130,34 @@ static void start_vocal(NSString *score, NSArray *batch, NSUInteger index, NSURL
     }
 }
 
-void daw_app_vocal(const uint8_t *bytes, size_t len) {
+void daw_app_vocal(uint64_t job, const uint8_t *bytes, size_t len) {
     NSString *score = len ? [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{ start_vocal(score, nil, 0, nil); });
+    dispatch_async(dispatch_get_main_queue(), ^{ start_vocal(job, score, nil, 0, nil, @[]); });
 }
 
-void daw_app_sing_phrases(const uint8_t *bytes, size_t len) {
+void daw_app_sing_phrases(uint64_t job, const uint8_t *bytes, size_t len) {
     NSData *data = [NSData dataWithBytes:bytes length:len];
     dispatch_async(dispatch_get_main_queue(), ^{
         NSArray *batch = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (batch.count) start_vocal(nil, batch, 0, nil);
+        if (batch.count) start_vocal(job, nil, batch, 0, nil, @[]);
     });
+}
+
+int64_t daw_app_next_vocal(uint64_t *job, uint64_t *part, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        while (sung.count) {
+            SungPart *p = sung.firstObject;
+            [sung removeObjectAtIndex:0];
+            NSData *bytes = [p->path dataUsingEncoding:NSUTF8StringEncoding];
+            if (!bytes.length || bytes.length > cap) {
+                daw_log("warn", "app.vocal", DAW_ERR_LIMIT, "the path of a vocal is too long");
+                continue;
+            }
+            *job = p->job;
+            *part = p->part;
+            memcpy(out, bytes.bytes, bytes.length);
+            return (int64_t)bytes.length;
+        }
+        return 0;
+    }
 }

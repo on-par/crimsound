@@ -48,8 +48,12 @@ uint32_t daw_app_take_pinch(DawPinch *out);
 void daw_app_take_right_clicks(uint64_t window);
 void daw_app_lyric_open(const uint8_t *data, size_t len);
 int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
-void daw_app_sing_phrases(const uint8_t *data, size_t len);
-void daw_app_vocal(const uint8_t *score, size_t len);
+// Sing on this Mac, in the background. `job` is the caller's number for what comes of it.
+void daw_app_sing_phrases(uint64_t job, const uint8_t *data, size_t len);
+void daw_app_vocal(uint64_t job, const uint8_t *score, size_t len);
+// The path of the next WAV that was sung, and its length, which is 0 if there is none. `part` counts the job's phrases
+// from 0. All parts of a job come at once.
+int64_t daw_app_next_vocal(uint64_t *job, uint64_t *part, uint8_t *out, size_t cap);
 // Whether what local vocals need is installed.
 enum { DAW_VOCALS_MISSING = 0, DAW_VOCALS_INSTALLING = 1, DAW_VOCALS_READY = 2 };
 uint32_t daw_app_vocals_state(void);

@@ -2,26 +2,26 @@
 
 The last run of `evals/compose` for each provider that was tried. `make eval-compose PROVIDER=claude` writes its part here anew: see [compose.md](compose.md#measuring-it).
 
-**Passed** counts answers without anything a program can find wrong: that it is a plan, changes the tracks and bars that were asked for and no others, and keeps to the key, the tempo and the instruments that were named. It says nothing of whether the music is good. **No answer** is a provider that failed or took too long, which does not count against how it composes. Tokens in include what came from a cache.
+**Passed** counts answers without anything a program can find wrong: that it is a plan, changes the tracks and bars that were asked for and no others, and keeps to the key, the tempo and the instruments that were named. It says nothing of whether the music is good. **No answer** is a provider that failed or took too long, which does not count against how it composes. Tokens in include what came from a cache. A model that judges its own music likes it: so far it has said yes to everything, so its judgements show nothing yet.
 
 <!-- claude -->
 ## claude
 
-2026-12-27, on 5d49169: 72 cases, 3 times each.
+2026-12-27, on 2c295bb: 72 cases, 3 times each.
 
 | Kind | Passed | Asked again | No answer | Seconds each | Tokens in | Tokens out |
 |---|---|---|---|---|---|---|
-| played | 6 of 12 | 0 | 0 | 12 | 3988 | 1677 |
-| hard | 35 of 36 | 3 | 0 | 17 | 5087 | 2850 |
+| played | 9 of 12 | 0 | 0 | 11 | 3992 | 1591 |
 | question | 9 of 9 | 0 | 0 | 8 | 4576 | 1060 |
 | cannot | 9 of 9 | 0 | 0 | 2 | 4994 | 80 |
 | easy | 36 of 36 | 0 | 0 | 3 | 3361 | 280 |
 | edit | 36 of 36 | 0 | 0 | 4 | 5098 | 410 |
 | follow-up | 30 of 30 | 0 | 0 | 4 | 3917 | 413 |
+| hard | 36 of 36 | 0 | 0 | 15 | 4735 | 2406 |
 | order | 12 of 12 | 0 | 0 | 2 | 4581 | 158 |
 | style | 21 of 21 | 0 | 0 | 13 | 3377 | 1866 |
 | tempo | 15 of 15 | 0 | 0 | 5 | 4110 | 589 |
-| All | 209 of 216 | 3 | 0 | 7 | 4290 | 1019 |
+| All | 213 of 216 | 0 | 0 | 7 | 4232 | 940 |
 
 | Case | Kind | Passed | Why not | A model's judgement | Seconds | Tokens in / out |
 |---|---|---|---|---|---|---|
@@ -76,7 +76,7 @@ The last run of `evals/compose` for each provider that was tried. `make eval-com
 | hard-09-other-key | hard | 3 of 3 |  |  | 11 | 5806 / 1531 |
 | hard-10-one-chord | hard | 3 of 3 |  |  | 6 | 4612 / 851 |
 | hard-11-three-more | hard | 3 of 3 |  |  | 12 | 5819 / 1689 |
-| hard-12-whole-song | hard | 2 of 3 | changed bars 1-53, not 1-48 |  | 69 | 7632 / 12415 |
+| hard-12-whole-song | hard | 3 of 3 |  |  | 38 | 3409 / 7080 |
 | order-01-write-and-play | order | 3 of 3 |  |  | 3 | 3356 / 323 |
 | order-02-do-not-play | order | 3 of 3 |  |  | 2 | 3355 / 171 |
 | order-03-hear-chorus | order | 3 of 3 |  |  | 2 | 5803 / 41 |
@@ -84,7 +84,7 @@ The last run of `evals/compose` for each provider that was tried. `make eval-com
 | played-01-varied-drums | played | 0 of 3 | 3 velocities, not 6 | yes; yes; yes | 12 | 3386 / 1678 |
 | played-02-crescendo | played | 3 of 3 |  | yes; yes; yes | 7 | 3375 / 816 |
 | played-03-lively-piano | played | 3 of 3 |  | yes; yes; yes | 16 | 3392 / 2331 |
-| played-04-build | played | 0 of 3 | changed bars 7-9, not 7-8 | yes; yes; yes | 13 | 5800 / 1882 |
+| played-04-build | played | 3 of 3 |  | yes; yes; yes | 11 | 5815 / 1539 |
 | style-01-bossa | style | 3 of 3 |  | yes; yes; yes | 15 | 3378 / 2381 |
 | style-02-trap | style | 3 of 3 |  | yes; yes; yes | 14 | 3370 / 2132 |
 | style-03-reggae | style | 3 of 3 |  | yes; yes; yes | 9 | 3382 / 1302 |

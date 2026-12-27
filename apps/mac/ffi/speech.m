@@ -5,24 +5,29 @@
 //
 // Answers are read out too, never into a microphone of ours. That has a queue of its own, so that it falls silent even
 // while the main thread waits for an input to open.
+#include "../../../packages/listen/ffi/heard.h"
 #include "input.h"
 #include "mac.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <Speech/Speech.h>
+#include <os/lock.h>
 
 void app_wake_ui(void); // window.m
 
-enum { TAP_FRAMES = 1024, LONGEST_S = 120, LAST_WORDS_MS = 1500, TAP_MS = 400 };
+enum { TAP_FRAMES = 1024, LAST_WORDS_MS = 1500, TAP_MS = 400, MOST_MOVES = 20 };
 
 static int32_t state = DAW_SPEECH_IDLE, status;
 static uint64_t run;
-static NSString *heard = @"";
 static AVAudioEngine *engine;
 static SFSpeechRecognizer *recognizer;
-static SFSpeechAudioBufferRecognitionRequest *request;
+static SFSpeechAudioBufferRecognitionRequest *request; // the tap reads it too, so under `swap`
+static os_unfair_lock swap = OS_UNFAIR_LOCK_INIT;
 static SFSpeechRecognitionTask *task;
+static int quick; // recognizers in a row that ended as soon as they were there
+static int moves; // how often the input has changed under it
+static id moved;
 static _Atomic float level;
 static _Atomic bool hears, saying, sounds; // `sounds` until the voice is sure to be silent
 enum { EAR_MS = 5, BEGINS_MS = 500, FADES_MS = 200 };
@@ -40,7 +45,15 @@ static void change(int32_t to, int32_t why) {
     app_wake_ui();
 }
 
+static void set_request(SFSpeechAudioBufferRecognitionRequest *to) {
+    os_unfair_lock_lock(&swap);
+    request = to;
+    os_unfair_lock_unlock(&swap);
+}
+
 static void close_mic(void) {
+    if (moved) [NSNotificationCenter.defaultCenter removeObserver:moved];
+    moved = nil;
     if (!engine) return;
     [engine.inputNode removeTapOnBus:0];
     [engine stop];
@@ -52,33 +65,58 @@ static void end(int32_t why) {
     close_mic();
     [task cancel];
     task = nil;
-    request = nil;
+    set_request(nil);
     run++;
     change(why ? DAW_SPEECH_IDLE : DAW_SPEECH_DONE, why);
 }
 
-static void start_listening(NSArray<NSString *> *terms) {
-    recognizer = recognizer ?: [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:@"en-US"]];
-    if (!recognizer.supportsOnDeviceRecognition) return end(DAW_ERR_SPEECH_MODEL);
-    if (!recognizer.available) return end(DAW_ERR_SPEECH_MODEL);
-    engine = [AVAudioEngine new];
-    AVAudioInputNode *input = engine.inputNode;
-    AudioDeviceID device = input_device_chosen();
-    if (device == kAudioObjectUnknown) return end(DAW_ERR_NO_INPUT);
-    if (input.audioUnit) AudioUnitSetProperty(input.audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, sizeof device);
-    AVAudioFormat *format = [input outputFormatForBus:0];
-    if (format.sampleRate <= 0 || !format.channelCount) return end(DAW_ERR_NO_INPUT);
+// Listens with a recognizer of its own, until that ends by itself. It does so when it likes, after a pause for one, but
+// only the person says when they are done: then another one goes on where it left off.
+static void recognize(NSArray<NSString *> *terms) {
     SFSpeechAudioBufferRecognitionRequest *asked = [SFSpeechAudioBufferRecognitionRequest new];
     asked.requiresOnDeviceRecognition = YES;
     asked.shouldReportPartialResults = YES;
     asked.addsPunctuation = NO;
     asked.contextualStrings = terms;
-    request = asked;
-    uint64_t mine = run;
+    set_request(asked);
+    uint64_t mine = run, began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    task = [recognizer recognitionTaskWithRequest:asked resultHandler:^(SFSpeechRecognitionResult *result, NSError *trouble) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (run != mine || request != asked) return;
+            if (result) {
+                heard_take(result.bestTranscription.formattedString, result.speechRecognitionMetadata != nil);
+                app_wake_ui();
+            }
+            if (!result.isFinal && !trouble) return;
+            if (state != DAW_SPEECH_LISTENING) return end(0);
+            // Silence is reported as an error too.
+            quick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began < HEARD_SHORT_MS * NSEC_PER_MSEC ? quick + 1 : 0;
+            if (quick >= HEARD_TRIES) return end(heard_text().length ? DAW_ERR_SPEECH_CUT : DAW_ERR_SPEECH_MODEL);
+            daw_log("info", "speech.again", (int32_t)trouble.code, "the recognizer ended by itself");
+            heard_keep();
+            recognize(terms);
+        });
+    }];
+}
+
+static void input_moved(NSArray<NSString *> *terms);
+
+// Opens the chosen input, whose sound goes to `request`, whichever that is.
+static int32_t open_mic(NSArray<NSString *> *terms) {
+    engine = [AVAudioEngine new];
+    AVAudioInputNode *input = engine.inputNode;
+    AudioDeviceID device = input_device_chosen();
+    if (device == kAudioObjectUnknown) return DAW_ERR_NO_INPUT;
+    if (input.audioUnit) AudioUnitSetProperty(input.audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, sizeof device);
+    AVAudioFormat *format = [input outputFormatForBus:0];
+    if (format.sampleRate <= 0 || !format.channelCount) return DAW_ERR_NO_INPUT;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations" // its successor is only in macOS 27
     [input installTapOnBus:0 bufferSize:TAP_FRAMES format:format block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
         (void)when;
+        os_unfair_lock_lock(&swap);
+        SFSpeechAudioBufferRecognitionRequest *asked = request;
+        os_unfair_lock_unlock(&swap);
         [asked appendAudioPCMBuffer:buffer];
         float peak = 0;
         const float *x = buffer.floatChannelData ? buffer.floatChannelData[0] : NULL;
@@ -87,22 +125,32 @@ static void start_listening(NSArray<NSString *> *terms) {
     }];
 #pragma clang diagnostic pop
     NSError *error = nil;
-    if (![engine startAndReturnError:&error]) return end(DAW_ERR_NO_INPUT);
-    task = [recognizer recognitionTaskWithRequest:asked resultHandler:^(SFSpeechRecognitionResult *result, NSError *trouble) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (run != mine) return;
-            if (result) {
-                heard = result.bestTranscription.formattedString ?: heard;
-                app_wake_ui();
-            }
-            // Silence is reported as an error too, and then there is simply no text.
-            if (result.isFinal || trouble) end(trouble && !heard.length && state == DAW_SPEECH_LISTENING ? DAW_ERR_SPEECH_MODEL : 0);
-        });
+    if (![engine startAndReturnError:&error]) return DAW_ERR_NO_INPUT;
+    AVAudioEngine *open = engine;
+    moved = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:open queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        (void)n;
+        if (engine == open && !open.running && state == DAW_SPEECH_LISTENING) input_moved(terms);
     }];
+    return 0;
+}
+
+// The input was unplugged or has another format, which stops the engine: it is opened anew, and nothing said is lost.
+static void input_moved(NSArray<NSString *> *terms) {
+    close_mic();
+    [task cancel];
+    heard_keep();
+    if (++moves > MOST_MOVES || open_mic(terms)) return end(heard_text().length ? DAW_ERR_SPEECH_CUT : DAW_ERR_NO_INPUT);
+    recognize(terms);
+}
+
+static void start_listening(NSArray<NSString *> *terms) {
+    recognizer = recognizer ?: [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:@"en-US"]];
+    if (!recognizer.supportsOnDeviceRecognition || !recognizer.available) return end(DAW_ERR_SPEECH_MODEL);
+    int32_t err = open_mic(terms);
+    if (err) return end(err);
+    quick = moves = 0;
     change(DAW_SPEECH_LISTENING, 0);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)LONGEST_S * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (run == mine && state == DAW_SPEECH_LISTENING) daw_speech_stop();
-    });
+    recognize(terms);
 }
 
 // Both permissions, one question after the other, then listens if nobody has changed their mind.
@@ -195,7 +243,7 @@ int32_t daw_speech_start(const uint8_t *terms, size_t len) {
         for (NSString *key in @[ @"NSSpeechRecognitionUsageDescription", @"NSMicrophoneUsageDescription" ])
             if (![NSBundle.mainBundle objectForInfoDictionaryKey:key]) return DAW_ERR_SPEECH_BUNDLE;
         NSString *text = [[NSString alloc] initWithBytes:terms length:len encoding:NSUTF8StringEncoding] ?: @"";
-        heard = @"";
+        heard_forget();
         run++;
         bool late = atomic_load(&sounds);
         change(DAW_SPEECH_ASKING, 0);
@@ -230,9 +278,9 @@ void daw_speech_cancel(void) {
         close_mic();
         [task cancel];
         task = nil;
-        request = nil;
+        set_request(nil);
         run++;
-        heard = @"";
+        heard_forget();
         atomic_store(&hears, false);
         state = DAW_SPEECH_IDLE;
         status = 0;
@@ -268,7 +316,7 @@ int32_t daw_speech_state(int32_t *why, float *peak) {
 
 int64_t daw_speech_text(uint8_t *out, size_t cap) {
     @autoreleasepool {
-        NSData *text = [heard dataUsingEncoding:NSUTF8StringEncoding];
+        NSData *text = [heard_text() dataUsingEncoding:NSUTF8StringEncoding];
         if (out && text.length <= cap) memcpy(out, text.bytes, text.length);
         return (int64_t)text.length;
     }

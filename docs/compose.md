@@ -4,10 +4,11 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 
 | Where | What |
 |---|---|
-| `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`), phrases that need no model (`phrase`), and a plan into a `Session` (`perform`) |
+| `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`), phrases that need no model (`phrase`), a tempo that a request names (`tempo_said`), for how long it may listen (`listening`), and a plan into a `Session` (`perform`) |
 | `apps/mac/ffi/ask.m` | Starts a program or posts to a service, with a time limit. The keys, in the keychain |
 | `apps/mac/ffi/speech.m` | Speech to text, on this Mac only, and answers read out |
-| `apps/mac/src/compose` | `finished` decides whether a composition plays, and tells that it is done. The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step |
+| `packages/listen/ffi/heard.h` | What was understood since listening began, for the `speech.m` of both apps. `make test-heard` |
+| `apps/mac/src/compose` | `finished` decides whether a composition plays, and tells that it is done. The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step, `tempo` sets a named tempo that was missed |
 | `packages/mcp`, `apps/mcp`, `apps/mac/src/mcp` | The tools for that, which other AI programs can use too: see [mcp.md](mcp.md) |
 | `apps/ios/src/compose` | The iPhone's page, which sends requests to the Mac: see [remote.md](remote.md) |
 
@@ -20,6 +21,20 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 5. `apply_plan` puts it on the timeline, and then `do_acts` does what the plan's `do` says. Both are one step of undo. Whether it plays is [decided apart](#when-it-is-done).
 
 What was asked, what came of it and what it changed is in `Compose.log`, the last 24 exchanges, in memory only. **Log** in the bar shows it.
+
+## A tempo that is named
+
+The rules tell a model to set a tempo that the request names. In a long request it may miss it, so the app looks too, for plans, for programs with tools and for songs. `tempo_said` reads the words: a number beside "BPM", "beats per minute" or "tempo", from 40 to 240. It counts only if it is certain. If several tempos are named, or one with a bar, a part of the song or a word such as "not" or "then speed up" beside it, the model has the say alone.
+
+`State.tempo_missed` then sets it, as part of the same step of undo, if the song still has the tempo it had when the request was made. A tempo the model has set itself stays, such as 70 for "140 BPM, half time", and so do changes of tempo later in the song. If the music begins behind such a change, nothing is set.
+
+## Listening
+
+It listens until the person lets go of V or taps it again. How long they pause does not matter: Apple's recognizer may begin its text anew after a pause, or end by itself, and then `heard.h` keeps what was said and `speech.m` starts another one. If the input is unplugged, the next one is opened.
+
+**Hold or tap V to talk, at most** on Compose's page (`Settings.compose_listen`) is 10 minutes at first, or 2, 5, 30 or without a limit. Without one the microphone stays open until somebody ends it, which macOS shows in the menu bar; the sound still never leaves the Mac and is not kept. When the time is up, or the microphone is lost, the words stay in the bar and nothing is sent, whatever **Compose as soon as I stop talking** says. **Compose** sends them, and V goes on from there. The iPhone goes by the Mac's setting, which is in the state it gets, and sends only what the person sends in any case.
+
+A request has at most 16,000 bytes (`MAX_ASK`), about 20 minutes of talking. A longer one is refused with its words kept, and never cut.
 
 ## When it is done
 

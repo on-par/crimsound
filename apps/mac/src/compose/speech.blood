@@ -20,7 +20,11 @@ priv fn talk(mut s: State, by_key: bool) needs { Audio, std.sys.Fs, std.sys.Stdi
     s.settings.show_compose = true
     lay_out(mut s)
     s.compose.typing = false
-    s.compose.text = ""
+    s.compose.before = if s.compose.goes_on { s.compose.text.trim() } else { "" }
+    s.compose.text = s.compose.before.clone()
+    s.compose.goes_on = false
+    s.compose.listens_ms = 0
+    s.compose.time_up = false
     hush(mut s)
     let status = Audio.speech_start(std.bytes.of_str(terms(s)))
     if status != 0 { say_trouble(mut s, speech_trouble(status)) } else { s.compose.listening = true; s.compose.trouble = false }
@@ -62,21 +66,51 @@ priv fn speech_trouble(status: i32) -> str {
     }
 }
 
+/// The most that is taken in of one time of talking, in bytes: more than one request may have.
+priv const HEARD_MOST: u64 = 65536
+
 priv fn hear(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let status: i32 = 0
     let state = Audio.speech_state(mut status, mut s.compose.level)
-    let room = Vec.filled<u8>(16384, 0)
-    let n = Audio.speech_text(mut room.items.slice_mut(0, 16384))
-    if n > 0 && n <= 16384 { s.compose.text = std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" }
+    let room = Vec.filled<u8>(HEARD_MOST, 0)
+    let n = Audio.speech_text(mut room.items.slice_mut(0, HEARD_MOST))
+    if n > 0 && n.to_u64() <= HEARD_MOST { hear_words(mut s, std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "") }
+    if state == SPEECH_LISTENING && s.listened_enough() { Audio.speech_stop() }
     if state != SPEECH_DONE && state != SPEECH_IDLE { return }
-    s.compose.listening = false
-    s.compose.level = 0.0
     Audio.speech_cancel()
-    if status != 0 { say_trouble(mut s, speech_trouble(status)); return }
-    if s.compose.text.trim() == "" { say_trouble(mut s, "I did not hear anything. Hold V while you talk, or tap it and tap it again when you are done."); return }
-    if s.settings.compose_send {
+    if end_listening(mut s, status) {
         let text = s.compose.text.clone()
         s.compose.spoken = true
-        if request_compose(mut s, .Bar, "", text).is_some() { s.compose.spoken = false }
-    } else { s.compose.typing = true }
+        if request_compose(mut s, .Bar, "", text).is_some() { s.compose.spoken = false; s.compose.goes_on = true }
+    }
+}
+
+/// What was heard goes behind what was there before.
+pub fn hear_words(mut s: State, text: str) { s.compose.text = "${s.compose.before} $text".trim() }
+
+/// Whether its time is up, by the setting. Call while it listens; it is true once.
+pub fn State.listened_enough(mut s: State) -> bool {
+    if s.compose.listens_ms == 0 { s.compose.listens_ms = std.num.max(s.engine.now_ms, 1) }
+    if s.compose.time_up || !listen_over(s.settings.compose_listen, s.engine.now_ms.saturating_sub(s.compose.listens_ms)) { return false }
+    s.compose.time_up = true
+    true
+}
+
+/// It no longer listens. Whether what was heard is to be sent now: only if the person has ended it themselves. Else the
+/// words stay in the field, for them to send or to go on from.
+pub fn end_listening(mut s: State, status: i32) -> bool {
+    s.compose.listening = false
+    s.compose.level = 0.0
+    let any = s.compose.text.trim() != ""
+    // Words of before are not to be lost over a microphone that is gone.
+    if any && (s.compose.time_up || status != 0) {
+        s.compose.goes_on = true
+        s.message = if s.compose.time_up { "CrimSound listens for ${listen_words(s.settings.compose_listen)} at most, see Compose's settings. Nothing was sent: press Compose, or go on with V" }
+            else if status == ERR_SPEECH_CUT { "Listening was cut off. Nothing was sent: press Compose, or go on with V" } else { speech_trouble(status) }
+        return false
+    }
+    if status != 0 { say_trouble(mut s, speech_trouble(status)); return false }
+    if !any { say_trouble(mut s, "I did not hear anything. Hold V while you talk, or tap it and tap it again when you are done."); return false }
+    if !s.settings.compose_send { s.compose.typing = true; return false }
+    true
 }

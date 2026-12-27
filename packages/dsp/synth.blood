@@ -154,8 +154,8 @@ priv struct Env { level: f32 = 0.0, stage: u32 = 0, fall: f32 = 0.0 }
 priv struct Pole { a: f32 = 0.0, b: f32 = 0.0 }
 
 /// `key` is 1 while its key is down. A voice whose key is up may still be held by the pedal.
-/// `order` rises with every note, so the lowest is the oldest. `force` slides to `velocity`, and
-/// `gain` is what the last step ended with, or below 0 before the first.
+/// `order` rises with every note, so the lowest is the oldest. `strike` is the note's MIDI velocity,
+/// `force` slides to `velocity`, and `gain` is what the last step ended with, or below 0 before the first.
 @repr(C) @derive(Copy)
 pub struct Voice {
     sample: Recording = Recording {}
@@ -165,6 +165,7 @@ pub struct Voice {
     noise: u32 = 0
     pitch: u32 = 0
     key: u32 = 0
+    strike: u32 = 0
     velocity: f32 = 0.0
     force: f32 = 0.0
     gain: f32 = 0.0
@@ -399,6 +400,7 @@ priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: Synt
     st.voices[i].order = st.played
     st.voices[i].pitch = pitch
     st.voices[i].key = 1
+    st.voices[i].strike = velocity.to_u32()
     st.voices[i].velocity = loud
     st.voices[i].amp.stage = ATTACK
     st.voices[i].filter.stage = ATTACK
@@ -689,8 +691,13 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], s: Step, from: u64, to: u6
     let one = s.was.first != 0.0 || g.first != 0.0
     let two = s.was.second != 0.0 || g.second != 0.0
     if p.wave >= RECORDED && one {
-        if v.sample.wave != p.wave { v.sample = recording(bank, p.wave, v.pitch) }
-        play_recording(mut v.sample, bank, s, n, mut x, mut y)
+        if v.sample.wave != p.wave { v.sample = recording(bank, p.wave, v.pitch, v.strike) }
+        let heard = play_recording(mut v.sample, bank, s, n, mut x, mut y)
+        // A string that has died away gives its voice back, even with its key or the pedal down.
+        if !heard && !two && s.was.sub == 0.0 && g.sub == 0.0 && s.was.noise == 0.0 && g.noise == 0.0 {
+            v.amp = Env {}
+            return
+        }
     }
     let dt2 = if two { dt * std.f32.exp2(g.interval / 12.0) } else { 0.0 }
     for u in 0..MAX_UNISON {
@@ -731,10 +738,12 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], s: Step, from: u64, to: u6
     let gain = if v.gain < 0.0 { level } else { v.gain }
     let rise = (level - gain) * s.share
     v.gain = level
+    let amp = p.amp
+    if p.wave >= RECORDED { amp.release *= 1.0 - v.sample.rings }
     for i in 0..n {
         let _ = v.filter.next(p.filter)
         gain += rise
-        let loud = v.amp.next(p.amp) * gain
+        let loud = v.amp.next(amp) * gain
         let a = v.poles[0].run(first, x[i & 15])
         let b = v.poles[1].run(first, y[i & 15])
         l[from + i] += v.poles[2].run(second, a) * loud

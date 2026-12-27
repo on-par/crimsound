@@ -40,7 +40,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `packages/listen` | What a speech recognizer has understood, kept over pauses and restarts. No Blood code: a header for the `speech.m` of both apps, tested by `make test-heard` | its own: `ffi/heard.h` |
 | `apps/mac/src/engine` | The C interface (`audio`), and what C calls (`roots`) | `daw_mac.h`, `mac.h`, `output.c`, `resample.c` |
 | `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `strip_menu` (what a right click on a track or a group offers), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
-| `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`) | |
+| `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`). A new button gets a `tip`, which shows when the pointer rests on it | `tips.m` |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
 | `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing. `group_edit` has groups of tracks: choosing several, dragging, grouping. `warp` finds a clip's tempo and has the copies made that warped and transposed clips play. `vocals` has local vocals; the app installs what they need with `apps/mac/vocals/setup.sh` | `shape.c`, `vocals.m`, `vocals_setup.m` |
 | `apps/mac/src/automation` | Lanes, recording them, what settings are called | |

@@ -46,6 +46,8 @@ int32_t daw_app_wake_fd(void);
 uint32_t daw_app_take_pinch(DawPinch *out);
 // From now on the views of the window hear of right clicks, and of clicks with Control as if they were right ones.
 void daw_app_take_right_clicks(uint64_t window);
+// From now on a control says what it is when the pointer rests on it.
+void daw_app_show_tips(void);
 void daw_app_lyric_open(const uint8_t *data, size_t len);
 int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
 // Makes a copy of a file of exactly `frames` frames at 48 kHz that lasts `stretch` times as long and sounds higher by

@@ -122,6 +122,8 @@ In a text field the keys edit the text. While a plugin's window is in front it g
 
 ## The window
 
+Rest the pointer on a button or a control for half a second to read what it does, and the key that does the same.
+
 The empty parts of the top bar are the window's title bar: drag them to move the window, or double-click them to zoom it, or whatever the Mac's own setting says.
 
 Drag the bars between the inspector, the arrange view, the rack and the bottom panel to resize them; a double click, or **View > Automatic Panel Sizes** for all, goes back to the automatic size. Sizes, open panels, the window's place, shortcuts, export presets, the input device and its names, the output device, and recent projects belong to you, not to a project, and are kept in `~/Library/Application Support/CrimSound/settings.json`.

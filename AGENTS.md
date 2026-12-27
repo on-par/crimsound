@@ -53,7 +53,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/plugins` | Audio Units and VST3 in their slots | `plugins.m`, `plugin_*.m`, `vst3_*` |
 | `apps/mac/src/export` | Export and its presets | |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
-| `apps/mac/src/settings` | What belongs to the user, not to a project, and the labs: features behind a switch | |
+| `apps/mac/src/settings` | What belongs to the user, not to a project, and the settings panel: its pages (`tabs`), what they are made of (`settings_kit`), and those of no other feature | |
 | `apps/mac/src/compose` | Compose by words: its bar and page in the settings, the conversation, asking, working with tools (`tools`), speech, applying a plan. `door` is the one way into a session for all that is not the person's own hand | `ask.m`, `speech.m` |
 | `apps/mac/src/mcp` | The MCP server: its page in the settings, its connections, and what each tool does. Only `mcp_session` knows the session | `gate.m` |
 | `apps/mac/src/remote` | Remote control over the network: its page in the settings, pairing, commands and state. Only `remote_session` knows the session | `remote.m` |
@@ -82,7 +82,7 @@ State goes into the feature's own struct, as `Roll` and `Export` do, not as anot
 
 A new feature is a new folder with a `messages.blood`, one line per `match` in `apps/mac/src/app/msg.blood` and `apps/mac/src/app/update.blood`, and a row in the table above.
 
-A feature that is not finished goes behind a switch under **Settings > Labs**: a row in `labs()` in `apps/mac/src/settings/labs.blood`, its arms below it, and its commands in `State.offers`. Off is the default, and then nothing of it shows. Ask `State.lab` before drawing it. What a project holds of it must play either way.
+What a user can set about a feature goes on a page of the settings: a tab in `apps/mac/src/settings/tabs.blood`, drawn in the feature's own folder with the parts in `settings_kit.blood`. Write what is said there with `page_text`, which is as high as its lines need. A fixed height cuts text off.
 
 Tests go beside the code as `*_tests.blood`.
 

@@ -3,9 +3,7 @@ namespace daw
 /// Everything on that a device needs to compose.
 priv fn may_compose() -> State {
     let s = State.new()
-    s.settings.compose_on = true
     s.settings.remote_on = true
-    s.settings.remote_compose = true
     s
 }
 
@@ -29,7 +27,7 @@ test "a device sees the last exchanges, cut and cleaned" {
     let s = may_compose()
     for i in 0..MAX_REMOTE_LOG + 3 { exchanged(mut s, "phone-000$i", "$i\n${repeated("ü", 400)}", .Done, "\u{202e}${repeated("b", 400)}", repeated("c", 400)) }
     let c = remote_compose_state(s)
-    assert c.on && c.allowed && c.ready && c.who == "Claude Code" && c.busy == ""
+    assert c.ready && c.who == "Claude Code" && c.busy == ""
     assert c.log.len() == MAX_REMOTE_LOG && c.log[0].req == "phone-0003" && c.log[MAX_REMOTE_LOG - 1].req == "phone-00014"
     let e = c.log[0].clone()
     assert e.said == "3${repeated("ü", MAX_REMOTE_SAID - 1)}" && e.reply == repeated("b", MAX_REMOTE_SAID) && e.changed == repeated("c", MAX_REMOTE_CHANGED)
@@ -61,16 +59,6 @@ test "a device is told when there is no model" {
     let s = may_compose()
     let all: Vec<(SignIn, bool)> = [(.Unknown, true), (.Checking, true), (.Yes, true), (.Missing, false), (.No, false)]
     for (sign_in, ready) in all { s.compose.accounts.sign_in = sign_in; assert remote_compose_state(s).ready == ready }
-}
-
-test "without the permission a device learns that and nothing more" {
-    let s = may_compose()
-    exchanged(mut s, "phone-0001", "chords", .Done, "Done.", "Keys bars 1-4")
-    s.settings.remote_compose = false
-    assert remote_compose_state(s) == RemoteComposeState { on: true, ..RemoteComposeState {} }
-    s.settings.remote_compose = true
-    s.settings.compose_on = false
-    assert remote_compose_state(s) == RemoteComposeState {}
 }
 
 test "no key, account, model, path, note or plan reaches a device" {
@@ -115,20 +103,14 @@ test "a request in words is refused with the reason, and nothing is written down
     let s = may_compose()
     let words = device_asks("phone-0001")
     assert s.refuses_words(words) == .None
-    s.settings.remote_compose = false
-    assert s.refuses_words(words) == .Some(.NotPermitted) && s.takes_request(.Device) == .Some(.NotPermitted)
-    s.settings.remote_compose = true
-    s.settings.compose_on = false
-    assert s.refuses_words(words) == .Some(.ComposeOff) && s.takes_request(.Device) == .Some(.ComposeOff)
-    s.settings.compose_on = true
     s.engine.recording = 1
-    assert s.refuses_words(words) == .Some(.Recording) && s.takes_request(.Device) == .Some(.Recording)
+    assert s.refuses_words(words) == .Some(.Recording) && s.takes_request() == .Some(.Recording)
     s.engine.recording = 0
     s.export.status.state = BOUNCE_RUNNING
-    assert s.refuses_words(words) == .Some(.Busy) && s.takes_request(.Device) == .Some(.Busy)
+    assert s.refuses_words(words) == .Some(.Busy) && s.takes_request() == .Some(.Busy)
     s.export.status.state = 0
     s.ask = .Some(.Notice { title: "", text: "" })
-    assert s.refuses_words(words) == .Some(.Busy) && s.takes_request(.Device) == .Some(.Busy)
+    assert s.refuses_words(words) == .Some(.Busy) && s.takes_request() == .Some(.Busy)
     s.ask = .None
     s.drag = .Seam { clip: 0, ix: 0 }
     assert s.refuses_words(words) == .Some(.Busy)
@@ -137,17 +119,11 @@ test "a request in words is refused with the reason, and nothing is written down
     assert s.compose.log.is_empty() && s.remote.asked.is_empty()
 }
 
-test "whoever may not ask may not cancel, start afresh or choose a version" {
+test "a recording does not keep a device from cancelling, only from choosing a version" {
     let s = may_compose()
     exchanged(mut s, "phone-0001", "chords", .Done, "Done.", "")
     let all: Vec<RemoteWords> = [.Cancel { req: "phone-0001" }, .Fresh, .Pick { req: "phone-0001", version: 1 }]
-    for w in all {
-        s.settings.remote_compose = true
-        assert s.refuses_words(w) == .None
-        s.settings.remote_compose = false
-        assert s.refuses_words(w) == .Some(.NotPermitted)
-    }
-    s.settings.remote_compose = true
+    for w in all { assert s.refuses_words(w) == .None }
     s.engine.recording = 1
     assert s.refuses_words(all[0]) == .None && s.refuses_words(all[2]) == .Some(.Recording)
     assert s.refuses_words(.Cancel { req: "phone-0002" }) == .Some(.Failed)
@@ -165,21 +141,16 @@ test "a request that was taken is known for good, even when it could not be made
     s.remote = s.remote.again(false).again(true)
     assert s.remote.on && !s.knows_request("phone-0001") && s.asked_before("phone-0001")
     // The device missed the answer, whatever is so by now.
-    s.settings.remote_compose = false
     s.engine.recording = 1
     assert s.refuses_words(words) == .None
-    assert s.refuses_words(device_asks("phone-0002")) == .Some(.NotPermitted)
+    assert s.refuses_words(device_asks("phone-0002")) == .Some(.Recording)
     for i in 0..MOST_ASKED { note_asked(mut s, "filler-$i") }
     assert s.remote.asked.len() == MOST_ASKED
 }
 
-test "the devices' page is drawn, whether they may compose or not" {
-    let nodes = [for_page(s) for s in [State.new(), may_compose()]]
-    let s = may_compose()
-    s.settings.remote_compose = false
-    assert nodes[0] > 5 && for_page(s) == nodes[1]
-    s.settings.compose_on = false
-    assert for_page(s) < nodes[1]
+test "the devices' page has pairing and the devices once it is turned on" {
+    let off = for_page(State.new())
+    assert off > 5 && for_page(may_compose()) > off
 }
 
 priv fn draw_only_page(s: State, mut v: ui.View<Msg>) { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_remote_page(s, mut v) } }

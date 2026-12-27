@@ -1,12 +1,12 @@
 # The MCP server
 
-With **Settings > Labs > MCP server** on, AI programs that you run on this Mac (Claude Code, Codex, OpenCode, Copilot, or any other that speaks the [Model Context Protocol](https://modelcontextprotocol.io)) can read and change the project that is open in CrimSound. It is off at first. Off, nothing listens.
+AI programs that you run on this Mac (Claude Code, Codex, OpenCode, Copilot, or any other that speaks the [Model Context Protocol](https://modelcontextprotocol.io)) can read and change the project that is open in CrimSound.
 
 What such a program reads goes to the AI behind it: track names, notes, settings, tempo. Never audio, and never the project's folder.
 
 ## Adding it to an AI program
 
-**Settings > Labs > MCP server > Set Up...** has the text to copy, with the helper's real path in it:
+**Settings > MCP Server** has the text to copy, with the helper's real path in it:
 
 | Program | How |
 |---|---|
@@ -32,7 +32,7 @@ It speaks revision 2026-07-28 of MCP, which has no handshake, and the older 2025
 
 ## Who gets in
 
-- There is no network port. The socket is `~/Library/Application Support/CrimSound/mcp/gate.sock`, and is there only while the switch is on and the app runs.
+- There is no network port. The socket is `~/Library/Application Support/CrimSound/mcp/gate.sock`, and is there only while the app runs.
 - Its folder is the user's own, mode 0700. If it is a link or belongs to somebody else, the server does not start. The socket has mode 0600.
 - Of every connection the system is asked which user's it is (`getpeereid`). One of another user is closed before a byte of it is read. The helper checks the app in the same way.
 - A socket left behind by a crash is removed only if it is a socket of this user and nobody answers there. The folder is locked meanwhile, so of two CrimSounds only one has the server.

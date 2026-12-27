@@ -205,13 +205,11 @@ static NSData *editSong(NSDictionary *sheet) {
     grid.words = initial;
     [panel addSubview:scroll(grid.editor,NSMakeRect(0,272,840,131),NO)];
     [panel addSubview:scroll(grid,NSMakeRect(0,0,840,242),YES)];
-    NSTextField *hint = [NSTextField labelWithString:[sheet[@"vocals"] boolValue] ?
-        @"Select words to sing, or place the cursor in a section. Long sections split into 30-second phrases." :
-        @"Enable Local vocals in Settings → Labs to render a selection."];
-    BOOL sings = [sheet[@"vocals"] boolValue];
-    hint.frame = NSMakeRect(0,410,sings ? 560 : 840,20);
+    NSTextField *hint = [NSTextField labelWithString:
+        @"Select words to sing, or place the cursor in a section. Long sections split into 30-second phrases."];
+    hint.frame = NSMakeRect(0,410,560,20);
     [panel addSubview:hint];
-    if (sings) [panel addSubview:vocals_voice_menu(NSMakeRect(566,406,276,26))];
+    [panel addSubview:vocals_voice_menu(NSMakeRect(566,406,276,26))];
     [grid reconcile];
     if (grid.words.count != initial.count) {
         NSAlert *fit = [NSAlert new];
@@ -232,7 +230,7 @@ static NSData *editSong(NSDictionary *sheet) {
     dialog.window.initialFirstResponder = grid.editor;
     [dialog addButtonWithTitle:@"Apply"];
     [dialog addButtonWithTitle:@"Cancel"];
-    if ([sheet[@"vocals"] boolValue]) [dialog addButtonWithTitle:@"Apply & Sing"];
+    [dialog addButtonWithTitle:@"Apply & Sing"];
     for (;;) {
         NSModalResponse answer = dialog.runModal;
         if (answer != NSAlertFirstButtonReturn && answer != NSAlertThirdButtonReturn) return NSData.data;

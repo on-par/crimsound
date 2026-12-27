@@ -112,6 +112,7 @@ uint32_t daw_app_animate(uint32_t on);
 int32_t daw_app_set_menus(const uint8_t *spec, size_t spec_len);
 int32_t daw_app_next_command(void); // the number of an item that was chosen, or -1
 void daw_app_about(void);
+void daw_app_copy(const uint8_t *text, size_t len); // UTF-8, to the clipboard
 
 // Remote control over the local network (remote.m), off until daw_remote_start. Its connections and the keychain have
 // queues of their own; these calls only hand over and never wait for either. What arrives wakes the UI and waits for

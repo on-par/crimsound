@@ -527,3 +527,12 @@ void daw_app_about(void) {
         }];
     }
 }
+
+void daw_app_copy(const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        NSString *copied = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+        if (!copied) return;
+        [NSPasteboard.generalPasteboard clearContents];
+        [NSPasteboard.generalPasteboard setString:copied forType:NSPasteboardTypeString];
+    }
+}

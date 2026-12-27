@@ -51,7 +51,7 @@ pub fn division_name(sync: u32) -> str {
 @repr(C) @derive(Copy, Eq, std.Json)
 pub struct Envelope { attack_ms: f32 = 4.0, decay_ms: f32 = 700.0, sustain: f32 = 0.7, release_ms: f32 = 350.0 }
 
-/// `wave` is saw, square, triangle, sine or a recording. `detune` is in cents at the outermost unison voices,
+/// `wave` is saw, square, triangle, sine, a recording, flute or solo violin. `detune` is in cents at the outermost unison voices,
 /// `spread` their stereo width, and `filter_octaves` how far the filter envelope opens the filter.
 /// `mix` goes from the first oscillator to the second, which is `semitones` (rounded) and `fine` cents
 /// away. `width` and `width2` are the pulse widths of squares, `voices` how many may sound at once.
@@ -159,6 +159,7 @@ priv struct Pole { a: f32 = 0.0, b: f32 = 0.0 }
 @repr(C) @derive(Copy)
 pub struct Voice {
     bow: Bow = Bow {}
+    flute: Flute = Flute {}
     sample: Recording = Recording {}
     phase: [f32; 7] = [0.0; 7]
     phase2: [f32; 7] = [0.0; 7]
@@ -381,7 +382,7 @@ priv fn SynthState.place(mut st: SynthState, pitch: u32, limit: u64) -> u64 {
 /// A voice that still sounds keeps its phases, filters and envelope levels and slides to the new
 /// velocity, so it never clicks.
 priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: SynthParams) {
-    // A repeated sampled note needs a fresh attack. Fade its predecessor in a spare slot.
+    // A repeated instrument note needs a fresh attack. Fade its predecessor in a spare slot.
     if p.wave >= RECORDED {
         for j in 0..SLOTS { if st.voices[j].pitch == pitch { st.voices[j].cut() } }
     }
@@ -399,6 +400,7 @@ priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: Synt
         }
     }
     st.voices[i].bow = bow
+    if p.wave == FLUTE { st.voices[i].flute = Flute { variation: bipolar(st.voices[i].noise) } }
     st.voices[i].sample = Recording {}
     st.voices[i].order = st.played
     st.voices[i].pitch = pitch
@@ -695,6 +697,8 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], s: Step, from: u64, to: u6
     let two = s.was.second != 0.0 || g.second != 0.0
     if p.wave == VIOLIN && one {
         play_violin(mut v, s, dt, n, mut x, mut y)
+    } else if p.wave == FLUTE && one {
+        play_flute(mut v, dt, s, n, mut x, mut y)
     } else if p.wave >= RECORDED && one {
         if v.sample.wave != p.wave { v.sample = recording(bank, p.wave, v.pitch, v.strike) }
         let players = if p.wave == BOWED_SECTION { section_step(mut v, s) } else { s }
@@ -746,7 +750,7 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], s: Step, from: u64, to: u6
     v.gain = level
     let amp = p.amp
     if p.wave == VIOLIN || p.wave == BOWED_SECTION { amp.attack *= 1.0 + v.bow.speed }
-    if p.wave >= RECORDED && p.wave != VIOLIN { amp.release *= 1.0 - v.sample.rings }
+    if p.wave >= RECORDED && p.wave <= LAP_STEEL { amp.release *= 1.0 - v.sample.rings }
     for i in 0..n {
         let _ = v.filter.next(p.filter)
         gain += rise

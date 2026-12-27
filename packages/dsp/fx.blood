@@ -27,6 +27,15 @@ pub const DECAY_S: Range = Range { min: 0.2, max: 20.0, log: true }
 pub const PRE_MS: Range = Range { min: 0.0, max: 250.0 }
 pub const TUNE_MS: Range = Range { min: 1.0, max: 500.0, log: true }
 pub const AMP_DB: Range = Range { min: -24.0, max: 12.0 }
+pub const GATE_DB: Range = Range { min: -80.0, max: 0.0 }
+pub const GATE_RANGE_DB: Range = Range { min: 0.0, max: 80.0 }
+/// Not shorter, or a gate would close between the two halves of a low note's wave.
+pub const GATE_HOLD_MS: Range = Range { min: 10.0, max: 1000.0, log: true }
+pub const ESS_HZ: Range = Range { min: 2000.0, max: 12000.0, log: true }
+pub const ESS_DB: Range = Range { min: 0.0, max: 24.0 }
+pub const MOD_HZ: Range = Range { min: 0.02, max: 10.0, log: true }
+/// Below 0 what goes round comes back upside down.
+pub const MOD_FEEDBACK: Range = Range { min: -0.95, max: 0.95 }
 
 pub fn Range.clamp(r: Range, x: f32) -> f32 { std.f32.clamp(x, r.min, r.max) }
 
@@ -156,6 +165,25 @@ pub struct BellParams {
 @repr(C) @derive(Copy, Eq, std.Json)
 pub struct TopParams { slope: u32 = 0, hz: f32 = 16000.0 }
 
+/// A gate, after the amp and before the EQ: what is softer than the threshold loses `range_db`, once it has been so for `hold_ms`.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct GateParams { on: bool = false, threshold_db: f32 = -45.0, range_db: f32 = 60.0, attack_ms: f32 = 1.0, hold_ms: f32 = 50.0, release_ms: f32 = 150.0 }
+
+/// A de-esser, between the EQ and the compressor. It takes at most `amount_db` from what lies above `hz`, and with `listen` only
+/// that is heard.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct EssParams { on: bool = false, hz: f32 = 6000.0, threshold_db: f32 = -30.0, amount_db: f32 = 8.0, listen: bool = false }
+
+/// Saturation, after the compressor. `kind` is one of `SAT_TAPE`, `SAT_TUBE` and `SAT_CLIP`, and a `tone` of a half leaves the
+/// balance as it is.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct SatParams { on: bool = false, kind: u32 = SAT_TAPE, drive: f32 = 0.3, tone: f32 = 0.5, mix: f32 = 1.0 }
+
+/// Modulation, before the delay: `kind` is one of `CHORUS`, `FLANGER` and `PHASER`. A `sync` that is not 0 picks the length of
+/// a round from `division_name` instead of the rate.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct ModParams { on: bool = false, kind: u32 = CHORUS, rate_hz: f32 = 0.6, sync: u32 = 0, depth: f32 = 0.5, feedback: f32 = 0.0, mix: f32 = 0.5 }
+
 /// One strip's rack. The shim copies it as 32-bit words without looking inside, and automation knows a
 /// setting by the number of its word: what is new goes to the end.
 @repr(C) @derive(Copy, std.Json)
@@ -171,21 +199,25 @@ pub struct FxParams {
     amp: AmpParams = AmpParams {}
     bells: BellParams = BellParams {}
     top: TopParams = TopParams {}
+    gate: GateParams = GateParams {}
+    ess: EssParams = EssParams {}
+    sat: SatParams = SatParams {}
+    mod: ModParams = ModParams {}
 }
 
 /// What the engine gets: the rack, and what its note lengths come to at the present tempo, in
-/// milliseconds. 0 on a side that is not synced.
+/// milliseconds, and the modulation's rate. 0 for what is not synced.
 @repr(C) @derive(Copy)
-pub struct RackParams { fx: FxParams, left_ms: f32 = 0.0, right_ms: f32 = 0.0 }
+pub struct RackParams { fx: FxParams, left_ms: f32 = 0.0, right_ms: f32 = 0.0, mod_hz: f32 = 0.0 }
 
 pub fn FxParams.at_tempo(fx: FxParams, bpm: f32) -> RackParams {
-    RackParams { fx, left_ms: note_ms(fx.echo.sync_l, bpm), right_ms: if fx.echo.split { note_ms(fx.echo.sync_r, bpm) } else { 0.0 } }
+    RackParams { fx, left_ms: note_ms(fx.echo.sync_l, bpm), right_ms: if fx.echo.split { note_ms(fx.echo.sync_r, bpm) } else { 0.0 }, mod_hz: if fx.mod.sync != 0 { bpm / 60.0 / division_beats(fx.mod.sync).to_f32() } else { 0.0 } }
 }
 
 /// Whether the rack needs the memory that the engine gives a strip on demand.
-pub fn FxParams.needs_space(fx: FxParams) -> bool { fx.tune.on || fx.amp.on || fx.delay.on || fx.reverb.on }
+pub fn FxParams.needs_space(fx: FxParams) -> bool { fx.tune.on || fx.amp.on || fx.mod.on || fx.delay.on || fx.reverb.on }
 
-pub fn FxParams.synced(fx: FxParams) -> bool { fx.echo.sync_l != 0 || fx.echo.sync_r != 0 }
+pub fn FxParams.synced(fx: FxParams) -> bool { fx.echo.sync_l != 0 || fx.echo.sync_r != 0 || fx.mod.sync != 0 }
 
 /// The longest note a delay side can follow is a half: 3 seconds at the slowest tempo.
 pub const NOTES: u32 = 11
@@ -262,5 +294,9 @@ pub fn FxParams.clamped(p: FxParams) -> FxParams {
             presence_hz: BELL_HZ.clamp(p.bells.presence_hz), presence_db: EQ_DB.clamp(p.bells.presence_db), presence_q: EQ_Q.clamp(p.bells.presence_q)
         }
         top: TopParams { slope: if p.top.slope > 2 { 0 } else { p.top.slope }, hz: TOP_HZ.clamp(p.top.hz) }
+        gate: GateParams { on: p.gate.on, threshold_db: GATE_DB.clamp(p.gate.threshold_db), range_db: GATE_RANGE_DB.clamp(p.gate.range_db), attack_ms: ATTACK_MS.clamp(p.gate.attack_ms), hold_ms: GATE_HOLD_MS.clamp(p.gate.hold_ms), release_ms: RELEASE_MS.clamp(p.gate.release_ms) }
+        ess: EssParams { on: p.ess.on, hz: ESS_HZ.clamp(p.ess.hz), threshold_db: THRESHOLD_DB.clamp(p.ess.threshold_db), amount_db: ESS_DB.clamp(p.ess.amount_db), listen: p.ess.listen }
+        sat: SatParams { on: p.sat.on, kind: if p.sat.kind >= SATS { SAT_TAPE } else { p.sat.kind }, drive: UNIT.clamp(p.sat.drive), tone: UNIT.clamp(p.sat.tone), mix: UNIT.clamp(p.sat.mix) }
+        mod: ModParams { on: p.mod.on, kind: if p.mod.kind >= MODS { CHORUS } else { p.mod.kind }, rate_hz: MOD_HZ.clamp(p.mod.rate_hz), sync: if p.mod.sync >= DIVISIONS { 0 } else { p.mod.sync }, depth: UNIT.clamp(p.mod.depth), feedback: MOD_FEEDBACK.clamp(p.mod.feedback), mix: UNIT.clamp(p.mod.mix) }
     }
 }

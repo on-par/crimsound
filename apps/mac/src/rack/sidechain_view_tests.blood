@@ -1,0 +1,46 @@
+namespace daw
+
+test "the compressor and the gate choose what they listen to, in one step of undo, and refuse what cannot be" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.tracks = [new_track(.Audio, i + 1, s.session.auxes.len()) for i in 0..3u64]
+        number_tracks(mut s.session)
+        forget_history(mut s)
+        let kick = SideKey { source: s.session.tracks[0].uid }
+        update(mut s, .Rack(.Sidechain { bus: 1, gate: false, key: kick }))
+        assert s.session.tracks[1].comp_key == kick && s.session.tracks[1].gate_key == (SideKey {})
+        assert Msg.Rack(.Sidechain { bus: 1, gate: true, key: kick }).step_name(s) == .Some("Gate Sidechain")
+        // The other way round it would wait for itself: the list has it off, and a message says why.
+        let rows = s.menu_rows(.Sidechain { bus: 0, gate: true })
+        assert [r.off for r in rows] == [false, true, false] && rows[0].picked
+        update(mut s, .Rack(.Sidechain { bus: 0, gate: true, key: SideKey { source: s.session.tracks[1].uid } }))
+        assert s.session.tracks[0].gate_key == (SideKey {}) && s.message.contains("already needs")
+        assert s.menu_rows(.Sidechain { bus: 1, gate: false })[1].picked
+        update(mut s, .Do { act: .Undo })
+        assert s.session.tracks[1].comp_key == (SideKey {})
+        for units in [false, true] {
+            s.show_units = units
+            s.focus = 1
+            let plain = rack_drawn(s)
+            put_key(mut s.session, 1, units, kick)
+            // The switch for the tap takes a place that was kept for it, so nothing moves.
+            assert plain > 50 && rack_drawn(s) == plain
+        }
+    }
+}
+
+test "a sidechain can be set by name over MCP" {
+    let s = State.new()
+    s.session.tracks = [new_track(.Audio, i + 1, s.session.auxes.len()) for i in 0..2u64]
+    number_tracks(mut s.session)
+    s.session.tracks[0].name = "Kick"
+    let wish = s.setting_wish(1, "comp sidechain", .Name { text: "kick" })?
+    assert wish is .Sidechain { bus: 1, gate: false, key } && key.source == s.session.tracks[0].uid && !key.pre
+    s.session.tracks[1].comp_key = SideKey { source: s.session.tracks[0].uid }
+    let tap = s.setting_wish(1, "Comp Sidechain Tap", .Name { text: "before the fader" })?
+    assert tap is .Sidechain { key, .. } && key.pre && key.source == s.session.tracks[0].uid
+    assert s.chosen(1, .CompKey) == 1 && s.choices_of(0, .GateKey) == ["none"]
+    let off = s.setting_wish(1, "Comp Sidechain", .Name { text: "none" })?
+    assert off is .Sidechain { key, .. } && key.source == 0
+}

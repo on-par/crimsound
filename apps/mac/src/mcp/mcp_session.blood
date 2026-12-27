@@ -74,7 +74,7 @@ priv fn State.follows(s: State, bus: u64, target: Target) -> bool {
 
 /// The switches and choices, which are no `Target`.
 @derive(Copy, Eq)
-pub enum Pick { Eq, Comp, Delay, Reverb, Slope, TopSlope, Split, SyncL, SyncR, Kind, Limiter, Tune, TuneKey, TuneScale, Amp, AmpVoice, AmpCab, Gate, Ess, EssListen, Sat, SatKind, Mod, ModKind, ModSync }
+pub enum Pick { Eq, Comp, Delay, Reverb, Slope, TopSlope, Split, SyncL, SyncR, Kind, Limiter, Tune, TuneKey, TuneScale, Amp, AmpVoice, AmpCab, Gate, Ess, EssListen, Sat, SatKind, Mod, ModKind, ModSync, CompKey, CompPre, GateKey, GatePre }
 
 @derive(Copy)
 pub enum Knob { At { target: Target, range: Range }, Choice { pick: Pick } }
@@ -83,10 +83,10 @@ pub struct KnobRow { name: str, knob: Knob }
 
 priv fn picks() -> Vec<(Pick, str)> {
     [
-        (.Eq, "EQ"), (.Slope, "EQ HPF"), (.TopSlope, "EQ LPF"), (.Comp, "Comp"), (.Delay, "Delay"), (.Split, "Delay Split"), (.SyncL, "Delay Sync"), (.SyncR, "Delay Sync R")
+        (.Eq, "EQ"), (.Slope, "EQ HPF"), (.TopSlope, "EQ LPF"), (.Comp, "Comp"), (.CompKey, "Comp Sidechain"), (.CompPre, "Comp Sidechain Tap"), (.Delay, "Delay"), (.Split, "Delay Split"), (.SyncL, "Delay Sync"), (.SyncR, "Delay Sync R")
         (.Reverb, "Reverb"), (.Kind, "Reverb Kind")
         (.Amp, "Amp"), (.AmpVoice, "Amp Voice"), (.AmpCab, "Amp Cabinet")
-        (.Gate, "Gate"), (.Ess, "De-Esser"), (.EssListen, "De-Esser Listen"), (.Sat, "Saturation"), (.SatKind, "Saturation Kind")
+        (.Gate, "Gate"), (.GateKey, "Gate Sidechain"), (.GatePre, "Gate Sidechain Tap"), (.Ess, "De-Esser"), (.EssListen, "De-Esser Listen"), (.Sat, "Saturation"), (.SatKind, "Saturation Kind")
         (.Mod, "Modulation"), (.ModKind, "Modulation Kind"), (.ModSync, "Modulation Sync")
     ]
 }
@@ -120,7 +120,7 @@ pub fn State.knobs(s: State, bus: u64) -> Vec<KnobRow> {
 
 priv fn unit_of(t: Target) -> str {
     if t.kind == SEND || t.kind == LIMITER { return " dB" }
-    if t.kind == FX { return match t.param { 1 | 4 | 7 | 19 | 26 | 51 | 54 | 57 | 61 | 69 | 80 => " Hz", 2 | 5 | 8 | 11 | 15 | 50 | 52 | 55 | 58 | 63 | 64 | 70 | 71 => " dB", 12 => " to 1", 13 | 14 | 17 | 28 | 33 | 38 | 65 | 66 | 67 => " ms", 32 => " s", _ => "" } }
+    if t.kind == FX { return match t.param { 1 | 4 | 7 | 19 | 26 | 51 | 54 | 57 | 61 | 69 | 80 | 85 | 86 => " Hz", 2 | 5 | 8 | 11 | 15 | 50 | 52 | 55 | 58 | 63 | 64 | 70 | 71 => " dB", 12 => " to 1", 13 | 14 | 17 | 28 | 33 | 38 | 65 | 66 | 67 => " ms", 32 => " s", _ => "" } }
     match t.param {
         2 | 19 => " cents", 5 => " dB", 6 | 29 => " Hz", 8 | 31 => " octaves", 9 | 10 | 12 | 13 | 14 | 16 => " ms", 18 | 30 => " semitones"
         _ => if t.param < DRUMS_IX { "" } else if (t.param - DRUMS_IX) % 2 == 1 { " semitones" } else { " dB" }
@@ -129,8 +129,20 @@ priv fn unit_of(t: Target) -> str {
 
 pub fn State.knob_stands(s: State, bus: u64, t: Target, r: Range) -> f32 { if t.kind == SEND { DB_FLOOR + s.height(bus, t) * (DB_TOP - DB_FLOOR) } else { r.at(s.height(bus, t)) } }
 
+/// What a choice is between on a strip. A sidechain's sources are the session's own, without those that would have to wait for the
+/// strip.
+pub fn State.choices_of(s: State, bus: u64, p: Pick) -> Vec<str> {
+    if p != .CompKey && p != .GateKey { return choices(p) }
+    let all = ["none"]
+    for b in s.key_choices(bus) { all.push(s.strip(b).name.clone()) }
+    all
+}
+
+priv fn State.key_choices(s: State, bus: u64) -> Vec<u64> { [b for b in s.session.key_sources(bus) if s.session.key_refused(bus, b).is_none()] }
+
 pub fn choices(p: Pick) -> Vec<str> {
     match p {
+        .CompPre | .GatePre => ["after the fader", "before the fader"]
         .Slope | .TopSlope => ["off", "12 dB", "24 dB"]
         .Kind => [reverb_name(i) for i in 0..REVERBS]
         .TuneKey => [key_name(i) for i in 0..12u32]
@@ -147,7 +159,14 @@ pub fn choices(p: Pick) -> Vec<str> {
 
 pub fn State.chosen(s: State, bus: u64, p: Pick) -> u64 {
     let fx = s.strip(bus).fx
+    let key = s.strip(bus).key(p == .GateKey || p == .GatePre)
     let on = match p {
+        .CompPre | .GatePre => key.pre
+        .CompKey | .GateKey => {
+            let all = s.key_choices(bus)
+            for i in 0..all.len() { if s.strip(all[i]).uid == key.source { return i + 1 } }
+            false
+        }
         .Slope => return fx.cut.slope.to_u64(), .TopSlope => return fx.top.slope.to_u64(), .Kind => return fx.room.kind.to_u64(), .SyncL => return fx.echo.sync_l.to_u64(), .SyncR => return fx.echo.sync_r.to_u64()
         .TuneKey => return fx.tune.key.to_u64(), .TuneScale => return fx.tune.scale.to_u64(), .Tune => fx.tune.on
         .AmpVoice => return fx.amp.voice.to_u64(), .AmpCab => return fx.amp.cab.to_u64(), .Amp => fx.amp.on
@@ -160,6 +179,10 @@ pub fn State.chosen(s: State, bus: u64, p: Pick) -> u64 {
 
 priv fn State.choose_wish(s: State, bus: u64, p: Pick, n: u64) -> Wish {
     if p == .Limiter { return .Limiter { params: LimiterParams { on: n == 1, ..s.session.limiter } } }
+    let gate = p == .GateKey || p == .GatePre
+    let key = s.strip(bus).key(gate)
+    if p == .CompPre || p == .GatePre { return .Sidechain { bus, gate, key: SideKey { pre: n == 1, ..key } } }
+    if p == .CompKey || p == .GateKey { return .Sidechain { bus, gate, key: SideKey { source: if n == 0 { 0 } else { s.strip(s.key_choices(bus)[n - 1]).uid }, pre: key.pre } } }
     let fx = s.strip(bus).fx
     match p {
         .Eq => fx.eq.on = n == 1, .Comp => fx.comp.on = n == 1, .Delay => fx.delay.on = n == 1, .Reverb => fx.reverb.on = n == 1, .Split => fx.echo.split = n == 1
@@ -168,7 +191,7 @@ priv fn State.choose_wish(s: State, bus: u64, p: Pick, n: u64) -> Wish {
         .Amp => fx.amp.on = n == 1, .AmpVoice => fx.amp.voice = n.to_u32(), .AmpCab => fx.amp.cab = n.to_u32()
         .Gate => fx.gate.on = n == 1, .Ess => fx.ess.on = n == 1, .EssListen => fx.ess.listen = n == 1, .Sat => fx.sat.on = n == 1, .Mod => fx.mod.on = n == 1
         .SatKind => fx.sat.kind = n.to_u32(), .ModKind => fx.mod.kind = n.to_u32(), .ModSync => fx.mod.sync = n.to_u32()
-        .Limiter => {}
+        .Limiter | .CompKey | .CompPre | .GateKey | .GatePre => {}
     }
     .Effects { bus, fx }
 }
@@ -182,7 +205,7 @@ priv fn State.settings_said(s: State, bus: u64) -> str {
                 out.push("${k.name}: ${mcp_number(s.knob_stands(bus, target, range).to_f64())}$unit, from ${mcp_number(range.min.to_f64())} to ${mcp_number(range.max.to_f64())}${if s.follows(bus, target) { ", moved by automation" } else { "" }}\n")
             }
             .Choice { pick } => {
-                let all = choices(pick)
+                let all = s.choices_of(bus, pick)
                 out.push("${k.name}: ${all[std.num.min(s.chosen(bus, pick), all.len() - 1)]}, one of ${std.text.join(all, ", ")}\n")
             }
         }
@@ -204,7 +227,7 @@ pub fn State.setting_wish(s: State, bus: u64, setting: str, value: McpValue) -> 
                 return .Setting { bus, target, height: range.ratio(v) }
             }
             .Choice { pick } => {
-                let all = choices(pick)
+                let all = s.choices_of(bus, pick)
                 if value is .Name { text } { for i in 0..all.len() { if same_name(all[i], text) { return s.choose_wish(bus, pick, i) } } }
                 fail BadCall { why: "${k.name} is one of ${std.text.join(all, ", ")}." }
             }

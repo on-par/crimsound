@@ -1,0 +1,77 @@
+/// Sidechains: the compressor and the gate of a strip may listen to a track or a group instead of the strip itself.
+///
+/// A strip names what it listens to by its `uid`, so nothing changes when tracks move or are grouped. What is listened to is
+/// rendered first, so a strip cannot listen to one that waits for it. `tidy_groups` drops what became impossible.
+namespace daw
+
+/// `source` is the `uid` of a track or a group, or 0 for none. `pre` taps it before its fader and mute, so that a track that is
+/// not heard can still be listened to.
+@derive(Copy, Eq, std.Json)
+pub struct SideKey { source: u64 = 0, pre: bool = false }
+
+/// What the compressor of a strip listens to, or its gate.
+pub fn Track.key(t: Track, gate: bool) -> SideKey { if gate { t.gate_key } else { t.comp_key } }
+
+pub fn Track.set_key(mut t: Track, gate: bool, key: SideKey) { if gate { t.gate_key = key } else { t.comp_key = key } }
+
+/// The bus of a track or a group.
+pub fn Session.bus_of(s: Session, uid: u64) -> Option<u64> {
+    if uid == 0 { return .None }
+    for i in 0..s.tracks.len() { if s.tracks[i].uid == uid { return .Some(i) } }
+    for g in 0..s.groups.len() { if s.groups[g].uid == uid { return .Some(GROUP_BUS + g) } }
+    .None
+}
+
+/// Whether `bus` can only be rendered after `other`: it listens to it, or is the group it goes through, or waits for one that does.
+pub fn Session.waits_for(s: Session, bus: u64, other: u64) -> bool {
+    let seen: Vec<u64> = [bus]
+    let at: u64 = 0
+    while at < seen.len() {
+        let b = seen[at]
+        at += 1
+        let first = [s.bus_of(s.strip(b).comp_key.source), s.bus_of(s.strip(b).gate_key.source)]
+        let next: Vec<u64> = []
+        for k in first { if k is .Some(x) { next.push(x) } }
+        if is_group(b) { for i in 0..s.tracks.len() { if s.through(i) == .Some(b - GROUP_BUS) { next.push(i) } } }
+        for x in next {
+            if x == other { return true }
+            if !seen.contains(x) { seen.push(x) }
+        }
+    }
+    false
+}
+
+/// Why a strip cannot listen to another one, or nothing.
+pub fn Session.key_refused(s: Session, bus: u64, source: u64) -> Option<str> {
+    if bus == source { return .Some("A strip hears itself anyway") }
+    if source >= AUX_BUS && !is_group(source) { return .Some("Only a track or a group can be listened to") }
+    if (bus < AUX_BUS || is_group(bus)) && s.waits_for(source, bus) { return .Some("${s.strip(source).name} already needs ${s.strip(bus).name} first") }
+    .None
+}
+
+/// All tracks and groups that a strip can be offered to listen to.
+pub fn Session.key_sources(s: Session, bus: u64) -> Vec<u64> { [b for b in s.buses() if (b < AUX_BUS || is_group(b)) && b != bus] }
+
+/// Drops sidechains whose source is gone, or whose source has come to wait for the strip, as when a track that listens to a group
+/// is put into it.
+pub fn tidy_keys(mut s: Session) {
+    let kept: Vec<(u64, bool, SideKey)> = []
+    for bus in s.buses() {
+        for gate in [false, true] {
+            let key = s.strip(bus).key(gate)
+            if key == (SideKey {}) { continue }
+            put_key(mut s, bus, gate, SideKey {})
+            if key.source != 0 { kept.push((bus, gate, key)) }
+        }
+    }
+    for (bus, gate, key) in kept {
+        if s.bus_of(key.source) is .Some(source) { if s.key_refused(bus, source).is_none() { put_key(mut s, bus, gate, key) } }
+    }
+}
+
+pub fn put_key(mut s: Session, bus: u64, gate: bool, key: SideKey) {
+    if bus == MASTER_BUS { s.master.set_key(gate, key) }
+    else if is_group(bus) { s.groups[bus - GROUP_BUS].set_key(gate, key) }
+    else if bus >= AUX_BUS { s.auxes[bus - AUX_BUS].set_key(gate, key) }
+    else { s.tracks[bus].set_key(gate, key) }
+}

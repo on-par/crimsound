@@ -191,6 +191,13 @@ void daw_audio_set_send(uint32_t bus, uint32_t aux, float gain, uint32_t pre);
 // master. Either way it is heard when the group is soloed. While it plays, a change of route crossfades.
 void daw_audio_set_route(uint32_t track, uint32_t group, uint32_t through);
 void daw_audio_set_fx(uint32_t bus, const void *params);
+// What a bus's compressor or gate listens to instead of its own sound: a track or a group, before or after its fader, or
+// DAW_NO_KEY. Sources are rendered first. One that waits for its own listener cannot be: it is logged and left out.
+#define DAW_KEY_COMP 0
+#define DAW_KEY_GATE 1
+#define DAW_KEYS 2
+#define DAW_NO_KEY UINT32_MAX
+void daw_audio_set_key(uint32_t bus, uint32_t key, uint32_t source, uint32_t pre);
 // Gives a bus the memory its delay and reverb need. Call it before switching either on.
 int32_t daw_audio_prepare_space(uint32_t bus);
 // Peaks are the maximum since the previous call for the same meter.

@@ -250,13 +250,23 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 ## Labs
 
-**Settings > Labs...** has features that are not finished, each with a switch that is off at first: composing by talking or typing, composing from paired devices, a server for AI programs (MCP), tempo changes, and drum kits. While one is off, it has no menu item, shortcut or control. A project that already uses one plays as it should either way.
+**Settings > Labs...** has features that are not finished, each with a switch that is off at first: composing by talking or typing, composing from paired devices, a server for AI programs (MCP), tempo changes, drum kits, and auto-tuning. While one is off, it has no menu item, shortcut or control. A project that already uses one plays as it should either way.
 
 ## Tempo changes (Labs)
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
 
-The project format is at version 9. A project says the lowest version that has all it holds: 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 10. A project says the lowest version that has all it holds: 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+
+## Auto-tuning (Labs)
+
+With **Labs > Auto-tuning** on, the rack of an audio track has a page **Tune** beside **Effects**. It moves a voice, or any instrument that plays one note at a time, to the nearest note of a scale. It comes before the EQ.
+
+- **Amount** is how much of the way to the note it goes: 0 % changes nothing, 100 % is exactly on it. **Speed** is how long it takes, from 1 to 500 ms: slow keeps vibrato and slides, 1 ms is the robot voice. **Gentle**, **Tight** and **Robot** set both. Both can be automated.
+- **Chromatic** tunes to the nearest of all twelve notes. **Major** and **Minor** (natural) only use the notes of the key picked below them.
+- While it is on and the track plays, or you sing into it with monitoring, the page shows the pitch and the note it goes to. After about four seconds of singing it says which key that sounds like, and **Use** sets it. **Listen Again** starts over. A key and its relative, such as C major and A minor, have the same notes, so either tunes the same.
+
+It finds pitches from 70 to 1200 Hz, and leaves chords, breath and consonants as they are. Large shifts change the colour of a voice a little. It makes the track 11 ms late, which the other tracks wait for, and which you hear when you monitor through it.
 
 ## Compose (Labs)
 

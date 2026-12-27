@@ -8,7 +8,7 @@
 //   sends -> rack -> inserts -> fader, pan -> wait -> master
 //   master -> rack -> inserts -> fader -> limiter -> loudness -> output
 //
-// The waits make up for what plugins delay on the paths beside them (delays.c).
+// The waits make up for what racks and plugins delay on the paths beside them (delays.c).
 #include "internal.h"
 #include <math.h>
 #include <stdlib.h>
@@ -33,7 +33,7 @@ typedef struct {
 } Bus;
 
 typedef struct {
-    _Atomic float peak[2], rms[2], reduction;
+    _Atomic float peak[2], rms[2], reduction, pitch, note;
     float mean_sq[2]; // writer thread only
 } Meter;
 
@@ -125,7 +125,11 @@ static void run_rack(uint32_t bus, const Clock *c, uint32_t lag, const Autos *au
         if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
         else raise_peak(&meters[bus].reduction, reduction);
     }
-    plugins_run(bus, c, lag, autos, l, r, n);
+    float pitch, note;
+    daw_dsp_pitch(b->state, &pitch, &note);
+    atomic_store_explicit(&meters[bus].pitch, pitch, memory_order_relaxed);
+    atomic_store_explicit(&meters[bus].note, note, memory_order_relaxed);
+    plugins_run(bus, c, lag + plan_now()->racks[bus], autos, l, r, n);
 }
 
 // Blood keeps something per thread, which is allocated on its first use there. The device's thread does
@@ -172,8 +176,18 @@ static void run_strip(Bus *b, const PluginTime *now, float *l, float *r, float a
 }
 
 float buses_master_gain(void) { return GET(buses[DAW_BUS_MASTER].gain); }
+
+// Without its space a rack does not tune, so it delays nothing.
+uint32_t buses_latency(uint32_t bus) {
+    if (!atomic_load(&buses[bus].space)) return 0;
+    uint32_t params[MAX_PARAM_WORDS];
+    for (uint32_t i = 0; i < param_words; i++) params[i] = GET(buses[bus].params[i]);
+    return daw_dsp_latency(params);
+}
+
 // How late the signal is behind a bus's inserts, if it was `lag` late before them.
 static uint32_t after_slots(const Plan *plan, uint32_t bus, uint32_t lag) {
+    lag += plan->racks[bus];
     for (uint32_t s = 0; s < DAW_INSERTS; s++) lag += plan->slots[bus][s];
     return lag;
 }
@@ -396,7 +410,9 @@ void daw_audio_set_fx(uint32_t bus, const void *params) {
     if (!valid("fx.set", bus, DAW_BUSES)) return;
     uint32_t words[MAX_PARAM_WORDS];
     memcpy(words, params, param_words * 4);
+    uint32_t was = buses_latency(bus);
     for (uint32_t i = 0; i < param_words; i++) atomic_store_explicit(&buses[bus].params[i], words[i], memory_order_relaxed);
+    if (buses_latency(bus) != was) plan_update();
 }
 
 int32_t daw_audio_prepare_space(uint32_t bus) {
@@ -404,7 +420,7 @@ int32_t daw_audio_prepare_space(uint32_t bus) {
     if (atomic_load(&buses[bus].space)) return 0;
     float *fresh = alloc_touched(space_len * sizeof(float));
     if (!fresh) {
-        daw_log("error", "fx.space", DAW_ERR_NO_MEMORY, "no room for delay and reverb lines");
+        daw_log("error", "fx.space", DAW_ERR_NO_MEMORY, "no room for the lines of the tuning, delay and reverb");
         return DAW_ERR_NO_MEMORY;
     }
     atomic_store_explicit(&buses[bus].space, fresh, memory_order_release);
@@ -420,4 +436,6 @@ void daw_audio_take_levels(uint32_t meter, DawLevels *out) {
     out->rms_l = GET(m->rms[0]);
     out->rms_r = GET(m->rms[1]);
     out->reduction_db = atomic_exchange(&m->reduction, 0.0f);
+    out->pitch = atomic_exchange(&m->pitch, 0.0f);
+    out->note = atomic_exchange(&m->note, 0.0f);
 }

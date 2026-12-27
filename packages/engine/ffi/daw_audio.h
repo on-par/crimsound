@@ -86,6 +86,7 @@ typedef struct {
 typedef struct {
     float peak_l, peak_r, rms_l, rms_r;
     float reduction_db; // most compressor gain reduction since the previous call
+    float pitch, note;  // what the tuning heard last since then and moves it to, as MIDI notes, or 0
 } DawLevels;
 
 // A take as captured, or audio that was loaded. `id` names the source that holds its samples.

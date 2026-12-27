@@ -1,0 +1,195 @@
+namespace daw
+
+/// Something like a voice: ten harmonics on a pitch that a function gives as a MIDI note, second by second.
+priv fn voice(seconds: f32, pitch: |f32| -> f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let turn: f64 = 0.0
+    for i in 0..(seconds * 48000.0).to_u64() {
+        turn += 440.0 * std.f64.pow(2.0, (pitch(i.to_f32() / 48000.0) - 69.0).to_f64() / 12.0) / SAMPLE_RATE
+        turn -= std.f64.floor(turn)
+        let x: f64 = 0.0
+        for k in 1..11u64 { x += std.f64.sin(turn * k.to_f64() * 6.283185307179586) / k.to_f64() }
+        out.push(x.to_f32() * 0.2)
+    }
+    out
+}
+
+/// What comes out, in blocks as the engine has them, and how it ended.
+priv fn tuned(p: TuneParams, x: Vec<f32>) -> (Vec<f32>, TuneState) {
+    let s = TuneState {}
+    // What an earlier use left there must not be heard.
+    let line = Vec.filled<f32>(TUNE_LEN, 0.7)
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < x.len() {
+        let to = std.num.min(at + 480, x.len())
+        let l: Vec<f32> = [x[i] for i in at..to]
+        let r = l.clone()
+        run_tune(mut s, p, mut line, mut l, mut r)
+        assert l == r
+        for v in l { out.push(v) }
+        at = to
+    }
+    (out, s)
+}
+
+/// The pitch at the end of a sound, as a MIDI note.
+priv fn pitch_of(x: Vec<f32>) -> f32 {
+    let (_, s) = tuned(TuneParams { on: true, amount: 0.0 }, x)
+    s.pitch
+}
+
+priv fn most_step(x: Vec<f32>, from: u64) -> f32 {
+    let most: f32 = 0.0
+    for i in from..x.len() { most = std.f32.max(most, (x[i] - x[i - 1]).abs()) }
+    most
+}
+
+priv const HARD: TuneParams = TuneParams { on: true, speed_ms: 1.0 }
+
+test "a pitch is found to a few cents, from a low voice to a high one" {
+    for note in [39.0f32, 45.3, 52.0, 60.4, 67.0, 74.7, 81.0] {
+        assert (pitch_of(voice(0.3, |_t| note)) - note).abs() < 0.04
+        assert (pitch_of([v for v in tone(440.0 * std.f64.pow(2.0, (note - 69.0).to_f64() / 12.0), 0.3, 14400)]) - note).abs() < 0.04
+    }
+}
+
+test "a note that is off is moved to the nearest one" {
+    for (sung, note) in [(45.35f32, 45.0f32), (57.7, 58.0), (69.4, 69.0), (76.6, 77.0)] {
+        let x = voice(1.0, |_t| sung)
+        let (y, _) = tuned(HARD, x)
+        assert (pitch_of(y) - note).abs() < 0.04
+        // As loud as it was, and without clicks.
+        assert (peak_of(y, 9600) / peak_of(x, 9600) - 1.0).abs() < 0.15
+        assert most_step(y, 9600) < most_step(x, 9600) * 1.3
+    }
+}
+
+test "the amount is how much of the way it goes" {
+    let x = voice(1.0, |_t| 60.4)
+    for (amount, note) in [(0.0f32, 60.4f32), (0.5, 60.2), (1.0, 60.0)] {
+        let (y, _) = tuned(TuneParams { amount, ..HARD }, x)
+        assert (pitch_of(y) - note).abs() < 0.04
+    }
+}
+
+test "the speed is how long it takes" {
+    let x = voice(0.4, |_t| 60.4)
+    let (_, slow) = tuned(TuneParams { speed_ms: 400.0, ..HARD }, x)
+    let (_, fast) = tuned(TuneParams { speed_ms: 20.0, ..HARD }, x)
+    assert slow.shift < -0.1 && slow.shift > -0.3 && (fast.shift + 0.4).abs() < 0.04
+}
+
+/// How far apart, in semitones, the pitches are that are left of a vibrato over 0.6 of them.
+priv fn vibrato_left(p: TuneParams) -> f32 {
+    let (y, _) = tuned(p, voice(1.5, |t| 60.0 + 0.3 * std.f32.sin(t * 5.5 * 6.2831853)))
+    let (low, high) = (200.0f32, 0.0f32)
+    for k in 0..12u64 {
+        let from = 40000 + k * 1700
+        let part: Vec<f32> = [y[i] for i in from..from + 2200]
+        let n = pitch_of(part)
+        low = std.f32.min(low, n)
+        high = std.f32.max(high, n)
+    }
+    high - low
+}
+
+test "a slow speed leaves a vibrato alone that a fast one flattens" {
+    let (natural, hard) = (vibrato_left(TuneParams { on: true, speed_ms: 300.0 }), vibrato_left(HARD))
+    assert natural > 0.35 && hard < natural * 0.6
+}
+
+test "a scale moves a note outside it to one inside" {
+    // C sharp, a little high.
+    let x = voice(0.8, |_t| 61.2)
+    for (key, scale, note) in [(0u32, CHROMATIC, 61.0f32), (0, MAJOR, 62.0), (0, MINOR, 62.0), (2, MAJOR, 61.0), (8, MAJOR, 61.0)] {
+        let (y, _) = tuned(TuneParams { key, scale, ..HARD }, x)
+        assert (pitch_of(y) - note).abs() < 0.05
+    }
+    let major: Vec<u64> = [n for n in 60..72u64 if (TuneParams { scale: MAJOR }).has_note(n.to_i32())]
+    let minor: Vec<u64> = [n for n in 57..69u64 if (TuneParams { key: 9, scale: MINOR }).has_note(n.to_i32())]
+    assert major == [60, 62, 64, 65, 67, 69, 71] && minor == [57, 59, 60, 62, 64, 65, 67]
+}
+
+test "a pitch between two notes does not flutter" {
+    let p = TuneParams { on: true }
+    assert p.note_for(60.55, 0.0) == 61.0 && p.note_for(60.55, 60.0) == 60.0 && p.note_for(60.7, 60.0) == 61.0
+    // One that a new key does not have is let go.
+    assert (TuneParams { scale: MAJOR, ..p }).note_for(61.1, 61.0) == 62.0
+}
+
+test "what needs no tuning, and what has no pitch, is only late" {
+    let seed: u32 = 1
+    let hiss: Vec<f32> = []
+    for _ in 0..48000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        hiss.push((seed >> 8).to_f32() / 16777216.0 - 0.5)
+    }
+    let (y, s) = tuned(HARD, hiss)
+    assert s.pitch == 0.0
+    let (z, _) = tuned(TuneParams { amount: 0.0, ..HARD }, voice(1.0, |_t| 60.4))
+    let sung = voice(1.0, |_t| 60.4)
+    let lag = TUNE_LAG.to_u64()
+    for i in 2000..48000 { assert z[i] == sung[i - lag] }
+    // Hiss may look like a pitch for a moment, so it may move a little, but nothing is lost.
+    assert (rms(y) / rms(hiss) - 1.0).abs() < 0.1
+    let (quiet, _) = tuned(HARD, Vec.filled<f32>(9600, 0.0))
+    assert peak_of(quiet, 0) == 0.0
+}
+
+priv fn rms(x: Vec<f32>) -> f32 {
+    let sum: f32 = 0.0
+    for i in 2000..x.len() { sum += x[i] * x[i] }
+    std.f32.sqrt(sum / (x.len() - 2000).to_f32())
+}
+
+test "off it changes nothing, and it goes on and off without a click" {
+    let x = voice(0.5, |_t| 57.3)
+    let (same, _) = tuned(TuneParams {}, x)
+    assert same == x
+    let s = TuneState {}
+    let line = Vec.filled<f32>(TUNE_LEN, 0.0)
+    let out: Vec<f32> = []
+    for b in 0..50u64 {
+        let l: Vec<f32> = [x[i] for i in b * 480..(b + 1) * 480]
+        let r = l.clone()
+        run_tune(mut s, TuneParams { on: b >= 10 && b < 35, ..HARD }, mut line, mut l, mut r)
+        for v in l { out.push(v) }
+    }
+    assert most_step(out, 1) < most_step(x, 1) * 1.6
+    assert s.at == 0
+    for i in 20000..24000 { assert out[i] == x[i] }
+}
+
+test "a glide over an octave stays sound" {
+    for p in [HARD, TuneParams { scale: MINOR, key: 3, ..HARD }] {
+        let x = voice(1.5, |t| 48.0 + t * 16.0)
+        let (y, _) = tuned(p, x)
+        assert peak_of(y, 2000) < peak_of(x, 0) * 1.3 && rms(y) > rms(x) * 0.85
+        assert most_step(y, 2000) < most_step(x, 1) * 1.5
+    }
+}
+
+/// So many seconds of each note.
+priv fn tally(notes: Vec<(f32, f32)>) -> NoteTally {
+    let t = NoteTally {}
+    for (note, seconds) in notes { t.hear(note, seconds) }
+    t
+}
+
+test "the key is found from what is sung" {
+    // A tune in C, the same in E flat, and one in A minor.
+    let tune: Vec<(f32, f32)> = [(60.0, 3.0), (62.1, 1.0), (63.9, 2.0), (65.0, 1.0), (67.2, 2.5), (69.0, 1.0), (71.0, 0.5), (72.0, 2.0)]
+    assert tally(tune).key() == .Some((0u32, MAJOR))
+    assert tally([(n + 3.0, d) for (n, d) in tune]).key() == .Some((3u32, MAJOR))
+    assert tally([(57.0, 3.0), (59.0, 0.7), (60.0, 2.0), (62.0, 1.0), (64.0, 2.5), (65.0, 0.8), (67.0, 0.6), (69.0, 2.0)]).key() == .Some((9u32, MINOR))
+}
+
+test "too little, or a single note, has no key, and old notes fade" {
+    assert NoteTally {}.key() == .None
+    assert tally([(60.0, 0.5), (64.0, 0.5), (67.0, 0.5), (62.0, 0.5)]).key() == .None
+    assert tally([(60.0, 30.0), (0.0, 30.0)]).key() == .None
+    let t = tally([(60.0, 80.0)])
+    for _ in 0..100 { t.hear(61.0, 1.0) }
+    assert t.total() <= 90.0 && t.seconds[0] < 45.0
+}

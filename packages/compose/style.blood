@@ -56,15 +56,26 @@ priv fn repeat_chord(keys: Vec<u32>, c: ChordAt, from: u64, step: u64, len: u64,
     }
 }
 
-/// `octave` is that of the hand or, in a bass, of the lowest note; without one it is what suits the style.
-pub fn play_chords(chords: Vec<ChordAt>, style: str, octave: Option<f64>, velocity: f64, mut out: Vec<Note>) {
-    let how = std.text.lower(style).trim().replace("_", "-").replace(" ", "-")
+/// What of a chord is chosen with an eye to those around it: the keys that are held, and in a bass, whose only key is its
+/// root, the pitch class of the root that comes next.
+pub struct Hand { keys: Vec<u32>, next: i32 = 0 }
+
+priv fn style_key(style: str) -> str { std.text.lower(style).trim().replace("_", "-").replace(" ", "-") }
+
+/// The hands for chords, the first near the keys held `before`. `octave` is that of the hand or, in a bass, of the lowest
+/// note; without one it is what suits the style.
+pub fn hands_of(chords: Vec<ChordAt>, style: str, octave: Option<f64>, held: Vec<u32>) -> Vec<Hand> {
+    let how = style_key(style)
     let low = how.contains("bass") || how == "root" || how == "walk"
     let up = std.f64.clamp(std.f64.round(octave ?? if low { 2.0 } else { 4.0 }), 0.0, 8.0).to_i32()
-    if low { return play_bass(chords, how, (up + 1) * 12, velocity, mut out) }
-    let before: Vec<u32> = []
+    let out: Vec<Hand> = []
+    let before = held.clone()
     for i in 0..chords.len() {
         let c = chords[i]
+        if low {
+            out.push(Hand { keys: [std.num.clamp((up + 1) * 12 + c.chord.bass, 0, 127).to_u32()], next: chords[(i + 1) % chords.len()].chord.bass })
+            continue
+        }
         let keys = voice(c.chord, before, (up + 1) * 12 + 4)
         before = keys.clone()
         if c.chord.bass != c.chord.root {
@@ -73,62 +84,73 @@ pub fn play_chords(chords: Vec<ChordAt>, style: str, octave: Option<f64>, veloci
             while bass > 0 && bass % 12 != c.chord.bass { bass -= 1 }
             if keys[0].to_i32() % 12 != c.chord.bass { keys.push(bass.to_u32()) }
         }
-        if how.starts_with("arp") {
-            let step = if how.contains("fast") { PPQ / 4 } else { PPQ / 2 }
-            // An octave more on top, so that a triad fills a bar.
-            let line = keys.clone()
-            if keys[0] + 12 < 128 { line.push(keys[0] + 12) }
-            if how.contains("down") && !how.contains("up") { line.reverse() }
-            if how.contains("updown") || how.contains("up-down") { 
-                let top = line.len() - 1
-                for k in 1..top { line.push(line[top - k]) }
-            }
-            let at: u64 = 0
-            let n: u64 = 0
-            while at < c.len {
-                out.push(Note { start: c.at + at, len: std.num.min(step, c.len - at), pitch: line[n % line.len()], velocity: std.f64.clamp(if at % PPQ == 0 { velocity } else { velocity * 0.85 }, 1.0, 127.0).to_u32() })
-                at += step
-                n += 1
-            }
-            continue
-        }
-        match how {
-            "pulse" | "eighths" => repeat_chord(keys, c, 0, PPQ / 2, PPQ / 2 - PPQ / 12, velocity, mut out)
-            "quarters" => repeat_chord(keys, c, 0, PPQ, PPQ - PPQ / 8, velocity, mut out)
-            "offbeat" => repeat_chord(keys, c, PPQ / 2, PPQ, PPQ / 3, velocity, mut out)
-            "stabs" => {
-                // The first beat, the "and" of the second and the fourth.
-                for at in [0u64, PPQ * 3 / 2, PPQ * 3] { if at < c.len { for k in keys { out.push(Note { start: c.at + at, len: std.num.min(PPQ / 4, c.len - at), pitch: k, velocity: velocity.to_u32() }) } } }
-            }
-            "strum" => for k in 0..keys.len() {
-                let late = std.num.min(k * PPQ / 32, c.len / 2)
-                out.push(Note { start: c.at + late, len: c.len - late, pitch: keys[k], velocity: velocity.to_u32() })
-            }
-            _ => repeat_chord(keys, c, 0, c.len, c.len, velocity, mut out)
-        }
+        out.push(Hand { keys })
     }
+    out
 }
 
-priv fn play_bass(chords: Vec<ChordAt>, how: str, octave: i32, velocity: f64, mut out: Vec<Note>) {
-    for i in 0..chords.len() {
-        let c = chords[i]
-        let root = octave + c.chord.bass
-        let next = octave + chords[(i + 1) % chords.len()].chord.bass
-        let fifth = root + if c.chord.tones.contains(6) { 6 } else if c.chord.tones.contains(8) { 8 } else { 7 }
-        let step = if how.contains("eighth") || how.contains("octave") { PPQ / 2 } else if how.contains("walk") { PPQ } else { c.len }
+pub fn play_chords(chords: Vec<ChordAt>, style: str, octave: Option<f64>, velocity: f64, mut out: Vec<Note>) {
+    let hands = hands_of(chords, style, octave, [])
+    for i in 0..chords.len() { play_hand(chords[i], hands[i], style, velocity, mut out) }
+}
+
+/// One chord as the hand plays it. It depends on nothing but what is given.
+pub fn play_hand(c: ChordAt, hand: Hand, style: str, velocity: f64, mut out: Vec<Note>) {
+    let how = style_key(style)
+    let keys = hand.keys.clone()
+    if how.contains("bass") || how == "root" || how == "walk" { return play_bass(c, keys[0].to_i32(), hand.next, how, velocity, mut out) }
+    if how.starts_with("arp") {
+        let step = if how.contains("fast") { PPQ / 4 } else { PPQ / 2 }
+        // An octave more on top, so that a triad fills a bar.
+        let line = keys.clone()
+        if keys[0] + 12 < 128 { line.push(keys[0] + 12) }
+        if how.contains("down") && !how.contains("up") { line.reverse() }
+        if how.contains("updown") || how.contains("up-down") {
+            let top = line.len() - 1
+            for k in 1..top { line.push(line[top - k]) }
+        }
         let at: u64 = 0
         let n: u64 = 0
         while at < c.len {
-            let key = root
-            if how.contains("octave") && n % 2 == 1 { key = root + 12 }
-            if how.contains("walk") {
-                let third = root + if c.chord.tones.contains(3) { 3 } else { 4 }
-                key = match n % 4 { 0 => root, 1 => third, 2 => fifth, _ => if next > root { next - 1 } else { next + 1 } }
-            }
-            let left = c.len - at
-            out.push(Note { start: c.at + at, len: std.num.min(if step > PPQ { left } else { step * 9 / 10 }, left), pitch: std.num.clamp(key, 0, 127).to_u32(), velocity: std.f64.clamp(if n == 0 { velocity } else { velocity * 0.88 }, 1.0, 127.0).to_u32() })
+            out.push(Note { start: c.at + at, len: std.num.min(step, c.len - at), pitch: line[n % line.len()], velocity: std.f64.clamp(if at % PPQ == 0 { velocity } else { velocity * 0.85 }, 1.0, 127.0).to_u32() })
             at += step
             n += 1
         }
+        return
+    }
+    match how {
+        "pulse" | "eighths" => repeat_chord(keys, c, 0, PPQ / 2, PPQ / 2 - PPQ / 12, velocity, mut out)
+        "quarters" => repeat_chord(keys, c, 0, PPQ, PPQ - PPQ / 8, velocity, mut out)
+        "offbeat" => repeat_chord(keys, c, PPQ / 2, PPQ, PPQ / 3, velocity, mut out)
+        "stabs" => {
+            // The first beat, the "and" of the second and the fourth.
+            for at in [0u64, PPQ * 3 / 2, PPQ * 3] { if at < c.len { for k in keys { out.push(Note { start: c.at + at, len: std.num.min(PPQ / 4, c.len - at), pitch: k, velocity: velocity.to_u32() }) } } }
+        }
+        "strum" => for k in 0..keys.len() {
+            let late = std.num.min(k * PPQ / 32, c.len / 2)
+            out.push(Note { start: c.at + late, len: c.len - late, pitch: keys[k], velocity: velocity.to_u32() })
+        }
+        _ => repeat_chord(keys, c, 0, c.len, c.len, velocity, mut out)
+    }
+}
+
+/// `after` is the pitch class of the next root.
+priv fn play_bass(c: ChordAt, root: i32, after: i32, how: str, velocity: f64, mut out: Vec<Note>) {
+    let next = root - c.chord.bass + after
+    let fifth = root + if c.chord.tones.contains(6) { 6 } else if c.chord.tones.contains(8) { 8 } else { 7 }
+    let step = if how.contains("eighth") || how.contains("octave") { PPQ / 2 } else if how.contains("walk") { PPQ } else { c.len }
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < c.len {
+        let key = root
+        if how.contains("octave") && n % 2 == 1 { key = root + 12 }
+        if how.contains("walk") {
+            let third = root + if c.chord.tones.contains(3) { 3 } else { 4 }
+            key = match n % 4 { 0 => root, 1 => third, 2 => fifth, _ => if next > root { next - 1 } else { next + 1 } }
+        }
+        let left = c.len - at
+        out.push(Note { start: c.at + at, len: std.num.min(if step > PPQ { left } else { step * 9 / 10 }, left), pitch: std.num.clamp(key, 0, 127).to_u32(), velocity: std.f64.clamp(if n == 0 { velocity } else { velocity * 0.88 }, 1.0, 127.0).to_u32() })
+        at += step
+        n += 1
     }
 }

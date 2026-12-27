@@ -248,10 +248,17 @@ In the piano roll, **Draw** adds a note of the last used length where you click 
 
 - **Grid** goes from 1/1 to 1/64, with triplets and dotted values, or follows the zoom. Shift moves and draws without it.
 - **Quantize** moves the starts of the selected notes, or of all if none is selected, to the grid. The Grid panel has its strength and swing; 100% swing is a triplet's feel.
-- **Scale Lock** keeps drawn and moved notes to a scale and darkens the rows outside it. The grid, quantizing and the scale are saved with the project.
+- **Scale Lock** keeps drawn and moved notes to a scale and darkens the rows outside it. With **Key of the song** in its list it takes the song's key, and goes with it. The grid, quantizing and the scale are saved with the project.
+- **Fit to chords** moves the selected notes, or all if none is selected, to the nearest note of the [chord track](#key-and-chords), and between the beats also to one of the key.
 - The lane below shows velocities, the pedal, mod wheel, pitch bend or pressure. Drag across velocities to draw a ramp; drag one of several selected notes to change them together, or with Option to draw a ramp over the selected ones alone. In the other lanes click or drag to add points on the grid, drag a point to move it, double-click it to delete it, and drag with Option to rub points out.
 - Scroll with the wheel or two fingers, zoom in time with Command and in pitch with Option held. **View** has the same as buttons, and **Fit clip**.
 - **Follow** pages along with the playhead. It rests while you drag, and once you scroll away from the playhead until you click it or start playback again.
+
+### Key and chords
+
+A song has a key and a chord track, the row under the timeline's ruler. The button at its left chooses the key, or finds it from the notes. Click in the row to type a chord, such as `Dm9`, `F/A` or `G7sus4`, or bars of them, such as `Am | F G`, and press Enter. A double click on a chord types it anew. Drag one to move it, with Option to copy it; Delete takes the selected one away. `NC` is silence until the next chord.
+
+Parts that [Compose](#compose) writes can follow the chords. Change one, and their notes under it are worked out again, in those bars and no others. Notes that you have moved, drawn or deleted stay as you left them, and the piano roll marks with an amber edge those of such a part that are not in the chord. Where you take the chords away, the notes stay. One undo takes back the chord and the notes together.
 
 Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave. Of the shortcuts, only those on these letters are off then; space, R, C, M and the rest go on working. Recording adds what you play to the clip under the playhead, or makes one.
 
@@ -291,7 +298,7 @@ It finds pitches from 70 to 1200 Hz, and leaves chords, breath and consonants as
 
 ## Compose
 
-Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker" or "add a bass under it". **Settings > Compose** chooses who composes:
+Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker", "add a bass under it" or "change bar 2 to G minor". It sets the key and the [chord track](#key-and-chords) of the song, and pads, basses and arpeggios follow them. **Settings > Compose** chooses who composes:
 
 - a program that you have installed and signed in to, which uses your own plan: **Claude Code**, **Codex**, **OpenCode** or **GitHub Copilot**. The page says whether you are signed in, where the program can tell. Until you choose, the first that is ready is used.
 - a service with your own key: **OpenRouter**, **OpenAI**, **Anthropic**, or any address that speaks OpenAI's chat format, such as Ollama on this Mac. Keys are kept in your login keychain.
@@ -312,7 +319,7 @@ A paired [iPhone](#the-iphone-app) can send requests as well. Each uses your pla
 
 Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Listen for at most** in **Settings > Compose**. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
 
-Whoever composes is sent your words, the last few requests, and the track names, tempo and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name, and have the mix measured: it is told numbers about the sound, such as loudness and peaks. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
+Whoever composes is sent your words, the last few requests, and the track names, tempo, key, chords and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name, and have the mix measured: it is told numbers about the sound, such as loudness and peaks. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 
 ## AI programs
 

@@ -63,18 +63,19 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 
 | Tool | |
 |---|---|
-| `get_project` | Tempo, loop, transport, and every track with its sound, level, effects and bars. No notes |
+| `get_project` | Tempo, key, chord track, loop, transport, and every track with its sound, level, effects and bars. No notes |
 | `get_notes` | A MIDI track's notes in a range of bars, beats and pitches, and the chords they make |
 | `describe` | What a part is like, without its notes: how many, how high and loud, its rhythm, key, chords or drums, and which bars repeat |
 | `get_clips` | The clips of a track or of all, by number: place, length, and an audio clip's name, gain, fades and warp |
 | `get_automation` | A track's lanes and their points, in the units `write_automation` takes |
 | `analyze` | What some bars sound like, in numbers and words: see [below](#what-analyze-tells) |
-| `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo |
+| `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo, key and chords |
 | `edit_notes` | Changes some notes and leaves the rest: chosen by bars, beats, pitch, voice or drum, and then transposed, shifted, quantized, humanized, made louder or longer, muted, deleted, or with new ones beside them |
 | `edit_clips` | Moves, copies, splits, trims, repeats, mutes and deletes clips, and sets an audio clip's gain and fades |
 | `edit_bars` | Copies, moves, inserts and deletes whole bars, on all tracks or some |
 | `edit_tracks` | Adds, renames, moves, removes, colours and groups tracks, and adds a return |
-| `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, tempo, tracks to remove |
+| `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, tempo, key and chord track, tracks to remove |
+| `set_chords` | The key of the song, and chords on its chord track. Parts that [follow the chords](compose.md#key-and-chords) play the new ones at once |
 | `set_mixer` | Level, pan, mute, solo |
 | `list_settings`, `set_setting` | Effects, sends, the built-in instrument, a kit's drums, the master's limiter |
 | `write_automation` | Points for a track's level, its pan, or any setting of `list_settings` with a number, but for the limiter's and a kit's single drums |

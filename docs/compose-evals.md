@@ -7,94 +7,101 @@ The last run of `evals/compose` for each provider that was tried. `make eval-com
 <!-- claude -->
 ## claude
 
-2026-12-27, on 2c295bb: 72 cases, 3 times each.
+2026-12-27, on 4b5ccdf: 78 cases, 1 times each.
 
 | Kind | Passed | Asked again | No answer | Seconds each | Tokens in | Tokens out |
 |---|---|---|---|---|---|---|
-| played | 9 of 12 | 0 | 0 | 11 | 3992 | 1591 |
-| question | 9 of 9 | 0 | 0 | 8 | 4576 | 1060 |
-| cannot | 9 of 9 | 0 | 0 | 2 | 4994 | 80 |
-| easy | 36 of 36 | 0 | 0 | 3 | 3361 | 280 |
-| edit | 36 of 36 | 0 | 0 | 4 | 5098 | 410 |
-| follow-up | 30 of 30 | 0 | 0 | 4 | 3917 | 413 |
-| hard | 36 of 36 | 0 | 0 | 15 | 4735 | 2406 |
-| order | 12 of 12 | 0 | 0 | 2 | 4581 | 158 |
-| style | 21 of 21 | 0 | 0 | 13 | 3377 | 1866 |
-| tempo | 15 of 15 | 0 | 0 | 5 | 4110 | 589 |
-| All | 213 of 216 | 0 | 0 | 7 | 4232 | 940 |
+| played | 3 of 4 | 0 | 0 | 13 | 4379 | 1893 |
+| hard | 11 of 12 | 0 | 0 | 15 | 5126 | 2365 |
+| question | 3 of 3 | 0 | 0 | 6 | 4969 | 738 |
+| cannot | 3 of 3 | 0 | 0 | 3 | 5384 | 162 |
+| easy | 12 of 12 | 0 | 0 | 4 | 3753 | 374 |
+| edit | 12 of 12 | 0 | 0 | 5 | 5491 | 401 |
+| follow-up | 10 of 10 | 0 | 0 | 6 | 4306 | 516 |
+| harmony | 6 of 6 | 0 | 0 | 4 | 4981 | 404 |
+| order | 4 of 4 | 0 | 0 | 3 | 4972 | 321 |
+| style | 7 of 7 | 0 | 0 | 14 | 3767 | 2165 |
+| tempo | 5 of 5 | 0 | 0 | 7 | 4501 | 742 |
+| All | 76 of 78 | 0 | 0 | 8 | 4650 | 970 |
 
-| Case | Kind | Passed | Why not | A model's judgement | Seconds | Tokens in / out |
-|---|---|---|---|---|---|---|
-| ask-01-which-part | question | 3 of 3 |  |  | 3 | 5791 / 210 |
-| ask-02-do-not-ask | question | 3 of 3 |  |  | 9 | 3344 / 1285 |
-| ask-03-versions | question | 3 of 3 |  |  | 11 | 4592 / 1686 |
-| cannot-01-audio | cannot | 3 of 3 |  |  | 2 | 4601 / 59 |
-| cannot-02-waltz | cannot | 3 of 3 |  |  | 3 | 4589 / 121 |
-| cannot-03-email | cannot | 3 of 3 |  |  | 2 | 5794 / 61 |
-| easy-01-chords-d-minor | easy | 3 of 3 |  |  | 2 | 3352 / 145 |
-| easy-02-named-chords | easy | 3 of 3 |  |  | 2 | 3357 / 115 |
-| easy-03-two-chords-a-bar | easy | 3 of 3 |  |  | 3 | 3370 / 216 |
-| easy-04-rock-beat | easy | 3 of 3 |  |  | 3 | 3355 / 260 |
-| easy-05-house-beat | easy | 3 of 3 |  |  | 5 | 3362 / 565 |
-| easy-06-bass-line | easy | 3 of 3 |  | yes; yes; yes | 5 | 3359 / 572 |
-| easy-07-melody | easy | 3 of 3 |  | yes; yes; yes | 5 | 3364 / 601 |
-| easy-08-arpeggio | easy | 3 of 3 |  |  | 2 | 3369 / 145 |
-| easy-09-seventh-chords | easy | 3 of 3 |  |  | 3 | 3371 / 238 |
-| easy-10-place | easy | 3 of 3 |  |  | 2 | 3358 / 143 |
-| easy-11-one-instrument | easy | 3 of 3 |  |  | 3 | 3356 / 184 |
-| easy-12-misheard | easy | 3 of 3 |  |  | 3 | 3357 / 179 |
-| edit-01-second-bar | edit | 3 of 3 |  |  | 4 | 4592 / 388 |
-| edit-02-octave-up | edit | 3 of 3 |  |  | 3 | 5790 / 343 |
-| edit-03-fewer-notes | edit | 3 of 3 |  |  | 3 | 4593 / 262 |
-| edit-04-softer | edit | 3 of 3 |  |  | 2 | 4588 / 53 |
-| edit-05-chorus-only | edit | 3 of 3 |  |  | 8 | 5817 / 1071 |
-| edit-06-fill | edit | 3 of 3 |  |  | 5 | 5798 / 562 |
-| edit-07-remove | edit | 3 of 3 |  |  | 2 | 4585 / 45 |
-| edit-08-empty-bars | edit | 3 of 3 |  |  | 3 | 5803 / 162 |
-| edit-09-other-chord | edit | 3 of 3 |  |  | 6 | 4607 / 959 |
-| edit-10-walking | edit | 3 of 3 |  |  | 7 | 4593 / 857 |
-| edit-11-left | edit | 3 of 3 |  |  | 2 | 5803 / 73 |
-| edit-12-two-tracks | edit | 3 of 3 |  |  | 2 | 4603 / 149 |
-| follow-01-darker | follow-up | 3 of 3 |  |  | 3 | 3661 / 197 |
-| follow-02-bass-under | follow-up | 3 of 3 |  |  | 3 | 3666 / 267 |
-| follow-03-beat-to-it | follow-up | 3 of 3 |  |  | 6 | 3670 / 589 |
-| follow-04-melody-over | follow-up | 3 of 3 |  |  | 6 | 4915 / 774 |
-| follow-05-go-on | follow-up | 3 of 3 |  |  | 2 | 3666 / 122 |
-| follow-06-longer-loop | follow-up | 3 of 3 |  |  | 5 | 4919 / 508 |
-| follow-07-other-sound | follow-up | 3 of 3 |  |  | 2 | 3669 / 115 |
-| follow-08-chords-for-melody | follow-up | 3 of 3 |  |  | 5 | 3551 / 485 |
-| follow-09-drums-to-riff | follow-up | 3 of 3 |  |  | 6 | 3517 / 700 |
-| follow-10-busier-hats | follow-up | 3 of 3 |  |  | 4 | 3937 / 369 |
-| hard-01-90s-house | hard | 3 of 3 |  | yes; yes; yes | 20 | 3770 / 3319 |
-| hard-02-whole-section | hard | 3 of 3 |  | yes; yes; yes | 24 | 3386 / 4186 |
-| hard-03-bridge | hard | 3 of 3 |  |  | 12 | 5822 / 1891 |
-| hard-04-counter-melody | hard | 3 of 3 |  |  | 12 | 5815 / 1716 |
-| hard-05-reharmonise | hard | 3 of 3 |  |  | 7 | 5816 / 916 |
-| hard-06-modulate | hard | 3 of 3 |  |  | 13 | 5811 / 2139 |
-| hard-07-call-response | hard | 3 of 3 |  | yes; yes; yes | 17 | 3382 / 2856 |
-| hard-08-negations | hard | 3 of 3 |  |  | 6 | 3376 / 697 |
-| hard-09-other-key | hard | 3 of 3 |  |  | 11 | 5806 / 1531 |
-| hard-10-one-chord | hard | 3 of 3 |  |  | 6 | 4612 / 851 |
-| hard-11-three-more | hard | 3 of 3 |  |  | 12 | 5819 / 1689 |
-| hard-12-whole-song | hard | 3 of 3 |  |  | 38 | 3409 / 7080 |
-| order-01-write-and-play | order | 3 of 3 |  |  | 3 | 3356 / 323 |
-| order-02-do-not-play | order | 3 of 3 |  |  | 2 | 3355 / 171 |
-| order-03-hear-chorus | order | 3 of 3 |  |  | 2 | 5803 / 41 |
-| order-04-loop-verse | order | 3 of 3 |  |  | 2 | 5811 / 95 |
-| played-01-varied-drums | played | 0 of 3 | 3 velocities, not 6 | yes; yes; yes | 12 | 3386 / 1678 |
-| played-02-crescendo | played | 3 of 3 |  | yes; yes; yes | 7 | 3375 / 816 |
-| played-03-lively-piano | played | 3 of 3 |  | yes; yes; yes | 16 | 3392 / 2331 |
-| played-04-build | played | 3 of 3 |  | yes; yes; yes | 11 | 5815 / 1539 |
-| style-01-bossa | style | 3 of 3 |  | yes; yes; yes | 15 | 3378 / 2381 |
-| style-02-trap | style | 3 of 3 |  | yes; yes; yes | 14 | 3370 / 2132 |
-| style-03-reggae | style | 3 of 3 |  | yes; yes; yes | 9 | 3382 / 1302 |
-| style-04-jazz | style | 3 of 3 |  | yes; yes; yes | 17 | 3380 / 2727 |
-| style-05-dnb | style | 3 of 3 |  | yes; yes; yes | 10 | 3373 / 1515 |
-| style-06-country | style | 3 of 3 |  | yes; yes; yes | 11 | 3386 / 1428 |
-| style-07-ballad | style | 3 of 3 |  | yes; yes; yes | 11 | 3369 / 1574 |
-| tempo-01-named | tempo | 3 of 3 |  |  | 6 | 3362 / 895 |
-| tempo-02-in-words | tempo | 3 of 3 |  |  | 8 | 3384 / 1224 |
-| tempo-03-buried | tempo | 3 of 3 |  |  | 6 | 3416 / 730 |
-| tempo-04-later | tempo | 3 of 3 |  |  | 2 | 5796 / 65 |
-| tempo-05-alone | tempo | 3 of 3 |  |  | 2 | 4592 / 32 |
+| Case | Kind | Passed | Why not | Seconds | Tokens in / out |
+|---|---|---|---|---|---|
+| ask-01-which-part | question | 1 of 1 |  | 3 | 6181 / 193 |
+| ask-02-do-not-ask | question | 1 of 1 |  | 6 | 3739 / 773 |
+| ask-03-versions | question | 1 of 1 |  | 9 | 4987 / 1247 |
+| cannot-01-audio | cannot | 1 of 1 |  | 3 | 4992 / 73 |
+| cannot-02-waltz | cannot | 1 of 1 |  | 4 | 4979 / 287 |
+| cannot-03-email | cannot | 1 of 1 |  | 3 | 6182 / 126 |
+| easy-01-chords-d-minor | easy | 1 of 1 |  | 2 | 3743 / 162 |
+| easy-02-named-chords | easy | 1 of 1 |  | 2 | 3748 / 169 |
+| easy-03-two-chords-a-bar | easy | 1 of 1 |  | 3 | 3763 / 247 |
+| easy-04-rock-beat | easy | 1 of 1 |  | 3 | 3748 / 338 |
+| easy-05-house-beat | easy | 1 of 1 |  | 6 | 3759 / 669 |
+| easy-06-bass-line | easy | 1 of 1 |  | 7 | 3746 / 982 |
+| easy-07-melody | easy | 1 of 1 |  | 6 | 3758 / 774 |
+| easy-08-arpeggio | easy | 1 of 1 |  | 3 | 3759 / 190 |
+| easy-09-seventh-chords | easy | 1 of 1 |  | 3 | 3765 / 244 |
+| easy-10-place | easy | 1 of 1 |  | 3 | 3748 / 273 |
+| easy-11-one-instrument | easy | 1 of 1 |  | 3 | 3750 / 203 |
+| easy-12-misheard | easy | 1 of 1 |  | 3 | 3748 / 233 |
+| edit-01-second-bar | edit | 1 of 1 |  | 4 | 4990 / 421 |
+| edit-02-octave-up | edit | 1 of 1 |  | 4 | 6184 / 352 |
+| edit-03-fewer-notes | edit | 1 of 1 |  | 4 | 4988 / 370 |
+| edit-04-softer | edit | 1 of 1 |  | 2 | 4980 / 64 |
+| edit-05-chorus-only | edit | 1 of 1 |  | 8 | 6212 / 1079 |
+| edit-06-fill | edit | 1 of 1 |  | 4 | 6193 / 429 |
+| edit-07-remove | edit | 1 of 1 |  | 2 | 4979 / 31 |
+| edit-08-empty-bars | edit | 1 of 1 |  | 2 | 6193 / 131 |
+| edit-09-other-chord | edit | 1 of 1 |  | 6 | 4990 / 821 |
+| edit-10-walking | edit | 1 of 1 |  | 7 | 4984 / 831 |
+| edit-11-left | edit | 1 of 1 |  | 2 | 6203 / 72 |
+| edit-12-two-tracks | edit | 1 of 1 |  | 13 | 4996 / 208 |
+| follow-01-darker | follow-up | 1 of 1 |  | 15 | 4052 / 360 |
+| follow-02-bass-under | follow-up | 1 of 1 |  | 4 | 4056 / 334 |
+| follow-03-beat-to-it | follow-up | 1 of 1 |  | 6 | 4063 / 650 |
+| follow-04-melody-over | follow-up | 1 of 1 |  | 6 | 5302 / 784 |
+| follow-05-go-on | follow-up | 1 of 1 |  | 4 | 4054 / 351 |
+| follow-06-longer-loop | follow-up | 1 of 1 |  | 5 | 5306 / 516 |
+| follow-07-other-sound | follow-up | 1 of 1 |  | 4 | 4056 / 183 |
+| follow-08-chords-for-melody | follow-up | 1 of 1 |  | 5 | 3945 / 542 |
+| follow-09-drums-to-riff | follow-up | 1 of 1 |  | 7 | 3908 / 809 |
+| follow-10-busier-hats | follow-up | 1 of 1 |  | 5 | 4322 / 635 |
+| hard-01-90s-house | hard | 1 of 1 |  | 13 | 4163 / 2056 |
+| hard-02-whole-section | hard | 1 of 1 |  | 23 | 3782 / 3795 |
+| hard-03-bridge | hard | 1 of 1 |  | 14 | 6210 / 2295 |
+| hard-04-counter-melody | hard | 1 of 1 |  | 12 | 6207 / 1613 |
+| hard-05-reharmonise | hard | 0 of 1 | left Bass as it was; has no bass | 7 | 6206 / 961 |
+| hard-06-modulate | hard | 1 of 1 |  | 13 | 6202 / 2185 |
+| hard-07-call-response | hard | 1 of 1 |  | 17 | 3779 / 2883 |
+| hard-08-negations | hard | 1 of 1 |  | 4 | 3767 / 506 |
+| hard-09-other-key | hard | 1 of 1 |  | 15 | 6195 / 2282 |
+| hard-10-one-chord | hard | 1 of 1 |  | 8 | 5008 / 1015 |
+| hard-11-three-more | hard | 1 of 1 |  | 12 | 6205 / 1699 |
+| hard-12-whole-song | hard | 1 of 1 |  | 39 | 3790 / 7084 |
+| harmony-01-one-bar | harmony | 1 of 1 |  | 3 | 5218 / 254 |
+| harmony-02-another-part | harmony | 1 of 1 |  | 2 | 5218 / 148 |
+| harmony-03-new-song | harmony | 1 of 1 |  | 4 | 3764 / 392 |
+| harmony-04-richer | harmony | 1 of 1 |  | 4 | 5233 / 403 |
+| harmony-05-go-on | harmony | 1 of 1 |  | 5 | 5227 / 543 |
+| harmony-06-melody | harmony | 1 of 1 |  | 6 | 5225 / 681 |
+| order-01-write-and-play | order | 1 of 1 |  | 7 | 3750 / 938 |
+| order-02-do-not-play | order | 1 of 1 |  | 3 | 3745 / 198 |
+| order-03-hear-chorus | order | 1 of 1 |  | 2 | 6194 / 87 |
+| order-04-loop-verse | order | 1 of 1 |  | 2 | 6197 / 62 |
+| played-01-varied-drums | played | 0 of 1 | 3 velocities, not 6 | 15 | 3775 / 2155 |
+| played-02-crescendo | played | 1 of 1 |  | 8 | 3759 / 1174 |
+| played-03-lively-piano | played | 1 of 1 |  | 15 | 3785 / 2339 |
+| played-04-build | played | 1 of 1 |  | 13 | 6197 / 1902 |
+| style-01-bossa | style | 1 of 1 |  | 15 | 3761 / 2427 |
+| style-02-trap | style | 1 of 1 |  | 16 | 3764 / 2548 |
+| style-03-reggae | style | 1 of 1 |  | 11 | 3769 / 1519 |
+| style-04-jazz | style | 1 of 1 |  | 21 | 3771 / 3291 |
+| style-05-dnb | style | 1 of 1 |  | 11 | 3771 / 1725 |
+| style-06-country | style | 1 of 1 |  | 12 | 3770 / 1560 |
+| style-07-ballad | style | 1 of 1 |  | 13 | 3762 / 2088 |
+| tempo-01-named | tempo | 1 of 1 |  | 11 | 3755 / 1567 |
+| tempo-02-in-words | tempo | 1 of 1 |  | 10 | 3777 / 1412 |
+| tempo-03-buried | tempo | 1 of 1 |  | 6 | 3809 / 626 |
+| tempo-04-later | tempo | 1 of 1 |  | 2 | 6183 / 71 |
+| tempo-05-alone | tempo | 1 of 1 |  | 5 | 4980 / 33 |
 <!-- end claude -->

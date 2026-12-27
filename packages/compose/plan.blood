@@ -64,6 +64,11 @@ pub struct PlanPart {
     reverb: Option<f64> = .None
 }
 
+/// What a track gets in the mix, without a note: its level in dB, its place, what it sends to the reverb and the delay in
+/// dB, and a preset of the EQ by its name.
+@derive(std.Json)
+pub struct PlanMix { track: str, volume: Option<f64> = .None, pan: Option<f64> = .None, reverb: Option<f64> = .None, delay: Option<f64> = .None, eq: str = "" }
+
 @derive(std.Json)
 pub struct Plan {
     /// A sentence for the person.
@@ -76,6 +81,8 @@ pub struct Plan {
     key: str = ""
     chords: Vec<PlanChords> = []
     parts: Vec<PlanPart> = []
+    /// After the parts, so it may name tracks they made.
+    mix: Vec<PlanMix> = []
     /// Tracks to take away, by name.
     remove: Vec<str> = []
     /// What the app does once the music is there, each in words that `read_order` knows.
@@ -132,12 +139,19 @@ pub fn Plan.check(p: Plan) fails { BadPlan } {
     if p.chords.len() > MAX_PARTS { fail BadPlan { why: "There are more than $MAX_PARTS entries in \"chords\"." } }
     for c in p.chords { let _ = c.read()? }
     for part in p.parts { let _ = part.render()? }
+    if p.mix.len() > MAX_TRACKS { fail BadPlan { why: "\"mix\" has more than $MAX_TRACKS entries." } }
+    for m in p.mix {
+        if m.track.trim() == "" { fail BadPlan { why: "Every entry of \"mix\" needs the name of a track." } }
+        for db in [m.volume, m.reverb, m.delay] { if db is .Some(x) && !within_plan(x, DB_FLOOR.to_f64(), DB_TOP.to_f64()) { fail BadPlan { why: "mix, ${m.track}: volume, reverb and delay are in dB, from -60, which is off, to 6." } } }
+        if m.pan is .Some(x) && !within_plan(x, -1.0, 1.0) { fail BadPlan { why: "mix, ${m.track}: pan must be from -1 to 1." } }
+        if m.eq != "" && eq_named(m.eq).is_none() { fail BadPlan { why: "mix, ${m.track}: there is no EQ preset \"${m.eq}\"." } }
+    }
 }
 
 /// Whether it changes nothing in the song, though it may ask something or have the app do something.
 pub fn Plan.is_empty(p: Plan) -> bool { !p.has_music() && p.versions.is_empty() }
 
-priv fn Plan.has_music(p: Plan) -> bool { p.tempo.is_some() || !p.tempos.is_empty() || p.key.trim() != "" || !p.chords.is_empty() || !p.parts.is_empty() || !p.remove.is_empty() }
+priv fn Plan.has_music(p: Plan) -> bool { p.tempo.is_some() || !p.tempos.is_empty() || p.key.trim() != "" || !p.chords.is_empty() || !p.parts.is_empty() || !p.mix.is_empty() || !p.remove.is_empty() }
 
 pub fn Plan.is_question(p: Plan) -> bool { p.ask.trim() != "" }
 

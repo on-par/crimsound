@@ -1,0 +1,286 @@
+/// Mixing without a model, by listening: the song is rendered into numbers as Mix Check does it, the tracks get a place,
+/// an EQ and some space, the faders go where `packages/compose/mix.blood` puts them, and the result is listened to again
+/// until it is what it should be. If asked for, the master's limiter is then driven until the song is as loud as it
+/// should be. All of that is one step of undo.
+namespace daw
+
+/// How often it listens at most, the first time included.
+priv const MIX_ROUNDS: u64 = 4
+/// A fader this close to where it belongs is right, in dB. A mix that is there already may be off by a little more
+/// before anything is touched, so that mixing twice changes nothing.
+priv const MIX_NEAR: f32 = 0.2
+priv const MIX_ALREADY: f32 = 0.75
+
+/// How far a master may be from the loudness that was asked for, and how often that is listened to at most.
+priv const MASTER_NEAR: f32 = 0.5
+priv const MASTER_ROUNDS: u64 = 5
+
+/// What is being listened to: with the limiter as it was, the mix without it, or with it as it is now.
+pub enum MixStage { Before, Faders, Master }
+
+pub struct Mixing {
+    /// The check that runs is this one's.
+    running: bool = false
+    /// What was listened to last has yet to be used. A change on the way may serve the mix again.
+    waits: bool = false
+    stage: MixStage = .Faders
+    round: u64 = 0
+    work: u64 = 0
+    groups: bool = false
+    anew: bool = false
+    /// The loudness to master to, in LUFS.
+    master: Option<f32> = .None
+    /// The request in flight that ends with it, or "". `shows` puts what it did in the panel.
+    req: str = ""
+    shows: bool = false
+    /// The tracks it is about, by their `uid`.
+    tracks: Vec<u64> = []
+    /// Whose fader is left alone.
+    held: Vec<bool> = []
+    /// Of the mix without the limiter: as it was, and as it is now with its highest peak. And of the old one as it was heard.
+    first: f32 = NO_LOUDNESS
+    loud: f32 = NO_LOUDNESS
+    peak: f32 = NO_LOUDNESS
+    was: Option<(f32, f32)> = .None
+    /// `History.now_id` when it began.
+    before: u64 = 0
+    /// What it came to: the text, whether it failed, and whether it changed anything.
+    said: str = ""
+    failed: bool = false
+    changed: bool = false
+}
+
+/// Begins a rough mix. Returns why not, or nothing. What it did is in `Compose.mixing` once that no longer runs.
+pub fn begin_mix(mut s: State, work: u64, groups: bool, anew: bool, master: Option<f32>) -> Option<str> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.shut() is .Some(why) { return .Some(if why == .Recording { "CrimSound is recording. Mix when that is over." } else { "CrimSound is exporting, listening or asking something. Try again when that is over." }) }
+    if s.writes_autos() { return .Some("Automation is being recorded. Stop playing first.") }
+    for bus in s.buses() { if bus != MASTER_BUS && s.strip(bus).solo { return .Some("${s.strip(bus).name} is soloed, so the rest could not be heard. Turn solo off first.") } }
+    let tracks = s.open_tracks()
+    if tracks.is_empty() { return .Some("There is nothing to mix yet: no track that can be heard has a clip.") }
+    // What the person did last is a step of its own.
+    commit(mut s)
+    end_before(mut s)
+    s.before = .None
+    // The limiter hides how loud the mix is, so the faders are set without it. What it does is only known from listening.
+    s.compose.mixing = Mixing { stage: if s.session.limiter.on { .Before } else { .Faders }, work, groups, anew, master, tracks: [s.session.tracks[i].uid for i in tracks], before: s.history.now_id }
+    if listen_on(mut s) is .Some(why) { return .Some(why) }
+    s.compose.mixing.running = true
+    .None
+}
+
+/// Listens to what the stage is about.
+priv fn listen_on(mut s: State) -> Option<str> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let strips: Vec<CheckStrip> = [CheckStrip { bus: MASTER_BUS, sum: true }]
+    let plain = s.compose.mixing.stage is .Faders
+    if plain { for uid in s.compose.mixing.tracks { if s.place_of(uid) is .Some(i) { strips.push(CheckStrip { bus: i, sum: false }) } } }
+    if plain && s.session.limiter.on { Audio.set_limiter(LimiterParams { on: false, ..s.session.limiter }) }
+    if begin_check(mut s, strips, 1, .None) is .Some(why) { Audio.set_limiter(s.session.limiter); return .Some(why) }
+    s.compose.mixing.round += 1
+    s.compose.mixing.waits = true
+    s.export.check.title = "Rough Mix, listening, round ${s.compose.mixing.round}"
+    .None
+}
+
+/// Runs after every message: goes on once the engine is done.
+pub fn serve_mixing(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !s.compose.mixing.running || !s.compose.mixing.waits || s.export.check.running { return }
+    s.compose.mixing.waits = false
+    Audio.set_limiter(s.session.limiter)
+    let c = s.export.check.clone()
+    if c.heard.is_empty() { end_mix(mut s, if c.stopped { "Mixing was stopped. The mix is as it was." } else { c.note }, true); return }
+    match s.compose.mixing.stage {
+        .Before => {
+            s.compose.mixing.was = .Some((c.heard[0].integrated, c.heard[0].true_peak))
+            s.compose.mixing.stage = .Faders
+            s.compose.mixing.round = 0
+            if listen_on(mut s) is .Some(why) { end_mix(mut s, why, true) }
+        }
+        .Faders => mix_round(mut s, c.heard)
+        .Master => master_round(mut s, c.heard[0].integrated, c.heard[0].true_peak)
+    }
+}
+
+/// The person's own, from the menu or the panel.
+pub fn mix_song(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let work = s.new_work()
+    let why = begin_mix(mut s, work, false, false, .None)
+    s.export.check.open = true
+    if why is .Some(text) { s.export.check.title = "Rough Mix"; s.export.check.said = ""; s.export.check.findings = []; s.export.check.note = text } else { s.compose.mixing.shows = true }
+}
+
+/// Asked for in words. The request stays in flight until it is done.
+priv fn mix_asked(mut s: State, said: str, groups: bool, anew: bool, master: Option<f32>) -> Option<str> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let work = s.compose.work
+    if begin_mix(mut s, work, groups, anew, master) is .Some(why) { return .Some(why) }
+    s.compose.mixing.req = s.compose.req.clone()
+    s.compose.mixing.shows = s.asked_here()
+    s.compose.asked = said.clone()
+    s.compose.request = ""
+    .None
+}
+
+/// Whether the request in flight is one that waits for a rough mix.
+pub fn State.mixes_for_request(s: State) -> bool { s.compose.mixing.running && s.compose.mixing.work == s.compose.work }
+
+priv fn State.place_of(s: State, uid: u64) -> Option<u64> {
+    for i in 0..s.session.tracks.len() { if s.session.tracks[i].uid == uid { return .Some(i) } }
+    .None
+}
+
+/// Whether a fader is not this mix's to move: it was moved since the last one, or it follows automation.
+priv fn holds_fader(t: Track, anew: bool) -> bool { t.lane_of(Target { kind: VOLUME }).is_some() || (!anew && if t.mixed is .Some(db) { std.f32.abs(db - t.db) > 0.05 } else { false }) }
+
+/// Puts the drums and the backing vocals into groups, those that are in none.
+priv fn group_parts(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    for (name, drums) in [("Drums", true), ("Backing Vocals", false)] {
+        let these: Vec<u64> = []
+        for uid in s.compose.mixing.tracks {
+            let .Some(i) = s.place_of(uid) else { continue }
+            let r = role_of(s.session, i)
+            if s.session.tracks[i].group.is_none() && if drums { is_drum_role(r) } else { r == .Backing } { these.push(i) }
+        }
+        // One track needs no group.
+        if these.len() > 1 { let _ = carry_out(mut s, s.compose.mixing.work, "Rough Mix", .Tracks { edit: .Group { these, name: name.clone() } }) }
+    }
+}
+
+/// Goes on once the song has been listened to: the master first, then the tracks in the order of `Mixing.tracks`.
+priv fn mix_round(mut s: State, heard: Vec<SoundReport>) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let m = s.compose.mixing.clone()
+    if heard.len() != m.tracks.len() + 1 { end_mix(mut s, "The mix could not be listened to.", true); return }
+    let (loud, peak) = (heard[0].integrated, heard[0].true_peak)
+    if loud <= -70.0 { end_mix(mut s, "There is nothing to hear in the mix: every track is silent.", true); return }
+    if m.round == 1 {
+        if m.groups { group_parts(mut s) }
+        let (was_loud, was_peak) = m.was ?? (loud, peak)
+        s.before = .Some(MixBefore { was: s.session.clone(), was_loud, was_peak })
+        s.compose.mixing.first = loud
+    }
+    let next = s.session.clone()
+    let places: Vec<u64> = []
+    for uid in m.tracks { if s.place_of(uid) is .Some(i) { places.push(i) } }
+    if places.len() != m.tracks.len() { end_mix(mut s, "A track is gone that was being mixed.", true); return }
+    let roles = [role_of(s.session, i) for i in places]
+    let held = if m.round == 1 { [holds_fader(s.session.tracks[i], m.anew) for i in places] } else { m.held.clone() }
+    s.compose.mixing.held = held.clone()
+    let shaped = false
+    if m.round == 1 {
+        let fresh = [s.session.tracks[i].mixed.is_none() for i in places]
+        for x in fresh { shaped = shaped || x }
+        shape_tracks(mut next, places, roles, fresh)
+    }
+    let all: Vec<MixHeard> = [MixHeard { role: roles[k], db: s.session.tracks[places[k]].db, loud: heard[k + 1].integrated, peak: heard[k + 1].true_peak, held: held[k] } for k in 0..places.len()]
+    let goal = mix_goal(loud, peak)
+    let faders = mix_faders(all, loud, goal)
+    let off: f32 = 0.0
+    for k in 0..places.len() { off = std.f32.max(off, std.f32.abs(faders[k] - all[k].db)) }
+    let there = off < if m.round == 1 { MIX_ALREADY } else { MIX_NEAR }
+    log("info", "mix.round", "status=0 round=${m.round} lufs=${std.text.fmt_f32_fixed(loud, 1)} peak=${std.text.fmt_f32_fixed(peak, 1)} off=${std.text.fmt_f32_fixed(off, 2)}")
+    if (there && !shaped) || m.round >= MIX_ROUNDS {
+        s.compose.mixing.loud = loud
+        s.compose.mixing.peak = peak
+        begin_master(mut s)
+        return
+    }
+    for k in 0..places.len() {
+        let i = places[k]
+        if !held[k] { next.tracks[i].db = std.f32.round(faders[k] * 20.0) / 20.0 }
+        // What was moved by hand keeps the old mark, and so stays that person's in the next mix too.
+        if !held[k] || next.tracks[i].mixed.is_none() { next.tracks[i].mixed = .Some(next.tracks[i].db) }
+    }
+    if carry_out(mut s, m.work, "Rough Mix", .Session { next, name: "Rough Mix", said: "" }) is .Some(_) { end_mix(mut s, "The mix could not be changed.", true); return }
+    if listen_on(mut s) is .Some(why) { end_mix(mut s, why, true) }
+}
+
+/// The faders are where they belong. The limiter comes next, if there is one or a loudness was asked for.
+priv fn begin_master(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let m = s.compose.mixing.clone()
+    if m.master is .Some(lufs) && !s.session.limiter.on { if !drive_master(mut s, lufs - m.loud) { return } }
+    if !s.session.limiter.on { finish_mix(mut s, m.loud, m.peak); return }
+    s.compose.mixing.stage = .Master
+    s.compose.mixing.round = 0
+    if listen_on(mut s) is .Some(why) { end_mix(mut s, why, true) }
+}
+
+/// Switches the limiter on with this much gain into it. If that was not possible, the mix is over.
+priv fn drive_master(mut s: State, db: f32) -> bool needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let next = s.session.clone()
+    next.limiter = LimiterParams { on: true, drive_db: DRIVE_DB.clamp(std.f32.round(db * 10.0) / 10.0), ..next.limiter }
+    let refused = carry_out(mut s, s.compose.mixing.work, "Rough Mix", .Session { next, name: "Rough Mix", said: "" }).is_some()
+    if refused { end_mix(mut s, "The limiter could not be changed.", true) }
+    !refused
+}
+
+/// Goes on once the song has been heard with the limiter. More gain into it than was missing is not needed, as less than
+/// that comes out: so it comes nearer from below.
+priv fn master_round(mut s: State, loud: f32, peak: f32) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.compose.mixing.master is .Some(lufs) && std.f32.abs(lufs - loud) > MASTER_NEAR && s.compose.mixing.round < MASTER_ROUNDS {
+        let was = s.session.limiter.drive_db
+        if !drive_master(mut s, was + lufs - loud) { return }
+        if s.session.limiter.drive_db != was { if listen_on(mut s) is .Some(why) { end_mix(mut s, why, true) }; return }
+    }
+    finish_mix(mut s, loud, peak)
+}
+
+priv fn lufs(x: f32) -> str { "${std.text.fmt_f32_fixed(x, 1)} LUFS" }
+
+/// Says what was done, track by track. `loud` and `peak` are what is heard in the end.
+priv fn finish_mix(mut s: State, loud: f32, peak: f32) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let m = s.compose.mixing.clone()
+    let .Some(c) = s.before.clone() else { end_mix(mut s, "The mix could not be compared.", true); return }
+    let changed = s.history.now_id != m.before
+    let lines: Vec<CheckFinding> = []
+    let peaks = "the highest peak ${std.text.fmt_f32_fixed(m.peak, 1)} dBTP"
+    let short = if m.loud < MIX_TARGET - 1.0 { " It stays below ${lufs(MIX_TARGET)} because of its peaks, or because of faders that are held." } else { "" }
+    let head = if changed { "Mixed ${m.tracks.len()} ${if m.tracks.len() == 1 { "track" } else { "tracks" }}: ${lufs(m.loud)} now and ${lufs(m.first)} before, $peaks.$short" } else { "Nothing to change: the mix is where a rough mix would put it, at ${lufs(m.loud)}, $peaks.$short" }
+    if s.session.limiter.on {
+        head.push(" With the limiter it is at ${lufs(loud)}, the highest peak ${std.text.fmt_f32_fixed(peak, 1)} dBTP.")
+        if m.master is .Some(want) {
+            if loud < want - MASTER_NEAR { head.push(" More than that, up to ${lufs(want)}, the limiter cannot give.") }
+            if loud > want + MASTER_NEAR { head.push(" That is louder than ${lufs(want)}: turn the master down.") }
+        }
+    }
+    lines.push(CheckFinding { bus: .Some(MASTER_BUS), text: head.clone() })
+    for k in 0..m.tracks.len() {
+        let .Some(i) = s.place_of(m.tracks[k]) else { continue }
+        let t = s.session.tracks[i]
+        let done = if i < c.was.tracks.len() { mix_done(c.was.tracks[i], t, s.session.auxes) } else { "" }
+        let why = if t.lane_of(Target { kind: VOLUME }).is_some() { "its level is automated and was left" } else if m.held[k] { "left at ${mix_db(t.db)}, where it was put since the last rough mix" } else { "" }
+        if done == "" && why == "" { continue }
+        lines.push(CheckFinding { bus: .Some(i), text: "${t.name} (${role_name(role_of(s.session, i))}): ${both(done, why)}." })
+    }
+    s.export.check.said = head
+    s.export.check.findings = lines
+    if changed { c.now_loud = loud; c.id = s.history.now_id; s.before = .Some(c) } else { s.before = .None }
+    end_mix(mut s, std.text.join([l.text.clone() for l in s.export.check.findings], "\n"), false)
+}
+
+/// Ends it, also when it was stopped or went wrong: then what it did is taken back.
+pub fn end_mix(mut s: State, said: str, failed: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let m = s.compose.mixing.clone()
+    s.compose.mixing.running = false
+    s.export.check.title = "Rough Mix"
+    if failed {
+        if s.history.now_id != m.before && s.made_last(m.work) { step(mut s, false) }
+        s.before = .None
+        s.export.check.said = ""
+        s.export.check.findings = []
+        s.export.check.note = said.clone()
+    }
+    s.compose.mixing.said = said.clone()
+    s.compose.mixing.failed = failed
+    s.compose.mixing.changed = s.history.now_id != m.before && !failed
+    if m.shows { s.export.check.open = true }
+    s.message = if failed { said.clone() } else if s.compose.mixing.changed { "Rough mix done" } else { "Nothing to change in the mix" }
+    log(if failed { "warn" } else { "info" }, "mix.end", "status=${if failed { "1" } else { "0" }} rounds=${m.round} changed=${s.compose.mixing.changed}")
+    if m.req == "" || m.req != s.compose.req { return }
+    // The request in words is over.
+    let here = s.asked_here()
+    let asked = s.compose.asked.clone()
+    s.compose.asked = ""
+    s.compose.reply = if failed { said.clone() } else { s.export.check.said.clone() }
+    s.compose.trouble = failed
+    if !failed { keep_turn(mut s, asked, s.compose.reply) }
+    end_exchange(mut s, if failed { .Failed } else { .Done }, m.before, if s.compose.mixing.changed { "the mix of ${m.tracks.len()} tracks" } else { "" })
+    speak(mut s, here)
+}

@@ -2,7 +2,7 @@
 
 AI programs that you run on this Mac (Claude Code, Codex, OpenCode, Copilot, or any other that speaks the [Model Context Protocol](https://modelcontextprotocol.io)) can read and change the project that is open in CrimSound.
 
-What such a program reads goes to the AI behind it: track names, notes, settings, tempo, and with `analyze` numbers about the sound, such as its loudness. Never audio, and never the project's folder.
+What such a program reads goes to the AI behind it: track names, notes, settings, tempo, and with `analyze` and `rough_mix` numbers about the sound, such as its loudness. Never audio, and never the project's folder.
 
 ## Adding it to an AI program
 
@@ -69,6 +69,7 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 | `get_clips` | The clips of a track or of all, by number: place, length, and an audio clip's name, gain, fades and warp |
 | `get_automation` | A track's lanes and their points, in the units `write_automation` takes |
 | `analyze` | What some bars sound like, in numbers and words: see [below](#what-analyze-tells) |
+| `rough_mix` | Levels, places, EQ, low cuts and sends for the whole song by the role of each track, checked by listening, and with `master_lufs` the limiter driven to a loudness. It leaves faders alone that somebody has moved since the last one: see [Mixing](compose.md#mixing). Answers when it is done, which may take a minute |
 | `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo, key and chords |
 | `edit_notes` | Changes some notes and leaves the rest: chosen by bars, beats, pitch, voice or drum, and then transposed, shifted, quantized, humanized, made louder or longer, muted, deleted, or with new ones beside them |
 | `edit_clips` | Moves, copies, splits, trims, repeats, mutes and deletes clips, and sets an audio clip's gain and fades |

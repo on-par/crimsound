@@ -31,6 +31,11 @@ pub struct MixCheck {
     said: str = ""
     findings: Vec<CheckFinding> = []
     note: str = ""
+    /// Of the panel, if this is not a Mix Check but part of something else, which then goes on by itself with `heard`, a report for
+    /// each of the strips, once this no longer runs. Without reports `note` says why.
+    title: str = ""
+    heard: Vec<SoundReport> = []
+    stopped: bool = false
 }
 
 /// All that can be heard: the master, the tracks, and what they go through.
@@ -66,6 +71,7 @@ pub fn begin_check(mut s: State, strips: Vec<CheckStrip>, first: u64, last: Opti
     if to + 1 - first > CHECK_BARS || s.bar_start(to) - from > CHECK_FRAMES { return .Some("That is too much at once: at most $CHECK_BARS bars and ${LISTEN_SECONDS / 60} minutes.") }
     release(mut s)
     finish_passes(mut s)
+    end_before(mut s)
     Audio.bounce_clear()
     for x in strips {
         let status = Audio.bounce_add(x.bus.to_u32(), std.bytes.of_str("-"))
@@ -85,7 +91,7 @@ pub fn check_mix(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let (first, last): (u64, Option<u64>) = if s.session.loop_on { (s.session.loop_from + 1, .Some(s.session.loop_to)) } else { (1u64, .None) }
     let why = begin_check(mut s, s.check_strips(), first, last)
     s.export.check.open = true
-    if why is .Some(text) { s.export.check.said = ""; s.export.check.findings = []; s.export.check.note = text }
+    if why is .Some(text) { s.export.check.title = ""; s.export.check.said = ""; s.export.check.findings = []; s.export.check.note = text }
 }
 
 /// The tempo of what the audio tracks have in these bars, as warping finds it.
@@ -106,23 +112,35 @@ priv fn State.beats_said(s: State, c: MixCheck) -> str {
     out
 }
 
+/// What the engine has of a strip of the last check.
+priv fn heard_blocks(strip: u64, frames: u64) -> Vec<SoundBlock> needs { Audio, std.sys.Stdio } {
+    let n = frames / BLOCK_FRAMES
+    let blocks = Vec.filled<SoundBlock>(n, SoundBlock {})
+    if Audio.bounce_blocks(strip.to_u32(), mut blocks.items.slice_mut(0, n)) != n { log("warn", "check.blocks", "status=2 strip $strip") }
+    blocks
+}
+
 /// Puts what was heard into words, once `ended` says that the engine is done.
 pub fn end_check(mut s: State, ended: BounceStatus) needs { Audio, std.sys.Stdio } {
     s.export.status = BounceStatus {}
     let c = s.export.check.clone()
     c.running = false
     if ended.state != BOUNCE_DONE {
+        c.stopped = ended.state == BOUNCE_CANCELLED
         c.note = if ended.state == BOUNCE_CANCELLED { "Listening was stopped in CrimSound's window." } else { "The mix could not be rendered (status ${ended.status})." }
         s.message = c.note.clone()
+        s.export.check = c
+        return
+    }
+    if c.title != "" {
+        c.heard = [sound_report(heard_blocks(k, ended.frames)) for k in 0..c.strips.len()]
         s.export.check = c
         return
     }
     let heard: Vec<HeardStrip> = []
     let bars: Vec<u64> = []
     for k in 0..c.strips.len() {
-        let n = ended.frames / BLOCK_FRAMES
-        let blocks = Vec.filled<SoundBlock>(n, SoundBlock {})
-        if Audio.bounce_blocks(k.to_u32(), mut blocks.items.slice_mut(0, n)) != n { log("warn", "check.blocks", "status=2 strip $k") }
+        let blocks = heard_blocks(k, ended.frames)
         let x = c.strips[k]
         let strip = s.strip(x.bus)
         heard.push(HeardStrip { name: if x.bus == MASTER_BUS { "Master" } else { "${strip.name}${if strip.mute { " (muted)" } else { "" }}" }, blocks, sum: x.sum })

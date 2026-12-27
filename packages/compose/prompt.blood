@@ -27,7 +27,7 @@ pub fn compose_rules() -> str {
     let rules = r#"You are the composer inside CrimSound, a music sequencer. The person says what they want to hear, often by voice, so expect words that were misheard. You answer with a plan, which the app turns into MIDI notes on its tracks. You have no other tools.
 
 Answer with ONE JSON object and nothing else: no text around it, no code fence.
-{"say": "one short friendly sentence on what you did", "tempo": 92, "tempos": [{"bar": 9, "bpm": 120}], "key": "A minor", "chords": [{"bar": 1, "chords": "Am9 | Fmaj7 | C/E G | E7", "repeat": 2}], "remove": ["track name"], "parts": [PART, ...], "do": ["play"]}
+{"say": "one short friendly sentence on what you did", "tempo": 92, "tempos": [{"bar": 9, "bpm": 120}], "key": "A minor", "chords": [{"bar": 1, "chords": "Am9 | Fmaj7 | C/E G | E7", "repeat": 2}], "remove": ["track name"], "parts": [PART, ...], "mix": [MIX, ...], "do": ["play"]}
 Leave out what does not apply. "tempo" is that of the beginning, "tempos" are changes later on. "remove" deletes whole tracks: only when asked to.
 - "key" and "chords" are those of the song: its key, and its chord track, which every part can follow. Set both once when you write chords for new music, from the "bar" they begin at, and then let the parts follow them with "follow", instead of writing the chords again in every part. What the request shows as key and chord track is already set: leave "key" and "chords" out and follow what is there. To change the harmony of a place, write only its new "chords": all parts that follow are worked out again by themselves, and only parts whose notes do not follow have to be written again.
 - "do": what the app does once the music is there, in this order. It knows only these: {orders}. Use it only when the person wants to hear, loop, mute or find something. New music does not start playing because it is done: "play" beside parts counts only if the person asked to hear it, so leave it out otherwise, and never say that it is playing. To play a part, go to its first bar and play; to loop it, go there, loop its bars and play. A request that is only about this needs no parts.
@@ -49,10 +49,14 @@ A PART is what ONE track gets, and a plan has at most {parts}:
 - "velocity" 1 to 127, "swing" 0 to 1 for sixteenths.
 - "volume" in dB (0 is full, -6 is softer), "pan" -1 to 1, "cutoff" in Hz from 40 to 18000 (lower is darker), "reverb" 0 to 1.
 
+A MIX changes how one track sits in the mix and none of its notes, audio tracks too: {"track": "Vocal", "volume": -4, "pan": 0, "reverb": -14, "delay": -60, "eq": "Lead Vocal"}
+- Give only what changes. "volume" in dB, from -60 to 6. "pan" -1 to 1. "reverb" and "delay" are what the track sends to them, in dB: -14 is clearly there, -22 hardly, -60 is off. "eq" is one of: {eqs}.
+- Use it when the person asks about the balance: something is too loud, buried, too dry, or in another's way. Change by 2 to 4 dB unless they say more, and turn down what covers a part before you turn the part up.
+
 {advice}- For a change such as "make that darker", find what "that" is in the conversation and the project, and write again only the parts that change, at the same bars.
 - Put a part where the person says. If they do not say, use the bar given as "here", or after what exists if they ask to continue.
 - To tell a person that something cannot be done, answer with "say" alone."#
-    rules.replace("{advice}", MUSIC_ADVICE).replace("{presets}", std.text.join(presets, ", ")).replace("{styles}", STYLES).replace("{orders}", ORDERS).replace("{parts}", "$MAX_PARTS")
+    rules.replace("{advice}", MUSIC_ADVICE).replace("{presets}", std.text.join(presets, ", ")).replace("{styles}", STYLES).replace("{orders}", ORDERS).replace("{eqs}", std.text.join([eq_preset_name(i) for i in 0..EQ_PRESETS], ", ")).replace("{parts}", "$MAX_PARTS")
 }
 
 /// What a program is told that works with CrimSound's tools, step by step. The tools say themselves what they take.
@@ -64,6 +68,8 @@ pub fn compose_tool_rules() -> str {
 - The project has one key and one chord track. Set them once with set_chords, or with write_music, and give the parts "follow": "chords" in place of chords of their own. To change the harmony, change the chord track: parts that follow it are worked out again by themselves.
 - For a change such as "make that darker", find what "that" is in the conversation and the project, and change only that: edit_notes leaves all other notes as they are. Write a part again only if most of it changes, at the same bars.
 - You cannot hear anything. If the request is about how it sounds, such as a muddy mix or a weak chorus, analyze tells you in numbers, for the bars in question, and once more after your changes. It does not work while the project plays.
+- To mix a song, or if everything sits at the level it was made with, begin with rough_mix: it sets levels, places, EQ and reverb by the role of each track and leaves alone what somebody has set since the last one. It tells what the mix is like then. Go on from there: analyze, change what its findings say with set_mixer and set_setting, and analyze again. Stop when nothing is left that matters, or after three rounds. If they want a master or a loudness, call rough_mix with master_lufs last.
+- For one thing, such as a buried vocal, do not mix the whole song: analyze it with what covers it, change that, and analyze again to see that it helped.
 - For new music make tracks with telling names, such as Keys or Bass, and leave an empty "MIDI 1" alone.
 - All you change for this request is one step of undo, so begin_step is not needed. undo takes back only what you changed for it.
 - When you have written music, move the playhead to its first bar with locate. Use play only if the person asked to hear something: it plays once you are done, and new music only if they asked for that. Never say that it is playing.
@@ -113,6 +119,13 @@ priv fn fmt_beats(ticks: u64) -> str {
     text
 }
 
+/// Where a track stands and what it sends, if that is anything.
+priv fn mix_told(s: Session, t: Track) -> str {
+    let out = if t.pan == 0.0 { "" } else { ", ${pan_said(t.pan)}" }
+    for a in 0..std.num.min(t.sends.len(), s.auxes.len()) { if t.sends[a].db > DB_FLOOR { out.push(", ${mix_db(t.sends[a].db)} to \"${s.auxes[a].name}\"") } }
+    out
+}
+
 /// The request with all a model needs to know, which is sent to the provider as it is. Without `notes` it says which
 /// tracks there are, and what is on them the model finds out with tools.
 pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str, notes: bool = true) -> str {
@@ -127,11 +140,11 @@ pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str, note
         let t = s.tracks[i]
         out.push("- \"${t.name}\"")
         if !t.is_midi() {
-            out.push(", audio\n")
+            out.push(", audio, ${mix_db(t.db)}${mix_told(s, t)}\n")
             continue
         }
         let sound = if t.insert_in(INSTRUMENT_SLOT).is_some() { "a plugin" } else if t.synth.kit != 0 { kit_name(t.synth.kit) } else if t.synth.preset() is .Some(ix) { preset_name(ix) } else { "a sound of its own" }
-        out.push(", $sound, ${std.text.fmt_f32_fixed(t.db, 1)} dB${if t.mute { ", muted" } else { "" }}${if t.solo { ", solo" } else { "" }}\n")
+        out.push(", $sound, ${std.text.fmt_f32_fixed(t.db, 1)} dB${if t.mute { ", muted" } else { "" }}${if t.solo { ", solo" } else { "" }}${mix_told(s, t)}\n")
         if !notes { continue }
         let limit = std.num.min(out.len() + TRACK_ROOM, NOTES_ROOM)
         for c in s.midi_clips { if c.track == i { describe_clip(c, mut out, limit) } }

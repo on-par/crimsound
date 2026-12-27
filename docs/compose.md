@@ -16,7 +16,7 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 ## The way of a request
 
 1. Speech or typing at the Mac, or a paired device, gives text. `request_compose` in `door.blood` takes it or says why not. One request is in flight at a time.
-2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". With **No model**, `read_phrase` takes the rest.
+2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". What is said [about the mix](#mixing) goes to a program that has the tools, which can listen to what comes of it. With **No model**, `read_phrase` takes the rest.
 3. Anything else goes to the provider: `compose_rules`, and `compose_request` with the tracks, tempo and notes there are and the last turns.
 4. `read_plan` reads the answer. If it is no plan, the reason is sent back once.
 5. `apply_plan` puts it on the timeline, and then `do_acts` does what the plan's `do` says. Both are one step of undo. Whether it plays is [decided apart](#when-it-is-done).
@@ -76,6 +76,26 @@ With **Work step by step** in **Settings > Compose**, a program is started with 
 | Copilot 1.0.18 | Not shown. `--available-tools` seems to do it, but the account's policy refuses every request |
 
 To look again, start the program against a server of your own in place of its model, and read the list of tools it sends.
+
+## Mixing
+
+**Track > Rough Mix**, "mix this" at the bar and the tool `rough_mix` are the same, and need no model. `packages/compose/mix.blood` decides, and `apps/mac/src/compose/mixing.blood` listens and carries it out.
+
+1. Each track that can be heard and has clips gets a role (`role_of`): from its name, such as "Kick", "vox" or "Gtr 2", else from its instrument or the drums it plays, else from its notes: low ones one at a time are a bass, long chords a pad, short ones keys, a line above that a lead. Audio whose name says nothing is "other".
+2. The song is rendered into numbers as [Mix Check](mcp.md#what-analyze-tells) does it, 128 bars at most.
+3. `shape_tracks` gives a track what it has none of yet: a place (`role_pans`: vocal, lead, kick, snare and bass in the middle, two of a kind on either side), the EQ's preset for its role with a low cut below its lowest note if that is C3 or higher, and sends (`role_sends`). A return with a reverb or a delay is made if there is none.
+4. `mix_faders` sets each fader so that the track is as loud as its role should be beside a lead vocal, in LU: lead and drums -2; kick, snare and bass -4; keys and guitar -6; backing vocals, brass and other -7; plucks -8; pads and strings -9; cymbals -10; percussion -12. The whole comes to -18 LUFS, or less if a true peak would go above -2 dBTP. A single track stays below -3 dBTP, and a fader between -30 and +6 dB.
+5. It listens again and corrects, up to four times in all, until every fader is within 0.2 dB of where it belongs.
+
+It is one step of undo. A track remembers where its fader was left (`Track.mixed`, saved with the project). A fader that stands elsewhere the next time was moved by somebody, by hand or in words, and stays, and so does one with automation. Places, EQ and sends are only ever given once. "Mix this from scratch" moves all faders. Groups for drums and backing vocals are made if they are asked for: "mix this with groups". A mix that is there already, within 0.75 dB, is not touched. If it is cancelled, all of it is taken back.
+
+Other words that need no model: "the bass is too loud" (3 dB), "turn the keys up a bit", "more reverb on the vocal", "less delay on the lead", "pan the guitars apart", "pan the keys left". `tracks_meant` finds the tracks by name, and else by role. With a provider, a name nobody has goes to the model. A program with tools gets all of these: its rules tell it to begin with `rough_mix`, to `analyze`, change and `analyze` again, and to stop when nothing is left that matters or after three rounds. A model without tools answers with `mix` in its plan, and cannot check what comes of it.
+
+**Before / After** (Shift+B, or the button in the panel) has the engine play the mix as it was before the last rough mix, turned to be as loud as the new one as far as its peaks allow, and back. The project stays the new one all the time. The next change ends it, and so do exporting and recording.
+
+If asked for a master, "master this" or "mix and master this to -16", or `master_lufs` in the tool, it then drives the master's limiter until the song is within 0.5 LU of that loudness, -14 LUFS if none is named, listening up to five times. The faders are always set with the limiter out of the way, so that mixing again does not take its loudness for the mix. Without such a request the limiter stays as it is, and the answer says how loud the song is with it. To bring only an export to a loudness, see **Normalize > Loudness** there.
+
+It sets no compressor, sidechain, de-esser or gate: all of these depend on a threshold that is heard rather than looked up. A program with tools can set them.
 
 ## Versions
 
@@ -192,7 +212,7 @@ A built-in program that writes a plan is given its text and nothing else: as few
 ## What is sent, and what is kept
 
 - The provider gets the words, the last six requests with their plans, and the names, tempo, key, chords and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
-- Step by step it is sent the words, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. With `analyze` it is told numbers about the sound of the mix. Never audio or a path.
+- Step by step it is sent the words, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. With `analyze` and `rough_mix` it is told numbers about the sound of the mix. Never audio or a path.
 - Programs run as the user and use their own sign-in. The app starts them and does not read their credentials, and of what a sign-in check writes it keeps only whether somebody is signed in. The descriptions of Claude Code and Codex take `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` out of their environment, so that they use the plan and not a key.
 - A user's own program gets the same text as the others. What it does with it, only its maker knows.
 - Keys are in the login keychain. Blood code never gets one back: it writes `{key}` in a header, and `ask.m` puts it in. Services need HTTPS, except on this Mac, and redirects are not followed.

@@ -1,0 +1,80 @@
+/// Maple Kit. The falling fundamental is the head under tension. A short
+/// stick impulse sets off the shell or plate, with its own decay per mode.
+namespace daw
+
+priv fn maple_strike(key: u32) -> Option<Strike> {
+    match key {
+        35 | 36 => .Some(Strike { tone: 0.94, high: 158.0, low: if key == 35 { 49.0 } else { 57.0 }, drop: 34.0, tone_ms: 445.0, over: 0.18, ratio: 1.73, noise: 0.045, noise_ms: 185.0, hz: 1150.0, band: true, drive: 1.45 })
+        37 => .Some(Strike { tone: 0.38, high: 658.0, low: 615.0, drop: 9.0, tone_ms: 85.0, noise: 0.13, noise_ms: 115.0, hz: 2280.0, band: true, pan: -0.12 })
+        38 | 40 => .Some(Strike { tone: 0.57, high: 298.0, low: if key == 40 { 221.0 } else { 192.0 }, drop: 24.0, tone_ms: 225.0, over: 0.25, ratio: 1.61, noise: 0.69, noise_ms: 345.0, hz: 2450.0, band: true, drive: 1.32, pan: -0.09 })
+        41 | 43 | 45 | 47 | 48 | 50 => {
+            let t = tom(key, false, false)
+            .Some(Strike { tone: 0.62, high: t.low * 1.32, drop: 56.0, tone_ms: 695.0, noise: 0.035, noise_ms: 410.0, pan: -t.pan, ..t })
+        }
+        42 | 44 | 46 => .Some(Strike { noise: if key == 44 { 0.3 } else { 0.4 }, noise_ms: match key { 44 => 79.0, 46 => 875.0, _ => 142.0 }, hz: if key == 46 { 5680.0 } else { 7100.0 }, pan: -0.32 })
+        49 | 52 | 55 | 57 => .Some(Strike { noise: 0.39, noise_ms: match key { 55 => 970.0, 52 => 1480.0, _ => 2360.0 }, hz: match key { 55 => 6100.0, 57 => 3400.0, 52 => 2620.0, _ => 4250.0 }, pan: if key == 57 || key == 52 { 0.53 } else { -0.48 } })
+        51 | 53 | 59 => .Some(Strike { noise: if key == 53 { 0.105 } else { 0.225 }, noise_ms: 2110.0, hz: if key == 59 { 3490.0 } else { 4790.0 }, pan: 0.43 })
+        _ => .None
+    }
+}
+
+@repr(C) @derive(Copy)
+priv struct DrumMode {
+    x: f32 = 0.0, y: f32 = 0.0
+    c: f32 = 0.0, s: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+priv struct Resonance {
+    modes: [DrumMode; 12] = [DrumMode {}; 12]
+    count: u64 = 0
+    stick: f32 = 0.0
+    decay: f32 = 0.0
+    last: f32 = 0.0
+}
+
+/// Inharmonic partials. Closely spaced pairs beat against one another
+/// after the stick has gone. The larger plates ring lower.
+priv const CYMBAL_MODES: [f32; 12] = [497.0, 713.0, 938.0, 1183.0, 1201.0, 1587.0, 2023.0, 2381.0, 2412.0, 3219.0, 4051.0, 5183.0]
+priv const SHELL: [f32; 6] = [1.48, 2.14, 2.67, 3.91, 5.28, 8.31]
+
+priv fn resonance(key: u32, hit: Strike, tune: f32, force: f32, seed: u32) -> Resonance {
+    let kind = drum_kind(key)
+    if kind > 10 || kind == 3 { return Resonance {} }
+    let plate = kind >= 7
+    let scale: f32 = match key {
+        42 => 2.65, 44 => 2.83, 46 => 2.43, 49 => 1.17, 52 => 0.76, 55 => 1.82, 57 => 0.98
+        51 => 0.87, 53 => 1.38, 59 => 0.72, _ => 1.0
+    }
+    let attack: f32 = match key { 40 => 0.42, 38 => 0.26, 35 | 36 => 0.19, 53 => 0.21, _ => 0.13 }
+    let body = Resonance { count: if plate { 12 } else { 6 }, stick: attack * force, decay: fall_of(if plate { 24.0 } else { 15.0 }) }
+    let random = seed
+    for i in 0..body.count {
+        random = scatter(random)
+        let hz = tune * if plate { CYMBAL_MODES[i] * scale } else { SHELL[i] * hit.low }
+        if hz >= 21000.0 { continue }
+        let angle = 2.0 * std.f32.PI * hz / SAMPLE_RATE.to_f32()
+        let bright = 0.4 + 0.6 * force
+        let strength: f32 = if !plate { 0.15 / (1.0 + i.to_f32() * 0.55) }
+            else if kind == 10 && (i == 3 || i == 6) { if key == 53 { 0.165 } else { 0.084 } }
+            else { 0.026 }
+        let amp = strength * (1.0 + 0.32 * bipolar(random)) * if i < 2 { 1.0 } else { bright }
+        let decay = fall_of(hit.noise_ms * 0.88 / (1.0 + 0.00024 * hz))
+        body.modes[i] = DrumMode { y: if random & 1 == 0 { amp } else { -amp }, c: decay * std.f32.cos(angle), s: decay * std.f32.sin(angle) }
+    }
+    body
+}
+
+/// Rotate and damp each mode. All trigonometry happens once at note-on.
+priv fn ring_body(mut body: Resonance, noise: f32) -> f32 {
+    let out = body.stick * (noise - body.last * 0.65)
+    body.last = noise
+    body.stick = if body.stick > 0.000001 { body.stick * body.decay } else { 0.0 }
+    for i in 0..body.count {
+        let m = body.modes[i]
+        body.modes[i].x = m.c * m.x + m.s * m.y
+        body.modes[i].y = m.c * m.y - m.s * m.x
+        out += m.x
+    }
+    out
+}

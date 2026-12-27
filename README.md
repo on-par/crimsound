@@ -225,9 +225,11 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
-CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from, and with **Labs > Drum kits** three kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has twelve sounds to start from, and with **Labs > Drum kits** four kits; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 
-**Studio Kit**, **Analog Kit** and **Hard Kit** turn the instrument into a drum kit with the keys of General MIDI: 36 is the kick, 38 the snare, 42 and 46 the hi-hat. The piano roll writes the drums' names on its keys. The sounds are computed, not samples. The rack's **Drums** page has a level, from -24 to 6 dB, and a tuning, of up to an octave down or up, for each of the 16 drums. Of a kit only its whole level can be automated.
+**Maple Kit**, **Studio Kit**, **Analog Kit** and **Hard Kit** turn the instrument into a drum kit with the keys of General MIDI: 36 is the kick, 38 the snare, 42 and 46 the hi-hat. The piano roll writes the drums' names on its keys. The sounds are computed, not samples.
+
+For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum kit” for an empty MIDI track or “Four bars of a maple drum groove” for a beat. Use 37 for a cross-stick, 40 for a rimshot and 44 for a foot closure. Try 51 and 59 for rides, 53 for the bell, 49 and 57 for crashes, 52 for china and 55 for splash. Cymbals ring across repeated strokes. Play softly for ghost notes and harder for more stick attack. The rack's **Drums** page has a level, from -24 to 6 dB, and a tuning, of up to an octave down or up, for each of the 16 drums. Of a kit only its whole level can be automated.
 
 ## Labs
 

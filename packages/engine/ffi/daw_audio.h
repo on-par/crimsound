@@ -80,7 +80,9 @@ typedef struct {
 // Loudness of the master in LUFS, its highest true peak in dBTP and sample peak in dBFS since the
 // last reset, and the limiter's most gain reduction since the previous call.
 typedef struct {
-    float momentary, short_term, integrated, true_peak, sample_peak, limiter_db;
+    float momentary, short_term, integrated, true_peak, sample_peak;
+    float correlation; // of both sides over the last 400 ms: 1 for the same, 0 for unrelated, -1 for opposite
+    float limiter_db;
 } DawMaster;
 
 typedef struct {
@@ -88,6 +90,7 @@ typedef struct {
     float reduction_db; // most compressor gain reduction since the previous call
     float pitch, note;  // what the tuning heard last since then and moves it to, as MIDI notes, or 0
     float gate_db, ess_db; // most that the gate and the de-esser took away since then
+    float bands_db[4];  // and the multiband compressor in each band
 } DawLevels;
 
 // A take as captured, or audio that was loaded. `id` names the source that holds its samples.
@@ -230,12 +233,22 @@ void daw_audio_record_cancel(void);
 // The waveform of a file of the take, as daw_audio_source_peaks gives one, from a bin on.
 uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_t cap);
 
+// A finished song to compare the mix with. It plays beside the timeline to the output in place of the master, past the
+// master's rack and limiter, and is in no bounce. Its regions are set with daw_audio_set_regions, as those of this track.
+#define DAW_REFERENCE DAW_MAX_TRACKS
+void daw_audio_set_reference(uint32_t on, float gain);
+// Measures the loudness of an audio file on a thread of its own. One at a time: a new one waits until the last is done.
+// The state is 0 while it runs, 1 once `out` has the result, and negative if there is none.
+int32_t daw_audio_measure_file(const uint8_t *path, size_t path_len);
+int32_t daw_audio_file_measured(DawMaster *out);
+
 // Bouncing: add the files to write, then start. The graph is taken from the device while a worker
 // thread renders it as fast as it can, so nothing else may change the engine until it has ended.
 // DAW_MEASURE writes no file: it measures what a file would have in it, for daw_bounce_blocks.
 enum { DAW_WAV, DAW_FLAC, DAW_MP3, DAW_MEASURE };
 enum { DAW_TAIL_NONE, DAW_TAIL_AUTO, DAW_TAIL_FIXED };
-enum { DAW_KEEP_LEVEL, DAW_NORMALIZE_PEAK, DAW_NORMALIZE_TRUE_PEAK };
+enum { DAW_KEEP_LEVEL, DAW_NORMALIZE_PEAK, DAW_NORMALIZE_TRUE_PEAK, DAW_NORMALIZE_LOUDNESS };
+enum { DAW_NO_DITHER, DAW_DITHER, DAW_DITHER_SHAPED };
 enum { DAW_BOUNCE_IDLE, DAW_BOUNCE_RUNNING, DAW_BOUNCE_DONE, DAW_BOUNCE_CANCELLED, DAW_BOUNCE_FAILED };
 
 typedef struct {
@@ -243,13 +256,15 @@ typedef struct {
     uint32_t format;
     uint32_t bits;     // 16, 24, or 32 for float
     uint32_t kbps;     // MP3 only; 0 and 2 for the variable bit rates V0 and V2
-    uint32_t dither;
+    uint32_t dither;   // for whole numbers: TPDF noise, or the same with its spectrum moved to where it is heard least
     uint32_t tail;
     float tail_seconds;
     uint32_t normalize;
     float target_db;   // the highest peak of all files together
     float gap_seconds; // the longest silence the racks' delays may leave between two echoes
     uint32_t live_plugins; // for plugins that misbehave offline: they are told it is real time
+    float target_lufs; // for DAW_NORMALIZE_LOUDNESS, which needs the full mix first: a limiter keeps it under target_db
+    uint32_t rate;     // of the files: 44100, 48000, 88200 or 96000, for MP3 one of the first two
 } DawBounceSpec;
 
 typedef struct {
@@ -257,10 +272,10 @@ typedef struct {
     int32_t status;
     float progress;    // 0 to 1
     uint32_t files;
-    uint64_t frames;   // the length of each file
+    uint64_t frames;   // the length of each file, at DAW_SAMPLE_RATE
     float speed;       // seconds of audio per second of work
     float gain_db;     // what normalizing added
-    float momentary, short_term, integrated, true_peak, sample_peak; // of the first file, as written
+    float momentary, short_term, integrated, true_peak, sample_peak, correlation; // of the first file, as written
 } DawBounce;
 
 // Also forgets files added earlier but never started. `bus` DAW_BUS_MASTER is the full mix; a track, a group or

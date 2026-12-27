@@ -194,7 +194,7 @@ int32_t crimsound_test_bounced(void) {
     return -1;
 }
 
-// The left side of a stereo file of 24 bits that a bounce wrote. Gives the number of frames read.
+// The left side of a stereo file of 16 or 24 bits that a bounce wrote. Gives the number of frames read.
 int64_t crimsound_test_read(const uint8_t *path, size_t path_len, float *out, size_t cap) {
     char name[1024];
     snprintf(name, sizeof name, "%.*s", (int)path_len, (const char *)path);
@@ -202,14 +202,20 @@ int64_t crimsound_test_read(const uint8_t *path, size_t path_len, float *out, si
     if (!f) return -1;
     struct { char id[4]; uint32_t size; } chunk;
     int64_t n = -1;
+    uint16_t fmt[8] = {0};
     if (fseek(f, 12, SEEK_SET) == 0)
         while (fread(&chunk, sizeof chunk, 1, f) == 1) {
+            if (memcmp(chunk.id, "fmt ", 4) == 0 && chunk.size >= sizeof fmt) {
+                if (fread(fmt, sizeof fmt, 1, f) != 1) break;
+                chunk.size -= sizeof fmt;
+            }
             if (memcmp(chunk.id, "data", 4) != 0) {
                 if (fseek(f, chunk.size + (chunk.size & 1), SEEK_CUR) != 0) break;
                 continue;
             }
             uint8_t frame[6];
-            for (n = 0; (size_t)n < cap && fread(frame, sizeof frame, 1, f) == 1; n++)
+            for (n = 0; fmt[7] == 16 && (size_t)n < cap && fread(frame, 4, 1, f) == 1; n++) out[n] = (float)(int16_t)(frame[0] | frame[1] << 8) / 32768;
+            for (; fmt[7] == 24 && (size_t)n < cap && fread(frame, sizeof frame, 1, f) == 1; n++)
                 out[n] = (float)((int32_t)((uint32_t)frame[0] << 8 | (uint32_t)frame[1] << 16 | (uint32_t)frame[2] << 24) >> 8) / 8388608;
             break;
         }
@@ -236,6 +242,17 @@ static int16_t level_next(void *ctx) { return (int16_t)lrintf(*(float *)ctx * 32
 
 // A mono WAV file at 48 kHz whose every sample is `level`.
 int32_t crimsound_test_tone(const uint8_t *path, size_t path_len, float level, uint32_t frames) { return write_wav(path, path_len, frames, level_next, &level); }
+
+static int16_t sine_next(void *ctx) {
+    double *turn = ctx; // where it is, and how far a frame takes it
+    turn[0] += turn[1];
+    return (int16_t)lrint(sin(2 * M_PI * turn[0]) * 0.5 * 32767);
+}
+
+int32_t crimsound_test_sine(const uint8_t *path, size_t path_len, float hz, uint32_t frames) {
+    double turn[2] = {0, (double)hz / DAW_SAMPLE_RATE};
+    return write_wav(path, path_len, frames, sine_next, turn);
+}
 
 static int16_t noise_next(void *ctx) {
     uint32_t *seed = ctx;

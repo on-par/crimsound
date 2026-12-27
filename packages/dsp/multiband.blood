@@ -1,0 +1,148 @@
+/// The two units a master or a group has beside the others: a compressor for four bands, and the width of the stereo image.
+///
+/// The bands are split by Linkwitz-Riley filters of 24 dB per octave, twice in a row. What each half of the first split misses of the
+/// other half's second one, its turn of phase, is made up for by an allpass, so the bands together are as loud at every
+/// frequency as what came in.
+namespace daw
+
+pub const BANDS: u64 = 4
+
+/// One side's filters: the split in the middle, then each half's allpass and its own split.
+@repr(C) @derive(Copy)
+priv struct Splitter { low: [Svf; 6] = [Svf {}; 6], high: [Svf; 6] = [Svf {}; 6], all: [Svf; 2] = [Svf {}; 2] }
+
+/// Of one band, as in `CompState`.
+@repr(C) @derive(Copy)
+priv struct BandState { held: f32 = 0.0, reduction: f32 = 0.0, gain_db: f32 = 0.0, most: f32 = 0.0 }
+
+/// `hz` are the crossovers as they glide, 0 before any audio. `wet` fades the whole unit in.
+@repr(C) @derive(Copy)
+pub struct MultiState { hz: [f32; 3] = [0.0f32; 3], l: Splitter = Splitter {}, r: Splitter = Splitter {}, bands: [BandState; 4] = [BandState {}; 4], wet: f32 = 0.0 }
+
+@repr(C) @derive(Copy)
+pub struct StereoState { hz: f32 = 0.0, a: Svf = Svf {}, b: Svf = Svf {}, width: f32 = 0.0, wet: f32 = 0.0, cut: f32 = 0.0 }
+
+priv const FLAT_Q: f32 = 0.70710678
+
+@derive(Copy)
+priv struct Splits { low: [Coefs; 3], high: [Coefs; 3], all: [Coefs; 2] }
+
+/// The sum of both halves of a split, without splitting: 1 - 2k s / (s s + k s + 1).
+priv fn turned(hz: f32) -> Coefs {
+    let c = coefs(.HighPass, hz, 0.0, FLAT_Q)
+    Coefs { a1: c.a1, a2: c.a2, a3: c.a3, m0: 1.0, m1: -2.0 / FLAT_Q, m2: 0.0 }
+}
+
+priv fn splits(hz: [f32; 3]) -> Splits {
+    Splits {
+        low: [coefs(.LowPass, hz[0], 0.0, FLAT_Q), coefs(.LowPass, hz[1], 0.0, FLAT_Q), coefs(.LowPass, hz[2], 0.0, FLAT_Q)]
+        high: [coefs(.HighPass, hz[0], 0.0, FLAT_Q), coefs(.HighPass, hz[1], 0.0, FLAT_Q), coefs(.HighPass, hz[2], 0.0, FLAT_Q)]
+        all: [turned(hz[2]), turned(hz[0])]
+    }
+}
+
+/// Two of the same filter in a row.
+@inline
+priv fn twice(mut s: [Svf; 6], at: u64, c: Coefs, x: f32) -> f32 {
+    let once = filter(mut s[at], c, x)
+    filter(mut s[at + 1], c, once)
+}
+
+/// The four bands of a sample, the lowest first.
+@inline
+priv fn Splitter.split(mut s: Splitter, c: Splits, x: f32) -> [f32; 4] {
+    let lower = twice(mut s.low, 0, c.low[1], x)
+    let upper = twice(mut s.high, 0, c.high[1], x)
+    let below = filter(mut s.all[0], c.all[0], lower)
+    let above = filter(mut s.all[1], c.all[1], upper)
+    let a = twice(mut s.low, 2, c.low[0], below)
+    let b = twice(mut s.high, 2, c.high[0], below)
+    let d = twice(mut s.low, 4, c.low[2], above)
+    let e = twice(mut s.high, 4, c.high[2], above)
+    [a, b, d, e]
+}
+
+/// The settings of a band, from 0 for the lowest.
+pub fn MultiParams.band(p: MultiParams, ix: u64) -> BandParams { match ix { 0 => p.low, 1 => p.low_mid, 2 => p.high_mid, _ => p.high } }
+
+/// How far each band was turned down at most in the last block is in `reductions`.
+pub fn run_multi(mut s: MultiState, p: MultiParams, mut l: [f32], mut r: [f32]) {
+    if !p.on && s.wet < 0.0005 {
+        s = MultiState {}
+        return
+    }
+    let to = [p.low_hz, p.mid_hz, p.high_hz]
+    for i in 0..3u64 { s.hz[i] = if s.hz[i] == 0.0 { to[i] } else { toward(s.hz[i], to[i], to[i] * 0.0005) } }
+    let c = splits(s.hz)
+    let attack = glide(p.attack_ms)
+    let release = glide(p.release_ms)
+    let curves = [p.band(0).curve(), p.band(1).curve(), p.band(2).curve(), p.band(3).curve()]
+    let gains = [p.low.gain_db, p.low_mid.gain_db, p.high_mid.gain_db, p.high.gain_db]
+    for k in 0..BANDS { if s.wet == 0.0 { s.bands[k].gain_db = gains[k] }; s.bands[k].most = 0.0 }
+    let wet = if p.on { 1.0 } else { 0.0 }
+    for i in 0..l.len() {
+        let a = s.l.split(c, l[i])
+        let b = s.r.split(c, r[i])
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        for k in 0..BANDS {
+            let level = std.f32.max(a[k].abs(), b[k].abs())
+            let wanted = if level > 0.0005 { curves[k].reduction_at(std.f32.ln(level) * DB_PER_LN) } else { 0.0 }
+            let now = s.bands[k]
+            now.held = std.f32.max(wanted, now.held + (wanted - now.held) * release)
+            now.reduction += (now.held - now.reduction) * attack
+            now.gain_db += (gains[k] - now.gain_db) * 0.002
+            now.most = std.f32.max(now.most, now.reduction)
+            s.bands[k] = now
+            let gain = std.f32.exp((now.gain_db - now.reduction) * LN_PER_DB)
+            left += a[k] * gain
+            right += b[k] * gain
+        }
+        s.wet = if (wet - s.wet).abs() < 0.0001 { wet } else { s.wet + (wet - s.wet) * 0.005 }
+        l[i] = std.f32.lerp(l[i], left, s.wet)
+        r[i] = std.f32.lerp(r[i], right, s.wet)
+    }
+}
+
+/// In dB, the lowest band first.
+pub fn MultiState.reductions(s: MultiState) -> [f32; 4] { [s.bands[0].most, s.bands[1].most, s.bands[2].most, s.bands[3].most] }
+
+/// A band as the compressor it is.
+pub fn BandParams.curve(b: BandParams) -> CompParams { CompParams { on: true, threshold_db: b.threshold_db, ratio: b.ratio, makeup_db: b.gain_db } }
+
+/// How much of what is only in the difference of both sides stays, and none of it below a frequency.
+pub fn run_stereo(mut s: StereoState, p: StereoParams, mut l: [f32], mut r: [f32]) {
+    if !p.on && s.wet < 0.0005 {
+        s = StereoState {}
+        return
+    }
+    if s.wet == 0.0 { s.width = p.width }
+    let cuts = p.mono_hz > MONO_HZ.min
+    s.hz = if s.hz == 0.0 { p.mono_hz } else { toward(s.hz, p.mono_hz, p.mono_hz * 0.0005) }
+    let c = coefs(.HighPass, s.hz, 0.0, FLAT_Q)
+    let wet = if p.on { 1.0 } else { 0.0 }
+    let cut = if cuts { 1.0 } else { 0.0 }
+    if s.wet == 0.0 { s.cut = cut }
+    for i in 0..l.len() {
+        let mid = (l[i] + r[i]) * 0.5
+        let side = (l[i] - r[i]) * 0.5
+        s.width += (p.width - s.width) * 0.002
+        s.cut = if (cut - s.cut).abs() < 0.0001 { cut } else { s.cut + (cut - s.cut) * 0.002 }
+        s.wet = if (wet - s.wet).abs() < 0.0001 { wet } else { s.wet + (wet - s.wet) * 0.005 }
+        let high = filter(mut s.b, c, filter(mut s.a, c, side))
+        let wide = std.f32.lerp(side, high, s.cut) * s.width
+        l[i] = std.f32.lerp(l[i], mid + wide, s.wet)
+        r[i] = std.f32.lerp(r[i], mid - wide, s.wet)
+    }
+}
+
+/// How loud the bands together leave a frequency while each is turned by so many dB. For the UI, which draws it.
+pub fn MultiParams.response_db(p: MultiParams, hz: f32, turned_db: [f32; 4]) -> f32 {
+    let (la, lb, lc) = (under(hz / p.low_hz), under(hz / p.mid_hz), under(hz / p.high_hz))
+    let sum = lb * (la * power(turned_db[0]) + (1.0 - la) * power(turned_db[1])) + (1.0 - lb) * (lc * power(turned_db[2]) + (1.0 - lc) * power(turned_db[3]))
+    20.0 * std.f32.log10(std.f32.max(sum, 0.000001))
+}
+
+/// How much of a frequency goes below a crossover, which it is `x` times.
+priv fn under(x: f32) -> f32 { 1.0 / (1.0 + x * x * x * x) }
+priv fn power(db: f32) -> f32 { std.f32.pow(10.0, db / 20.0) }

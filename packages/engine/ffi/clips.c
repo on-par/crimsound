@@ -49,7 +49,8 @@ typedef struct {
 typedef enum { STEADY, ENTER, LEAVE } Splice;
 
 static Source sources[MAX_SOURCES];
-static Player players[DAW_MAX_TRACKS];
+#define PLAYERS (DAW_MAX_TRACKS + 1) // the tracks and the reference
+static Player players[PLAYERS];
 static Regions *retired;
 
 // Multiplies `g`, the gains of `n` frames from `at` on, by a ramp. Its start may lie before the
@@ -125,7 +126,7 @@ void clips_mix(uint32_t track, uint64_t pos, bool rolling, bool offline, float *
 }
 
 void clips_reset(void) {
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) {
+    for (int t = 0; t < PLAYERS; t++) {
         players[t].seen = NULL;
         players[t].next = 0;
         players[t].rolling = false;
@@ -168,15 +169,15 @@ uint32_t clips_want(Want *out, uint32_t room) {
     bool turns = to > from && pos < to; // the playhead comes to the loop's end
     uint64_t left = turns && to - pos < AHEAD ? to - pos : AHEAD, again = turns && to - from < AHEAD ? to - from : AHEAD;
     uint32_t n = 0;
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) {
+    for (int t = 0; t < PLAYERS; t++) {
         const Regions *list = atomic_load(&players[t].live);
         n += want_stretch(list, pos, left, 0, out + n, room - n, 0);
         if (to > from) n += want_stretch(list, from, again, turns ? to - pos : AHEAD, out + n, room - n, 0);
     }
     // Then the beginnings of the song and of every region, where playback is most likely to be sent.
     uint32_t most = room - n < MOST_HEADS ? room - n : MOST_HEADS, heads = 0;
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) heads += want_stretch(atomic_load(&players[t].live), 0, HEAD, UINT64_MAX / 4, out + n + heads, most - heads, 0);
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) {
+    for (int t = 0; t < PLAYERS; t++) heads += want_stretch(atomic_load(&players[t].live), 0, HEAD, UINT64_MAX / 4, out + n + heads, most - heads, 0);
+    for (int t = 0; t < PLAYERS; t++) {
         const Regions *list = atomic_load(&players[t].live);
         for (uint64_t i = 0; list && i < list->count && heads < most; i++) {
             const DawRegion *k = &list->regions[i];
@@ -192,7 +193,7 @@ void clips_prepare(uint64_t pos) {
     if (!stream_any()) return;
     uint64_t until = AudioGetCurrentHostTime() + AudioConvertNanosToHostTime(PATIENCE_NS);
     stream_hold();
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) want_stretch(atomic_load(&players[t].live), pos, HEAD, 0, NULL, 0, until);
+    for (int t = 0; t < PLAYERS; t++) want_stretch(atomic_load(&players[t].live), pos, HEAD, 0, NULL, 0, until);
     stream_release();
     if (AudioGetCurrentHostTime() >= until) daw_log("warn", "stream.prepare", 0, "the disk is too slow to have everything ready in time");
 }
@@ -205,7 +206,7 @@ static void retire(Regions *old) {
 }
 
 int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count) {
-    if (track >= DAW_MAX_TRACKS) {
+    if (track >= PLAYERS) {
         daw_log("warn", "regions.set", DAW_ERR_LIMIT, "no such track");
         return DAW_ERR_LIMIT;
     }
@@ -273,7 +274,7 @@ void daw_audio_sources_clear(void) {
     for (int s = 0; s < MAX_SOURCES; s++) any = any || sources[s].frames;
     if (!any) return;
     stream_hold();
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) retire(atomic_exchange(&players[t].live, NULL));
+    for (int t = 0; t < PLAYERS; t++) retire(atomic_exchange(&players[t].live, NULL));
     stream_release();
     bool quiet = engine_wait_quiescent();
     if (!quiet) {
@@ -289,7 +290,7 @@ void daw_audio_sources_clear(void) {
 // Only for shutdown, once nothing renders any more.
 void clips_free(void) {
     stream_stop();
-    for (int t = 0; t < DAW_MAX_TRACKS; t++) free(atomic_exchange(&players[t].live, NULL));
+    for (int t = 0; t < PLAYERS; t++) free(atomic_exchange(&players[t].live, NULL));
     while (retired) {
         Regions *old = retired;
         retired = old->next_retired;

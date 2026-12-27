@@ -1,0 +1,68 @@
+/// The rack's page for mastering, the reference song and what is exported, as a person changes them.
+namespace daw
+
+test "the master and groups have a page for the bands and the width, and tracks have it once it is set on them" {
+    let s = State.new()
+    s.show_master = true
+    s.focus = MASTER_BUS
+    let shown = rack_drawn(s)
+    assert s.masters() && shown > 50
+    s.show_master = false
+    assert !s.masters() && rack_drawn(s) != shown
+    s.show_master = true
+    s.focus = 0
+    assert !s.masters()
+    s.session.tracks[0].fx.stereo.on = true
+    assert s.masters()
+    assert Msg.Rack(.ShowMaster { on: true }).aside()
+    assert target_name(s, Target.fx(BANDS_IX)) != target_name(s, Target.fx(BANDS_IX + 3))
+}
+
+test "an export goes over the project, the loop or the selected clips" {
+    let s = State.new()
+    s.session.sources = [Source { file: "a.wav", frames: 96000 }]
+    s.session.clips = [Clip.of(0, 0, 0, 0, 48000), Clip.of(0, 96000, 0, 0, 48000), Clip.of(0, 240000, 0, 0, 48000)]
+    s.session.midi_clips = []
+    s.session.tracks = [new_track(.Audio, 1, s.session.auxes.len())]
+    s.arrange.selected = .None
+    let clips = ExportSettings { clips_only: true }
+    assert s.export_range(ExportSettings {}) == (0, 288000)
+    assert s.export_range(clips) == (0, 0)
+    s.arrange.selected = .Some(.Audio { ix: 1 })
+    assert s.export_range(clips) == (96000, 144000)
+    s.arrange.also = [.Audio { ix: 2 }]
+    assert s.export_range(clips) == (96000, 288000)
+    s.session.loop_from = 1
+    s.session.loop_to = 2
+    assert s.export_range(ExportSettings { loop_only: true }) == (s.bar_start(1), s.bar_start(2))
+}
+
+test "the reference is switched with one message, only if there is one, and is no step of undo" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        forget_history(mut s)
+        update(mut s, .Mixer(.ToggleReference))
+        assert !s.compare.on && s.message.contains("Choose a reference") && s.reference_rows().len() == 1
+        s.session.reference = .Some(Reference { file: "song.wav", lufs: -8.0, peak_db: -0.5 })
+        update(mut s, .Mixer(.ToggleReference))
+        assert s.compare.on && Msg.Mixer(.ToggleReference).aside()
+        update(mut s, .Mixer(.ShiftReference { shift: 480000 }))
+        assert s.session.reference is .Some(r) && r.shift == 480000 && r.lufs == -8.0
+        assert s.reference_rows().len() == 6 && s.history.undo.is_empty()
+        update(mut s, .Mixer(.RemoveReference))
+        assert s.session.reference.is_none() && !s.compare.on
+    }
+}
+
+test "the reference is as loud as the mix, but never above full scale" {
+    let r = Reference { file: "song.wav", lufs: -8.0, peak_db: -1.0 }
+    assert (r.match_db(-14.0) + 6.0).abs() < 0.001 && (r.match_db(-4.0) - 1.0).abs() < 0.001
+    // Neither is known yet.
+    assert r.match_db(NO_LOUDNESS) == 0.0 && (Reference { file: "song.wav" }).match_db(-14.0) == 0.0
+}
+
+test "an export has one of four sample rates, and an MP3 one that it can have" {
+    for (format, asked, given) in [(WAV, 44100u32, 44100u32), (FLAC, 96000, 96000), (WAV, 12345, 48000), (MP3, 96000, 48000), (MP3, 88200, 44100)] { assert ExportSettings { format, rate: asked }.clamped().rate == given }
+    assert [rate_text(r) for r in EXPORT_RATES] == ["44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz"]
+}

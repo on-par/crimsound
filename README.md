@@ -106,6 +106,7 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | Space, Enter | Play or stop; go to the start |
 | R | Start or finish a take on every armed track (or the selected one) |
 | C, K | Loop, metronome |
+| B | Hear the reference song instead of the mix, and back |
 | M, S, A | Mute or solo the selected tracks or group, show the automation |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
@@ -146,7 +147,7 @@ Drag the bars between the inspector, the arrange view, the rack and the bottom p
 
 ## Racks and plugins
 
-Every strip has an effects rack, shown for the selected one: a guitar amp, gate, EQ, de-esser, compressor, saturation, modulation, stereo delay and reverb. That is the order in which they work, and it is fixed. At the rack's left, **Amp** has the amp, and **More** the gate, the de-esser, saturation and modulation. Each track and each [group](#groups) has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
+Every strip has an effects rack, shown for the selected one: a guitar amp, gate, EQ, de-esser, compressor, multiband compressor, saturation, modulation, stereo delay, reverb and stereo width. That is the order in which they work, and it is fixed. At the rack's left, **Amp** has the amp, and **More** the gate, the de-esser, saturation and modulation. The master and groups have **Bands**, too, with the multiband compressor and the width. Each track and each [group](#groups) has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
 
 - **Amp**: a guitar amp for audio and MIDI tracks alike, off at first. A click on a **Start** (Clean, Edge of Breakup, Crunch, Lead, Bass) gives a whole sound to turn from. **Drive** is a pedal in front of the amp, **Gain** drives its first tubes and **Master** its last. As they rise the sound breaks up more but stays about as loud: **Level** is for that. **Bass**, **Mid** and **Treble** lie before the last tubes and depend on each other, as in a real one. **Spring** is the amp's own reverb. A voice brings its usual cabinet unless you chose another; **Off** is for a cabinet of your own in a plugin after it. The voices are modelled, not captured from amps. Set the track's level so that it peaks around -12 dB: a louder guitar breaks up sooner.
 - **EQ**: eight bands: a high-pass (**HPF**) and a low-pass (**LPF**) of 12 or 24 dB per octave, a low and a high shelf, and four bells between them. Drag the nodes on the curve for frequency and gain, with Shift or the wheel for Q. Double-click a node to flatten its band, or to switch the high-pass or low-pass. The bars below the curve belong to the band whose chip is lit; a click on a chip or a node chooses another. **Preset** has a starting point for each kind of instrument, from **Lead Vocal** and **Kick** to **Distorted Guitar**, **Piano** and **Strings**. It sets every band, switches the EQ on and leaves the other effects alone; **Flat** undoes them all. Behind the curve is the sound itself: the grey line is what comes into the EQ, the blue area what goes out, so what lies between them is what the EQ does. Both are raised by 3 dB per octave towards the highs, so that music, which falls by about as much, lies level.
@@ -156,6 +157,8 @@ Every strip has an effects rack, shown for the selected one: a guitar amp, gate,
 - **Saturation**: **Tape**, **Tube** or **Clip**, stays about as loud whatever its **Drive**. **Tone** makes what it adds darker or brighter, and **Mix** blends it with the untouched sound.
 - **Modulation**: a **Chorus**, **Flanger** or **Phaser**. The note button beside **Rate** makes it follow the tempo.
 - Each of these four has a list of presets, and is off at first.
+- **Multiband**, on the page **Bands**: a compressor for each of four bands, with a **Threshold**, a **Ratio** and a **Gain** of its own. The three crossovers say where a band ends; with nothing to compress, the bands add up to the level that came in. In the picture the grey line is the bands' gains and the yellow one what is left of them now.
+- **Width**, on the same page: 0 % is mono, 100 % leaves the sides as they are. Everything below **Mono Below** is made mono, so that the bass stays in the middle.
 - **Delay**: **Link L+R** off gives each side its own time, and the note button beside a time makes it follow the tempo, from 1/32 to 1/2 with dotted and triplet lengths. **Hi Cut** darkens the repeats.
 - **Reverb**: Room, Chamber, Hall, Cathedral, Plate or Spring. Choosing one switches the reverb on and gives it the decay, size, pre-delay and damping that belong to it; **Mix** stays, and a click on the lit one brings them back. **Decay** is the time to fall by 60 dB, **Size** the length of the reflections. In projects from before Decay existed, Size and its automation are turned into the decay they stood for.
 
@@ -224,6 +227,8 @@ The light at the top of a meter comes on above 0 dBFS and stays on until it is c
 
 The master plays to the device chosen under **Output** in its mixer strip, in the inspector with the master selected, or in **CrimSound > Settings > Audio**, once for all projects. A device with more than two outputs is listed once for every pair, such as 3/4. "System default" follows the system. If the chosen device is not connected, CrimSound says so and plays through the system's default until it is back. The output cannot be changed during a recording.
 
+**Settings > Audio > Buffer size** says how many samples the output device takes at a time, from 32 to 2048 as far as it can, and how much later you hear what you play. A small buffer answers sooner, a large one leaves more time for plugins: if it crackles, choose a larger one. **The device's own** leaves it as it is.
+
 When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
 
 Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations, lost input and lost events should all stay at 0.
@@ -252,9 +257,17 @@ A pass changes only the stretch it recorded. Saving does not end it, undo does, 
 
 ## Loudness and export
 
-The loudness panel shows momentary, short-term and integrated loudness (ITU-R BS.1770-4) and the highest true peak, which lights above -1 dBTP. **Auto** resets it whenever playback starts.
+The loudness panel shows momentary, short-term and integrated loudness (ITU-R BS.1770-4) and the highest true peak, which lights above -1 dBTP. **Auto** resets it whenever playback starts. The bar **C** is the correlation of the two sides: +1 is mono, 0 very wide, and below 0 the mix loses sound on a mono speaker.
 
-**Export** writes the mix, stems or both as WAV, FLAC or MP3. **Project** runs from the start to the last clip or breakpoint, whichever is later. The tail **Until silent** ends once every file has stayed below -90 dBFS for 1 s, and for longer than the longest gap between two echoes of the racks' delays or the tail a plugin asks for (10 s of it at most); 30 s is the limit.
+**Ref**, beside **Mix Check**, compares the mix with a finished song. Choose one from the list beside it: it is copied into the project, plays along with the timeline and is brought to the loudness of the mix, as far as its peaks allow. **B** goes from one to the other. The same list says where in the song the timeline begins. The reference goes straight to the output, past the master's rack and limiter, and is never in an export.
+
+**Export** writes the mix, stems or both as WAV, FLAC or MP3. **Project** runs from the start to the last clip or breakpoint, whichever is later, **Loop** over the loop, and **Selected clips** from the first of them to the end of the last, with everything that sounds there. The tail **Until silent** ends once every file has stayed below -90 dBFS for 1 s, and for longer than the longest gap between two echoes of the racks' delays or the tail a plugin asks for (10 s of it at most); 30 s is the limit.
+
+**Normalize > Loudness** brings the mix to -14, -16 or -23 LUFS or a value of your own. The export is measured first. If its peaks would go above the **Highest peak**, a limiter holds them, driven until the loudness is right. It needs the full mix; stems all get one plain gain, and less of it where one would go over that peak.
+
+**Sample rate** writes the files at 44.1, 48, 88.2 or 96 kHz (MP3: 44.1 or 48). A project itself always runs at 48 kHz and is converted as it is written, before the dither. The loudness and peaks shown are those before that, and peaks can come out a trace higher.
+
+**Dither** adds the noise that keeps quiet sounds clean when they are rounded to 16 or 24 bits. **Shaped** moves that noise to where the ear hears less of it: only for the last step, not for a file that will be worked on.
 
 Stems are taken before the master, as far as mute and solo let them be heard, so they sum to what goes into it. With a return soloed, its tracks feed it but get no files unless they are soloed too. A track without clips gets none either.
 
@@ -306,7 +319,7 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
 
-The project format is at version 17. A project says the lowest version that has all it holds: 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 18. A project says the lowest version that has all it holds: 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Auto-tuning
 

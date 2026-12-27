@@ -1,0 +1,74 @@
+/// A finished song to compare the mix with. It plays along with the timeline, straight to the output and as loud as the mix, and one
+/// key goes from one to the other. No export has it.
+namespace daw
+
+pub struct Compare {
+    on: bool = false
+    /// The next file that is chosen is to be the reference.
+    choosing: bool = false
+    measuring: bool = false
+}
+
+/// How far a step in the menu goes into the song.
+priv const REFERENCE_STEP: i64 = 480000
+
+/// What the engine plays of it, and how loud. Call it after a change to the reference or to what is loaded.
+pub fn sync_reference(s: State) needs { Audio } {
+    let regions: Vec<EngineRegion> = []
+    if s.session.reference is .Some(r) {
+        if s.session.source_named(r.file) is .Some(ix) && s.loaded[ix].id >= 0 {
+            let frames = s.session.sources[ix].frames
+            let start = std.num.max(-r.shift, 0).to_u64()
+            let src = std.num.max(r.shift, 0).to_u64()
+            if src < frames { regions.push(EngineRegion { start, end: start + frames - src, src, source: s.loaded[ix].id, gain: 1.0 }) }
+        }
+    }
+    let _ = Audio.set_regions(REFERENCE.to_u32(), regions, [])
+    level_reference(s)
+}
+
+priv fn level_reference(s: State) needs { Audio } {
+    let db = if s.session.reference is .Some(r) { r.match_db(s.readout.loudness.integrated) } else { 0.0 }
+    Audio.set_reference(flag(s.compare.on), std.f32.pow(10.0, db / 20.0))
+}
+
+pub fn toggle_reference(mut s: State) needs { Audio } {
+    if s.session.reference.is_none() { s.message = "Choose a reference song first, under the master's loudness"; return }
+    s.compare.on = !s.compare.on
+    s.message = if s.compare.on { "You hear the reference" } else { "You hear the mix" }
+    level_reference(s)
+}
+
+/// Takes over the loudness once it is measured, and follows the mix's.
+pub fn tick_reference(mut s: State) needs { Audio } {
+    if s.compare.measuring {
+        let found = MasterReadout {}
+        let state = Audio.file_measured(mut found)
+        if state != 0 { s.compare.measuring = false }
+        if state == 1 { if s.session.reference.clone() is .Some(r) { s.session.reference = .Some(Reference { lufs: found.loudness.integrated, peak_db: found.loudness.true_peak, ..r }) } }
+    }
+    if s.compare.on { level_reference(s) }
+}
+
+pub fn State.reference_rows(s: State) -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = [MenuRow { text: "Choose a Song...", picked: false, msg: .Mixer(.ChooseReference) }]
+    let .Some(r) = s.session.reference else { return rows }
+    let shift = r.shift
+    let here = s.engine.position.to_i64()
+    rows.push(MenuRow { text: "Start With the Timeline", picked: shift == 0, msg: .Mixer(.ShiftReference { shift: 0 }) })
+    rows.push(MenuRow { text: "Start at the Playhead", picked: shift != 0 && shift == -here, msg: .Mixer(.ShiftReference { shift: -here }) })
+    rows.push(MenuRow { text: "10 s Further Into It", picked: false, msg: .Mixer(.ShiftReference { shift: shift + REFERENCE_STEP }) })
+    rows.push(MenuRow { text: "10 s Back", picked: false, msg: .Mixer(.ShiftReference { shift: shift - REFERENCE_STEP }) })
+    rows.push(MenuRow { text: "Remove", picked: false, msg: .Mixer(.RemoveReference) })
+    rows
+}
+
+/// The switch between the mix and the reference, and the list that opens from its name.
+pub fn draw_reference(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    v.row("reference", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 3.0 }) { mut v =>
+        small_chip(mut v, "compare", "Ref", s.compare.on, AMBER, 26.0, h, .Mixer(.ToggleReference))
+        tip(mut v, s.with_key("Hear the reference song instead of the mix", .Compare))
+        let name = if s.session.reference is .Some(r) { r.file.clone() } else { "None" }
+        dropdown(s, mut v, "song", "Reference song", name, false, w - 29.0, h, .Reference)
+    }
+}

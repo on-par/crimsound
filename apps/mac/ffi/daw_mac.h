@@ -250,6 +250,17 @@ uint32_t daw_audio_output_channels(uint32_t ix);
 // name to the system's default. That is also used while the device is not connected.
 int32_t daw_audio_output_choose(const uint8_t *name, size_t len, uint32_t left);
 
+// How the output device in use runs, all 0 without one.
+typedef struct {
+    float rate;       // Hz
+    uint32_t frames;  // that it asks for at a time, at its rate
+    uint32_t least, most; // that it could
+    float latency_ms; // from when a block begins to be rendered until it is heard
+} DawOutputTiming;
+void daw_audio_output_timing(DawOutputTiming *out);
+// Asks for so many frames at a time, as near as the device can, or with 0 for as many as it had before. Opens it again.
+int32_t daw_audio_output_frames(uint32_t frames);
+
 // The input devices, by index, and a number that changes whenever one comes or goes. Names are given as
 // daw_plugin_text gives texts, or -1. DAW_LIVE asks for the name and the channels of the one that is
 // chosen, -1 and 0 if it is not connected.

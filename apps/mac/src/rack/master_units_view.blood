@@ -1,0 +1,71 @@
+/// The rack's page for the master and groups: a compressor for each of four bands, and the stereo width.
+namespace daw
+
+/// Four columns for the bands, one for what they share, two for the crossovers and the width.
+priv const MASTER_COLUMNS: f32 = 7.0
+
+/// Whether a strip has that page. Others only have it if a project or an AI program has set it on them.
+pub fn State.has_master_units(s: State, bus: u64) -> bool { bus == MASTER_BUS || is_group(bus) || s.strip(bus).fx.multi.on || s.strip(bus).fx.stereo.on }
+pub fn State.masters(s: State) -> bool { s.show_master && s.has_master_units(s.focus) }
+
+pub fn draw_master_units(s: State, bus: u64, bars: f32, mut v: ui.View<Msg>) {
+    let fx = s.strip(bus).fx
+    let shown = s.shown_fx(bus)
+    let w = std.f32.floor(std.f32.min((bars + 2.0 * GAP + 4.0 * PAD - 5.0 * GAP) / MASTER_COLUMNS, 190.0))
+    draw_multi(s, fx, shown.multi, s.meters[bus].levels.bands_db, bus, w, mut v)
+    draw_stereo(s, fx, bus, w, mut v)
+}
+
+/// The picture goes from 20 Hz to 20 kHz.
+priv fn bands_hz(x: f32) -> f32 { 20.0 * std.f32.pow(1000.0, x) }
+priv fn bands_x(hz: f32) -> f32 { std.f32.ln(hz / 20.0) / std.f32.ln(1000.0) }
+
+priv fn draw_multi(s: State, fx: FxParams, shown: MultiParams, taken: [f32; 4], bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = fx.multi
+    let d = MultiParams {}
+    let m = s.metrics()
+    panel(mut v, "multi", "CrimSound Multiband", p.on, 6.0, w, m, .Rack(.Fx { bus, fx: FxParams { multi: MultiParams { on: !p.on, ..p }, ..fx } }), |mut v| { draw_starts(s, bus, MASTER_UNITS, 104.0, 18.0, mut v) }, |mut v, wide| {
+        preview(mut v, wide, m.picture) { mut c =>
+            for hz in [shown.low_hz, shown.mid_hz, shown.high_hz] { rule(mut c, bands_x(hz) * wide, 0.0, bands_x(hz) * wide, m.picture) }
+            // The bands' gains, and what is left of them now, 18 dB up and down.
+            let gains = [shown.low.gain_db, shown.low_mid.gain_db, shown.high_mid.gain_db, shown.high.gain_db]
+            let now = [gains[0] - taken[0], gains[1] - taken[1], gains[2] - taken[2], gains[3] - taken[3]]
+            plot(mut c, wide, m.picture, EDGE) { x => 0.5 + shown.response_db(bands_hz(x), gains) / 38.0 }
+            plot(mut c, wide, m.picture, AMBER) { x => 0.5 + shown.response_db(bands_hz(x), now) / 38.0 }
+        }
+    }) { mut v =>
+        for k in 0..BANDS {
+            let ix = BANDS_IX + 3 * k.to_u32()
+            let b = d.band(k)
+            column(mut v, "band$k", w) { mut v => for (param, home, from) in [(ix, b.threshold_db, 0.0f32), (ix + 1, b.ratio, 1.0), (ix + 2, 0.0, 0.0)] { fx_knob(s, bus, param, w, home, from, mut v) } }
+        }
+        column(mut v, "cross", w) { mut v => for (param, home) in [(CROSS_IX, d.low_hz), (CROSS_IX + 1, d.mid_hz), (CROSS_IX + 2, d.high_hz)] { fx_knob(s, bus, param, w, home, fx_range(param).min, mut v) } }
+        column(mut v, "time", w) { mut v => for (param, home) in [(BANDS_ATTACK_IX, d.attack_ms), (BANDS_RELEASE_IX, d.release_ms)] { fx_knob(s, bus, param, w, home, fx_range(param).min, mut v) } }
+    }
+}
+
+priv fn draw_stereo(s: State, fx: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = fx.stereo
+    let m = s.metrics()
+    let shown = s.shown_fx(bus).stereo
+    panel(mut v, "stereo", "Width", p.on, 1.0, w, m, .Rack(.Fx { bus, fx: FxParams { stereo: StereoParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| {
+        preview(mut v, wide, m.picture) { mut c =>
+            // How far to either side the sound reaches, from the lowest notes at the bottom.
+            rule(mut c, wide * 0.5, 0.0, wide * 0.5, m.picture)
+            let cut = if shown.mono_hz > MONO_HZ.min { bands_x(shown.mono_hz) } else { 0.0 }
+            let reach = shown.width * 0.25 * wide
+            for side in [-1.0f32, 1.0] {
+                let x = wide * 0.5 + side * reach
+                let y = m.picture * (1.0 - cut)
+                c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, y), ui.canvas.StrokeStyle { width: 1.5, ink: rgb(AMBER), caps: 1u32 })
+                c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(wide * 0.5, y), ui.canvas.StrokeStyle { width: 1.5, ink: rgb(AMBER), caps: 1u32 })
+            }
+        }
+    }) { mut v =>
+        column(mut v, "width", w) { mut v =>
+            fx_knob(s, bus, STEREO_WIDTH_IX, w, 1.0, 1.0, mut v)
+            fx_knob(s, bus, MONO_IX, w, MONO_HZ.min, MONO_HZ.min, mut v)
+            draw_starts(s, bus, MASTER_UNITS + 1, w, m.row, mut v)
+        }
+    }
+}

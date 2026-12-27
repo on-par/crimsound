@@ -1,6 +1,7 @@
 // WAV and FLAC through ExtAudioFile, MP3 through libmp3lame if that is installed. Samples are turned
 // into whole numbers here, not by the system, so equal audio gives equal bytes.
 #include "sink.h"
+#include "convert.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
@@ -14,8 +15,10 @@
 
 struct Sink {
     char path[MAX_PATH_BYTES], partial[MAX_PATH_BYTES];
-    uint32_t bits, dither;
+    uint32_t bits, dither, rate;
+    Convert *convert; // NULL for a file at the engine's own rate
     uint64_t noise; // the dither's generator, begun alike for every file
+    double missed[2][5]; // by how much each side's last samples were rounded, the newest first
     ExtAudioFileRef file;
     FILE *mp3;
     void *lame;
@@ -104,8 +107,8 @@ static int32_t open_mp3(Sink *s, uint32_t kbps) {
         return DAW_ERR_NO_MEMORY;
     }
     m->channels(s->lame, 2);
-    m->rate_in(s->lame, DAW_SAMPLE_RATE);
-    m->rate_out(s->lame, DAW_SAMPLE_RATE);
+    m->rate_in(s->lame, (int)s->rate);
+    m->rate_out(s->lame, (int)s->rate);
     m->mode(s->lame, 1); // joint stereo
     m->quality(s->lame, 2);
     if (kbps >= 10) {
@@ -130,13 +133,13 @@ static int32_t open_pcm(Sink *s, bool flac) {
     uint32_t frame = s->bits / 8 * 2;
     // What is handed over is what a WAV file holds, so nothing is converted on the way.
     AudioStreamBasicDescription pcm = {
-        .mSampleRate = DAW_SAMPLE_RATE, .mFormatID = kAudioFormatLinearPCM,
+        .mSampleRate = s->rate, .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kAudioFormatFlagIsPacked | (floats ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger),
         .mBytesPerPacket = frame, .mFramesPerPacket = 1, .mBytesPerFrame = frame, .mChannelsPerFrame = 2, .mBitsPerChannel = s->bits,
     };
     AudioStreamBasicDescription in_file = pcm;
     if (flac) in_file = (AudioStreamBasicDescription){
-        .mSampleRate = DAW_SAMPLE_RATE, .mFormatID = kAudioFormatFLAC, .mChannelsPerFrame = 2,
+        .mSampleRate = s->rate, .mFormatID = kAudioFormatFLAC, .mChannelsPerFrame = 2,
         .mFormatFlags = s->bits == 16 ? kAppleLosslessFormatFlag_16BitSourceData : kAppleLosslessFormatFlag_24BitSourceData,
     };
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const uint8_t *)s->partial, (CFIndex)strlen(s->partial), false);
@@ -160,12 +163,18 @@ int32_t sink_open(Sink **out, const char *path, const DawBounceSpec *spec) {
     }
     *out = s;
     s->bits = spec->format == DAW_MP3 ? 32 : spec->bits;
-    s->dither = spec->dither && s->bits < 32;
+    s->dither = s->bits < 32 ? spec->dither : DAW_NO_DITHER;
     s->noise = 0x9e3779b97f4a7c15u;
-    bool known = spec->format <= DAW_MP3 && (s->bits == 16 || s->bits == 24 || (s->bits == 32 && spec->format != DAW_FLAC));
+    s->rate = spec->rate;
+    bool known = spec->format <= DAW_MP3 && (s->bits == 16 || s->bits == 24 || (s->bits == 32 && spec->format != DAW_FLAC))
+              && (s->rate == 44100 || s->rate == 48000 || (spec->format != DAW_MP3 && (s->rate == 88200 || s->rate == 96000)));
     if (!known || strlcpy(s->path, path, sizeof s->path) >= sizeof s->path || !sink_temporary(s->partial, sizeof s->partial, path, ".partial")) {
         daw_log("error", "export.open", kAudio_ParamError, "no such format, or the path is too long");
         return kAudio_ParamError;
+    }
+    if (s->rate != DAW_SAMPLE_RATE && !(s->convert = convert_new(DAW_SAMPLE_RATE, s->rate))) {
+        daw_log("error", "export.open", DAW_ERR_NO_MEMORY, "for another sample rate");
+        return DAW_ERR_NO_MEMORY;
     }
     return spec->format == DAW_MP3 ? open_mp3(s, spec->kbps) : open_pcm(s, spec->format == DAW_FLAC);
 }
@@ -178,11 +187,18 @@ static double noise(Sink *s) {
     return (double)(s->noise * 0x2545f4914f6cdd1du >> 11) * 0x1p-53;
 }
 
-// One sample as a whole number, with triangular noise of a step either way if dithered.
-static int32_t whole(Sink *s, float x) {
-    double top = s->bits == 16 ? 32768.0 : 8388608.0, v = (double)x * top;
-    if (s->dither) v += noise(s) - noise(s);
-    return (int32_t)lrint(fmax(-top, fmin(top - 1, v)));
+// One sample as a whole number, with triangular noise of a step either way if dithered. What rounding and noise add
+// is fed back into the next samples if it is to be shaped: away from 3 kHz, where the ear hears best, to the top
+// (Lipshitz, Vanderkooy and Wannamaker, "Minimally audible noise shaping").
+static int32_t whole(Sink *s, float x, uint32_t side) {
+    static const double shape[5] = {2.033, -2.165, 1.959, -1.590, 0.6149};
+    double top = s->bits == 16 ? 32768.0 : 8388608.0, v = (double)x * top, *missed = s->missed[side];
+    if (s->dither != DAW_DITHER_SHAPED) return (int32_t)lrint(fmax(-top, fmin(top - 1, s->dither ? v + noise(s) - noise(s) : v)));
+    for (int k = 0; k < 5; k++) v -= shape[k] * missed[k];
+    double out = rint(v + noise(s) - noise(s));
+    memmove(missed + 1, missed, 4 * sizeof *missed);
+    missed[0] = out - v;
+    return (int32_t)fmax(-top, fmin(top - 1, out));
 }
 
 static int32_t write_pcm(Sink *s, const float *stereo, uint32_t frames) {
@@ -191,7 +207,7 @@ static int32_t write_pcm(Sink *s, const float *stereo, uint32_t frames) {
         memcpy(bytes, stereo, frames * 8);
     } else {
         for (uint32_t i = 0; i < frames * 2; i++) {
-            int32_t v = whole(s, stereo[i]);
+            int32_t v = whole(s, stereo[i], i % 2);
             for (uint32_t b = 0; b < s->bits / 8; b++) bytes[i * (s->bits / 8) + b] = (uint8_t)((uint32_t)v >> (8 * b));
         }
     }
@@ -210,7 +226,7 @@ static int32_t put_mp3(Sink *s, const uint8_t *bytes, int n) {
     return fwrite(bytes, 1, (size_t)n, s->mp3) == (size_t)n ? 0 : file_error("mp3.write", s->partial);
 }
 
-int32_t sink_write(Sink *s, const float *stereo, uint32_t frames) {
+static int32_t encode(Sink *s, const float *stereo, uint32_t frames) {
     int32_t st = 0;
     for (uint32_t done = 0; st == 0 && done < frames;) {
         uint32_t n = frames - done < PIECE ? frames - done : PIECE;
@@ -222,6 +238,25 @@ int32_t sink_write(Sink *s, const float *stereo, uint32_t frames) {
         }
         done += n;
     }
+    return st;
+}
+
+int32_t sink_write(Sink *s, const float *stereo, uint32_t frames) {
+    if (!s->convert) return encode(s, stereo, frames);
+    float out[2 * (3 * PIECE + 1)]; // at most twice as many, and one
+    int32_t st = 0;
+    for (uint32_t done = 0; st == 0 && done < frames;) {
+        uint32_t n = frames - done < PIECE ? frames - done : PIECE;
+        st = encode(s, out, convert_run(s->convert, stereo + 2 * done, n, out));
+        done += n;
+    }
+    return st;
+}
+
+static int32_t finish_convert(Sink *s) {
+    float out[2 * (3 * PIECE + 1)];
+    int32_t st = 0;
+    for (uint32_t n = 1; st == 0 && (n = convert_end(s->convert, PIECE, out)) > 0;) st = encode(s, out, n);
     return st;
 }
 
@@ -241,6 +276,8 @@ static int32_t finish_mp3(Sink *s) {
 }
 
 int32_t sink_finish(Sink *s) {
+    int32_t held = s->convert ? finish_convert(s) : 0;
+    if (held != 0) return held;
     if (s->mp3) return finish_mp3(s);
     OSStatus st = ExtAudioFileDispose(s->file);
     s->file = NULL;
@@ -256,6 +293,7 @@ int32_t sink_commit(Sink *s) {
 
 void sink_free(Sink *s) {
     if (!s) return;
+    convert_free(s->convert);
     if (s->file) {
         OSStatus st = ExtAudioFileDispose(s->file);
         if (st != noErr) daw_log("warn", "export.close", st, s->partial);

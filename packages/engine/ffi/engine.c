@@ -147,6 +147,8 @@ static void render_chunk(float *out, uint32_t n) {
     float l[CHUNK], r[CHUNK];
     buses_render(&live, atomic_load_explicit(&metronome, memory_order_relaxed), NULL, l, r, n);
     if (lead.clicks) add_lead_clicks(l, r, n);
+    Clock then = clock_behind(&live, plan_now()->total); // the frame the mix is at
+    master_compare(&then, l, r, n);
     if (!out) return;
     for (uint32_t i = 0; i < n; i++) {
         out[2 * i] = fmaxf(-1, fminf(1, l[i]));
@@ -378,6 +380,7 @@ void daw_audio_shutdown(void) {
     record_quit();
     atomic_store(&playing, false);
     bounce_stop();
+    master_wait_measured();
     input_stop();
     midi_input_stop();
     output_stop();

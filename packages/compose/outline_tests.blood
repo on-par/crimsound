@@ -1,0 +1,124 @@
+namespace daw
+
+priv const SONG: str = r#"Here it is: {"say": "A small song.", "title": "Porch Light", "key": "A minor", "tempo": 120, "signature": "4/4", "tracks": [
+    {"track": "Drums", "instrument": "Studio Kit", "role": "sparse"}, {"track": "Keys", "instrument": "Grand Piano"}, {"track": "Voice", "instrument": "Flute"}], "vocal": "Voice", "sections": [
+    {"name": "Verse 1", "bars": 4, "energy": 2, "purpose": "It begins.", "plays": ["Keys", "Voice"], "chords": "Am | F"},
+    {"name": "Chorus", "bars": 4, "energy": 4, "purpose": "It opens.", "plays": ["Drums", "Keys"], "chords": "C | G | F | F"},
+    {"name": "Verse 2", "bars": 2, "energy": 2, "plays": ["Keys"], "chords": "Am | F"}]}"#
+
+priv fn begun(mut s: Session) -> SongWork fails { BadPlan } {
+    let w = song_begun(s, "a song about a porch", read_outline(SONG)?.outline)
+    let _ = plan_session(mut s, tracks_plan(w, s), w.from)
+    w.steps[0] = STEP_DONE
+    s.song = .Some(w.clone())
+    w
+}
+
+priv fn says_no(answer: str) -> str { try { let _ = read_outline(answer)?; "" } catch { BadPlan { why } => why } }
+
+/// What a step's answer is refused for.
+priv fn step_no(s: Session, w: SongWork, k: u64, answer: str, last: bool = false) -> str { try { let _ = read_step(s, w, k, answer, last)?; "" } catch { BadPlan { why } => why } }
+
+test "a whole song is told from any other request" {
+    for yes in ["Write me a three-minute indie song about leaving home.", "make a full song in the style of disco", "I want a slow song", "please compose another ballad", "Outline a song about rain", "create a whole song, two minutes long"] { assert asks_whole_song(yes) }
+    for no in ["make the song slower", "write a bridge for a song", "write a song intro", "four bars of mellow chords", "a drum beat for my song", "write lyrics for a song about rain", "make a bass line that fits the song", "undo the song", "give me a chorus like in that song"] { assert !asks_whole_song(no) }
+    assert agrees_to_song("Compose it!") && agrees_to_song("yes") && !agrees_to_song("yes but make it faster")
+    assert goes_on_with_song("Go on.") && !goes_on_with_song("go on with a bass line")
+}
+
+test "an outline is read, and refused with a reason if a song cannot be written from it" {
+    let r = read_outline(SONG)?
+    let o = r.outline
+    assert r.say == "A small song." && o.title == "Porch Light" && o.bars() == 10 && o.seconds() == 20.0 && o.place(1) == (4, 8)
+    assert o.steps() == [.Tracks, .Section { ix: 0 }, .Section { ix: 1 }, .Section { ix: 2 }, .Links, .Mix]
+    assert o.said() == "\"Porch Light\", A minor, 120 BPM, 4/4, 0:20: Verse 1 4, Chorus 4, Verse 2 2 bars."
+    assert read_outline("{\"ask\": \"Sung or not?\"}")?.ask == "Sung or not?"
+    let bad = [("{}", "sections"), ("no", "no JSON"), (SONG.replace("\"Verse 2\"", "\"Verse 1\""), "number them"), (SONG.replace("\"bars\": 2", "\"bars\": 0"), "bars"), (SONG.replace("\"energy\": 4", "\"energy\": 9"), "energy")
+        (SONG.replace("C | G | F | F", "C | Gx"), "Gx"), (SONG.replace("\"Drums\", \"Keys\"", "\"Drums\", \"Harp\""), "Harp"), (SONG.replace("Studio Kit", "Theremin"), "Theremin"), (SONG.replace("A minor", "sad"), "key")
+        (SONG.replace("\"tempo\": 120", "\"tempo\": 900"), "tempo"), (SONG.replace("\"vocal\": \"Voice\"", "\"vocal\": \"Choir\""), "vocal"), (SONG.replace("4/4", "4/5"), "signature")]
+    for (text, says) in bad { assert says_no(text).contains(says) }
+    for says in ["$MOST_SECTIONS", "Grand Piano"] { assert outline_rules().contains(says) }
+    assert !outline_rules().contains("{sections}") && !outline_rules().contains("{voices}") && !outline_rules().contains("{presets}") && !outline_rules().contains("{bars}")
+}
+
+test "the tracks, the tempo, the key and the chords come from the outline itself" {
+    let s = Session.new()
+    let w = begun(mut s)?
+    assert s.bpm == 120.0 && s.key == song_key_named("A minor") && s.tracks.len() == 6 && s.tracks[3].synth.kit != 0 && s.midi_clips.is_empty()
+    assert [s.chord_at(s.bar_tick(b)) for b in 0..10] == ["Am", "F", "Am", "F", "C", "G", "F", "F", "Am", "F"]
+    // Another song comes after the music there is, which keeps its tempo and its key.
+    let t = Session.new()
+    let _ = plan_session(mut t, read_plan(r#"{"key": "C major", "parts": [{"track": "Keys", "bar": 1, "bars": 3, "chords": "C", "instrument": "Warm Pad"}]}"#)?, 0)
+    let sound = t.tracks[3].synth
+    let later = song_begun(t, "", w.outline)
+    assert later.from == 3
+    t.bpm = 90.0
+    let _ = plan_session(mut t, tracks_plan(later, t), 3)
+    assert t.bpm == 90.0 && t.tempo_at(t.bar_tick(3)) == 120.0 && t.key == song_key_named("C major") && t.tracks[3].synth == sound && t.chord_at(t.bar_tick(3)) == "Am"
+}
+
+test "a step is told the outline, its bars and only the notes that matter to it" {
+    let s = Session.new()
+    let w = begun(mut s)?
+    let first = step_request(s, w, 1)
+    assert first.contains("Write \"Verse 1\", bars 1-4 (4 bars)") && first.contains("Write for each of: Keys, Voice.") && first.contains("Voice is sung") && first.contains("It leads to \"Chorus\", of energy 4") && first.contains("a song about a porch")
+    let _ = plan_session(mut s, read_step(s, w, 1, r#"{"parts": [{"track": "Keys", "bar": 1, "bars": 4, "notes": "B2 0 1"}, {"track": "Voice", "bar": 1, "bars": 4, "lyrics": "Stay here", "notes": "E4 0 1; D4 1 2"}]}"#)?, 0)
+    w = w.with_step(1, STEP_DONE)
+    let second = step_request(s, w, 2)
+    assert second.contains("B2 0 1") && second.contains("It comes after \"Verse 1\", whose notes you see") && !second.contains("is sung.\n- ") && !second.contains("of the same kind")
+    let _ = plan_session(mut s, read_step(s, w, 2, r#"{"parts": [{"track": "Keys", "bar": 5, "bars": 4, "notes": "C#2 0 1"}, {"track": "Drums", "bar": 5, "bars": 1, "repeat": 4, "beat": "pop"}]}"#)?, 0)
+    w = w.with_step(2, STEP_DONE)
+    let third = step_request(s, w, 3)
+    assert third.contains("\"Verse 1\" is of the same kind and written") && third.contains("B2 0 1") && third.contains("C#2 0 1") && third.contains("It ends the song")
+    assert !step_request(s, w, 4).contains("B2 0 1") && step_request(s, w, 4).contains("\"transitions\" alone") && step_request(s, w, 5).contains("rough mix")
+}
+
+test "an answer to a step may write that step and nothing else" {
+    let s = Session.new()
+    let w = begun(mut s)?
+    let keys = r#"{"track": "Keys", "bar": 5, "bars": 4, "follow": "chords"}"#
+    let drums = r#"{"track": "drums", "bars": 1, "repeat": 4, "beat": "rock", "instrument": "Hard Kit"}"#
+    let good = read_step(s, w, 2, "{\"tempo\": 60, \"key\": \"C major\", \"remove\": [\"Keys\"], \"do\": [\"play\"], \"parts\": [$keys, $drums]}")?
+    // It begins with the section if it says nothing, and has no say over what the outline settles.
+    assert good.tempo.is_none() && good.key == "" && good.remove.is_empty() && good.r#do.is_empty() && good.parts.len() == 2 && good.parts[1].bar == 5.0 && good.parts[1].instrument == ""
+    let bad = [("{\"parts\": [${keys.replace("\"bar\": 5", "\"bar\": 1")}, $drums]}", "bars 1-4"), ("{\"parts\": [${keys.replace("\"bars\": 4", "\"bars\": 8")}, $drums]}", "bars 5-12"), ("{\"parts\": [$keys]}", "Drums"), ("{\"parts\": []}", "no part")
+        ("{\"parts\": [$keys, $drums, {\"track\": \"Harp\", \"notes\": \"A4 0 1\"}]}", "Harp"), ("{\"ask\": \"Which one?\"}", "without questions")]
+    for (text, says) in bad { assert step_no(s, w, 2, text).contains(says) }
+    // The second time what is there has to do.
+    assert step_no(s, w, 2, "{\"parts\": [$keys]}", true) == "" && step_no(s, w, 2, "{\"parts\": [$keys, {\"track\": \"Harp\", \"notes\": \"A4 0 1\"}]}", true) == "" && step_no(s, w, 2, bad[0].0, true) != ""
+    let sung = r#"{"parts": [{"track": "Keys", "bar": 1, "bars": 4, "chords": "Am"}, {"track": "Voice", "bar": 1, "bars": 4, "lyrics": "Stay here now", "notes": "E4 0 1; D4 1 2"}]}"#
+    assert step_no(s, w, 1, sung).contains("syllable")
+    assert step_no(s, w, 4, r#"{"transitions": [{"kind": "riser", "bar": 5}]}"#) == "" && step_no(s, w, 4, r#"{"transitions": []}"#) == "" && step_no(s, w, 4, r#"{"transitions": [{"kind": "riser", "bar": 40}]}"#).contains("bar 40")
+    let mix = read_step(s, w, 5, r#"{"parts": [{"track": "Keys", "volume": -9, "notes": "A4 0 1"}]}"#)?
+    assert mix.parts[0].mode == "keep" && mix.parts[0].notes == "" && mix.parts[0].volume == .Some(-9.0)
+}
+
+test "sections go by their names, and one can be taken back" {
+    let s = Session.new()
+    let w = begun(mut s)?
+    assert s.song_places() == [("Verse 1", 0, 4), ("Chorus", 4, 8), ("Verse 2", 8, 10)]
+    let places = s.song_places()
+    for (said, ix) in [("the second verse", 2u64), ("verse 1", 0), ("the chorus", 1), ("last verse", 2)] { assert section_said(places, said) == .Some(ix) }
+    for said in ["the verse", "the bridge", "third verse", ""] { assert section_said(places, said).is_none() }
+    assert undone_section(s, "Undo the chorus.") == .Some(1) && undone_section(s, "undo").is_none() && undone_section(s, "remove the drums").is_none()
+    let _ = plan_session(mut s, read_plan(r#"{"parts": [{"track": "Keys", "bar": 1, "bars": 10, "chords": "Am"}, {"track": "Drums", "bar": 5, "bars": 4, "beat": "pop"}, {"track": "Other", "bar": 5, "bars": 4, "chords": "C"}]}"#)?, 0)
+    let (after, plan) = without_section(w.with_step(2, STEP_DONE), 1)
+    let _ = plan_session(mut s, plan, 0)
+    assert after.steps[2] == "" && after.next() == .Some(1)
+    // What the person has on a track of their own stays.
+    let left: Vec<(str, u64, u64)> = [(s.tracks[c.track].name.clone(), s.bar_of(c.start), s.bar_after(c.end())) for c in s.midi_clips]
+    assert left.len() == 3 && left.contains(("Keys", 0, 4)) && left.contains(("Keys", 8, 10)) && left.contains(("Other", 4, 8))
+    assert song_told(s).contains("Chorus bars 5-8 (energy 4, not written)") && w.with_step(1, "no answer").skipped() == "Skipped: Verse 1 (no answer)"
+}
+
+test "a song is saved with how far it has come" {
+    let s = Session.new()
+    assert project_of(s).version < PROJECT_VERSION
+    let w = begun(mut s)?
+    let p = project_of(s)
+    assert p.version == PROJECT_VERSION && p.valid()
+    let back = try { read_project(std.json.encode(p))? } catch { _ => fail BadPlan { why: "it does not come back" } }
+    assert back.song == .Some(w.clone())
+    p.song = .Some(SongWork { steps: [], ..w.clone() })
+    assert !p.valid()
+}

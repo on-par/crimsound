@@ -177,6 +177,8 @@ static NSData *editSong(NSDictionary *sheet) {
     NSAlert *dialog = [NSAlert new];
     dialog.messageText = @"Lyrics & melody";
     dialog.informativeText = @"Put [Verse] or [Chorus] on its own line. Split syllables with hyphens. Use + for a held vowel. Gaps are rests.";
+    if ([sheet[@"draft"] length] && [sheet[@"lyrics"] length])
+        dialog.informativeText = [@"Apply replaces the words of the selected clip. To keep them, cancel, deselect it and open the draft again. " stringByAppendingString:dialog.informativeText];
     NSView *panel = [[NSView alloc] initWithFrame:NSMakeRect(0,0,840,435)];
     SongGrid *grid = [SongGrid new];
     grid.ppq = [sheet[@"ppq"] integerValue];
@@ -214,6 +216,11 @@ static NSData *editSong(NSDictionary *sheet) {
         [fit addButtonWithTitle:@"Fit Lyrics"];
         [fit addButtonWithTitle:@"Cancel"];
         if (fit.runModal != NSAlertFirstButtonReturn) return NSData.data;
+    }
+    // New words go over the old ones as an edit does, so that lines which stay keep their notes.
+    if ([sheet[@"draft"] length]) {
+        grid.editor.string = sheet[@"draft"];
+        [grid reconcile];
     }
     grid.editor.delegate = grid;
     [grid follow];

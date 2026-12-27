@@ -294,6 +294,8 @@ When a composition is done, a green message over the timeline says so, with a bu
 
 If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation. **Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
 
+With **Songwriting** on too, the bar has **Lyrics**: describe a song, such as "a slow country song about leaving home", and it writes the words, to edit and put on a vocal track. **Song** writes words with a melody, or a melody for the words you have.
+
 With **MCP server** on too, Compose's page has **Let it work step by step**. Then Claude Code looks at the tracks and notes itself and changes them bit by bit, with CrimSound's tools and no others: it cannot run commands, read files or use the web. All it changes for one request is still one step of undo. The other programs cannot be limited like that, and write a whole plan at once.
 
 With **Compose from paired devices** on, the [iPhone app](#the-iphone-app) can send requests as well. Each uses your plan or key.

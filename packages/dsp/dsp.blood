@@ -30,13 +30,16 @@ pub struct StripDsp {
 /// `space` holds the lines of the tuning, the amp's spring, modulation, delay and reverb, or is empty while the strip has never used them.
 /// `scope` is empty, or takes both sides' mean before the EQ and then, `l.len()` further on, after it.
 /// Returns NaN after silencing the block and resetting the strip if the audio was not finite.
-pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f32], mut r: [f32], mut scope: [f32]) -> f32 {
+pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f32], mut r: [f32], mut scope: [f32]) -> f32 { dsp_strip_keyed(mut st, rack, mut space, mut l, mut r, mut scope, [], []) }
+
+/// The same with something else for the compressor and the gate to listen to: both sides of it in turn, or nothing.
+pub fn dsp_strip_keyed(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f32], mut r: [f32], mut scope: [f32], comp_key: [f32], gate_key: [f32]) -> f32 {
     let p = rack.fx
     let eq = p.eq
     if space.len() >= SPACE_LEN { run_tune(mut st.tune, p.tune, mut space[TUNE_AT..SPRING_AT], mut l, mut r) }
     // The amp stands for what was recorded, so all that a mixer does to a recording comes after it.
     run_amp(mut st.amp, p.amp, mut space, mut l, mut r)
-    run_gate(mut st.gate, p.gate, mut l, mut r)
+    run_gate(mut st.gate, p.gate, p.side.gate_hz, gate_key, mut l, mut r)
     let n = l.len()
     let seen = scope.len() >= 2 * n
     if seen { for i in 0..n { scope[i] = (l[i] + r[i]) * 0.5 } }
@@ -55,7 +58,7 @@ pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f
     run_cut(mut st.top[1], .LowPass, p.top.hz, top > 1, cut_q(1, p.top.slope), mut l, mut r)
     if seen { for i in 0..n { scope[n + i] = (l[i] + r[i]) * 0.5 } }
     run_ess(mut st.ess, p.ess, mut l, mut r)
-    let reduction = run_comp(mut st.comp, p.comp, mut l, mut r)
+    let reduction = run_comp(mut st.comp, p.comp, p.side.comp_hz, comp_key, mut l, mut r)
     run_sat(mut st.sat, p.sat, mut l, mut r)
     if space.len() >= SPACE_LEN {
         run_mod(mut st.mod, rack, mut space[MOD_AT..SPACE_LEN], mut l, mut r)
@@ -206,7 +209,28 @@ priv fn toward(now: f32, target: f32, near: f32) -> f32 {
 /// `held` follows the wanted reduction at once and falls at the release rate, `reduction` chases
 /// it at the attack rate; all in dB.
 @repr(C) @derive(Copy)
-pub struct CompState { held: f32 = 0.0, reduction: f32 = 0.0, makeup: f32 = 0.0 }
+pub struct CompState { held: f32 = 0.0, reduction: f32 = 0.0, makeup: f32 = 0.0, side: Side = Side {} }
+
+/// The high-pass on what a compressor or a gate listens to. `hz` is 0 while it hears all.
+@repr(C) @derive(Copy)
+pub struct Side { hz: f32 = 0.0, l: Svf = Svf {}, r: Svf = Svf {} }
+
+/// Gets it ready for a block.
+pub fn Side.begin(mut s: Side, hz: f32) -> Coefs {
+    // What another strip sends may be anything, and a filter would never forget it.
+    if hz <= SIDE_HZ.min || !std.f32.is_finite(s.l.a + s.l.b + s.r.a + s.r.b) { s = Side {} }
+    if hz <= SIDE_HZ.min { return Coefs {} }
+    s.hz = if s.hz == 0.0 { hz } else { toward(s.hz, hz, hz * 0.0005) }
+    coefs(.HighPass, s.hz, 0.0, 0.70710678)
+}
+
+/// How loud a frame is to the compressor or the gate: the louder side of `key`, or of the strip itself if that is empty.
+@inline
+pub fn Side.level(mut s: Side, c: Coefs, key: [f32], l: [f32], r: [f32], i: u64) -> f32 {
+    let (a, b) = if key.len() >= 2 * l.len() { (key[2 * i], key[2 * i + 1]) } else { (l[i], r[i]) }
+    if s.hz == 0.0 { return std.f32.max(a.abs(), b.abs()) }
+    std.f32.max(filter(mut s.l, c, a).abs(), filter(mut s.r, c, b).abs())
+}
 
 priv const KNEE_DB: f32 = 6.0
 /// ln(10) / 20 and its inverse, between dB and natural logarithms.
@@ -225,7 +249,7 @@ priv fn CompParams.reduction_at(p: CompParams, level_db: f32) -> f32 {
 pub fn CompParams.level_after(p: CompParams, level_db: f32) -> f32 { level_db - p.reduction_at(level_db) + p.makeup_db }
 
 /// A feed-forward compressor with a soft knee. Both sides share one detector, so the image holds still.
-priv fn run_comp(mut s: CompState, p: CompParams, mut l: [f32], mut r: [f32]) -> f32 {
+priv fn run_comp(mut s: CompState, p: CompParams, side_hz: f32, key: [f32], mut l: [f32], mut r: [f32]) -> f32 {
     if !p.on && s.reduction < 0.01 && s.makeup < 0.01 {
         s = CompState {}
         return 0.0
@@ -234,9 +258,10 @@ priv fn run_comp(mut s: CompState, p: CompParams, mut l: [f32], mut r: [f32]) ->
     let attack = glide(p.attack_ms)
     let release = glide(if p.on { p.release_ms } else { 20.0 })
     let makeup = if p.on { p.makeup_db } else { 0.0 }
+    let c = s.side.begin(side_hz)
     let most: f32 = 0.0
     for i in 0..l.len() {
-        let level = std.f32.max(l[i].abs(), r[i].abs())
+        let level = s.side.level(c, key, l, r, i)
         let wanted = if p.on && level > quiet { p.reduction_at(std.f32.ln(level) * DB_PER_LN) } else { 0.0 }
         s.held = std.f32.max(wanted, s.held + (wanted - s.held) * release)
         s.reduction += (s.held - s.reduction) * attack

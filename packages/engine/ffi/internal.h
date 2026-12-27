@@ -29,9 +29,11 @@ void diag_end_render(uint64_t ns, float load);
 void *alloc_touched(size_t bytes);
 
 // packages/dsp/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
-// So may `scope`, which else takes 2 * `l_len` floats: the audio before the EQ, then after it, in mono.
+// So may `scope`, which else takes 2 * `l_len` floats: the audio before the EQ, then after it, in mono. And so may the keys, else as many
+// interleaved floats: what the compressor and the gate listen to instead of the audio itself.
 float daw_dsp_strip(void *state, const void *params, float tempo, float *space, size_t space_len,
-                    float *l, size_t l_len, float *r, size_t r_len, float *scope, size_t scope_len);
+                    float *l, size_t l_len, float *r, size_t r_len, float *scope, size_t scope_len,
+                    const float *comp_key, size_t comp_len, const float *gate_key, size_t gate_len);
 // What the tuning in a rack hears and the note it moves that to, as MIDI notes, or 0. On the audio thread.
 void daw_dsp_pitch(const void *state, float *pitch, float *note);
 // The most that the gate and the de-esser took away in the last call of daw_dsp_strip, in dB. On the audio thread.
@@ -143,24 +145,48 @@ typedef struct {
 void buses_render(const Clock *c, bool click, const Taps *taps, float *l, float *r, uint32_t n);
 float buses_master_gain(void);
 uint32_t buses_latency(uint32_t bus); // what its rack delays, in frames
+uint32_t buses_through(uint32_t track); // the group it is heard through, from 1, or 0
 void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames);
 
-// delays.c: delay compensation. Whatever a rack, a plugin or the limiter delays, the paths beside it are
-// delayed as well, so that everything meets in time: tracks before their faders, groups before theirs beside the tracks
-// that go past them, and the direct sound and the returns before the master.
+// delays.c: delay compensation, and the order the buses are rendered in. Whatever a rack, a plugin or the limiter delays,
+// the paths beside it are delayed as well, so that everything meets in time: tracks before their faders, groups before
+// theirs beside the tracks that go past them, and the direct sound and the returns before the master.
+//
+// Tracks and groups are rendered in stages: some tracks, then the groups that have all of theirs. Without sidechains there
+// is one. A track whose compressor listens to a group is in a stage after that of the group, and all that the stages before
+// have mixed waits for it.
 #define SLOTS (DAW_INSTRUMENT_SLOT + 1)
 #define MAX_DELAY 65024 // a line's 65536 frames less a chunk
+#define STRIPS (DAW_MAX_TRACKS + DAW_MAX_GROUPS)
+#define STAGES (DAW_MAX_GROUPS + 1)
+#define TAP_PRE 1u
+#define TAP_POST 2u
+typedef struct {
+    uint32_t tracks, groups;       // how many of each, as they follow in `order`
+    uint32_t hop, gather;          // what the mix so far waits before its tracks, and before its groups
+    uint32_t at_tracks, at_groups; // how late the signal is at the faders of each
+} Stage;
+typedef struct {
+    uint32_t from, pre, wait; // the bus listened to, from 1, or 0 for none, and what it waits for its listener
+} Key;
 typedef struct Plan {
     struct Plan *next_retired;
     uint64_t retired_at;
     uint32_t racks[DAW_BUSES];        // what each rack delays
     uint32_t slots[DAW_BUSES][SLOTS]; // what each plugin delays
+    uint32_t waits[DAW_BUSES];        // what a track or group waits before its rack for what it listens to
+    uint32_t arrive[DAW_BUSES];       // how late the signal is as it comes into a rack
+    uint32_t faders[DAW_BUSES];       // how late it leaves a bus. For tracks and groups that is at their faders
+    uint32_t leave[DAW_BUSES];        // how late it is behind the plugins, before it waits for the others
     uint32_t pads[DAW_BUS_MASTER];    // what a track, return or group waits after its rack and plugins
-    uint32_t gather;                  // what goes past the groups, to the master or a return, waits for them
+    Key keys[DAW_BUSES][DAW_KEYS];
+    uint32_t taps[DAW_BUSES];         // TAP_PRE and TAP_POST: how a bus is listened to
+    uint32_t order[STRIPS];           // tracks and groups as they are rendered
+    uint32_t stage_count;
+    Stage stages[STAGES];
     uint32_t direct;                  // what the direct sound of tracks and groups waits for the returns
-    // How late the signal is at the faders of tracks and groups, as the returns come in, at the master's fader, and at
-    // the output.
-    uint32_t tracks, groups, returns, master, total;
+    // How late the signal is as the returns come in, at the master's fader, and at the output.
+    uint32_t groups, returns, master, total;
 } Plan;
 const Plan *plan_now(void);  // valid until the end of the block
 // Main thread: works out a new plan if a latency has changed, and puts it in place.
@@ -173,7 +199,10 @@ typedef struct {
     _Atomic(float *) frames; // interleaved; published once, freed at shutdown
     uint32_t at, delay;      // audio thread only
 } Line;
-extern Line pad_lines[DAW_BUS_MASTER], past_line, feed_lines[DAW_MAX_AUX], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
+// `past_lines` and `feed_lines` hold what goes to the master and the returns while it waits for a stage's tracks, and then for its
+// groups; `hold_lines` what goes into a group that a later stage renders.
+extern Line pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_MASTER], key_lines[DAW_BUSES][DAW_KEYS], past_lines[STAGES][2],
+    feed_lines[STAGES][2][DAW_MAX_AUX], hold_lines[STAGES][DAW_MAX_GROUPS], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
 bool line_prepare(Line *line);
 // Delays `n` <= CHUNK frames in place, crossfading if the delay has changed. A line that was never
 // prepared passes them on.

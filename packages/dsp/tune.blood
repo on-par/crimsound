@@ -1,0 +1,301 @@
+/// Pitch correction for one voice at a time: it follows the pitch of what a strip carries and moves it towards
+/// the notes of a scale.
+///
+/// The pitch is found with YIN (de Cheveigné and Kawahara, 2002), coarsely at a quarter of the sample rate and then
+/// exactly around what that finds. To shift, the audio is read faster or slower than it is written, and whenever the reading
+/// place has gone too far from where it should be, it jumps by whole periods, which a voice does not notice. The sound is
+/// late by `TUNE_LAG` for that. It keeps its audio at the end of the strip's `space`. Like all that `dsp_strip` calls, this
+/// runs on the audio thread.
+namespace daw
+
+/// How late the audio comes out, in frames: half of the longest period and room for a crossfade.
+pub const TUNE_LAG: u32 = 512
+priv const LAG: f32 = 512.0
+/// The audio as it came, interleaved, and after it one side of it at a quarter of the rate. Powers of two.
+priv const TUNE_RING: u64 = 4096
+priv const COARSE_RING: u64 = 1024
+pub const TUNE_LEN: u64 = TUNE_RING * 2 + COARSE_RING
+priv const COARSER: u64 = 4
+/// The pitch is looked for once per this many frames.
+priv const HOP: u64 = 256
+/// The coarse search: what it compares, and the shortest and longest period, in its own frames: 1200 to 70 Hz.
+priv const COARSE_WINDOW: u64 = 256
+priv const COARSE_MIN: u64 = 10
+priv const COARSE_MAX: u64 = 172
+priv const COARSE_ALL: u64 = 430
+/// The exact search looks this far to either side, and compares this much.
+priv const FINE_REACH: u64 = 4
+priv const FINE_WINDOW: u64 = 768
+/// How much of a sound may be anything but its pitch, and how quiet and how loud it may be, as a mean square.
+priv const PITCH_DOUBT: f32 = 0.2
+priv const HUSHED: f32 = 0.000001
+priv const ABSURD: f32 = 1000000.0
+/// Hops without a pitch until the note counts as over.
+priv const LET_GO: u32 = 4
+
+pub const CHROMATIC: u32 = 0
+pub const MAJOR: u32 = 1
+pub const MINOR: u32 = 2
+
+/// `at` counts the frames written. All zero is a strip that has not been heard.
+@repr(C) @derive(Copy)
+pub struct TuneState {
+    at: u64 = 0
+    mix: f32 = 0.0
+    /// How many frames ago what is read was written, and the same for the place it jumped from.
+    back: f32 = 0.0
+    back_old: f32 = 0.0
+    /// What is left of the crossfade after a jump, and how long it is.
+    fade: f32 = 0.0
+    fade_len: f32 = 0.0
+    /// The shift there is and the one there should be, in semitones.
+    shift: f32 = 0.0
+    want: f32 = 0.0
+    /// In frames; 0 before there was any.
+    period: f32 = 0.0
+    /// The note it is moved to, and the pitch that came in, both as MIDI notes. 0 for none.
+    held: f32 = 0.0
+    pitch: f32 = 0.0
+    unsure: u32 = 0
+    low_a: f32 = 0.0
+    low_b: f32 = 0.0
+}
+
+/// The notes of a scale as bits, from its key up.
+priv fn scale_bits(scale: u32) -> u32 { match scale { MAJOR => 0b101010110101, MINOR => 0b010110101101, _ => 0b111111111111 } }
+
+/// Whether a scale has a MIDI note.
+pub fn TuneParams.has_note(p: TuneParams, note: i32) -> bool {
+    let step = ((note - p.key.to_i32()) % 12 + 12) % 12
+    (scale_bits(p.scale) >> step.to_u32()) & 1 == 1
+}
+
+/// The note a pitch belongs to. One that is `held`, or 0, is kept until another is clearly nearer.
+pub fn TuneParams.note_for(p: TuneParams, pitch: f32, held: f32) -> f32 {
+    let middle = std.f32.round(pitch).to_i32()
+    let best = middle.to_f32()
+    let least: f32 = 100.0
+    // No scale leaves out two notes in a row.
+    for n in middle - 2..=middle + 2 {
+        let far = (pitch - n.to_f32()).abs()
+        if p.has_note(n) && far < least {
+            least = far
+            best = n.to_f32()
+        }
+    }
+    if held > 0.0 && p.has_note(held.to_i32()) && (pitch - held).abs() < least + 0.2 { held } else { best }
+}
+
+/// One side of nothing in particular: both sides' sum, `back` frames before the last one written.
+@inline
+priv fn tune_sum(s: TuneState, line: [f32], back: u64) -> f32 {
+    let at = ((s.at + TUNE_RING - 1 - back) & (TUNE_RING - 1)) * 2
+    line[at] + line[at + 1]
+}
+
+/// Where the lowest point of a curve through three heights is, from -0.5 to 0.5 beside the middle one.
+priv fn lowest(before: f32, here: f32, after: f32) -> f32 {
+    let bend = before - 2.0 * here + after
+    if bend <= 0.0 { 0.0 } else { std.f32.clamp(0.5 * (before - after) / bend, -0.5, 0.5) }
+}
+
+/// The period of what was written last, in frames, or 0 if it has none.
+priv fn find_period(s: TuneState, line: [f32]) -> f32 {
+    if s.at < COARSE_ALL * COARSER { return 0.0 }
+    let x: [f32; 430] = [0.0f32; 430]
+    let last = s.at / COARSER + COARSE_RING - 1
+    let power: f32 = 0.0
+    // The newest is first.
+    for i in 0..COARSE_ALL { x[i] = line[TUNE_RING * 2 + ((last - i) & (COARSE_RING - 1))] }
+    for v in x { power += v * v }
+    power /= COARSE_ALL.to_f32()
+    // Also what is no number stays out, which must not reach the arithmetic below.
+    if !(power > HUSHED && power < ABSURD) { return 0.0 }
+    // Differences from what was a period ago, against the mean of those of all shorter periods.
+    let off: [f32; 174] = [0.0f32; 174]
+    let sum: f32 = 0.0
+    let found: u64 = 0
+    for k in 1..=COARSE_MAX + 1 {
+        let d: f32 = 0.0
+        for i in 0..COARSE_WINDOW {
+            let e = x[i] - x[i + k]
+            d += e * e
+        }
+        sum += d
+        off[k] = if sum > 0.0 { d * k.to_f32() / sum } else { 1.0 }
+        if found > 0 && off[k] >= off[found] { break }
+        if k >= COARSE_MIN && k <= COARSE_MAX && (found > 0 || off[k] < PITCH_DOUBT) { found = k }
+    }
+    // It must have been seen to rise again, or the lowest point may lie further on.
+    if found == 0 || off[found + 1] < off[found] { return 0.0 }
+    let rough = (found.to_f32() + lowest(off[found - 1], off[found], off[found + 1])) * COARSER.to_f32()
+    let from = std.f32.round(rough).to_u64() - FINE_REACH
+    let near: [f32; 9] = [0.0f32; 9]
+    let best: u64 = 0
+    for k in 0..9u64 {
+        let d: f32 = 0.0
+        for i in 0..FINE_WINDOW {
+            let e = tune_sum(s, line, i) - tune_sum(s, line, i + from + k)
+            d += e * e
+        }
+        near[k] = d
+        if d < near[best] { best = k }
+    }
+    if best == 0 || best == 8 { return rough }
+    (from + best).to_f32() + lowest(near[best - 1], near[best], near[best + 1])
+}
+
+/// Looks for the pitch and decides how far to shift.
+priv fn follow_pitch(mut s: TuneState, p: TuneParams, line: [f32]) {
+    let period = find_period(s, line)
+    if period > 0.0 {
+        s.period = period
+        s.pitch = 69.0 + 12.0 * std.f32.log2(SAMPLE_RATE.to_f32() / period / 440.0)
+        s.unsure = 0
+        s.held = p.note_for(s.pitch, s.held)
+        s.want = (s.held - s.pitch) * p.amount
+        return
+    }
+    s.unsure = std.num.min(s.unsure + 1, LET_GO)
+    if s.unsure < LET_GO { return }
+    s.pitch = 0.0
+    s.held = 0.0
+    s.want = 0.0
+}
+
+/// One side of what was written `back` frames before the last one, between frames on a cubic.
+@inline
+priv fn tune_read(s: TuneState, line: [f32], back: f32, side: u64) -> f32 {
+    let whole = back.to_u64()
+    let part = back - whole.to_f32()
+    if whole + 3 > s.at { return 0.0 }
+    let at = s.at + TUNE_RING - 1 - whole
+    let x = line[(at & (TUNE_RING - 1)) * 2 + side]
+    if part == 0.0 { return x }
+    let y = line[((at - 1) & (TUNE_RING - 1)) * 2 + side]
+    let before = line[((at + 1) & (TUNE_RING - 1)) * 2 + side]
+    let after = line[((at - 2) & (TUNE_RING - 1)) * 2 + side]
+    x + 0.5 * part * (y - before + part * (2.0 * before - 5.0 * x + 4.0 * y - after + part * (3.0 * (x - y) + after - before)))
+}
+
+/// Tunes a block in place. `line` holds `TUNE_LEN` floats of its own.
+///
+/// Switching it on fades the sound out and, once there is audio as late as it should be, in again. A project that starts
+/// with it on does so within what the engine leaves out for being late.
+pub fn run_tune(mut s: TuneState, p: TuneParams, mut line: [f32], mut l: [f32], mut r: [f32]) {
+    if !p.on && s.mix == 0.0 {
+        s = TuneState {}
+        return
+    }
+    if s.at == 0 { s.back = LAG }
+    let step: f32 = if p.on { 1.0 / LAG } else { -1.0 / LAG }
+    let rate = glide(p.speed_ms)
+    for i in 0..l.len() {
+        let at = (s.at & (TUNE_RING - 1)) * 2
+        line[at] = l[i]
+        line[at + 1] = r[i]
+        // Two gentle low-passes at about 1.5 kHz keep hiss and what lies above the coarse rate out of the search.
+        s.low_a += (l[i] + r[i] - s.low_a) * 0.18
+        s.low_b += (s.low_a - s.low_b) * 0.18
+        s.at += 1
+        if s.at % COARSER == 0 { line[TUNE_RING * 2 + ((s.at / COARSER - 1) & (COARSE_RING - 1))] = s.low_b }
+        if s.at % HOP == 0 { follow_pitch(mut s, p, line) }
+        s.shift = approach(s.shift, s.want, rate, 0.0001)
+        let slip = if s.shift == 0.0 { 0.0 } else { 1.0 - std.f32.exp(s.shift * 0.057762265) }
+        s.back += slip
+        if s.fade <= 0.0 && s.period > 0.0 {
+            let periods = std.f32.round((s.back - LAG) / s.period)
+            // Half a period either way, and a little more, so that it does not jump to and fro.
+            if periods != 0.0 && (s.back - LAG).abs() > 0.55 * s.period {
+                s.back_old = s.back
+                s.back -= periods * s.period
+                s.fade_len = std.f32.clamp(s.period * 0.5, 32.0, 128.0)
+                s.fade = s.fade_len
+            }
+        }
+        s.back = std.f32.clamp(s.back, 2.0, (TUNE_RING - 8).to_f32())
+        let (a, b) = (tune_read(s, line, s.back, 0), tune_read(s, line, s.back, 1))
+        if s.fade > 0.0 {
+            s.back_old = std.f32.clamp(s.back_old + slip, 2.0, (TUNE_RING - 8).to_f32())
+            let gone = s.fade / s.fade_len
+            a = std.f32.lerp(a, tune_read(s, line, s.back_old, 0), gone)
+            b = std.f32.lerp(b, tune_read(s, line, s.back_old, 1), gone)
+            s.fade -= 1.0
+        }
+        s.mix = std.f32.clamp(s.mix + step, 0.0, 1.0)
+        let open = s.mix * std.f32.clamp((s.at.to_f32() - LAG) / 64.0, 0.0, 1.0)
+        l[i] = l[i] * (1.0 - s.mix) + a * open
+        r[i] = r[i] * (1.0 - s.mix) + b * open
+    }
+}
+
+/// How late a rack's sound is, in frames. The engine has everything beside it wait as long.
+pub fn rack_latency(p: RackParams) -> u32 { if p.fx.tune.on { TUNE_LAG } else { 0 } }
+
+// Finding the key
+
+/// For how long each of the twelve notes has been sung, in seconds.
+@derive(Copy)
+pub struct NoteTally { seconds: [f32; 12] = [0.0f32; 12] }
+
+/// What is needed before a key is named, and what is remembered.
+pub const TALLY_LEAST: f32 = 4.0
+priv const TALLY_MOST: f32 = 90.0
+/// How well the notes must fit the key.
+priv const KEY_FIT: f32 = 0.6
+
+pub fn NoteTally.total(t: NoteTally) -> f32 {
+    let sum: f32 = 0.0
+    for x in t.seconds { sum += x }
+    sum
+}
+
+/// Counts a pitch in, a MIDI note or 0 for none. What was sung long ago slowly loses its weight.
+pub fn NoteTally.hear(mut t: NoteTally, pitch: f32, seconds: f32) {
+    if pitch <= 0.0 { return }
+    t.seconds[std.f32.round(pitch).to_u64() % 12] += seconds
+    if t.total() > TALLY_MOST { for i in 0..12u64 { t.seconds[i] *= 0.5 } }
+}
+
+/// How much each note of a key is heard in music, from the key note up (Krumhansl and Kessler, 1982).
+priv const MAJOR_WEIGHTS: [f32; 12] = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+priv const MINOR_WEIGHTS: [f32; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+/// How alike the notes heard and a key's are, from -1 to 1.
+priv fn NoteTally.fit(t: NoteTally, key: u64, scale: u32) -> f32 {
+    let mean = t.total() / 12.0
+    let (xy, xx, yy) = (0.0f32, 0.0f32, 0.0f32)
+    let middle: f32 = 0.0
+    for i in 0..12u64 { middle += if scale == MAJOR { MAJOR_WEIGHTS[i] } else { MINOR_WEIGHTS[i] } }
+    middle /= 12.0
+    for i in 0..12u64 {
+        let x = t.seconds[(key + i) % 12] - mean
+        let y = (if scale == MAJOR { MAJOR_WEIGHTS[i] } else { MINOR_WEIGHTS[i] }) - middle
+        xy += x * y
+        xx += x * x
+        yy += y * y
+    }
+    if xx <= 0.0 { 0.0 } else { xy / std.f32.sqrt(xx * yy) }
+}
+
+/// The key and scale that fit best what was sung. Nothing before there is enough of it, or if none fits.
+pub fn NoteTally.key(t: NoteTally) -> Option<(u32, u32)> {
+    let total = t.total()
+    if total < TALLY_LEAST { return .None }
+    // One or two notes on their own are in many keys.
+    let several: u64 = 0
+    for x in t.seconds { if x > total * 0.03 { several += 1 } }
+    if several < 4 { return .None }
+    let best: f32 = KEY_FIT
+    let found: Option<(u32, u32)> = .None
+    for key in 0..12u64 {
+        for scale in [MAJOR, MINOR] {
+            let fit = t.fit(key, scale)
+            if fit > best {
+                best = fit
+                found = .Some((key.to_u32(), scale))
+            }
+        }
+    }
+    found
+}

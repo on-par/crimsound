@@ -1,0 +1,65 @@
+namespace daw
+
+test "every node of the EQ has settings and a name of its own, from left to right" {
+    let fx = FxParams {}
+    let left: f32 = 0.0
+    let names: Vec<str> = []
+    for node in 0..NODES {
+        let (x, _) = node_at(fx, node, 300.0, 80.0)
+        // Far enough apart to take either.
+        assert x > left + 8.0 && x < 300.0
+        left = x
+        assert fx_name(node_hz(node)) != "" && target_name(State.new(), Target.fx(node_hz(node))).starts_with("EQ ")
+        assert !names.contains(node_name(node))
+        names.push(node_name(node))
+        if !node_cuts(node) { assert fx_range(node_db(node)).max == EQ_DB.max && fx_range(node_q(node)).max == EQ_Q.max }
+    }
+}
+
+test "a band put back leaves the others" {
+    let new = FxParams {}
+    for node in 0..NODES {
+        let fx = FxParams {}.with_eq_preset(3)
+        let was = fx
+        fx = with_new_band(fx, node)
+        for w in 0..FX_WORDS {
+            let own = w == node_hz(node) || (!node_cuts(node) && (w == node_db(node) || w == node_q(node)))
+            assert fx.get(w) == if own { new.get(w) } else { was.get(w) }
+        }
+        assert fx.cut.slope == if node == 0 { 0 } else { was.cut.slope }
+        assert fx.top.slope == if node == NODES - 1 { 0 } else { was.top.slope }
+    }
+}
+
+test "a preset and a kind of reverb are steps of undo, and looking at a band is none" {
+    let s = State.new()
+    assert Msg.Rack(.ShowBand { node: 2 }).aside()
+    assert Msg.Rack(.EqPreset { bus: 0, ix: 1 }).step_name(s) == .Some("EQ Preset") && !Msg.Rack(.EqPreset { bus: 0, ix: 1 }).aside()
+    assert Msg.Rack(.ReverbKind { bus: 0, kind: SPRING }).step_name(s) == .Some("Reverb Type")
+}
+
+test "the list of presets has a mark at the one the EQ is" {
+    let s = State.new()
+    s.session.tracks[0].fx = FxParams {}.with_eq_preset(4)
+    let rows = s.menu_rows(.EqPreset { bus: 0 })
+    assert rows.len() == EQ_PRESETS
+    for i in 0..rows.len() { assert rows[i].picked == (i == 4) }
+    s.session.tracks[0].fx.set(HIGH_MID_IX, 3210.0)
+    for r in s.menu_rows(.EqPreset { bus: 0 }) { assert !r.picked }
+}
+
+test "only an EQ on the screen is listened to" {
+    let s = State.new()
+    s.focus = 0
+    s.session.tracks[0].kind = .Midi
+    assert s.scoped() == NO_SCOPE
+    s.show_fx = true
+    assert s.scoped() == 0
+    s.focus = MASTER_BUS
+    assert s.scoped() == MASTER_BUS
+    s.show_amp = true
+    assert s.scoped() == NO_SCOPE
+    s.show_amp = false
+    s.show_rack = false
+    assert s.scoped() == NO_SCOPE
+}

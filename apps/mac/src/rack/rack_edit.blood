@@ -1,11 +1,32 @@
 /// Editing the rack by its pictures, turning knobs, and racks as older projects have them.
 namespace daw
 
-/// The EQ's nodes from left to right: the high-pass, low shelf, mid bell and high shelf.
-pub const NODES: u64 = 4
-pub fn node_hz(node: u64) -> u32 { match node { 0 => CUT_IX, 1 => 1, 2 => 4, _ => 7 } }
-priv fn node_db(node: u64) -> u32 { node_hz(node) + 1 }
-priv fn node_q(node: u64) -> u32 { node_hz(node) + 2 }
+/// The EQ's nodes from left to right: the high-pass, low shelf, four bells, high shelf and low-pass.
+pub const NODES: u64 = 8
+pub const MID_NODE: u64 = 3
+priv const LOW_PASS: u64 = 7
+pub fn node_hz(node: u64) -> u32 { match node { 0 => CUT_IX, 1 => LOW_HZ_IX, 2 => LOW_MID_IX, 3 => 4, 4 => HIGH_MID_IX, 5 => PRESENCE_IX, 6 => 7, _ => TOP_IX } }
+/// Not for the two that cut, which have a slope instead.
+pub fn node_db(node: u64) -> u32 { node_hz(node) + 1 }
+pub fn node_q(node: u64) -> u32 { node_hz(node) + 2 }
+pub fn node_cuts(node: u64) -> bool { node == 0 || node == LOW_PASS }
+/// On its chip, and in full.
+pub fn node_short(node: u64) -> str { match node { 0 => "HPF", 1 => "Low", 2 => "Lo-Mid", 3 => "Mid", 4 => "Hi-Mid", 5 => "Pres", 6 => "High", _ => "LPF" } }
+pub fn node_name(node: u64) -> str { match node { 0 => "High-pass", 1 => "Low shelf", 2 => "Low-mid bell", 3 => "Mid bell", 4 => "High-mid bell", 5 => "Presence bell", 6 => "High shelf", _ => "Low-pass" } }
+
+pub fn band_slope(fx: FxParams, node: u64) -> u32 { if node == 0 { fx.cut.slope } else { fx.top.slope } }
+pub fn with_slope(fx: FxParams, node: u64, slope: u32) -> FxParams {
+    if node == 0 { FxParams { cut: CutParams { slope, ..fx.cut }, ..fx } } else { FxParams { top: TopParams { slope, ..fx.top }, ..fx } }
+}
+
+/// The rack with one band of the EQ as a new track has it.
+pub fn with_new_band(fx: FxParams, node: u64) -> FxParams {
+    let new = FxParams {}
+    let out = if node_cuts(node) { with_slope(fx, node, 0) } else { fx }
+    out.set(node_hz(node), new.get(node_hz(node)))
+    if !node_cuts(node) { for param in [node_db(node), node_q(node)] { out.set(param, new.get(param)) } }
+    out
+}
 
 /// `grab_x` and `grab_y` are how far from the node's middle it is held, `last_y` where the pointer was.
 @derive(Copy)
@@ -29,9 +50,9 @@ pub fn State.shown_fx(s: State, bus: u64) -> FxParams {
     fx
 }
 
-/// Where a node is drawn. The high-pass has no gain and stays on the middle line.
+/// Where a node is drawn. One that cuts has no gain and stays on the middle line.
 pub fn node_at(fx: FxParams, node: u64, w: f32, h: f32) -> (f32, f32) {
-    let height = if node == 0 { 0.5 } else { EQ_DB.ratio(fx.get(node_db(node))) }
+    let height = if node_cuts(node) { 0.5 } else { EQ_DB.ratio(fx.get(node_db(node))) }
     (plot_x(fx.get(node_hz(node))) * w, plot_y(height, h))
 }
 
@@ -53,7 +74,7 @@ priv fn FxParams.nearest_node(fx: FxParams, x: f32, y: f32, w: f32, h: f32) -> (
 /// What the wheel does over the curve: it turns the Q of the nearest band.
 pub fn wheel_msg(fx: FxParams, bus: u64, x: f32, y: f32, dy: f32, w: f32, h: f32) -> Option<Msg> {
     let (node, _) = fx.nearest_node(x, y, w, h)
-    if node == 0 || dy == 0.0 { return .None }
+    if node_cuts(node) || dy == 0.0 { return .None }
     .Some(.Rack(.CurveWidth { bus, param: node_q(node), by: std.f32.clamp(-dy * 0.005, -0.1, 0.1) }))
 }
 
@@ -64,7 +85,7 @@ pub fn curve_width(mut s: State, bus: u64, param: u32, by: f32) needs { Audio } 
 }
 
 /// Dragging a node of the EQ's curve sets its frequency and gain, with Shift its Q. A double click
-/// flattens a band, and switches the high-pass on or off.
+/// flattens a band, and switches the high-pass or low-pass on or off.
 pub fn curve_pointer(mut s: State, bus: u64, p: Pointer, w: f32, h: f32) needs { Audio } {
     match p.kind {
         .Down => {
@@ -72,8 +93,9 @@ pub fn curve_pointer(mut s: State, bus: u64, p: Pointer, w: f32, h: f32) needs {
             let fx = s.shown_fx(bus)
             let (node, far) = fx.nearest_node(p.x, p.y, w, h)
             if far > REACH { return }
+            s.eq_node = node
             if p.clicks == 2 {
-                if node == 0 { set_slope(mut s, bus, if fx.cut.slope == 0 { 1 } else { 0 }) } else { move_control(mut s, bus, Target.fx(node_db(node)), 0.5) }
+                if node_cuts(node) { set_fx(mut s, bus, with_slope(s.strip(bus).fx, node, if band_slope(fx, node) == 0 { 1 } else { 0 })) } else { move_control(mut s, bus, Target.fx(node_db(node)), 0.5) }
                 return
             }
             let (x, y) = node_at(fx, node, w, h)
@@ -82,7 +104,7 @@ pub fn curve_pointer(mut s: State, bus: u64, p: Pointer, w: f32, h: f32) needs {
         .Move => {
             let .Some(d) = s.curve else { return }
             if d.bus != bus { return }
-            if p.shift && d.node != 0 {
+            if p.shift && !node_cuts(d.node) {
                 curve_width(mut s, bus, node_q(d.node), (d.last_y - p.y) / Q_TRAVEL)
                 // The node stays where it is, also once Shift is let go.
                 let (x, y) = node_at(s.shown_fx(bus), d.node, w, h)
@@ -92,8 +114,8 @@ pub fn curve_pointer(mut s: State, bus: u64, p: Pointer, w: f32, h: f32) needs {
             s.curve = .Some(CurveDrag { last_y: p.y, ..d })
             let hz = Target.fx(node_hz(d.node))
             let along = fx_range(hz.param).ratio(plot_hz(std.f32.clamp((p.x - d.grab_x) / w, 0.0, 1.0)))
-            if d.node == 0 {
-                if s.strip(bus).fx.cut.slope == 0 { set_slope(mut s, bus, 1) }
+            if node_cuts(d.node) {
+                if band_slope(s.strip(bus).fx, d.node) == 0 { set_fx(mut s, bus, with_slope(s.strip(bus).fx, d.node, 1)) }
                 move_control(mut s, bus, hz, along)
             } else {
                 move_pair(mut s, bus, hz, along, Target.fx(node_db(d.node)), (h - 3.0 - (p.y - d.grab_y)) / (h - 6.0))
@@ -106,15 +128,15 @@ pub fn curve_pointer(mut s: State, bus: u64, p: Pointer, w: f32, h: f32) needs {
     }
 }
 
-priv fn set_slope(mut s: State, bus: u64, slope: u32) needs { Audio } {
-    let fx = s.strip(bus).fx
-    fx.cut.slope = slope
-    set_fx(mut s, bus, fx)
-}
-
 /// Turns a control from where it stood when the drag began. A pan catches in the middle.
 pub fn turn_control(mut s: State, bus: u64, target: Target, begins: bool, by: f32) needs { Audio } {
     if begins { s.turned = s.shown(bus, target) }
     let h = std.f32.clamp(s.turned + by, 0.0, 1.0)
     move_control(mut s, bus, target, if target.kind == PAN && (h - 0.5).abs() < 0.015 { 0.5 } else { h })
+}
+
+/// The EQ's presets as a list to choose from, with a line above each family of instruments.
+pub fn State.eq_preset_rows(s: State, bus: u64) -> Vec<MenuRow> {
+    let now = s.strip(bus).fx.eq_preset()
+    [MenuRow { text: eq_preset_name(ix), picked: now == .Some(ix), msg: .Rack(.EqPreset { bus, ix }), rule: eq_preset_begins(ix) } for ix in 0..EQ_PRESETS]
 }

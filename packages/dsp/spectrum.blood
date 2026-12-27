@@ -1,0 +1,118 @@
+/// The spectrum of a sound before and after something was done to it, for a picture. Not for the audio thread.
+namespace daw
+
+/// How much audio one picture is made of: 85 ms, which tells tones 12 Hz apart.
+pub const SPECTRUM_FRAMES: u64 = 4096
+priv const ROUNDS: u32 = 12
+/// Places from 20 Hz to 20 kHz, each as far from the next to the ear.
+pub const SPECTRUM_COLUMNS: u64 = 64
+/// What silence is shown as, and the levels at the bottom and the top of the picture, in dB.
+priv const NOTHING: f32 = -120.0
+priv const SPECTRUM_LEAST: f32 = -78.0
+priv const SPECTRUM_MOST: f32 = 0.0
+/// Music falls by about as much per octave. Raised by it, from 1 kHz on, its spectrum lies flat.
+priv const TILT: f32 = 3.0
+
+/// In dB: a sine at 1 kHz as high as full scale is at 0.
+@derive(Copy)
+pub struct Spectrum { before: [f32; 64] = [NOTHING; 64], after: [f32; 64] = [NOTHING; 64] }
+
+pub fn spectrum_hz(column: f32) -> f32 { 20.0 * std.f32.pow(1000.0, column / (SPECTRUM_COLUMNS - 1).to_f32()) }
+
+/// Where a level is in the picture, from 0 at the bottom to 1.
+pub fn spectrum_height(db: f32) -> f32 { std.f32.clamp((db - SPECTRUM_LEAST) / (SPECTRUM_MOST - SPECTRUM_LEAST), 0.0, 1.0) }
+
+/// Whether there is anything to see.
+pub fn Spectrum.sounds(p: Spectrum) -> bool {
+    for i in 0..SPECTRUM_COLUMNS { if p.before[i] > SPECTRUM_LEAST || p.after[i] > SPECTRUM_LEAST { return true } }
+    false
+}
+
+/// Rises quickly to what is heard now and falls slowly, so that it can be read.
+pub fn Spectrum.follow(mut p: Spectrum, now: Spectrum, ms: u64) {
+    let t = std.num.min(ms, 1000).to_f32()
+    let up = 1.0 - std.f32.exp(-t / 25.0)
+    let down = t * 0.045
+    for i in 0..SPECTRUM_COLUMNS {
+        p.before[i] = if now.before[i] > p.before[i] { std.f32.lerp(std.f32.max(p.before[i], SPECTRUM_LEAST), now.before[i], up) } else { std.f32.max(now.before[i], p.before[i] - down) }
+        p.after[i] = if now.after[i] > p.after[i] { std.f32.lerp(std.f32.max(p.after[i], SPECTRUM_LEAST), now.after[i], up) } else { std.f32.max(now.after[i], p.after[i] - down) }
+    }
+}
+
+/// The sound turned in place into its frequencies: a transform in rounds of two.
+priv fn transform(mut re: Vec<f32>, mut im: Vec<f32>) {
+    let n = SPECTRUM_FRAMES
+    for i in 0..n {
+        let j: u64 = 0
+        for b in 0..ROUNDS { if i & (1u64 << b) != 0 { j = j | (1u64 << (ROUNDS - 1 - b)) } }
+        if j > i {
+            let (a, b) = (re[i], im[i])
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = a
+            im[j] = b
+        }
+    }
+    let half: u64 = 1
+    while half < n {
+        for k in 0..half {
+            let turn = -std.f32.PI * k.to_f32() / half.to_f32()
+            let (c, s) = (std.f32.cos(turn), std.f32.sin(turn))
+            let i = k
+            while i < n {
+                let j = i + half
+                let (x, y) = (re[j] * c - im[j] * s, re[j] * s + im[j] * c)
+                re[j] = re[i] - x
+                im[j] = im[i] - y
+                re[i] += x
+                im[i] += y
+                i += 2 * half
+            }
+        }
+        half *= 2
+    }
+}
+
+/// The level at a column: the loudest tone it covers, or between two that are measured what lies between them.
+priv fn column_level(levels: Vec<f32>, column: u64) -> f32 {
+    let bin = SAMPLE_RATE.to_f32() / SPECTRUM_FRAMES.to_f32()
+    let at = column.to_f32()
+    let middle = spectrum_hz(at) / bin
+    let below = middle.to_u64()
+    let most = std.f32.lerp(levels[below], levels[below + 1], middle - below.to_f32())
+    let k = std.f32.ceil(spectrum_hz(at - 0.5) / bin).to_u64()
+    while k.to_f32() < spectrum_hz(at + 0.5) / bin {
+        most = std.f32.max(most, levels[k])
+        k += 1
+    }
+    most + TILT * std.f32.ln(spectrum_hz(at) / 1000.0) / std.f32.ln(2.0)
+}
+
+/// Both are `SPECTRUM_FRAMES` long.
+pub fn spectrum_of(before: [f32], after: [f32]) -> Spectrum {
+    let n = SPECTRUM_FRAMES
+    // Two sounds go through one transform, one as its real and one as its imaginary part, and are told apart after it.
+    let re = Vec.with_capacity<f32>(n)
+    let im = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let window = 0.5 - 0.5 * std.f32.cos(std.f32.TAU * i.to_f32() / n.to_f32())
+        re.push(before[i] * window)
+        im.push(after[i] * window)
+    }
+    transform(mut re, mut im)
+    let first = Vec.with_capacity<f32>(n / 2)
+    let second = Vec.with_capacity<f32>(n / 2)
+    let scale = 2.0 / n.to_f32()
+    for k in 0..n / 2 {
+        let m = (n - k) % n
+        let (a, b, c, d) = (re[k] + re[m], im[k] - im[m], im[k] + im[m], re[m] - re[k])
+        first.push(20.0 * std.f32.log10(std.f32.max(std.f32.sqrt(a * a + b * b) * scale, 0.000001)))
+        second.push(20.0 * std.f32.log10(std.f32.max(std.f32.sqrt(c * c + d * d) * scale, 0.000001)))
+    }
+    let out = Spectrum {}
+    for i in 0..SPECTRUM_COLUMNS {
+        out.before[i] = column_level(first, i)
+        out.after[i] = column_level(second, i)
+    }
+    out
+}

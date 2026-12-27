@@ -96,13 +96,33 @@ priv const WET_GAIN: f32 = 0.07
 /// eight lose the same, so the longer ones ring on for longer.
 priv const ROOM_ROUND: f32 = 1580.0
 
-/// Line lengths of the hall and the plate at middle size, and of what blurs their input.
+/// Line lengths of the woven kinds at middle size, and of what blurs their input. At full size the longest still
+/// has to fit `LONG_LEN` with `WANDER` and the frames around it.
 priv const HALL_LINES: [u64; 8] = [2161, 2473, 2797, 3109, 3467, 3823, 4159, 4547]
 priv const PLATE_LINES: [u64; 8] = [1009, 1187, 1361, 1543, 1721, 1907, 2083, 2269]
+priv const CHAMBER_LINES: [u64; 8] = [1433, 1601, 1783, 1997, 2203, 2423, 2657, 2903]
+priv const CATHEDRAL_LINES: [u64; 8] = [3307, 3593, 3907, 4211, 4547, 4861, 5179, 5449]
 priv const HALL_BLUR: [u64; 8] = [241, 389, 577, 811, 263, 419, 541, 769]
 priv const PLATE_BLUR: [u64; 8] = [113, 173, 271, 421, 127, 191, 257, 449]
-priv const HALL_GAIN: f32 = 0.22
-priv const PLATE_GAIN: f32 = 0.22
+priv const CHAMBER_BLUR: [u64; 8] = [151, 229, 353, 521, 163, 241, 367, 547]
+priv const CATHEDRAL_BLUR: [u64; 8] = [467, 761, 1103, 1601, 503, 797, 1151, 1667]
+priv const WOVEN_GAIN: f32 = 0.22
+
+/// The spring tank: two springs a side. A spring carries low notes faster than high ones, which is what makes it
+/// chirp: here `STAGES` allpasses over lines of `STAGE_LEN` frames that hold the highs back.
+priv const SPRING_LINES: [u64; 8] = [1777, 2089, 1889, 2203, 0, 0, 0, 0]
+priv const STAGES: u64 = 24
+priv const STAGE_LEN: u64 = 8
+priv const STRETCH: u64 = 5
+priv const CHIRP: f32 = -0.6
+/// What the allpasses add to a round of the low and middle notes, in frames.
+priv const CHIRP_ROUND: f32 = 40.0
+/// How much a spring lets through per frame of what is above some 4 kHz.
+priv const SPRING_TONE: f32 = 0.42
+priv const SPRING_GAIN: f32 = 0.17
+/// How much two springs of a side pass to each other: a sine and its cosine, so that nothing is lost.
+priv const PASSED: f32 = 0.28
+priv const KEPT: f32 = 0.96
 /// One over the root of eight, which keeps the energy of what the lines exchange.
 priv const EVEN: f32 = 0.35355339
 /// How far, in frames, and how fast, in radians per frame, the long lines wander, so that no single
@@ -148,9 +168,9 @@ priv fn run_reverb(mut s: ReverbState, p: ReverbParams, room: RoomParams, mut sp
     let lens: [f32; 8] = [0.0f32; 8]
     let keep: [f32; 8] = [0.0f32; 8]
     for i in 0..8u64 {
-        let base = match s.kind { HALL => HALL_LINES[i], PLATE => PLATE_LINES[i], _ => COMBS[i] }
+        let base = match s.kind { HALL => HALL_LINES[i], PLATE => PLATE_LINES[i], CHAMBER => CHAMBER_LINES[i], CATHEDRAL => CATHEDRAL_LINES[i], SPRING => SPRING_LINES[i], _ => COMBS[i] }
         lens[i] = std.f32.round(base.to_f32() * scale)
-        keep[i] = kept(if s.kind == ROOM { ROOM_ROUND * scale } else { lens[i] }, room.decay_s)
+        keep[i] = kept(match s.kind { ROOM => ROOM_ROUND * scale, SPRING => lens[i] + CHIRP_ROUND, _ => lens[i] }, room.decay_s)
     }
     let pre = std.f32.round(room.pre_ms * SAMPLE_RATE.to_f32() / 1000.0)
     if s.at == 0 {
@@ -176,7 +196,7 @@ priv fn run_reverb(mut s: ReverbState, p: ReverbParams, room: RoomParams, mut sp
         let (a, b) = if s.kind == ROOM {
             let sent = (x + y) * WET_GAIN
             (s.side(mut space, 0, sent), s.side(mut space, 1, sent))
-        } else { s.weave(mut space, x, y) }
+        } else if s.kind == SPRING { s.spring(mut space, x, y) } else { s.weave(mut space, x, y) }
         l[i] = std.f32.lerp(l[i], a, s.mix)
         r[i] = std.f32.lerp(r[i], b, s.mix)
         s.at += 1
@@ -239,14 +259,12 @@ priv fn ReverbState.side(mut s: ReverbState, mut space: [f32], side: u64, x: f32
     out
 }
 
-/// The hall and the plate, one frame of both sides: a blurred input goes round in eight lines, which
+/// The hall, plate, chamber and cathedral, one frame of both sides: a blurred input goes round in eight lines, which
 /// swap their sound each round without loss. Each line loses by its own length, so all fall alike.
 priv fn ReverbState.weave(mut s: ReverbState, mut space: [f32], l: f32, r: f32) -> (f32, f32) {
-    let hall = s.kind == HALL
-    let gain = if hall { HALL_GAIN } else { PLATE_GAIN }
-    let sent: [f32; 2] = [l * gain, r * gain]
+    let sent: [f32; 2] = [l * WOVEN_GAIN, r * WOVEN_GAIN]
     for a in 0..8u64 {
-        let back = if hall { HALL_BLUR[a] } else { PLATE_BLUR[a] }
+        let back = match s.kind { HALL => HALL_BLUR[a], CHAMBER => CHAMBER_BLUR[a], CATHEDRAL => CATHEDRAL_BLUR[a], _ => PLATE_BLUR[a] }
         sent[a / 4] = s.blur(mut space, TANK + LONG_LEN * 8 + a * SHORT_LEN, SHORT_LEN, back, 0.62, sent[a / 4])
     }
     s.cos -= s.sin * WANDER_STEP
@@ -272,4 +290,22 @@ priv fn ReverbState.weave(mut s: ReverbState, mut space: [f32], l: f32, r: f32) 
     }
     for i in 0..8u64 { space[TANK + i * LONG_LEN + (s.at & (LONG_LEN - 1))] = turn[i] + sent[i % 2] }
     (heard[0] - heard[2] + heard[4] - heard[6], heard[1] - heard[3] + heard[5] - heard[7])
+}
+
+/// The spring tank, one frame of both sides. Both are sent down every spring, as a tank has one driver.
+priv fn ReverbState.spring(mut s: ReverbState, mut space: [f32], l: f32, r: f32) -> (f32, f32) {
+    let sent = (l + r) * SPRING_GAIN
+    let tone = SPRING_TONE * (1.0 - 0.6 * s.damping)
+    let heard: [f32; 4] = [0.0f32; 4]
+    for i in 0..4u64 { heard[i] = s.read_part(space, TANK + i * LONG_LEN, LONG_LEN, s.lens[i]) }
+    for i in 0..4u64 {
+        let other = heard[i ^ 1] * PASSED
+        let x = sent + (heard[i] * KEPT + if i % 2 == 0 { other } else { -other }) * s.keep[i]
+        s.low[i] += (x - s.low[i]) * tone
+        s.low[i + 4] += (s.low[i] - s.low[i + 4]) * tone
+        x = s.low[i + 4]
+        for k in 0..STAGES { x = s.blur(mut space, TANK + LONG_LEN * 4 + (i * STAGES + k) * STAGE_LEN, STAGE_LEN, STRETCH, CHIRP, x) }
+        space[TANK + i * LONG_LEN + (s.at & (LONG_LEN - 1))] = x
+    }
+    (heard[0] - heard[1], heard[2] - heard[3])
 }

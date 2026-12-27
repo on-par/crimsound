@@ -17,23 +17,38 @@ pub struct StripDsp {
     reverb: ReverbState = ReverbState {}
     tune: TuneState = TuneState {}
     amp: AmpState = AmpState {}
+    /// The EQ's other three bells, and its low-pass.
+    bells: [Band; 3] = [Band {}, Band {}, Band {}]
+    top: [Band; 2] = [Band {}, Band {}]
 }
 
 /// Runs one strip's rack in place on a block and returns the most gain reduction, in dB.
 /// `space` holds the lines of the tuning, the amp's spring, delay and reverb, or is empty while the strip has never used them.
+/// `scope` is empty, or takes both sides' mean before the EQ and then, `l.len()` further on, after it.
 /// Returns NaN after silencing the block and resetting the strip if the audio was not finite.
-pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f32], mut r: [f32]) -> f32 {
+pub fn dsp_strip(mut st: StripDsp, rack: RackParams, mut space: [f32], mut l: [f32], mut r: [f32], mut scope: [f32]) -> f32 {
     let p = rack.fx
     let eq = p.eq
     if space.len() >= SPACE_LEN { run_tune(mut st.tune, p.tune, mut space[TUNE_AT..SPRING_AT], mut l, mut r) }
     // The amp stands for what was recorded, so all that a mixer does to a recording comes after it.
     run_amp(mut st.amp, p.amp, mut space, mut l, mut r)
+    let n = l.len()
+    let seen = scope.len() >= 2 * n
+    if seen { for i in 0..n { scope[i] = (l[i] + r[i]) * 0.5 } }
     let slope = if eq.on { p.cut.slope } else { 0 }
-    run_cut(mut st.cut[0], p.cut.hz, slope > 0, cut_q(0, p.cut.slope), mut l, mut r)
-    run_cut(mut st.cut[1], p.cut.hz, slope > 1, cut_q(1, p.cut.slope), mut l, mut r)
+    run_cut(mut st.cut[0], .HighPass, p.cut.hz, slope > 0, cut_q(0, p.cut.slope), mut l, mut r)
+    run_cut(mut st.cut[1], .HighPass, p.cut.hz, slope > 1, cut_q(1, p.cut.slope), mut l, mut r)
     run_band(mut st.low, .LowShelf, eq.low_hz, if eq.on { eq.low_db } else { 0.0 }, eq.low_q, mut l, mut r)
     run_band(mut st.mid, .Peak, eq.mid_hz, if eq.on { eq.mid_db } else { 0.0 }, eq.mid_q, mut l, mut r)
     run_band(mut st.high, .HighShelf, eq.high_hz, if eq.on { eq.high_db } else { 0.0 }, eq.high_q, mut l, mut r)
+    let b = p.bells
+    run_band(mut st.bells[0], .Peak, b.low_mid_hz, if eq.on { b.low_mid_db } else { 0.0 }, b.low_mid_q, mut l, mut r)
+    run_band(mut st.bells[1], .Peak, b.high_mid_hz, if eq.on { b.high_mid_db } else { 0.0 }, b.high_mid_q, mut l, mut r)
+    run_band(mut st.bells[2], .Peak, b.presence_hz, if eq.on { b.presence_db } else { 0.0 }, b.presence_q, mut l, mut r)
+    let top = if eq.on { p.top.slope } else { 0 }
+    run_cut(mut st.top[0], .LowPass, p.top.hz, top > 0, cut_q(0, p.top.slope), mut l, mut r)
+    run_cut(mut st.top[1], .LowPass, p.top.hz, top > 1, cut_q(1, p.top.slope), mut l, mut r)
+    if seen { for i in 0..n { scope[n + i] = (l[i] + r[i]) * 0.5 } }
     let reduction = run_comp(mut st.comp, p.comp, mut l, mut r)
     if space.len() >= SPACE_LEN {
         run_delay(mut st.delay, rack, mut space, mut l, mut r)
@@ -60,7 +75,7 @@ priv enum Shape { LowShelf, Peak, HighShelf, HighPass, LowPass }
 priv struct Svf { a: f32 = 0.0, b: f32 = 0.0 }
 
 /// One EQ band: its gliding settings (`hz` is 0 before first use) and a filter per side. For a stage
-/// of the high-pass `db` is how much of it is heard, from 0 to 1.
+/// of the high-pass or the low-pass `db` is how much of it is heard, from 0 to 1.
 @repr(C) @derive(Copy)
 pub struct Band { hz: f32 = 0.0, db: f32 = 0.0, q: f32 = 0.0, l: Svf = Svf {}, r: Svf = Svf {} }
 
@@ -104,7 +119,7 @@ priv fn raised_db(c: Coefs, hz: f32) -> f32 {
     10.0 * std.f32.log10(std.f32.max(x * x + y * y, 0.000000001))
 }
 
-/// The Q of a Butterworth high-pass's stages.
+/// The Q of a Butterworth high-pass's or low-pass's stages.
 priv fn cut_q(stage: u64, slope: u32) -> f32 { if slope < 2 { 0.70710678 } else if stage == 0 { 0.5411961 } else { 1.3065630 } }
 
 /// What the whole EQ does to a frequency, in dB. For the UI, which draws it.
@@ -112,6 +127,9 @@ pub fn FxParams.response_db(fx: FxParams, hz: f32) -> f32 {
     let p = fx.eq
     let cut: f32 = 0.0
     for i in 0..fx.cut.slope.to_u64() { cut += raised_db(coefs(.HighPass, fx.cut.hz, 0.0, cut_q(i, fx.cut.slope)), hz) }
+    for i in 0..fx.top.slope.to_u64() { cut += raised_db(coefs(.LowPass, fx.top.hz, 0.0, cut_q(i, fx.top.slope)), hz) }
+    let b = fx.bells
+    for (at, db, q) in [(b.low_mid_hz, b.low_mid_db, b.low_mid_q), (b.high_mid_hz, b.high_mid_db, b.high_mid_q), (b.presence_hz, b.presence_db, b.presence_q)] { cut += raised_db(coefs(.Peak, at, db, q), hz) }
     cut + raised_db(coefs(.LowShelf, p.low_hz, p.low_db, p.low_q), hz) + raised_db(coefs(.Peak, p.mid_hz, p.mid_db, p.mid_q), hz) + raised_db(coefs(.HighShelf, p.high_hz, p.high_db, p.high_q), hz)
 }
 
@@ -148,8 +166,8 @@ priv fn run_band(mut s: Band, shape: Shape, hz: f32, db: f32, q: f32, mut l: [f3
     }
 }
 
-/// A stage of the high-pass. Switching it fades between its input and its output.
-priv fn run_cut(mut s: Band, hz: f32, on: bool, q: f32, mut l: [f32], mut r: [f32]) {
+/// A stage of the high-pass or the low-pass. Switching it fades between its input and its output.
+priv fn run_cut(mut s: Band, shape: Shape, hz: f32, on: bool, q: f32, mut l: [f32], mut r: [f32]) {
     if !on && s.db < 0.0005 {
         s = Band {}
         return
@@ -159,12 +177,12 @@ priv fn run_cut(mut s: Band, hz: f32, on: bool, q: f32, mut l: [f32], mut r: [f3
         s.q = q
     }
     let wet = if on { 1.0 } else { 0.0 }
-    let c = coefs(.HighPass, s.hz, 0.0, s.q)
+    let c = coefs(shape, s.hz, 0.0, s.q)
     for i in 0..l.len() {
         if i % EQ_STEP == 0 && (s.hz != hz || s.q != q) {
             s.hz = toward(s.hz, hz, hz * 0.0005)
             s.q = toward(s.q, q, 0.0005)
-            c = coefs(.HighPass, s.hz, 0.0, s.q)
+            c = coefs(shape, s.hz, 0.0, s.q)
         }
         s.db = if (wet - s.db).abs() < 0.0001 { wet } else { s.db + (wet - s.db) * 0.002 }
         l[i] = std.f32.lerp(l[i], filter(mut s.l, c, l[i]), s.db)

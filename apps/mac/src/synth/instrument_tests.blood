@@ -80,3 +80,57 @@ test "factory recordings sound, loop, retrigger and release through the synth" {
         }
     }
 }
+
+test "a track opens on the family of its sound, and looking at another changes nothing" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = six()
+        for i in 0..2 { s.session.tracks[i].kind = .Midi }
+        s.session.tracks[0].synth = preset(18)
+        s.session.tracks[1].synth = preset(20)
+        forget_history(mut s)
+        assert s.family_shown(0) == .Guitars && s.family_shown(1) == .Keys
+        update(mut s, .Synth(.ShowFamily { track: 0, family: .Bass }))
+        assert s.family_shown(0) == .Bass && s.family_shown(1) == .Keys
+        assert s.session.tracks[0].synth == preset(18) && s.history.undo.is_empty() && !s.edited()
+        // Another track, and back again.
+        update(mut s, .Mixer(.Inspect { bus: 1 }))
+        update(mut s, .Mixer(.Inspect { bus: 0 }))
+        assert s.family_shown(0) == .Guitars
+        // Choosing a sound is a step, and the page goes on with the family of what plays.
+        update(mut s, .Synth(.ShowFamily { track: 0, family: .Bass }))
+        update(mut s, .Synth(.SynthPreset { track: 0, preset: 19 }))
+        assert s.family_shown(0) == .Bass && s.synth_family.is_none() && s.history.undo.len() == 1
+        update(mut s, .Undo)
+        assert s.session.tracks[0].synth == preset(18) && s.family_shown(0) == .Guitars
+    }
+}
+
+test "the drums are a family to open only with their lab on, or while a kit plays" {
+    let s = State.new()
+    s.session.tracks[0].kind = .Midi
+    s.synth_family = .Some(FamilyPick { uid: s.session.tracks[0].uid, family: .Drums })
+    assert s.family_shown(0) == .Synths
+    s.settings.kits_on = true
+    assert s.family_shown(0) == .Drums
+    s.settings.kits_on = false
+    s.session.tracks[0].synth = preset(MAPLE_PRESET)
+    s.synth_family = .None
+    assert s.family_shown(0) == .Drums
+}
+
+test "a family's page has a button for each of its sounds" {
+    let s = State.new()
+    s.session.tracks[0].kind = .Midi
+    s.synth_page = .Presets
+    let pieces: Vec<u64> = []
+    for f in FAMILIES {
+        if f == .Drums { continue }
+        s.synth_family = .Some(FamilyPick { uid: s.session.tracks[0].uid, family: f })
+        pieces.push(instrument_pieces(s))
+    }
+    // Guitars, basses, keys, strings and synths: the last fill a row and begin another, which counts too.
+    let each = pieces[1] - pieces[0]
+    assert each > 0 && pieces[2] == pieces[1] + 2 * each && pieces[3] == pieces[0]
+    assert pieces[4] > pieces[2] + 2 * each
+}

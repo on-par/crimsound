@@ -5,6 +5,8 @@ pub enum SynthMsg {
     Synth { track: u64, synth: SynthParams }
     SynthPreset { track: u64, preset: u64 }
     ShowSynth { page: SynthPage }
+    /// Shows a family's sounds and leaves the one that plays.
+    ShowFamily { track: u64, family: Family }
     /// Replaces a track's plugin instrument with the built-in synth.
     UseSynth { track: u64 }
 }
@@ -12,7 +14,7 @@ pub enum SynthMsg {
 /// True for messages that change nothing undo covers, or see to it themselves.
 pub fn SynthMsg.aside(m: SynthMsg) -> bool {
     match m {
-        .ShowSynth { .. } => true
+        .ShowSynth { .. } | .ShowFamily { .. } => true
         _ => false
     }
 }
@@ -40,14 +42,21 @@ pub fn update_synth(mut s: State, move m: SynthMsg) needs { Audio, std.sys.Fs, s
         .SynthPreset { track, preset: ix } => {
             let synth = preset(ix)
             s.session.tracks[track].synth = synth
+            s.synth_family = .None
             Audio.midi_set_synth(track.to_u32(), synth)
             s.message = "${s.session.tracks[track].name} plays ${preset_name(ix)}"
         }
-        .ShowSynth { page } => s.synth_page = page
+        .ShowSynth { page } => { s.synth_page = page; s.synth_family = .None }
+        .ShowFamily { track, family } => s.synth_family = .Some(FamilyPick { uid: s.session.tracks[track].uid, family })
         .UseSynth { track } => {
             remove_insert(mut s, track, INSTRUMENT_SLOT)
             let status = sync_instrument(s.session.tracks[track], track)
             s.message = if status == 0 { "${s.session.tracks[track].name} plays CrimSound Poly16" } else { "No memory for a synth (status $status)" }
         }
     }
+}
+
+/// Whoever comes back to a track finds the family of its sound, not the one that was looked at last.
+pub fn follow_family(mut s: State) {
+    if s.synth_family is .Some(pick) { if s.strip(s.focus).uid != pick.uid { s.synth_family = .None } }
 }

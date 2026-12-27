@@ -57,7 +57,7 @@ An answer with `ask` changes nothing. The exchange becomes `Stage.Question`, the
 
 ## Step by step
 
-With **Work step by step** in **Settings > Compose**, a program is started with CrimSound's tools and does the work itself: `get_project` and `get_notes` to look, `write_music` and the others to change. This needs the MCP server, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
+With **Work step by step** in **Settings > Compose**, a program is started with CrimSound's tools and does the work itself: `get_project`, `describe` and `get_notes` to look, `edit_notes` and the other edit tools to change what is there, `write_music` for new parts. This needs the MCP server, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
 
 - It is told `compose_tool_rules`, and a request without the notes, which it can look up.
 - It gets a token for this request alone, which ties its connection to it: see [mcp.md](mcp.md#programs-that-compose-starts). It has 8 minutes.

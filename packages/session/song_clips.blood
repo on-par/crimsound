@@ -1,0 +1,174 @@
+/// Changing clips by their number on a track, for whoever has no hands to drag them with. Places are ticks of the
+/// timeline, for audio too.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum SongClip { Audio { ix: u64 }, Midi { ix: u64 } }
+
+/// A place that is not given stays. `Loop` makes a clip play this often in all, one behind the other.
+@derive(Copy)
+pub enum ClipChange {
+    Move { to: Option<u64>, track: Option<u64> }
+    Copy { to: Option<u64>, track: Option<u64> }
+    Split { at: u64 }
+    Trim { from: Option<u64>, to: Option<u64> }
+    Loop { times: u64 }
+    Delete
+    Mute { on: bool }
+    Gain { db: f32 }
+    /// In frames.
+    Fade { first: Option<u64>, last: Option<u64> }
+}
+
+pub const MOST_LOOPS: u64 = 256
+
+/// A track's clips in order of time. What is told of a clip by number means its place here, from 1.
+pub fn Session.clips_on(s: Session, track: u64) -> Vec<SongClip> {
+    let found: Vec<(u64, SongClip)> = []
+    for i in 0..s.clips.len() { if s.clips[i].track == track { found.push((s.clips[i].start, .Audio { ix: i })) } }
+    for i in 0..s.midi_clips.len() { if s.midi_clips[i].track == track { found.push((s.midi_clips[i].start, .Midi { ix: i })) } }
+    let order = [i for i in 0..found.len()]
+    order.sort_by { a, b => if found[a].0 == found[b].0 { a.cmp(b) } else { found[a].0.cmp(found[b].0) } }
+    [found[i].1 for i in order]
+}
+
+/// Where a clip begins and ends, in ticks.
+pub fn Session.span_of(s: Session, c: SongClip) -> (f64, f64) {
+    match c {
+        .Audio { ix } => (s.ticks_exact(s.clips[ix].start), s.ticks_exact(s.clips[ix].end()))
+        .Midi { ix } => (s.midi_clips[ix].start.to_f64(), s.midi_clips[ix].end().to_f64())
+    }
+}
+
+priv fn bad(why: str) -> BadEdit { BadEdit { why: why.clone() } }
+
+/// The tempo map's frame for a tick that need not be whole.
+priv fn Session.frame_near(s: Session, ticks: f64) -> u64 { std.f64.round(frames_over(s.bpm, s.tempos.view_of(), ticks)).to_u64() }
+
+/// Cuts a clip at a tick, and adds its right half at the end of the list. False if there is no room for a cut there.
+pub fn Session.cut_song_clip(mut s: Session, c: SongClip, at: u64) -> bool {
+    match c {
+        .Audio { ix } => {
+            let frame = s.frames_of(at)
+            if frame < s.clips[ix].start + MIN_FRAMES || frame + MIN_FRAMES > s.clips[ix].end() { return false }
+            if s.clips[ix].link == 0 { s.clips[ix].link = s.fresh_link() }
+            let right = s.clips[ix].split(frame)
+            s.clips.push(right)
+        }
+        .Midi { ix } => {
+            if at <= s.midi_clips[ix].start || at >= s.midi_clips[ix].end() { return false }
+            let right = s.midi_clips[ix].split(at)
+            s.midi_clips.push(right)
+        }
+    }
+    true
+}
+
+/// Changes the clips of a track with these numbers, from 1. With several, `Move` and `Copy` put the first at the place and
+/// keep their distances. Nothing is changed if it fails.
+pub fn edit_clips(mut s: Session, track: u64, numbers: Vec<u64>, change: ClipChange) fails { BadEdit } {
+    let all = s.clips_on(track)
+    if all.is_empty() { fail bad("There are no clips on this track.") }
+    let these: Vec<SongClip> = []
+    for n in numbers {
+        if n == 0 || n > all.len() { fail bad("There is no clip $n on this track. It has ${all.len()}, counted from 1.") }
+        if !these.contains(all[n - 1]) { these.push(all[n - 1]) }
+    }
+    if these.is_empty() { fail bad("Say which clips, by their numbers.") }
+    let next = s.clone()
+    match change {
+        .Move { to, track: goal } => move_song_clips(mut next, track, these, to, goal, false)?
+        .Copy { to, track: goal } => move_song_clips(mut next, track, these, to, goal, true)?
+        .Delete => {
+            next.clips = [s.clips[i].clone() for i in 0..s.clips.len() if !these.contains(.Audio { ix: i })]
+            next.midi_clips = [s.midi_clips[i].clone() for i in 0..s.midi_clips.len() if !these.contains(.Midi { ix: i })]
+        }
+        _ => for c in these { edit_song_clip(mut next, c, change)? }
+    }
+    let _ = next.refit()
+    s = next
+}
+
+priv fn move_song_clips(mut s: Session, track: u64, these: Vec<SongClip>, to: Option<u64>, goal: Option<u64>, copy: bool) fails { BadEdit } {
+    let place = goal ?? track
+    if s.tracks[place].kind != s.tracks[track].kind { fail bad("Notes go on MIDI tracks and audio on audio tracks: this one is of the other kind.") }
+    let first = s.span_of(these[0]).0
+    for c in these { first = std.f64.min(first, s.span_of(c).0) }
+    let by = if to is .Some(x) { x.to_f64() - first } else { 0.0 }
+    if to.is_none() && place == track { fail bad("Say where to: a place, another track, or both.") }
+    for c in these {
+        let (start, end) = s.span_of(c)
+        if end + by > (MAX_BARS / 2 * BAR_TICKS).to_f64() { fail bad("That is beyond the end of what a project can hold.") }
+        match c {
+            .Audio { ix } => {
+                let x = s.clips[ix].clone()
+                x.start = if by == 0.0 { x.start } else { s.frame_near(start + by) }
+                x.track = place
+                if copy { s.clips.push(x) } else { s.clips[ix] = x }
+            }
+            .Midi { ix } => {
+                let x = s.midi_clips[ix].clone()
+                x.start = std.f64.round(start + by).to_u64()
+                x.track = place
+                if copy { s.midi_clips.push(x) } else { s.midi_clips[ix] = x }
+            }
+        }
+    }
+}
+
+priv fn edit_song_clip(mut s: Session, c: SongClip, change: ClipChange) fails { BadEdit } {
+    let (start, end) = s.span_of(c)
+    match change {
+        .Split { at } => if !s.cut_song_clip(c, at) { fail bad("The place to split at is not inside the clip.") }
+        .Trim { from, to } => {
+            if (from ?? 0).to_f64() >= end || (to ?? std.u64.MAX).to_f64() <= start || (from ?? 0) >= (to ?? std.u64.MAX) { fail bad("Nothing of the clip would be left. Use delete to take it away.") }
+            match c {
+                .Audio { ix } => {
+                    if from is .Some(x) { let frame = s.frames_of(x); s.clips[ix].trim_start(frame) }
+                    if to is .Some(x) { let frame = s.frames_of(x); s.clips[ix].trim_end(frame) }
+                }
+                .Midi { ix } => {
+                    if from is .Some(x) { s.midi_clips[ix].trim_start(x) }
+                    if to is .Some(x) { s.midi_clips[ix].len = std.num.max(x - s.midi_clips[ix].start, MIN_TICKS) }
+                }
+            }
+        }
+        .Loop { times } => {
+            if times == 0 || times > MOST_LOOPS { fail bad("A clip can play 1 to $MOST_LOOPS times.") }
+            let round = if c is .Midi { ix } && s.midi_clips[ix].loop_len > 0 { s.midi_clips[ix].loop_len.to_f64() } else { end - start }
+            if start + round * times.to_f64() > (MAX_BARS / 2 * BAR_TICKS).to_f64() { fail bad("That is beyond the end of what a project can hold.") }
+            match c {
+                .Audio { ix } => {
+                    let x = s.clips[ix].clone()
+                    for k in 1..times {
+                        let again = x.clone()
+                        // One that follows the tempo goes by the music, any other by the clock, so that they meet.
+                        again.start = if x.warp > 0.0 { s.frame_near(start + round * k.to_f64()) } else { x.start + x.frames * k }
+                        s.clips.push(again)
+                    }
+                }
+                .Midi { ix } => {
+                    let loops = s.midi_clips[ix].loop_len > 0
+                    if (times > 1) != loops { s.midi_clips[ix].toggle_loop(std.u64.MAX) }
+                    if times > 1 { s.midi_clips[ix].len = s.midi_clips[ix].loop_len * times }
+                }
+            }
+        }
+        .Mute { on } => match c {
+            .Audio { ix } => { if on { s.clips[ix].gain_db = CLIP_DB_MIN } else if s.clips[ix].gain_db <= CLIP_DB_MIN { s.clips[ix].gain_db = 0.0 } }
+            .Midi { ix } => for n in mut s.midi_clips[ix].notes { n.mute = on }
+        }
+        .Gain { db } => match c {
+            .Audio { ix } => s.clips[ix].gain_db = std.f32.clamp(db, CLIP_DB_MIN, CLIP_DB_MAX)
+            .Midi { .. } => fail bad("A clip of notes has no gain. Change the notes' velocity, or the track's level.")
+        }
+        .Fade { first, last } => match c {
+            .Audio { ix } => {
+                if first is .Some(x) { s.clips[ix].set_fade(false, x) }
+                if last is .Some(x) { s.clips[ix].set_fade(true, x) }
+            }
+            .Midi { .. } => fail bad("A clip of notes has no fades. Write automation for the track's volume instead.")
+        }
+        .Move { .. } | .Copy { .. } | .Delete => {}
+    }
+}

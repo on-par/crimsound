@@ -1,0 +1,85 @@
+namespace daw
+
+/// Keys with a chord on each of the first two bars, in one clip from bar 2.
+priv fn chords_song() -> Session {
+    let s = Session.new()
+    let notes: Vec<Note> = []
+    for bar in 0..2u64 { for pitch in [60u32, 64, 67] { notes.push(Note { start: bar * BAR_TICKS, len: PPQ, pitch, velocity: 80 }) } }
+    s.midi_clips.push(MidiClip { track: 2, start: BAR_TICKS, len: 2 * BAR_TICKS, notes })
+    s
+}
+
+priv fn heard(s: Session) -> Vec<(u64, u32, u32)> {
+    let out: Vec<(u64, u32, u32)> = []
+    for c in s.midi_clips { for x in c.sounds() { out.push((x.start, x.pitch, x.velocity)) } }
+    out.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    out
+}
+
+priv const ALL: NotePick = NotePick { from: 0, to: 100 * BAR_TICKS }
+
+priv fn why_not_edit(s: Session, pick: NotePick, change: NoteChange) -> str { let t = s.clone(); try { let _ = edit_notes(mut t, 2, pick, change, [])?; "" } catch { BadEdit { why } => why } }
+
+test "one note moves and all others stay as they are" {
+    let s = chords_song()
+    let done = edit_notes(mut s, 2, NotePick { pitches: [64], starts: [2 * BAR_TICKS], ..ALL.clone() }, NoteChange { transpose: -1, shift: PPQ.to_i64() }, [])?
+    assert done.changed == 1 && done.now.len() == 1 && done.now[0].start == 2 * BAR_TICKS + PPQ && done.now[0].pitch == 63
+    assert heard(s) == [(BAR_TICKS, 60, 80), (BAR_TICKS, 64, 80), (BAR_TICKS, 67, 80), (2 * BAR_TICKS, 60, 80), (2 * BAR_TICKS, 67, 80), (2 * BAR_TICKS + PPQ, 63, 80)]
+}
+
+test "a voice is chosen among notes that begin together" {
+    for (voice, pitch) in [(NoteVoice.Top, 67u32), (.Bottom, 60), (.Inner, 64)] {
+        let s = chords_song()
+        let done = edit_notes(mut s, 2, NotePick { voice: .Some(voice), ..ALL.clone() }, NoteChange { velocity: .Some(100) }, [])?
+        assert done.changed == 2
+        for x in heard(s) { assert (x.2 == 100) == (x.1 == pitch) }
+    }
+}
+
+test "only some rounds of a clip that repeats are changed by writing it out, and all of them without" {
+    let s = chords_song()
+    s.midi_clips[0].loop_len = BAR_TICKS
+    s.midi_clips[0].len = 4 * BAR_TICKS
+    let t = s.clone()
+    let all = edit_notes(mut t, 2, ALL.clone(), NoteChange { transpose: 12 }, [])?
+    assert !all.unrolled && t.midi_clips[0].loop_len == BAR_TICKS && heard(t).len() == 12
+    let some = edit_notes(mut s, 2, NotePick { from: 2 * BAR_TICKS, to: 3 * BAR_TICKS, ..ALL.clone() }, NoteChange { transpose: 12 }, [])?
+    assert some.unrolled && some.changed == 3 && s.midi_clips[0].loop_len == 0
+    for x in heard(s) { assert (x.1 >= 72) == (x.0 == 2 * BAR_TICKS) }
+}
+
+test "quantizing moves notes to the grid, by as much as it is asked to" {
+    assert swung_line(250, 240, 0.0) == 240 && swung_line(250, 240, 1.0) == 320 && swung_line(470, 240, 1.0) == 480
+    let s = chords_song()
+    s.midi_clips[0].notes = [Note { start: 100, len: PPQ, pitch: 60, velocity: 80 }]
+    let t = s.clone()
+    let _ = edit_notes(mut s, 2, ALL.clone(), NoteChange { grid: PPQ }, [])?
+    let _ = edit_notes(mut t, 2, ALL.clone(), NoteChange { grid: PPQ, strength: 0.5 }, [])?
+    assert s.midi_clips[0].notes[0].start == 0 && t.midi_clips[0].notes[0].start == 50
+}
+
+test "an edit that cannot be made says why and changes nothing" {
+    let s = chords_song()
+    assert why_not_edit(s, ALL.clone(), NoteChange { transpose: 100 }).contains("range")
+    assert why_not_edit(s, ALL.clone(), NoteChange { shift: -2 * BAR_TICKS.to_i64() }).contains("bar 1")
+    s.midi_clips.push(MidiClip { track: 2, start: 3 * BAR_TICKS, len: BAR_TICKS })
+    assert why_not_edit(s, ALL.clone(), NoteChange { shift: BAR_TICKS.to_i64() }).contains("in the way")
+}
+
+test "a clip grows for a note that leaves it, and new notes make one where there is none" {
+    let s = chords_song()
+    let _ = edit_notes(mut s, 2, NotePick { from: 2 * BAR_TICKS, ..ALL.clone() }, NoteChange { shift: BAR_TICKS.to_i64() }, [])?
+    assert s.midi_clips.len() == 1 && s.midi_clips[0].end() == 4 * BAR_TICKS
+    let done = edit_notes(mut s, 2, ALL.clone(), NoteChange {}, [Note { start: 8 * BAR_TICKS, len: PPQ, pitch: 50, velocity: 90 }, Note { start: BAR_TICKS + 2 * PPQ, len: PPQ, pitch: 51, velocity: 90 }])?
+    assert done.added == 2 && done.changed == 0 && s.midi_clips.len() == 2 && s.midi_clips[1].start == 8 * BAR_TICKS
+    assert heard(s).contains((BAR_TICKS + 2 * PPQ, 51, 90))
+}
+
+test "humanizing the same notes twice gives the same, and deleting leaves the rest" {
+    let (a, b) = (chords_song(), chords_song())
+    let _ = edit_notes(mut a, 2, ALL.clone(), NoteChange { humanize: 1.0 }, [])?
+    let _ = edit_notes(mut b, 2, ALL.clone(), NoteChange { humanize: 1.0 }, [])?
+    assert heard(a) == heard(b) && heard(a) != heard(chords_song())
+    let _ = edit_notes(mut b, 2, NotePick { low: 61, ..ALL.clone() }, NoteChange { delete: true }, [])?
+    assert b.midi_clips[0].notes.len() == 2
+}

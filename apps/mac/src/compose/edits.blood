@@ -1,0 +1,75 @@
+/// What an AI program changes of what is there. Most of it is worked out on a copy of the session, which then takes the
+/// place of the one that plays. Tracks that go, move or are grouped take their plugins along, so that is done as a hand
+/// would do it.
+namespace daw
+
+/// Tracks by their places.
+pub enum TrackEdit {
+    Remove { these: Vec<u64> }
+    /// `whole` moves a group with all its tracks.
+    Move { these: Vec<u64>, to: Drop, whole: bool }
+    /// Into the group of this name, which is made if there is none.
+    Group { these: Vec<u64>, name: str }
+    Ungroup { these: Vec<u64> }
+}
+
+/// Puts an edited session in the place of this one. It has the same strips in the same places, and more behind them if
+/// any were added.
+pub fn put_session(mut s: State, move next: Session, name: str) needs { Audio, std.sys.Stdio } {
+    let was = parts_of(s)
+    // What is selected goes by its place in the lists.
+    let same = clips_stand(s.session, next)
+    if !same { select_clip(mut s, .None) }
+    s.point = .None
+    s.hover = .None
+    s.drag = .Nothing
+    s.session = next
+    fill_loaded(mut s)
+    sync_changes(s, was)
+    s.history.label = name.clone()
+}
+
+/// Whether each clip is still where it was, so that a clip's place in the list means the same one.
+priv fn clips_stand(a: Session, b: Session) -> bool {
+    if a.clips.len() != b.clips.len() || a.midi_clips.len() != b.midi_clips.len() { return false }
+    for i in 0..a.clips.len() { if a.clips[i].track != b.clips[i].track || a.clips[i].start != b.clips[i].start { return false } }
+    for i in 0..a.midi_clips.len() { if a.midi_clips[i].track != b.midi_clips[i].track || a.midi_clips[i].start != b.midi_clips[i].start { return false } }
+    true
+}
+
+pub fn edit_whole_tracks(mut s: State, edit: TrackEdit) needs { Audio, std.sys.Stdio } {
+    match edit {
+        .Remove { these } => { delete_tracks(mut s, these); s.history.label = "Delete Track" }
+        .Move { these, to, whole } => { drop_tracks(mut s, these, to, whole); s.history.label = "Move Track" }
+        .Group { these, name } => {
+            if s.group_called(name) is .Some(g) { put_in_group(mut s, these, .Some(g)) } else {
+                group_tracks(mut s, these)
+                if s.session.tracks[s.selected_track].group is .Some(g) { s.session.groups[g].name = name.clone() }
+            }
+            s.history.label = "Group Tracks"
+        }
+        .Ungroup { these } => { put_in_group(mut s, these, .None); s.history.label = "Ungroup Tracks" }
+    }
+}
+
+pub fn State.group_called(s: State, name: str) -> Option<u64> {
+    for g in 0..s.session.groups.len() { if s.session.has_group(g) && same_name(s.session.groups[g].name, name) { return .Some(g) } }
+    .None
+}
+
+/// Where tracks go so that the first of them is at `place`, from 0, in the end, and whether they are a whole group. What
+/// lands between two tracks of a group joins it. Nothing if that would put a group into another.
+pub fn State.drop_to(s: State, these: Vec<u64>, place: u64) -> Option<(Drop, bool)> {
+    let rest = [i for i in 0..s.session.tracks.len() if !these.contains(i)]
+    let at = std.num.min(place, rest.len())
+    let own = s.session.tracks[these[0]].group
+    let whole = if own is .Some(g) { s.session.members(g) == these } else { false }
+    let left: Option<u64> = if at > 0 { s.session.tracks[rest[at - 1]].group } else { .None }
+    let right: Option<u64> = if at < rest.len() { s.session.tracks[rest[at]].group } else { .None }
+    let amid = left.is_some() && left == right
+    if whole && amid { return .None }
+    let together = true
+    for i in these { together = together && s.session.tracks[i].group == own }
+    let group: Option<u64> = if amid { left } else if together && own.is_some() && (left == own || right == own) { own } else { .None }
+    .Some((Drop { place: if at < rest.len() { rest[at] } else { s.session.tracks.len() }, group }, whole))
+}

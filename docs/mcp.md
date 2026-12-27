@@ -26,7 +26,7 @@ AI program  --stdio, MCP-->  crimsound-mcp  --Unix socket-->  CrimSound
 - `apps/mcp` is the helper. The AI program starts it, and it may be started while CrimSound is closed: it answers `initialize`, `ping` and `tools/list` itself. A call of a tool it passes on as it came, and prints the app's answer. If the app cannot be reached, the call's result is an error that says so. It connects with the first call, and again after the app was closed and opened. A line is sent a second time only if the app has certainly not read the first.
 - `packages/mcp` has the messages: `protocol` reads and writes JSON-RPC, `tools` has the list of tools and turns a call into a `McpTool`.
 - `apps/mac/ffi/gate.m` is the socket, and decides who gets in.
-- `apps/mac/src/mcp`: `mcp` is the service, `mcp_session` what each tool does to the session. Every change goes through `carry_out` in `apps/mac/src/compose/door.blood`, and so through the messages a click would send.
+- `apps/mac/src/mcp`: `mcp` is the service, `mcp_session` what each tool does to the session, and `mcp_edit` what those do that change what is there. The edits themselves are in `packages/session` (`note_edit`, `song_clips`, `bars`), and work on a copy: an edit happens whole or not at all. Every change goes through `carry_out` in `apps/mac/src/compose/door.blood`, and so through the messages a click would send.
 
 It speaks revision 2026-07-28 of MCP, which has no handshake, and the older 2025-11-25, 2025-06-18 and 2024-11-05, which have one. Batches are refused.
 
@@ -64,16 +64,28 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 | Tool | |
 |---|---|
 | `get_project` | Tempo, loop, transport, and every track with its sound, level, effects and bars. No notes |
-| `get_notes` | A MIDI track's notes in a range of bars, and the chords they make |
+| `get_notes` | A MIDI track's notes in a range of bars, beats and pitches, and the chords they make |
+| `describe` | What a part is like, without its notes: how many, how high and loud, its rhythm, key, chords or drums, and which bars repeat |
+| `get_clips` | The clips of a track or of all, by number: place, length, and an audio clip's name, gain, fades and warp |
+| `get_automation` | A track's lanes and their points, in the units `write_automation` takes |
+| `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo |
+| `edit_notes` | Changes some notes and leaves the rest: chosen by bars, beats, pitch, voice or drum, and then transposed, shifted, quantized, humanized, made louder or longer, muted, deleted, or with new ones beside them |
+| `edit_clips` | Moves, copies, splits, trims, repeats, mutes and deletes clips, and sets an audio clip's gain and fades |
+| `edit_bars` | Copies, moves, inserts and deletes whole bars, on all tracks or some |
+| `edit_tracks` | Adds, renames, moves, removes, colours and groups tracks, and adds a return |
 | `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, tempo, tracks to remove |
 | `set_mixer` | Level, pan, mute, solo |
 | `list_settings`, `set_setting` | Effects, sends, the built-in instrument, a kit's drums, the master's limiter |
-| `write_automation` | Points for a track's level or pan |
+| `write_automation` | Points for a track's level, its pan, or any setting of `list_settings` with a number, but for the limiter's and a kit's single drums |
 | `play`, `stop`, `locate`, `loop` | |
 | `undo` | Takes back the last step, whoever made it |
 | `begin_step` | What follows is a new step of undo |
 
-Tracks go by name, or by place as `#2`. If two have the same name, only the place will do. A group goes by its name, for its level, effects and automation; grouping itself is left to the person. Bars and beats count from 1.
+Tracks go by name, or by place as `#2`. If two have the same name, only the place will do. A group goes by its name, for its level, effects and automation, and where tracks are asked for it stands for all it has. Bars and beats count from 1, but the beats of notes from 0 at the first bar asked for, as in a plan.
+
+Of a clip that repeats, a change of only some rounds writes it out as plain notes, and the answer says so. A clip grows for a note that leaves it, but never over another clip. Muting an audio clip sets its gain to -60 dB, and unmuting to 0 dB.
+
+`get_changes` compares with the project as it was when the program last called `get_project` or `get_changes`, or last changed something itself, so its own changes are not in it. A tool that changes something says when there is news. Two changes of the person in one bar between two calls are told as one.
 
 All that one connection changes is a single step of undo called "AI Edit", until the program calls `begin_step`, a minute passes without a change, or you change something yourself.
 

@@ -2,10 +2,13 @@
 /// Nothing here records, exports, opens, saves or touches a file or a plugin, and no tool can ask for it.
 namespace daw
 
+/// Whether a tool changes nothing, in the project or how it plays.
+pub fn only_looks(t: McpTool) -> bool { match t { .GetProject | .GetNotes { .. } | .Describe { .. } | .GetClips { .. } | .GetAutomation { .. } | .GetChanges | .ListSettings { .. } | .BeginStep => true, _ => false } }
+
 /// Why this tool may not be used now, or nothing. Looking is always possible.
 pub fn State.mcp_refuses(s: State, tool: McpTool) -> Option<str> {
-    let (reads, moves) = match tool { .GetProject | .GetNotes { .. } | .ListSettings { .. } | .BeginStep => (true, false), .Play | .Stop | .Locate { .. } => (false, true), _ => (false, false) }
-    if reads { return .None }
+    if only_looks(tool) { return .None }
+    let moves = match tool { .Play | .Stop | .Locate { .. } => true, _ => false }
     if s.shut() is .Some(why) { return .Some(refusal_said(why)) }
     if !moves && s.writes_autos() { return .Some("Automation is being recorded. Nothing can be changed until playing stops.") }
     .None
@@ -49,7 +52,7 @@ pub fn State.bus_named(s: State, name: str) -> u64 fails { BadCall } {
     fail BadCall { why: "There is no track ${mcp_quote(said)}. There are: ${std.text.join(names, ", ")}." }
 }
 
-priv fn State.midi_named(s: State, name: str) -> u64 fails { BadCall } {
+pub fn State.midi_named(s: State, name: str) -> u64 fails { BadCall } {
     let bus = s.bus_named(name)?
     if bus >= AUX_BUS || !s.session.tracks[bus].is_midi() { fail BadCall { why: "${mcp_quote(name)} has no notes: it is not a MIDI track." } }
     bus
@@ -234,7 +237,8 @@ priv fn State.check_mcp_plan(s: State, plan: Plan) fails { BadCall } {
 pub fn State.mcp_wishes(s: State, tool: McpTool) -> Vec<Wish> fails { BadCall } {
     let out: Vec<Wish> = []
     match tool {
-        .GetProject | .GetNotes { .. } | .ListSettings { .. } | .BeginStep => {}
+        .GetProject | .GetNotes { .. } | .Describe { .. } | .GetClips { .. } | .GetAutomation { .. } | .GetChanges | .ListSettings { .. } | .BeginStep => {}
+        .EditNotes { .. } | .EditClips { .. } | .EditBars { .. } | .EditTracks { .. } => if s.edit_wish(tool)? is .Some(w) { out.push(w) }
         .WriteMusic { plan } => {
             s.check_mcp_plan(plan)?
             out.push(.Write { plan: plan.clone(), bar: .Some(s.bar_here()) })
@@ -263,14 +267,17 @@ pub fn State.mcp_wishes(s: State, tool: McpTool) -> Vec<Wish> fails { BadCall } 
             if solo is .Some(on) { out.push(.Control { command: .Solo { track: uid, on } }) }
         }
         .SetSetting { track, setting, value } => out.push(s.setting_wish(s.bus_named(track)?, setting, value)?)
-        .WriteAutomation { track, pan, points } => {
+        .WriteAutomation { track, setting, points } => {
             let bus = s.bus_named(track)?
-            if bus == MASTER_BUS && pan { fail BadCall { why: "The master has no pan." } }
+            let (target, range) = s.lane_named(bus, setting)?
             s.not_writing(bus)?
-            let target = Target { kind: if pan { PAN } else { VOLUME } }
             if s.strip(bus).lane_of(target).is_none() && s.strip(bus).autos.len() >= MAX_AUTO_LANES { fail BadCall { why: "The track has $MAX_AUTO_LANES automation lanes already, which is the limit." } }
             let line: Vec<AutoPoint> = []
-            for p in points { line.push(AutoPoint { at: ticks_said(p.bar, p.beat), value: if pan { (p.value.to_f32() + 1.0) * 0.5 } else { db_ratio(p.value.to_f32()) } }) }
+            for p in points {
+                let v = p.value.to_f32()
+                if !(v >= range.min && v <= range.max) { fail BadCall { why: "${setting} goes from ${mcp_number(range.min.to_f64())} to ${mcp_number(range.max.to_f64())}${if target.kind == VOLUME { " dB" } else if target.kind == PAN { "" } else { unit_of(target) }}." } }
+                line.push(AutoPoint { at: ticks_said(p.bar, p.beat), value: range.ratio(v) })
+            }
             out.push(.Lane { bus, target, points: line })
         }
         .Play => out.push(.Control { command: .Play })
@@ -293,11 +300,23 @@ priv fn ticks_said(bar: f64, beat: f64) -> u64 { std.f64.round(((bar - 1.0) * BE
 pub fn State.mcp_look(s: State, tool: McpTool) -> Option<str> fails { BadCall } {
     match tool {
         .GetProject => .Some("Project ${name_quoted(s.project_name())}. ${describe_project(s.session, Now { playing: s.engine.playing != 0, recording: s.engine.recording != 0, at: s.ticks_at(s.engine.position) })}")
-        .GetNotes { track, from, to } => {
+        .GetNotes { track, from, to, low, high, from_beat, to_beat } => {
             let ix = s.midi_named(track)?
-            let last = to ?? std.num.max(last_bar(s.session, ix), from)
-            .Some(describe_notes(s.session, ix, from, last))
+            let (first, end) = ticks_named(from, to, from_beat, to_beat)?
+            let last = if to_beat.is_some() { (end + BAR_TICKS - 1) / BAR_TICKS } else { to ?? std.num.max(last_bar(s.session, ix), from) }
+            .Some(describe_notes(s.session, ix, from, last, Closer { low, high, first, end }))
         }
+        .Describe { track, from, to } => {
+            let ix = s.midi_named(track)?
+            .Some(describe_part(s.session, ix, from, to ?? std.num.max(last_bar(s.session, ix), from)))
+        }
+        .GetClips { track } => {
+            if track.trim() == "" { return .Some(std.text.join([describe_clips(s.session, i) for i in 0..s.session.tracks.len()], "")) }
+            let bus = s.bus_named(track)?
+            if bus >= AUX_BUS { fail BadCall { why: "${mcp_quote(track)} is no track, so it has no clips." } }
+            .Some(describe_clips(s.session, bus))
+        }
+        .GetAutomation { track, setting, from, to } => .Some(s.lanes_said(s.bus_named(track)?, setting.trim(), (from - 1) * BAR_TICKS, if to is .Some(bar) { bar * BAR_TICKS } else { std.u64.MAX })?)
         .ListSettings { track } => .Some(s.settings_said(s.bus_named(track)?))
         _ => .None
     }
@@ -311,12 +330,17 @@ pub fn run_mcp_tool(mut s: State, work: u64, name: str, tool: McpTool) -> str ne
     let before = s.history.now_id
     // An undo is no change of the program's own, and the transport is not undone.
     let whose = if tool is .Undo { 0 } else { work }
-    for w in s.mcp_wishes(tool)? { if carry_out(mut s, whose, name, w) is .Some(why) { fail BadCall { why: refusal_said(why) } } }
-    s.mcp_done(tool, bar, s.history.now_id != before)
+    let said = ""
+    for w in s.mcp_wishes(tool)? {
+        if w is .Session { said: text, .. } { said = text.clone() }
+        if carry_out(mut s, whose, name, w) is .Some(why) { fail BadCall { why: refusal_said(why) } }
+    }
+    let changed = s.history.now_id != before
+    if said != "" && changed { said } else { s.mcp_done(tool, bar, changed) }
 }
 
 /// The name of the strip that a tool named, also if it did so by its place.
-priv fn State.track_called(s: State, track: str) -> str { try { s.strip(s.bus_named(track)?).name.clone() } catch { BadCall { .. } => track.trim() } }
+pub fn State.track_called(s: State, track: str) -> str { try { s.strip(s.bus_named(track)?).name.clone() } catch { BadCall { .. } => track.trim() } }
 
 /// What a tool changed in the song, for the log: tracks and bars, not notes. `bar` is where parts without a place went.
 pub fn State.tool_changes(s: State, tool: McpTool, bar: u64) -> str {
@@ -331,8 +355,8 @@ pub fn State.tool_changes(s: State, tool: McpTool, bar: u64) -> str {
             "${s.track_called(track)} ${std.text.join(words, " and ")}"
         }
         .SetSetting { track, setting, .. } => "${s.track_called(track)} ${setting.trim()}"
-        .WriteAutomation { track, pan, .. } => "${s.track_called(track)} ${if pan { "pan" } else { "level" }} automation"
-        _ => ""
+        .WriteAutomation { track, setting, .. } => "${s.track_called(track)} ${if same_name(setting, "volume") { "level" } else if same_name(setting, "pan") { "pan" } else { setting.clone() }} automation"
+        _ => s.edit_told(tool)
     }
 }
 
@@ -360,8 +384,9 @@ priv fn State.mcp_done(s: State, tool: McpTool, bar: u64, changed: bool) -> str 
             let bus = try { s.bus_named(track)? } catch { BadCall { .. } => return "Done." }
             "${if changed { "Done." } else { same }}${if s.strip(bus).auto_mode == .Off { " But the track's automation is Off, so it is not heard until the person turns it to Read." } else { "" }}"
         }
-        _ => "Done."
+        .EditTracks { .. } => if changed { "Done. ${s.order_said()}" } else { same }
+        _ => if changed { "Done." } else { same }
     }
 }
 
-priv const MOVED: str = " But automation moves this control, so what is heard follows its lane. For a level or a pan use write_automation."
+priv const MOVED: str = " But automation moves this control, so what is heard follows its lane. Use write_automation for it."

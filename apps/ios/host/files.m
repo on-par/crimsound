@@ -4,8 +4,8 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // As in src/files/files.blood, where they are explained.
-enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version, Folder };
-enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved, Share, Leave };
+enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version, Folder, Named };
+enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved, Share, Leave, AskName };
 
 static NSString *const Bookmark = @"project.bookmark", *const Name = @"project.name";
 
@@ -131,6 +131,7 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
         case Resolved: [self resolve]; break;
         case Share: [self share:text]; break;
         case Leave: [self leave]; break;
+        case AskName: [self askName:parts]; break;
     }
 }
 
@@ -156,6 +157,32 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
             [self tell:Answered a:(int32_t)i - 2 text:nil];
         }]];
     }
+    [self show:alert];
+}
+
+- (void)askName:(NSArray<NSString *> *)parts {
+    if (parts.count < 4) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:parts[0] message:parts[1] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = parts[2];
+        field.autocapitalizationType = UITextAutocapitalizationTypeWords;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.accessibilityLabel = @"Name";
+    }];
+    __weak UIAlertController *asked = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        (void)action;
+        [self tell:Cancelled a:0 text:nil];
+    }]];
+    UIAlertAction *go = [UIAlertAction actionWithTitle:parts[3] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        (void)action;
+        NSString *name = asked.textFields.firstObject.text;
+        // Folder names end at 255 bytes, and a provider may add to them.
+        while ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 200) name = [name substringToIndex:[name rangeOfComposedCharacterSequenceAtIndex:name.length - 1].location];
+        [self tell:Named a:0 text:utf8(name.length ? name : parts[2])];
+    }];
+    [alert addAction:go];
+    alert.preferredAction = go;
     [self show:alert];
 }
 

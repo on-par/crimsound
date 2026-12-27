@@ -40,6 +40,9 @@ pub const VERSION: u32 = 14
 /// The path of the folder to work on now, or its new one after it was moved.
 pub const FOLDER: u32 = 15
 
+/// What the user has called a new project.
+pub const NAMED: u32 = 16
+
 /// What the host is asked for: `what` is one of these. As in host/files.m.
 pub struct Wish { what: u32, a: str = "", b: str = "" }
 
@@ -72,12 +75,16 @@ pub const SHARE: u32 = 12
 /// The example is worked on now, and no folder.
 pub const LEAVE: u32 = 13
 
+/// Ask for a name: `a` has the title, the text, the name to begin with and what the button says, with zero bytes between
+/// them. `NAMED` or `CANCELLED` follows.
+pub const NAME: u32 = 14
+
 /// What the app comes with is called.
 pub const EXAMPLE: str = "Harbour"
 
 /// What to go on to once the open project may be left.
 @derive(Copy, Eq)
-pub enum Next { Pick, Demo, Last }
+pub enum Next { Pick, Demo, Last, New }
 
 /// Names as the Mac app gives them.
 pub const KEPT_OWN: str = "project.json.bak"
@@ -111,6 +118,8 @@ pub enum Step {
     /// `go_on` there, or stay.
     Copying { go_on: bool }
     Asking { what: Question }
+    /// The user thinks of a name for a new project.
+    Naming
 }
 
 /// Changes that are not saved yet, and the mark of the file they were made to.
@@ -150,6 +159,8 @@ pub struct Files {
 @derive(Copy)
 pub enum FilesMsg {
     Open
+    /// Begins a project of its own.
+    New
     /// The example, or from there back to the project of the last time.
     Demo
     Last
@@ -190,6 +201,7 @@ pub fn update_files(mut a: App, msg: FilesMsg) {
     match msg {
         // Also while a folder is still being downloaded, which the user may not want to wait for.
         .Open => if idle || a.files.step is .Opening { go_to(mut a, .Pick) }
+        .New => if idle { go_to(mut a, .New) }
         .Demo => if (idle || a.files.step is .Opening) && a.files.name != "" { go_to(mut a, .Demo) }
         .Last => if idle && a.files.name == "" && a.files.last != "" { go_to(mut a, .Last) }
         .Save => if a.files.edited && a.files.name == "" { if idle { save_example(mut a.files) } } else if a.files.edited {
@@ -216,6 +228,10 @@ priv fn go_on(mut a: App) {
         .Pick => { a.files.step = .Opening; a.files.wish(PICK) }
         .Last => { a.files.step = .Opening; a.files.wish(LAST) }
         .Demo => show_example(mut a)
+        .New => {
+            a.files.step = .Naming
+            a.files.wish(NAME, "New Project\0It gets a folder of this name. Next you choose where.\0New Project\0Continue")
+        }
     }
 }
 
@@ -235,6 +251,19 @@ priv fn show_example(mut a: App) {
 priv fn save_example(mut f: Files) {
     let text = f.text.clone()
     copy(mut f, EXAMPLE, text, true)
+}
+
+/// What a new project begins with: the same as on the Mac.
+pub fn new_project_text() -> str { daw.write_project(daw.project_of(daw.Session.new())) }
+
+/// A name that can be a folder's on every provider. A leading dot would hide it.
+pub fn folder_name(typed: str) -> str {
+    let name = typed.replace("/", "-").replace(":", "-").replace("\\", "-").replace("\0", "").replace("\n", " ").trim()
+    let from: u64 = 0
+    let bytes = std.bytes.of_str(name)
+    // Dots and spaces.
+    while from < bytes.len() && (bytes[from] == 46 || bytes[from] == 32) { from += 1 }
+    if from == name.len() { "New Project" } else { name[from..name.len()].clone() }
 }
 
 priv fn check(mut f: Files) {
@@ -290,8 +319,11 @@ pub fn hear_files(mut a: App, what: u32, n: i32, text: [u8]) {
             let (name, bytes) = parts(text)
             a.files.step = .Idle
             opened(mut a, name, bytes)
+            // The example was saved first, and is a project now.
+            if std.mem.replace(mut a.files.next_after, false) && !a.files.edited { go_on(mut a) }
         }
         NOT_OPENED => {
+            a.files.next_after = false
             let (name, why) = parts(text)
             a.files.step = .Idle
             not_opened(mut a, name, std.text.from_utf8_lossy(why))
@@ -348,7 +380,9 @@ pub fn hear_files(mut a: App, what: u32, n: i32, text: [u8]) {
                 a.files.wish(RESOLVED)
             }
         }
-        CANCELLED => a.files.step = .Idle
+        CANCELLED => { a.files.step = .Idle; a.files.next_after = false }
+        // The open project stays until the new one is there.
+        NAMED => if step is .Naming { copy(mut a.files, folder_name(std.text.from_utf8_lossy(text)), new_project_text(), true) }
         RETURNED => if step is .Idle && a.files.name != "" {
             get_audio(mut a.files)
             a.player.retry()
@@ -388,7 +422,7 @@ priv fn answered(mut a: App, what: Question, n: i32) {
     a.files.step = .Idle
     let (name, text) = (a.files.name.clone(), a.files.text.clone())
     match what {
-        .Unsaved => if n == 0 && name == "" { save_example(mut a.files) } else if n == 0 {
+        .Unsaved => if n == 0 && name == "" { a.files.next_after = true; save_example(mut a.files) } else if n == 0 {
             a.files.next_after = true
             check(mut a.files)
         } else if n == 1 { go_on(mut a) }

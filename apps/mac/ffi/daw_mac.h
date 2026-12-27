@@ -71,6 +71,8 @@ typedef struct {
 void daw_app_mark(uint32_t edited);
 uint32_t daw_app_frame(DawFrame *out);
 void daw_app_set_frame(const DawFrame *frame);
+// Bounces the icon in the Dock once, unless the app is in front.
+void daw_app_attention(void);
 // The pointer's shape, in the UI package's numbers: 0 the arrow, 3 and 4 the ones for sizing.
 void daw_app_cursor(uint64_t window, uint32_t kind);
 // The empty title bar was pressed: moves the window with the pointer or, the second time, does what

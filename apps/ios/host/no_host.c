@@ -118,7 +118,7 @@ int32_t crimsound_test_bounced(void) {
     return -1;
 }
 
-// The left side of a stereo file of 24 bits that a bounce wrote. Gives the number of frames read.
+// The left side of a stereo file of 16 or 24 bits that a bounce wrote. Gives the number of frames read.
 int64_t crimsound_test_read(const uint8_t *path, size_t path_len, float *out, size_t cap) {
     char name[1024];
     snprintf(name, sizeof name, "%.*s", (int)path_len, (const char *)path);
@@ -126,14 +126,20 @@ int64_t crimsound_test_read(const uint8_t *path, size_t path_len, float *out, si
     if (!f) return -1;
     struct { char id[4]; uint32_t size; } chunk;
     int64_t n = -1;
+    uint16_t fmt[8] = {0};
     if (fseek(f, 12, SEEK_SET) == 0)
         while (fread(&chunk, sizeof chunk, 1, f) == 1) {
+            if (memcmp(chunk.id, "fmt ", 4) == 0 && chunk.size >= sizeof fmt) {
+                if (fread(fmt, sizeof fmt, 1, f) != 1) break;
+                chunk.size -= sizeof fmt;
+            }
             if (memcmp(chunk.id, "data", 4) != 0) {
                 if (fseek(f, chunk.size + (chunk.size & 1), SEEK_CUR) != 0) break;
                 continue;
             }
             uint8_t frame[6];
-            for (n = 0; (size_t)n < cap && fread(frame, sizeof frame, 1, f) == 1; n++)
+            for (n = 0; fmt[7] == 16 && (size_t)n < cap && fread(frame, 4, 1, f) == 1; n++) out[n] = (float)(int16_t)(frame[0] | frame[1] << 8) / 32768;
+            for (; fmt[7] == 24 && (size_t)n < cap && fread(frame, sizeof frame, 1, f) == 1; n++)
                 out[n] = (float)((int32_t)((uint32_t)frame[0] << 8 | (uint32_t)frame[1] << 16 | (uint32_t)frame[2] << 24) >> 8) / 8388608;
             break;
         }

@@ -138,13 +138,31 @@ pub fn open_export(mut s: State) needs { Audio } {
     if s.export.settings.format == MP3 && !s.export.mp3 { s.export.settings.format = WAV }
 }
 
+/// What is exported, in frames, or 0 and 0 if there is nothing.
+pub fn State.export_range(s: State, p: ExportSettings) -> (u64, u64) {
+    if p.loop_only { return (s.bar_start(s.session.loop_from), s.bar_start(s.session.loop_to)) }
+    if !p.clips_only { return (0, last_frame(s.session)) }
+    let from = std.u64.MAX
+    let to: u64 = 0
+    for c in s.picked() {
+        let (a, b) = match c {
+            .Audio { ix } => (s.session.clips[ix].start, s.session.clips[ix].end())
+            .Midi { ix } => (s.session.frames_of(s.session.midi_clips[ix].start), s.session.frames_of(s.session.midi_clips[ix].end()))
+        }
+        from = std.num.min(from, a)
+        to = std.num.max(to, b)
+    }
+    (if to == 0 { 0 } else { from }, to)
+}
+
 /// Why nothing can be exported now, or an empty text.
 priv fn State.export_problem(s: State, to: u64) -> str {
     if s.engine.recording != 0 { return "Stop recording first" }
     if !s.export.settings.mix && !s.export.settings.stems { return "Choose the full mix, stems or both" }
     if last_frame(s.session) == 0 { return "There are no clips to export yet" }
     if s.export.settings.stems && !s.export.settings.mix && s.stem_buses().is_empty() { return "No track with clips can be heard" }
-    if to == 0 { return "The loop is empty" }
+    if to == 0 { return if s.export.settings.clips_only { "Select the clips to export first" } else { "The loop is empty" } }
+    if s.export.settings.normalize == NORMALIZE_LOUDNESS && !s.export.settings.mix { return "Loudness is measured on the full mix: choose that, too" }
     ""
 }
 
@@ -168,7 +186,7 @@ priv fn await_plugins(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 
 pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let p = s.export.settings.clamped()
-    let (from, to) = if p.loop_only { (s.bar_start(s.session.loop_from), s.bar_start(s.session.loop_to)) } else { (0u64, last_frame(s.session)) }
+    let (from, to) = s.export_range(p)
     s.export.note = s.export_problem(to)
     if s.export.note != "" {
         log("warn", "export.start", "status=2 ${s.export.note}")
@@ -210,8 +228,8 @@ pub fn start_export(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     }
     if files.len() > 0 { s.export.file = files[0].1.clone() }
     let _ = Audio.bounce_start(BounceSpec {
-        from, to, format: p.format, bits: p.bits, kbps: p.kbps, dither: if p.dither && p.bits == 16 { 1 } else { 0 }
-        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db, gap_seconds: echo_gap(s.session), live_plugins: if p.offline_plugins { 0 } else { 1 }
+        from, to, format: p.format, bits: p.bits, kbps: p.kbps, dither: p.dithering()
+        tail: p.tail, tail_seconds: p.tail_seconds, normalize: p.normalize, target_db: p.target_db, gap_seconds: echo_gap(s.session), live_plugins: if p.offline_plugins { 0 } else { 1 }, target_lufs: p.target_lufs
     })
     log("info", "export.start", "files=${files.len()} from=$from to=$to ${s.export.file}")
     s.export.status = BounceStatus { state: BOUNCE_RUNNING }

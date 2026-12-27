@@ -16,6 +16,7 @@ struct Sink {
     char path[MAX_PATH_BYTES], partial[MAX_PATH_BYTES];
     uint32_t bits, dither;
     uint64_t noise; // the dither's generator, begun alike for every file
+    double missed[2][5]; // by how much each side's last samples were rounded, the newest first
     ExtAudioFileRef file;
     FILE *mp3;
     void *lame;
@@ -160,7 +161,7 @@ int32_t sink_open(Sink **out, const char *path, const DawBounceSpec *spec) {
     }
     *out = s;
     s->bits = spec->format == DAW_MP3 ? 32 : spec->bits;
-    s->dither = spec->dither && s->bits < 32;
+    s->dither = s->bits < 32 ? spec->dither : DAW_NO_DITHER;
     s->noise = 0x9e3779b97f4a7c15u;
     bool known = spec->format <= DAW_MP3 && (s->bits == 16 || s->bits == 24 || (s->bits == 32 && spec->format != DAW_FLAC));
     if (!known || strlcpy(s->path, path, sizeof s->path) >= sizeof s->path || !sink_temporary(s->partial, sizeof s->partial, path, ".partial")) {
@@ -178,11 +179,18 @@ static double noise(Sink *s) {
     return (double)(s->noise * 0x2545f4914f6cdd1du >> 11) * 0x1p-53;
 }
 
-// One sample as a whole number, with triangular noise of a step either way if dithered.
-static int32_t whole(Sink *s, float x) {
-    double top = s->bits == 16 ? 32768.0 : 8388608.0, v = (double)x * top;
-    if (s->dither) v += noise(s) - noise(s);
-    return (int32_t)lrint(fmax(-top, fmin(top - 1, v)));
+// One sample as a whole number, with triangular noise of a step either way if dithered. What rounding and noise add
+// is fed back into the next samples if it is to be shaped: away from 3 kHz, where the ear hears best, to the top
+// (Lipshitz, Vanderkooy and Wannamaker, "Minimally audible noise shaping").
+static int32_t whole(Sink *s, float x, uint32_t side) {
+    static const double shape[5] = {2.033, -2.165, 1.959, -1.590, 0.6149};
+    double top = s->bits == 16 ? 32768.0 : 8388608.0, v = (double)x * top, *missed = s->missed[side];
+    if (s->dither != DAW_DITHER_SHAPED) return (int32_t)lrint(fmax(-top, fmin(top - 1, s->dither ? v + noise(s) - noise(s) : v)));
+    for (int k = 0; k < 5; k++) v -= shape[k] * missed[k];
+    double out = rint(v + noise(s) - noise(s));
+    memmove(missed + 1, missed, 4 * sizeof *missed);
+    missed[0] = out - v;
+    return (int32_t)fmax(-top, fmin(top - 1, out));
 }
 
 static int32_t write_pcm(Sink *s, const float *stereo, uint32_t frames) {
@@ -191,7 +199,7 @@ static int32_t write_pcm(Sink *s, const float *stereo, uint32_t frames) {
         memcpy(bytes, stereo, frames * 8);
     } else {
         for (uint32_t i = 0; i < frames * 2; i++) {
-            int32_t v = whole(s, stereo[i]);
+            int32_t v = whole(s, stereo[i], i % 2);
             for (uint32_t b = 0; b < s->bits / 8; b++) bytes[i * (s->bits / 8) + b] = (uint8_t)((uint32_t)v >> (8 * b));
         }
     }

@@ -4,7 +4,7 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 
 | Where | What |
 |---|---|
-| `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`), phrases that need no model (`phrase`), a tempo that a request names (`tempo_said`), for how long it may listen (`listening`), and a plan into a `Session` (`perform`) |
+| `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`), phrases that need no model (`phrase`), parts that follow the chord track (`follow`), a tempo that a request names (`tempo_said`), for how long it may listen (`listening`), and a plan into a `Session` (`perform`) |
 | `apps/mac/ffi/ask.m` | Starts a program or posts to a service, with a time limit. The keys, in the keychain |
 | `apps/mac/ffi/speech.m` | Speech to text, on this Mac only, and answers read out |
 | `packages/listen/ffi/heard.h` | What was understood since listening began, for the `speech.m` of both apps. `make test-heard` |
@@ -58,7 +58,7 @@ An answer with `ask` changes nothing. The exchange becomes `Stage.Question`, the
 
 ## Step by step
 
-With **Work step by step** in **Settings > Compose**, a program is started with CrimSound's tools and does the work itself: `get_project`, `describe` and `get_notes` to look, `analyze` to learn what the mix sounds like, `edit_notes` and the other edit tools to change what is there, `write_music` for new parts. This needs the MCP server, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
+With **Work step by step** in **Settings > Compose**, a program is started with CrimSound's tools and does the work itself: `get_project`, `describe` and `get_notes` to look, `analyze` to learn what the mix sounds like, `edit_notes` and the other edit tools to change what is there, `set_chords` for the key and the chords, `write_music` for new parts. This needs the MCP server, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
 
 - It is told `compose_tool_rules`, and a request without the notes, which it can look up.
 - It gets a token for this request alone, which ties its connection to it: see [mcp.md](mcp.md#programs-that-compose-starts). It has 8 minutes.
@@ -94,14 +94,24 @@ With `Settings.compose_speak` the app reads its answers out, if they were asked 
 ## A plan
 
 ```json
-{"say": "Dusty chords over a lazy beat.", "tempo": 84, "tempos": [{"bar": 9, "bpm": 100}], "parts": [
-  {"track": "Keys", "instrument": "Electric Keys", "bar": 1, "bars": 4, "repeat": 2, "chords": "Dm9 | Bbmaj7 | Gm7 | A7", "style": "sustained"},
+{"say": "Dusty chords over a lazy beat.", "tempo": 84, "tempos": [{"bar": 9, "bpm": 100}], "key": "D minor",
+ "chords": [{"bar": 1, "chords": "Dm9 | Bbmaj7 | Gm7 | A7", "repeat": 2}], "parts": [
+  {"track": "Keys", "instrument": "Electric Keys", "bar": 1, "bars": 8, "follow": "chords", "style": "sustained"},
+  {"track": "Strings", "instrument": "Strings", "bar": 5, "bars": 4, "chords": "Dm | Gm | Bb | A", "style": "sustained"},
   {"track": "Lead", "bar": 5, "bars": 1, "notes": "D5 0 1.5 90; F5 1.5 .5 84; A4+C5 2 2 96"},
   {"track": "Drums", "instrument": "Studio Kit", "bars": 1, "repeat": 8, "swing": 0.3, "drums": [{"hit": "kick", "steps": "X.....x...x....."}]}
 ]}
 ```
 
 `compose_rules` in `prompt.blood` describes every field to the model, and `plan.blood` holds the limits. A field that is new belongs in both: a test fails if the rules do not name it. Beside music, a plan may have `"ask": "The verse or the whole song?"`, which stands alone, `"do": ["go to bar 5", "play"]`, and `"versions": [PLAN, PLAN]` in place of music of its own. Chords and styles are there so that a model can be short: the app chooses the notes.
+
+## Key and chords
+
+`key` and `chords` of a plan are those of the song. They go to `Session.key` and `Session.chords`, on the row under the timeline's ruler, and every request tells the model what is there. A part with `"follow": "chords"` has a style and no chords of its own: `follow_part` writes it from the track. If there is none in its bars, neither on the track nor in the plan, the plan is a bad one.
+
+Its clip keeps how it is played and the chords it was written from, with the keys that were held (`MidiClip.follow`). When the chord track changes, whoever changes it, `refollow` compares the two and works out only the chords that differ. A note that is not just as it was written is the person's and stays. So does what a deleted note left: nothing is put in its place. Where the track has no chord any more, the notes stay. Such a part is written out over its bars and not looped, since the chords need not repeat.
+
+A clip loses `follow` where its notes no longer stand for chords in order: when another take is chosen, or a loop is written out. Pasted and moved clips follow the chords of the place where they are.
 
 ## Adding a provider
 
@@ -181,7 +191,7 @@ A built-in program that writes a plan is given its text and nothing else: as few
 
 ## What is sent, and what is kept
 
-- The provider gets the words, the last six requests with their plans, and the names, tempo and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
+- The provider gets the words, the last six requests with their plans, and the names, tempo, key, chords and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
 - Step by step it is sent the words, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. With `analyze` it is told numbers about the sound of the mix. Never audio or a path.
 - Programs run as the user and use their own sign-in. The app starts them and does not read their credentials, and of what a sign-in check writes it keeps only whether somebody is signed in. The descriptions of Claude Code and Codex take `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` out of their environment, so that they use the plan and not a key.
 - A user's own program gets the same text as the others. What it does with it, only its maker knows.

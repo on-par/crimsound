@@ -59,5 +59,26 @@ int main(void) {
         NSDictionary *out = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
         assert([out[@"first"] intValue] == 5 && [out[@"stop"] intValue] == 7);
         assert([out[@"notes"][5][@"pitch"] intValue] == 66);
+
+        // A generated draft replaces the words, and lines that stay keep their notes.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
+        });
+        d = editSong([NSJSONSerialization JSONObjectWithData:[NSJSONSerialization dataWithJSONObject:@{@"ppq":@960,
+            @"vocals":@NO, @"lyrics":@"let it glow", @"draft":@"let us all glow", @"notes":@[
+                @{@"start":@0,@"len":@480,@"pitch":@60}, @{@"start":@480,@"len":@480,@"pitch":@62},
+                @{@"start":@3840,@"len":@480,@"pitch":@67}]} options:0 error:nil]
+            options:NSJSONReadingMutableContainers error:nil]);
+        out = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        assert([out[@"lyrics"] isEqual:@"let us all glow"] && [out[@"notes"] count] == 4);
+        assert([out[@"notes"][3][@"pitch"] intValue] == 67 && [out[@"notes"][3][@"start"] intValue] == 3840);
+
+        // For a new song there are only the draft's words.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
+        });
+        d = editSong(@{@"ppq":@960, @"vocals":@NO, @"lyrics":@"", @"draft":@"[Verse]\nstay a-while", @"notes":@[]});
+        out = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        assert([out[@"notes"] count] == 3);
     }
 }

@@ -1,0 +1,113 @@
+namespace daw
+
+priv const TENTH: u64 = 4800
+
+/// The levels of tenths of a second of a preset, and of how much of them is above some 5 kHz. `events` have a tenth for
+/// their offset. The last is how much of the first second differs between left and right.
+priv struct Heard { level: Vec<f32>, bright: Vec<f32>, apart: f32 }
+
+priv fn hear_preset(ix: u64, bank: [u8], events: [MidiEvent], tenths: u64) -> Heard {
+    let st = SynthState {}
+    let p = preset(ix)
+    let (level, bright): (Vec<f32>, Vec<f32>) = ([], [])
+    let apart: f32 = 0.0
+    let low: f32 = 0.0
+    for tenth in 0..tenths {
+        let l = Vec.filled<f32>(TENTH, 0.0)
+        let r = Vec.filled<f32>(TENTH, 0.0)
+        let now: Vec<MidiEvent> = [MidiEvent { offset: 0, ..e } for e in events if e.offset.to_u64() == tenth]
+        assert synth_render(mut st, p, 120.0, -1.0, now, bank, mut l, mut r)
+        let sum: f32 = 0.0
+        let high: f32 = 0.0
+        for i in 0..TENTH {
+            low += (l[i] - low) * 0.5
+            sum += l[i] * l[i]
+            high += (l[i] - low) * (l[i] - low)
+            if tenth < 10 { apart = std.f32.max(apart, (l[i] - r[i]).abs()) }
+        }
+        level.push(std.f32.sqrt(sum / TENTH.to_f32()))
+        bright.push(std.f32.sqrt(high / std.f32.max(sum, 0.000000000001)))
+    }
+    Heard { level, bright, apart }
+}
+
+priv fn press(tenth: u32, key: u8, velocity: u8) -> MidiEvent { MidiEvent { offset: tenth, status: 0x90, a: key, b: velocity } }
+priv fn let_go(tenth: u32, key: u8) -> MidiEvent { MidiEvent { offset: tenth, status: 0x80, a: key, b: 0 } }
+priv fn hold_pedal(tenth: u32, value: u8) -> MidiEvent { MidiEvent { offset: tenth, status: 0xb0, a: 64, b: value } }
+
+test "piano and electric guitar get louder and brighter with velocity, never softer where the next layer begins" {
+    provide { std.sys.Host } {
+        let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin")?
+        for ix in [18u64, 20] {
+            for key in [48u8, 72] {
+                let before = hear_preset(ix, bank, [press(0, key, 10)], 2)
+                let softest = before.bright[1]
+                // On either side of where the layers meet, and in between.
+                for velocity in [20u8, 30, 31, 45, 46, 50, 51, 78, 79, 102, 103, 104, 105, 127] {
+                    let now = hear_preset(ix, bank, [press(0, key, velocity)], 2)
+                    let rise = now.level[0] / before.level[0]
+                    assert rise > 0.95 && rise < 3.0
+                    before = now
+                }
+                assert before.bright[1] > softest * 1.2
+            }
+        }
+    }
+}
+
+test "the piano is in stereo and the guitar, which has one pickup, in the middle" {
+    provide { std.sys.Host } {
+        let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin")?
+        assert hear_preset(20, bank, [press(0, 60, 100)], 10).apart > 0.01
+        assert hear_preset(18, bank, [press(0, 60, 100)], 10).apart == 0.0
+    }
+}
+
+test "a held note dies away by itself, far past where its loop begins" {
+    provide { std.sys.Host } {
+        let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin")?
+        for ix in [18u64, 20] {
+            let heard = hear_preset(ix, bank, [press(0, 84, 60)], 300)
+            assert heard.level[10] > 0.00001 && heard.level[100] < heard.level[10] && heard.level[299] == 0.0
+            // Never louder than a second earlier, by more than strings beat.
+            for i in 20..100 { assert heard.level[i] < heard.level[i - 10] * 2.0 + 0.00001 }
+        }
+    }
+}
+
+test "a let-go key is damped, unless the pedal holds it or its string has no damper" {
+    provide { std.sys.Host } {
+        let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin")?
+        let held = hear_preset(20, bank, [press(0, 60, 100)], 20)
+        let short = hear_preset(20, bank, [press(0, 60, 100), let_go(5, 60)], 20)
+        assert short.level[9] < held.level[9] * 0.02
+        let pedal = hear_preset(20, bank, [hold_pedal(0, 127), press(0, 60, 100), let_go(5, 60), hold_pedal(12, 0)], 20)
+        assert pedal.level[9] == held.level[9] && pedal.level[16] < held.level[16] * 0.02
+        let high = hear_preset(20, bank, [press(0, 96, 100), let_go(2, 96)], 10)
+        assert high.level[4] > hear_preset(20, bank, [press(0, 96, 100)], 10).level[4] * 0.5
+    }
+}
+
+test "every key and unison plays, bent and out of range, and a cut-off bank is silent instead of a trap" {
+    provide { std.sys.Host } {
+        let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin")?
+        for ix in [18u64, 20] {
+            let p = SynthParams { unison: 7, detune: 60.0, lfo_pitch: 12.0, lfo_wheel: 0.0, voices: 2, ..preset(ix) }
+            for size in [bank.len(), 20000, 15000, 100, 0] {
+                let st = SynthState {}
+                let l = Vec.filled<f32>(256, 0.0)
+                let r = Vec.filled<f32>(256, 0.0)
+                for key in 0..128u32 {
+                    let bend = MidiEvent { offset: 0, status: 0xe0, a: 127, b: 127 }
+                    assert synth_render(mut st, p, 120.0, -1.0, [bend, press(0, key.to_u8(), 127)], bank[0..size], mut l, mut r)
+                    if key == 0 && size == bank.len() {
+                        let peak: f32 = 0.0
+                        for x in l { peak = std.f32.max(peak, x.abs()) }
+                        assert peak > 0.0
+                    }
+                }
+                if size < bank.len() { for x in l { assert x == 0.0 } }
+            }
+        }
+    }
+}

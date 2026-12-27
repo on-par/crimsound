@@ -50,3 +50,57 @@ test "vocal batches split at rests without separating held vowels" {
     assert batch[1].frame == 1410000
     assert vocal_phrases(s, c, 2, 3).is_empty()
 }
+
+test "words for a described song wait as a draft and change nothing" {
+    let s = State.new()
+    s.settings.compose_on = true
+    s.settings.songwriting_on = true
+    s.compose.lyrics = true
+    s.compose.writing_lyrics = true
+    let p = provider_named("claude-code")
+    s.compose.accounts.sign_in = .Yes
+    assert s.ask_call(p, "x", "") is .Run { args, .. } && args.contains(LYRIC_RULES)
+    s.compose.draft = "[Verse]\nStay a-while"
+    assert lyric_context(s).contains("Stay a-while")
+    forget_conversation(mut s)
+    assert s.compose.draft == "" && lyric_context(s) == ""
+}
+
+test "a draft replaces a clip's words but never lands on a clip without any" {
+    let s = State.new()
+    let c = MidiClip { track: 0, start: 0, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 40, velocity: 90 }] }
+    s.session.midi_clips.push(c)
+    s.arrange.selected = .Some(.Midi { ix: 0 })
+    assert prepare_draft(mut s) && s.compose.song_target.is_none()
+    s.session.midi_clips[0].lyrics = "stay"
+    assert prepare_draft(mut s) && s.compose.song_target == .Some(0)
+    assert lyric_context(s).contains("selected clip")
+}
+
+test "written lyrics are one step of undo once applied, and none before" {
+    let s = State.new()
+    s.settings.compose_on = true
+    s.settings.songwriting_on = true
+    s.compose.writing_lyrics = true
+    // With a dialog open the editor waits, and the draft with it.
+    s.show_settings = true
+    forget_history(mut s)
+    let tracks = s.session.tracks.len()
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        open_exchange(mut s, .Bar, "", "a slow country song")
+        s.compose.asked = "a slow country song"
+        finish_lyrics(mut s, Lyrics { title: "Porch Light", say: "Slow.", lyrics: "Stay a-while" }, "a slow country song", "{}")
+        assert !s.asks() && !s.compose.editing_sheet && s.compose.draft == "Stay a-while"
+        assert s.compose.reply == "Porch Light: Slow." && s.compose.turns.len() == 1
+        assert s.history.undo.is_empty() && s.session.midi_clips.is_empty()
+        // What Apply in the editor sends.
+        assert prepare_draft(mut s)
+        s.compose.editing_draft = true
+        let notes = [NoteFile { start: k * PPQ, len: PPQ / 2, pitch: 60, velocity: 90 } for k in 0..3]
+        update(mut s, .Compose(.SaveLyrics { sheet: LyricSheet { lyrics: "Stay a-while", notes } }))
+    }
+    commit(mut s)
+    assert s.compose.draft == "" && s.history.undo.len() == 1
+    assert s.session.tracks.len() == tracks + 1 && s.session.midi_clips[0].lyrics == "Stay a-while"
+}

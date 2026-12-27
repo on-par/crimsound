@@ -1,5 +1,6 @@
-/// Oscillator one's recorded sources. scripts/instruments.py writes a 16-byte entry per key
-/// followed by little-endian mono PCM. Positions are relative to each recording for precision.
+/// Oscillator one's recorded sources, from the bank that scripts/instruments.py writes and describes. Most are loops of
+/// 16-bit mono, whose positions are relative to each recording for precision. The piano and the electric guitar have layers
+/// by velocity and are coded: each of the unison voices decodes a take for itself, a block at a time, as it plays.
 namespace daw
 
 pub const RECORDED: u32 = 4
@@ -14,24 +15,184 @@ priv struct Recording {
     speed: f32 = 0.0
     scoop: f32 = 0.0
     position: [f64; 7] = [0.0; 7]
+    /// Where the coded take is, or 0 for a loop.
+    take: u64 = 0
+    gain: f32 = 0.0
+    /// The gain of what is above `pole`, applied twice, which makes a layer sound as soft as the velocity asks for, and
+    /// the lows of either channel, first and second time.
+    tilt: f32 = 0.0
+    pole: f32 = 0.0
+    lows: [f32; 4] = [0.0; 4]
+    /// How much of the release a key is spared: the highest strings of a piano have no dampers.
+    rings: f32 = 0.0
+    reels: [Reel; 7] = [Reel {}; 7]
+}
+
+/// Samples in a coded block.
+priv const BLOCK: u64 = 32
+
+/// One player of a coded take. `l` and `r` are the last four samples, which the predictor and the interpolation
+/// need, and a block. `block` is the next one, `at` the place in this one, and `fade` how far the loop has decayed.
+@repr(C) @derive(Copy)
+priv struct Reel {
+    at: f64 = 0.0
+    block: u32 = 0
+    fade: f32 = 0.0
+    l: [f32; 36] = [0.0; 36]
+    r: [f32; 36] = [0.0; 36]
 }
 
 priv fn bank_word(bank: [u8], i: u64) -> u64 {
     bank[i].to_u64() + 256 * bank[i + 1].to_u64() + 65536 * bank[i + 2].to_u64() + 16777216 * bank[i + 3].to_u64()
 }
 
-priv fn recording(bank: [u8], wave: u32, key: u32) -> Recording {
+@inline
+priv fn bank_float(bank: [u8], i: u64) -> f32 { std.f32.from_bits(bank_word(bank, i).to_u32()) }
+
+/// Bytes of a layer, of a coded take before its channels, of a channel's predictor and history, and of its blocks.
+priv const LAYER: u64 = 36
+priv const HEAD: u64 = 16
+priv const CHANNEL: u64 = 32
+priv const CODED: u64 = 13
+
+priv fn recording(bank: [u8], wave: u32, key: u32, strike: u32) -> Recording {
     let row = wave - RECORDED
     let i = (row.to_u64() * 128 + key.to_u64()) * 16
     if i + 16 > bank.len() { return Recording {} }
     let offset = bank_word(bank, i)
     let loop_at = bank_word(bank, i + 4)
     let end = bank_word(bank, i + 8)
+    if end == 0 { return layer(bank, wave, offset, loop_at, strike.to_f32()) }
     if offset + end * 2 > bank.len() || loop_at >= end { return Recording {} }
     Recording {
         wave, offset, loop_at, end, speed: bank_word(bank, i + 12).to_f32() / 16777216.0
         scoop: if wave == LAP_STEEL { 0.85 } else { 0.0 }
     }
+}
+
+/// The softest of `count` layers that is not softer than the note, toned down to where the note is between it and the
+/// one below. So neither level nor timbre jumps from one velocity to the next.
+priv fn layer(bank: [u8], wave: u32, offset: u64, count: u64, strike: f32) -> Recording {
+    if count == 0 || count > 16 || offset + count * LAYER > bank.len() { return Recording {} }
+    let i = offset
+    let below: f32 = 0.0
+    let left = count - 1
+    while left > 0 && bank_word(bank, i).to_f32() < strike {
+        below = bank_word(bank, i).to_f32()
+        i += LAYER
+        left -= 1
+    }
+    let take = bank_word(bank, i + 4)
+    if take + HEAD > bank.len() { return Recording {} }
+    let (blocks, loop_at, channels) = (bank_word(bank, take), bank_word(bank, take + 4), bank_word(bank, take + 8))
+    if channels == 0 || channels > 2 || loop_at >= blocks || take + HEAD + channels * (CHANNEL + blocks * CODED) > bank.len() { return Recording {} }
+    let share = std.f32.clamp((strike - below) / std.f32.max(bank_word(bank, i).to_f32() - below, 1.0), 0.0, 1.0)
+    let (gain, tilt) = (bank_float(bank, i + 20), bank_float(bank, i + 24))
+    // Before the first block, so that playing begins by decoding it.
+    let reel = Reel { at: BLOCK.to_f64(), fade: 1.0 }
+    Recording {
+        wave, take, loop_at, end: blocks, speed: bank_float(bank, i + 8)
+        gain: gain + (bank_float(bank, i + 12) - gain) * share, tilt: tilt + (bank_float(bank, i + 16) - tilt) * share
+        pole: bank_float(bank, i + 28), rings: 1.0 - bank_float(bank, i + 32), reels: [reel; 7]
+    }
+}
+
+/// Decodes a channel's block behind the four samples that `x` ends with.
+@inline
+priv fn decode(bank: [u8], head: u64, data: u64, looped: bool, mut x: [f32; 36]) {
+    let (t0, t1, t2, t3) = (bank_float(bank, head), bank_float(bank, head + 4), bank_float(bank, head + 8), bank_float(bank, head + 12))
+    for i in 0..4 { x[i] = x[i + 32] }
+    let (a, b, c, d) = (x[3], x[2], x[1], x[0])
+    if looped {
+        // The predictor goes on from what it had when the loop began, so every round is the same as the first.
+        a = bank_float(bank, head + 16)
+        b = bank_float(bank, head + 20)
+        c = bank_float(bank, head + 24)
+        d = bank_float(bank, head + 28)
+    }
+    let step = std.f32.exp2(bank[data].to_f32() / 8.0 - 26.0)
+    for group in 0..4u64 {
+        let at = data + 1 + 3 * group
+        let bits = bank[at].to_u32() + 256 * bank[at + 1].to_u32() + 65536 * bank[at + 2].to_u32()
+        for i in 0..8u64 {
+            let y = t0 * a + t1 * b + t2 * c + t3 * d + ((bits & 7).to_f32() - 3.5) * step
+            bits = bits >> 3
+            d = c
+            c = b
+            b = a
+            a = y
+            x[4 + 8 * group + i] = y
+        }
+    }
+}
+
+priv fn Reel.next(mut reel: Reel, bank: [u8], take: u64, loop_at: u64, blocks: u64) {
+    let two = bank_word(bank, take + 8) == 2
+    let looped = reel.block.to_u64() >= blocks
+    if looped { reel.block = loop_at.to_u32() }
+    let block = reel.block.to_u64()
+    if block >= loop_at { reel.fade *= bank_float(bank, take + 12) }
+    let first = take + HEAD
+    if two {
+        let data = first + 2 * CHANNEL + 2 * CODED * block
+        decode(bank, first, data, looped, mut reel.l)
+        decode(bank, first + CHANNEL, data + CODED, looped, mut reel.r)
+    } else {
+        decode(bank, first, first + CHANNEL + CODED * block, looped, mut reel.l)
+        reel.r = reel.l
+    }
+    reel.block += 1
+}
+
+/// The curve through four samples (Catmull-Rom), at `t` between the middle two.
+@inline
+priv fn between(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+@inline
+priv fn tilted(mut low: f32, pole: f32, tilt: f32, x: f32) -> f32 {
+    low += (x - low) * pole
+    low + (x - low) * tilt
+}
+
+/// False once nothing of it can be heard any more.
+priv fn play_take(mut rec: Recording, bank: [u8], s: Step, n: u64, mut x: [f32; 16], mut y: [f32; 16]) -> bool {
+    let speed = rec.speed * std.f32.exp2(s.bend / 12.0)
+    let rise = (s.now.first - s.was.first) * s.share
+    let heard = false
+    for u in 0..MAX_UNISON {
+        let left = s.now.left[u] * rec.gain
+        let right = s.now.right[u] * rec.gain
+        if left == 0.0 && right == 0.0 { continue }
+        // Never so fast that a frame skips a block.
+        let step = std.f32.min(speed * s.now.tune[u], 32.0).to_f64()
+        let at = rec.reels[u].at
+        let gain = s.was.first
+        for i in 0..n {
+            if at >= 32.0 {
+                rec.reels[u].next(bank, rec.take, rec.loop_at, rec.end)
+                at -= 32.0
+            }
+            let a = std.num.min(at.to_u64(), 31)
+            let t = (at - a.to_f64()).to_f32()
+            gain += rise
+            let loud = gain * rec.reels[u].fade
+            x[i & 15] += between(rec.reels[u].l[a], rec.reels[u].l[a + 1], rec.reels[u].l[a + 2], rec.reels[u].l[a + 3], t) * loud * left
+            y[i & 15] += between(rec.reels[u].r[a], rec.reels[u].r[a + 1], rec.reels[u].r[a + 2], rec.reels[u].r[a + 3], t) * loud * right
+            at += step
+        }
+        rec.reels[u].at = at
+        if rec.reels[u].fade > 0.0001 { heard = true }
+    }
+    if rec.tilt >= 1.0 { return heard }
+    for i in 0..n {
+        let once_x = tilted(mut rec.lows[0], rec.pole, rec.tilt, x[i & 15])
+        let once_y = tilted(mut rec.lows[2], rec.pole, rec.tilt, y[i & 15])
+        x[i & 15] = tilted(mut rec.lows[1], rec.pole, rec.tilt, once_x)
+        y[i & 15] = tilted(mut rec.lows[3], rec.pole, rec.tilt, once_y)
+    }
+    heard
 }
 
 @inline
@@ -40,8 +201,10 @@ priv fn bank_frame(bank: [u8], i: u64) -> f32 {
     (bank[i].to_f32() + 256.0 * if hi >= 128.0 { hi - 256.0 } else { hi }) / 32768.0
 }
 
-priv fn play_recording(mut rec: Recording, bank: [u8], s: Step, n: u64, mut x: [f32; 16], mut y: [f32; 16]) {
-    if rec.end == 0 || rec.offset + rec.end * 2 > bank.len() { return }
+/// Adds a recording's next `n` frames, to a mix that must be silent yet. False once the rest cannot be heard.
+priv fn play_recording(mut rec: Recording, bank: [u8], s: Step, n: u64, mut x: [f32; 16], mut y: [f32; 16]) -> bool {
+    if rec.take != 0 { return play_take(mut rec, bank, s, n, mut x, mut y) }
+    if rec.end == 0 || rec.offset + rec.end * 2 > bank.len() { return false }
     let speed = rec.speed * std.f32.exp2((s.bend - rec.scoop) / 12.0)
     // A short slide up to the bar, independent of the player's bend and vibrato.
     rec.scoop *= 1.0 - s.frames / 3000.0
@@ -70,4 +233,5 @@ priv fn play_recording(mut rec: Recording, bank: [u8], s: Step, n: u64, mut x: [
         }
         rec.position[u] = pos
     }
+    true
 }

@@ -35,7 +35,7 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
     let p = t.synth
     draw_synth_source(s, page, track, w, mut v)
     match page {
-        .Presets => draw_presets(p, s.lab(.Kits) || p.kit != 0, track, w, mut v)
+        .Presets => draw_presets(s, track, w, mut v)
         .Sound => {
             draw_first(s, p, track, w, mut v)
             draw_second(s, p, track, w, mut v)
@@ -95,29 +95,78 @@ priv fn draw_unit(x: Insert, badge: str, w: f32, mut v: ui.View<Msg>) {
     }
 }
 
-/// Every factory sound; the one that plays, unchanged, is lit.
-priv fn draw_presets(p: SynthParams, kits: bool, track: u64, w: f32, mut v: ui.View<Msg>) {
-    section(mut v, "presets", "Presets", PAGE_COLUMNS, w) { mut v => draw_preset_rows(p, kits, track, w, mut v) }
+/// A family that was opened to look around in, on the track with this `uid`.
+@derive(Copy, Eq)
+pub struct FamilyPick { uid: u64, family: Family }
+
+/// The family whose sounds a track's page shows: the one that was opened, or else that of its own sound.
+pub fn State.family_shown(s: State, track: u64) -> Family {
+    let t = s.session.tracks[track]
+    if s.synth_family is .Some(pick) { if pick.uid == t.uid && s.offers_family(t.synth, pick.family) { return pick.family } }
+    t.synth.family()
 }
 
-priv fn draw_preset_rows(p: SynthParams, kits: bool, track: u64, w: f32, mut v: ui.View<Msg>) {
-    let now = p.preset()
-    // The four kits share the last row.
-    let count = if kits { PRESETS } else { PRESETS - 4 }
-    let in_row = 4u64
-    let each = std.f32.floor((PAGE_COLUMNS * w + (PAGE_COLUMNS - 1.0) * GAP - (in_row - 1).to_f32() * GAP) / in_row.to_f32())
-    let rows = count / in_row
-    v.scroll("rows", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-        for r in 0..rows { draw_preset_row(r, in_row, now, track, each, mut v) }
+/// The kits are behind a lab, but a track that has one can go on to another.
+priv fn State.offers_family(s: State, p: SynthParams, f: Family) -> bool { f != .Drums || p.kit != 0 || s.lab(.Kits) }
+
+/// How many families, and under them sounds, stand side by side: two rows of sounds fit into the lowest rack.
+priv const SOUNDS_ACROSS: u64 = 6
+/// The families' buttons, and the rule under them, which is green under the one whose sound plays.
+priv const FAMILIES_H: f32 = ROW_H + 5.0
+priv const PLAYS_H: f32 = 3.0
+
+/// The families, and under them the factory sounds of one. The sound that plays, unchanged, is lit.
+priv fn draw_presets(s: State, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let whole = PAGE_COLUMNS * w + (PAGE_COLUMNS - 1.0) * GAP
+    section(mut v, "presets", "Presets", PAGE_COLUMNS, w) { mut v => draw_browser(s, track, whole, mut v) }
+}
+
+priv fn draw_browser(s: State, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = s.session.tracks[track].synth
+    let shown = s.family_shown(track)
+    v.col("browser", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: GAP }) { mut v =>
+        draw_families(s, p, shown, track, w, mut v)
+        draw_sounds(shown.presets(), p.preset(), track, across(w, SOUNDS_ACROSS), mut v)
     }
 }
 
-priv fn draw_preset_row(r: u64, in_row: u64, now: Option<u64>, track: u64, w: f32, mut v: ui.View<Msg>) {
+priv fn draw_families(s: State, p: SynthParams, shown: Family, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let families = [f for f in FAMILIES if s.offers_family(p, f)]
+    let own = p.family()
+    let each = across(w, families.len())
+    v.stack("families", fixed(w, FAMILIES_H)) { mut v =>
+        fill(mut v, 0.0, FAMILIES_H - 1.0, w, 1.0, rgb(EDGE))
+        for i in 0..families.len() {
+            if families[i] == own { fill(mut v, i.to_f32() * (each + GAP), FAMILIES_H - PLAYS_H, each, PLAYS_H, rgb(GREEN), 1.0) }
+        }
+        v.row("tabs", ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP }) { mut v =>
+            for i in 0..families.len() { draw_family(families[i], i, track, families[i] == shown, families[i] == own, each, mut v) }
+        }
+    }
+}
+
+/// The width of each of `n` chips that share a row.
+priv fn across(whole: f32, n: u64) -> f32 { std.f32.floor((whole - (n - 1).to_f32() * GAP) / n.to_f32()) }
+
+priv fn draw_family(f: Family, ix: u64, track: u64, open: bool, plays: bool, w: f32, mut v: ui.View<Msg>) {
+    v.col_ix(ix, fixed(w, ROW_H)) { mut v =>
+        v.describe(if open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if plays { "plays" } else { "" })
+        small_chip(mut v, "family", f.name(), open, LIT, w, ROW_H, .Synth(.ShowFamily { track, family: f }))
+    }
+}
+
+/// They scroll once there are more than the rack has room for.
+priv fn draw_sounds(sounds: [u64], now: Option<u64>, track: u64, w: f32, mut v: ui.View<Msg>) {
+    v.scroll("sounds", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+        for r in 0..(sounds.len() + SOUNDS_ACROSS - 1) / SOUNDS_ACROSS { draw_sound_row(sounds, r, now, track, w, mut v) }
+    }
+}
+
+priv fn draw_sound_row(sounds: [u64], r: u64, now: Option<u64>, track: u64, w: f32, mut v: ui.View<Msg>) {
     v.row_ix(r, ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP }) { mut v =>
-        for index in r * in_row..r * in_row + in_row {
-            // New sounds first, then the original synth and (when enabled) the kits.
-            let ix = (index + MAPLE_PRESET + 1) % PRESETS
-            v.col_ix(ix, fixed(w, ROW_H)) { mut v => small_chip(mut v, "preset", preset_name(ix), now == .Some(ix), if ix >= FIRST_KIT && ix <= MAPLE_PRESET { AMBER } else { GREEN }, w, ROW_H, .Synth(.SynthPreset { track, preset: ix })) }
+        for i in r * SOUNDS_ACROSS..std.num.min((r + 1) * SOUNDS_ACROSS, sounds.len()) {
+            let ix = sounds[i]
+            v.col_ix(ix, fixed(w, ROW_H)) { mut v => small_chip(mut v, "preset", preset_name(ix), now == .Some(ix), GREEN, w, ROW_H, .Synth(.SynthPreset { track, preset: ix })) }
         }
     }
 }

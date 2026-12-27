@@ -10,6 +10,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Linked read-only into both apps. Nothing opens a file or decodes a SoundFont at play time.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+static const uint8_t instruments[] = {
+#embed "instruments.bin"
+};
+#pragma clang diagnostic pop
+
 #define MAX_SYNTH_WORDS 96
 #define MAX_EVENTS 768 // per track and chunk
 #define RING 4096      // a power of two
@@ -816,7 +824,7 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
         uint32_t first = next;
         for (; next < batch->count && (batch->events[next].offset < to || to == n); next++) batch->events[next].offset -= from;
         double beat = now->rolling ? now->beat + from * now->tempo / 60 / DAW_SAMPLE_RATE : -1;
-        if (!daw_synth_render(synth, params, now->tempo, beat, batch->events + first, next - first, l + from, to - from, r + from, to - from))
+        if (!daw_synth_render(synth, params, now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from))
             atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
     }
 }

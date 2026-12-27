@@ -51,7 +51,7 @@ pub fn division_name(sync: u32) -> str {
 @repr(C) @derive(Copy, Eq, std.Json)
 pub struct Envelope { attack_ms: f32 = 4.0, decay_ms: f32 = 700.0, sustain: f32 = 0.7, release_ms: f32 = 350.0 }
 
-/// `wave` is saw, square, triangle or sine. `detune` is in cents at the outermost unison voices,
+/// `wave` is saw, square, triangle, sine or a recording. `detune` is in cents at the outermost unison voices,
 /// `spread` their stereo width, and `filter_octaves` how far the filter envelope opens the filter.
 /// `mix` goes from the first oscillator to the second, which is `semitones` (rounded) and `fine` cents
 /// away. `width` and `width2` are the pulse widths of squares, `voices` how many may sound at once.
@@ -102,7 +102,7 @@ priv fn Envelope.clamped(e: Envelope) -> Envelope {
 /// Pulls every setting into its range, for values read from a project file.
 pub fn SynthParams.clamped(p: SynthParams) -> SynthParams {
     SynthParams {
-        wave: std.num.min(p.wave, WAVES - 1)
+        wave: std.num.min(p.wave, LAP_STEEL)
         unison: std.num.clamp(p.unison, 1, MAX_UNISON.to_u32())
         detune: DETUNE.clamp(p.detune)
         spread: UNIT.clamp(p.spread)
@@ -158,6 +158,7 @@ priv struct Pole { a: f32 = 0.0, b: f32 = 0.0 }
 /// `gain` is what the last step ended with, or below 0 before the first.
 @repr(C) @derive(Copy)
 pub struct Voice {
+    sample: Recording = Recording {}
     phase: [f32; 7] = [0.0; 7]
     phase2: [f32; 7] = [0.0; 7]
     sub: f32 = 0.0
@@ -238,19 +239,19 @@ priv const FADE: f32 = 240.0
 /// Plays a block, adding to `l` and `r`. `beat` is the transport's place at its start, below 0 while it
 /// stands still. False after silencing the synth because it had made audio that was not finite; then
 /// nothing is added.
-pub fn synth_render(mut st: SynthState, p: SynthParams, tempo: f64, beat: f64, events: [MidiEvent], mut l: [f32], mut r: [f32]) -> bool {
+pub fn synth_render(mut st: SynthState, p: SynthParams, tempo: f64, beat: f64, events: [MidiEvent], bank: [u8], mut l: [f32], mut r: [f32]) -> bool {
     let n = l.len()
     let time = Tempo { beat, per_frame: tempo / 60.0 / SAMPLE_RATE }
     let at: u64 = 0
     for e in events {
         let to = std.num.min(e.offset.to_u64(), n)
         if to > at {
-            run_voices(mut st, p, time, at, to, mut l, mut r)
+            run_voices(mut st, p, bank, time, at, to, mut l, mut r)
             at = to
         }
         st.take(e, p)
     }
-    if at < n { run_voices(mut st, p, time, at, n, mut l, mut r) }
+    if at < n { run_voices(mut st, p, bank, time, at, n, mut l, mut r) }
     let sum: f32 = 0.0
     for i in 0..n { sum += l[i] + r[i] }
     if std.f32.is_finite(sum) { return true }
@@ -378,6 +379,10 @@ priv fn SynthState.place(mut st: SynthState, pitch: u32, limit: u64) -> u64 {
 /// A voice that still sounds keeps its phases, filters and envelope levels and slides to the new
 /// velocity, so it never clicks.
 priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: SynthParams) {
+    // A repeated sampled note needs a fresh attack. Fade its predecessor in a spare slot.
+    if p.wave >= RECORDED {
+        for j in 0..SLOTS { if st.voices[j].pitch == pitch { st.voices[j].cut() } }
+    }
     let i = st.place(pitch, std.num.clamp(p.voices.to_u64(), 1, VOICES))
     st.played = (st.played + 1) & 0x3fff_ffff_ffff_ffff
     let force = velocity.to_f32() / 127.0
@@ -390,6 +395,7 @@ priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: Synt
             st.voices[i].phase2[u] = std.f32.fract(u.to_f32() * 0.381966 + 0.19)
         }
     }
+    st.voices[i].sample = Recording {}
     st.voices[i].order = st.played
     st.voices[i].pitch = pitch
     st.voices[i].key = 1
@@ -618,7 +624,7 @@ priv fn Pole.run(mut s: Pole, g: Gains, x: f32) -> f32 {
 }
 
 /// Adds frames `from..to` of every sounding voice.
-priv fn run_voices(mut st: SynthState, p: SynthParams, time: Tempo, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
+priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], time: Tempo, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
     let patch = Patch.of(p, st.bend, st.wheel)
     let sounds = false
     for i in 0..SLOTS { if st.voices[i].amp.stage != IDLE { sounds = true } }
@@ -639,7 +645,7 @@ priv fn run_voices(mut st: SynthState, p: SynthParams, time: Tempo, from: u64, t
                 level: st.now.level * (1.0 - st.now.lfo_amp * tremolo(st.now, st.swing))
                 share: 1.0 / frames, frames
             }
-            for i in 0..SLOTS { if st.voices[i].amp.stage != IDLE { st.voices[i].run(patch, step, at, end, mut l, mut r) } }
+            for i in 0..SLOTS { if st.voices[i].amp.stage != IDLE { st.voices[i].run(patch, bank, step, at, end, mut l, mut r) } }
         }
         at = end
     }
@@ -671,7 +677,7 @@ priv fn add_wave(wave: u32, phase: f32, dt: f32, width: f32, was: f32, now: f32,
     t
 }
 
-priv fn Voice.run(mut v: Voice, p: Patch, s: Step, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
+priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], s: Step, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
     let rate = SAMPLE_RATE.to_f32()
     let n = to - from
     let g = s.now
@@ -682,10 +688,14 @@ priv fn Voice.run(mut v: Voice, p: Patch, s: Step, from: u64, to: u64, mut l: [f
     let y: [f32; 16] = [0.0; 16]
     let one = s.was.first != 0.0 || g.first != 0.0
     let two = s.was.second != 0.0 || g.second != 0.0
+    if p.wave >= RECORDED && one {
+        if v.sample.wave != p.wave { v.sample = recording(bank, p.wave, v.pitch) }
+        play_recording(mut v.sample, bank, s, n, mut x, mut y)
+    }
     let dt2 = if two { dt * std.f32.exp2(g.interval / 12.0) } else { 0.0 }
     for u in 0..MAX_UNISON {
         if g.left[u] == 0.0 && g.right[u] == 0.0 { continue }
-        if one { v.phase[u] = add_wave(p.wave, v.phase[u], std.f32.min(dt * g.tune[u], 0.45), g.width, s.was.first, g.first, s.share, g.left[u], g.right[u], n, mut x, mut y) }
+        if one && p.wave < RECORDED { v.phase[u] = add_wave(p.wave, v.phase[u], std.f32.min(dt * g.tune[u], 0.45), g.width, s.was.first, g.first, s.share, g.left[u], g.right[u], n, mut x, mut y) }
         if two { v.phase2[u] = add_wave(p.wave2, v.phase2[u], std.f32.min(dt2 * g.tune[u], 0.45), g.width2, s.was.second, g.second, s.share, g.left[u], g.right[u], n, mut x, mut y) }
     }
     if s.was.sub != 0.0 || g.sub != 0.0 {

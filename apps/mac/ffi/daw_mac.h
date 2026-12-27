@@ -43,6 +43,7 @@ typedef struct {
 int32_t daw_app_wake_fd(void);
 // How far fingers were spread since the last call, and where. False if they were not.
 uint32_t daw_app_take_pinch(DawPinch *out);
+void daw_app_vocal(const uint8_t *score, size_t len);
 void daw_app_choose_audio(void);
 // The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);

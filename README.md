@@ -81,7 +81,7 @@ A project is a folder with `project.json` and the WAV files it uses in `audio/`.
 2. Started from the repository, or any other folder with `projects/` in it: `projects/default` there. If it does not exist yet, the first save makes it.
 3. Otherwise the last project, if it still exists and **Open the last project** is on in the settings (Cmd+,), or else an empty one.
 
-**File** has New, Open, Open Recent, Save, Save As and Revert to Saved. New projects go to `~/Music/CrimSound/`, or to `projects/` when run from the repository.
+**File** has New, New from [Template](#templates), Open, Open Recent, Save, Save As, Save Project as Template and Revert to Saved. New projects go to `~/Music/CrimSound/`, or to `projects/` when run from the repository.
 
 - Saving replaces `project.json` in one step and keeps the one before as `project.json.bak`. If the file there is not the one you opened or saved last, CrimSound asks before it replaces it.
 - **Save As** makes a complete new project with copies of all its audio, and goes on there. A project it replaces goes to the Trash.
@@ -202,6 +202,16 @@ The number in a track's header is on the track's colour. Click it, or the colour
 **Track > Bounce in Place...** (Opt+B) makes a new audio track of the selected clips, or of the whole track if none is selected, with or without rack and plugins. The new track gets the volume, pan and sends of the old one, whose clips are muted, removed or kept, as you choose. Echoes and reverb ring out in both.
 
 Both show how far they are, with a button to cancel. Nothing can play or be changed meanwhile.
+
+### Templates
+
+**Track > Save Track as Template...** keeps a track with its instrument, rack, plugins and their settings, sends, automation, colour and input, without its clips. With a group selected it keeps the group and all its tracks. **New Track from Template** lists them and adds one behind the other tracks. Its sends go to the returns of the same names, and a return the song lacks is added. **Save Strip Settings...** keeps the rack and the plugins alone, and **Load Strip Settings** puts them on the strip whose rack is shown, a return or the master too, in the place of what it had. The right-click menu of a track or group has saving and loading as well. Each use is one undo step.
+
+**File > Save Project as Template...** keeps all tracks, groups and returns, the tempo and the export settings, without clips, chords, tempo changes and automation. **File > New from Template** begins a project with one. Singer and Guitar, Band, Beat and Podcast are built in; a template of your own with one of these names takes its place.
+
+Templates are yours, not a project's: plain files in the format of `project.json`, in `~/Library/Application Support/CrimSound/Templates/`. **New from Template > Show Templates Folder** opens it, to rename, delete or copy them. A plugin that is not installed keeps its slot, which says so, and a template from a newer CrimSound is refused.
+
+In [Compose](#compose), "set up a band" or "use the Lead Vocal template" adds what the template of that name has, without a model. In a project where nothing has been done yet, a project template replaces the empty tracks and sets the tempo.
 
 ### Groups
 

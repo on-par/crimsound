@@ -1,0 +1,260 @@
+/// Templates: projects without a song in them. A track template has one track, or one group with its tracks, and the
+/// returns they are sent to. A strip template has one track of which only the rack and the plugins count. A project
+/// template has all strips, the tempo and the export settings. All are files in the format of `project.json`.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum TemplateKind { Track, Strip, Project }
+
+/// A track or a group as a template: all but its clips, and what only the song around it has a meaning for.
+pub fn Session.track_template(s: Session, bus: u64) -> Session {
+    let out = Session { tracks: [], auxes: [], master: Track { name: "Master" }, bpm: s.bpm }
+    for a in s.auxes { let t = a.clone(); t.autos.clear(); out.auxes.push(t) }
+    let own: Vec<u64> = if is_group(bus) { s.members(bus - GROUP_BUS) } else { [bus] }
+    for i in own {
+        let t = awake(s.tracks[i])
+        t.group = if is_group(bus) { .Some(0) } else { .None }
+        t.direct = t.direct && is_group(bus)
+        out.tracks.push(t)
+    }
+    if is_group(bus) { out.groups.push(s.groups[bus - GROUP_BUS].clone()) }
+    // What listens to a strip that stays behind hears itself again.
+    tidy_groups(mut out)
+    out
+}
+
+/// The rack and the plugins of any strip.
+pub fn Session.strip_template(s: Session, bus: u64) -> Session {
+    let t = s.strip(bus)
+    let inserts = [x.clone() for x in t.inserts if x.slot != INSTRUMENT_SLOT]
+    Session { tracks: [Track { name: t.name.clone(), fx: t.fx, inserts, color: t.color }], auxes: default_auxes(), master: Track { name: "Master" } }
+}
+
+/// The track that is not frozen, nor armed.
+priv fn awake(t: Track) -> Track {
+    let out = t.clone()
+    out.frozen = ""
+    out.rested = ""
+    out.arm = false
+    out
+}
+
+/// A project as a template: without clips, chords, tempo changes, automation or the reference song. A file that has some
+/// all the same, as one that was put among the templates by hand, loses them when it is opened.
+pub fn project_template(p: ProjectFile) -> ProjectFile {
+    let out = ProjectFile { reference: .None, key: .None, loop_on: false, loop_from: 0, loop_to: 4, punch_on: false, punch_from: 4, punch_to: 8, ..p.clone() }
+    out.clips.clear()
+    out.midi_clips.clear()
+    out.tempos.clear()
+    out.chords.clear()
+    out.master_autos.clear()
+    for t in mut out.tracks { t.frozen = ""; t.autos.clear() }
+    for t in mut out.auxes { t.autos.clear() }
+    for t in mut out.groups { t.autos.clear() }
+    out.version = project_of(session_of(out)).version
+    out
+}
+
+/// What a template has added to a song: the places of its tracks and groups, and of returns the song did not have.
+pub struct Added {
+    tracks: Vec<u64> = []
+    groups: Vec<u64> = []
+    returns: Vec<u64> = []
+    /// Returns there was no room for, so that nothing is sent there.
+    lost: u64 = 0
+}
+
+pub fn Added.buses(a: Added) -> Vec<u64> {
+    let out = a.tracks.clone()
+    for r in a.returns { out.push(AUX_BUS + r) }
+    for g in a.groups { out.push(GROUP_BUS + g) }
+    out
+}
+
+/// Names count as the same whatever their case.
+priv fn plain_name(name: str) -> str { std.text.lower(name).trim() }
+
+/// The name, with a number if others have it already.
+priv fn free_name(taken: Vec<str>, name: str) -> str {
+    let low = [plain_name(t) for t in taken]
+    if !low.contains(plain_name(name)) { return name.clone() }
+    let n: u64 = 2
+    while low.contains(plain_name("$name $n")) { n += 1 }
+    "$name $n"
+}
+
+/// Adds the tracks and groups of a template behind those of the song. What they are sent to is found by its name, and
+/// added if the song lacks it and something is sent there. Fails with the reason, and then has changed nothing.
+pub fn Session.add_template(mut s: Session, t: Session) -> Result<Added, str> {
+    if s.tracks.len() + t.tracks.len() > MAX_TRACKS { return .Err("$MAX_TRACKS tracks is the limit") }
+    let groups: u64 = 0
+    for g in 0..t.groups.len() { if t.has_group(g) { groups += 1 } }
+    let free = MAX_GROUPS - s.groups.len()
+    for g in 0..s.groups.len() { if !s.has_group(g) { free += 1 } }
+    if groups > free { return .Err("$MAX_GROUPS groups is the limit") }
+    let out = Added {}
+    // Its returns, by their places here.
+    let to: Vec<Option<u64>> = []
+    for a in 0..t.auxes.len() {
+        let place: Option<u64> = .None
+        for k in 0..s.auxes.len() { if place.is_none() && plain_name(s.auxes[k].name) == plain_name(t.auxes[a].name) { place = .Some(k) } }
+        if place.is_none() && t.sends_to(a) {
+            place = s.add_return(t.auxes[a].name, t.auxes[a].fx)
+            if place is .Some(k) {
+                let fresh = t.auxes[a].clone()
+                fresh.comp_key = SideKey {}
+                fresh.gate_key = SideKey {}
+                fresh.uid = 0
+                s.auxes[k] = fresh
+                out.returns.push(k)
+            } else { out.lost += 1 }
+        }
+        to.push(place)
+    }
+    // Every strip gets a number of its own, and sidechains follow.
+    let uids: Vec<(u64, u64)> = []
+    let homes: Vec<Option<u64>> = []
+    for g in 0..t.groups.len() {
+        if !t.has_group(g) { homes.push(.None); continue }
+        let taken = [x.name.clone() for x in s.groups if x.uid != 0]
+        let place = s.add_group() ?? 0
+        let uid = s.groups[place].uid
+        s.groups[place] = Track { name: free_name(taken, t.groups[g].name), uid, sends: sends_here(t.groups[g], to, s.auxes.len()), ..t.groups[g].clone() }
+        uids.push((t.groups[g].uid, uid))
+        homes.push(.Some(place))
+        out.groups.push(place)
+    }
+    for x in t.tracks {
+        let taken = [y.name.clone() for y in s.tracks]
+        let uid = s.next_uid
+        s.next_uid += 1
+        s.tracks.push(Track { name: free_name(taken, x.name), uid, sends: sends_here(x, to, s.auxes.len()), group: if x.group is .Some(g) { homes[g] } else { .None }, ..awake(x) })
+        uids.push((x.uid, uid))
+        out.tracks.push(s.tracks.len() - 1)
+    }
+    for bus in out.buses() {
+        for gate in [false, true] {
+            let old = s.strip(bus).key(gate)
+            let key = SideKey {}
+            for (was, now) in uids { if was != 0 && was == old.source { key = SideKey { source: now, ..old } } }
+            put_key(mut s, bus, gate, key)
+        }
+    }
+    color_tracks(mut s)
+    tidy_groups(mut s)
+    .Ok(out)
+}
+
+/// Whether anything reaches a return.
+priv fn Session.sends_to(s: Session, aux: u64) -> bool {
+    for t in s.tracks { if aux < t.sends.len() && t.sends[aux].db > DB_FLOOR { return true } }
+    for t in s.groups { if aux < t.sends.len() && t.sends[aux].db > DB_FLOOR { return true } }
+    false
+}
+
+/// A strip's sends in the order of the song's returns.
+priv fn sends_here(t: Track, to: Vec<Option<u64>>, auxes: u64) -> Vec<Send> {
+    let out = Vec.filled<Send>(auxes, Send {})
+    for a in 0..std.num.min(t.sends.len(), to.len()) { if to[a] is .Some(k) { out[k] = t.sends[a] } }
+    out
+}
+
+/// Whether nothing has been done to a song yet, so that a project template may take the place of its tracks.
+pub fn Session.untouched(s: Session) -> bool {
+    if !s.clips.is_empty() || !s.midi_clips.is_empty() || !s.groups.is_empty() { return false }
+    for t in s.tracks {
+        let bare = track_file(new_track(t.kind, 1, t.sends.len()))
+        let own = track_file(t)
+        if !own.name.starts_with(if t.is_midi() { "MIDI " } else { "Audio " }) { return false }
+        own.name = bare.name.clone()
+        own.uid = 0
+        own.color = 0
+        if std.json.encode(own) != std.json.encode(bare) { return false }
+    }
+    true
+}
+
+/// A project template's strips and tempo in an untouched song, or its strips behind those there are.
+pub fn Session.add_project(mut s: Session, t: Session) -> Result<Added, str> {
+    if s.untouched() {
+        s.tracks.clear()
+        s.bpm = t.bpm
+        s.tempos.clear()
+    }
+    s.add_template(t)
+}
+
+/// A name as a file can have it, or nothing if too little of it is left.
+pub fn template_name(text: str) -> str {
+    let out = ""
+    for word in text.replace("/", "-").replace(":", "-").replace("\t", " ").replace("\n", " ").trim().split(" ") {
+        if word == "" { continue }
+        if out.len() + word.len() > 80 { break }
+        if out != "" { out.push(" ") }
+        out.push(word)
+    }
+    while out.starts_with(".") { out = out[1..out.len()].clone() }
+    out.trim()
+}
+
+// Built in
+
+/// The projects to begin with that need no file. One of the person's own with the same name takes its place.
+pub const BUILT_IN: [str; 4] = ["Singer and Guitar", "Band", "Beat", "Podcast"]
+
+/// A sound track without anything on it. `input` counts from 0.
+priv fn sung(name: str, input: u32, preset: u64, reverb_db: f32) -> Track {
+    let fx = FxParams { comp: CompParams { on: true, threshold_db: -20.0, ratio: 3.0, attack_ms: 8.0, release_ms: 120.0, makeup_db: 2.0 }, ..FxParams {} }
+    Track { name: name.clone(), input, fx: fx.with_eq_preset(preset), sends: [Send {}, Send { db: reverb_db }] }
+}
+
+priv fn played(name: str, sound: u64, db: f32, reverb_db: f32) -> Track {
+    Track { name: name.clone(), kind: .Midi, synth: preset(sound), db, sends: [Send {}, Send { db: reverb_db }] }
+}
+
+/// The session of a built-in template and how it is exported.
+pub fn built_in(name: str) -> Option<(Session, ExportSettings)> {
+    let export = ExportSettings {}
+    let s = Session { tracks: [], auxes: default_auxes(), master: Track { name: "Master" } }
+    match name {
+        "Singer and Guitar" => {
+            s.bpm = 96.0
+            s.tracks = [sung("Vocal", 0, 1, -16.0), sung("Acoustic Guitar", 1, 11, -20.0)]
+        }
+        "Band" => {
+            let g = s.add_group() ?? 0
+            s.groups[g].name = "Rhythm"
+            s.tracks = [played("Drums", 12, -3.0, -24.0), played("Bass", 19, -4.0, DB_FLOOR), sung("Electric Guitar", 1, 12, -22.0), played("Piano", 20, -6.0, -20.0), sung("Vocal", 0, 1, -16.0), sung("Backing Vocal", 0, 2, -12.0)]
+            s.tracks[0].group = .Some(g)
+            s.tracks[1].group = .Some(g)
+            s.tracks[5].db = -6.0
+        }
+        "Beat" => {
+            s.bpm = 90.0
+            s.tracks = [played("Drums", 14, -2.0, DB_FLOOR), played("Bass", 1, -4.0, DB_FLOOR), played("Keys", 6, -8.0, -18.0), played("Pad", 4, -12.0, -14.0), played("Lead", 3, -10.0, -18.0)]
+            // The bass makes room for the kick.
+            number_tracks(mut s)
+            s.tracks[1].fx.comp = CompParams { on: true, threshold_db: -24.0, ratio: 4.0, attack_ms: 2.0, release_ms: 120.0, makeup_db: 0.0 }
+            s.tracks[1].comp_key = SideKey { source: s.tracks[0].uid }
+        }
+        "Podcast" => {
+            s.tracks = [sung("Host", 0, 3, DB_FLOOR), sung("Guest", 1, 3, DB_FLOOR), Track { name: "Music", stereo: true, db: -10.0, sends: [Send {}, Send {}] }]
+            for i in 0..2 { s.tracks[i].fx.gate = GateParams { on: true, threshold_db: -50.0, range_db: 12.0, attack_ms: 2.0, hold_ms: 200.0, release_ms: 300.0 } }
+            // The music makes way for who speaks.
+            let g = s.add_group() ?? 0
+            s.groups[g].name = "Voices"
+            for i in 0..2 { s.tracks[i].group = .Some(g) }
+            s.tracks[2].fx.comp = CompParams { on: true, threshold_db: -32.0, ratio: 6.0, attack_ms: 30.0, release_ms: 600.0, makeup_db: 0.0 }
+            s.tracks[2].comp_key = SideKey { source: s.groups[g].uid }
+            export.format = MP3
+            export.kbps = 192
+            export.normalize = NORMALIZE_LOUDNESS
+            export.target_lufs = -16.0
+            export.name = "Podcast"
+        }
+        _ => return .None
+    }
+    number_tracks(mut s)
+    tidy_groups(mut s)
+    .Some((s, export))
+}

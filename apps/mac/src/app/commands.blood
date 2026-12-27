@@ -7,9 +7,9 @@ namespace daw
 @derive(Copy, Eq)
 pub enum Act {
     About, Settings
-    New, Open, Save, SaveAs, Revert, Import, Vocal, Export
+    New, Open, Save, SaveAs, SaveTemplate, Revert, Import, Vocal, Export
     Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Markers, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
-    Freeze, BounceInPlace
+    Freeze, BounceInPlace, TrackTemplate, SaveStrip
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
     Play, Stop, Record, Rewind, Cycle, Punch, PreRoll, PostRoll, Click, CountIn, Compare, AddTempo, RemoveTempo, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
@@ -21,13 +21,14 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 90] = [
+pub const COMMANDS: [Command; 93] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
     Command { act: .Open, id: "open", title: "Open...", menu: "File", key: "cmd+o" }
     Command { act: .Save, id: "save", title: "Save", menu: "File", key: "cmd+s", rule: true }
     Command { act: .SaveAs, id: "save-as", title: "Save As...", menu: "File", key: "cmd+shift+s" }
+    Command { act: .SaveTemplate, id: "save-template", title: "Save Project as Template...", menu: "File" }
     Command { act: .Revert, id: "revert", title: "Revert to Saved", menu: "File" }
     Command { act: .Import, id: "import", title: "Import Audio...", menu: "File", key: "cmd+shift+i", rule: true }
     Command { act: .Vocal, id: "vocal", title: "Render Local Vocal...", menu: "File" }
@@ -63,6 +64,8 @@ pub const COMMANDS: [Command; 90] = [
     Command { act: .DeleteTrack, id: "delete-track", title: "Delete Track", menu: "Track" }
     Command { act: .Freeze, id: "freeze", title: "Freeze Track", menu: "Track", rule: true }
     Command { act: .BounceInPlace, id: "bounce-in-place", title: "Bounce in Place...", menu: "Track", key: "opt+b" }
+    Command { act: .TrackTemplate, id: "save-track-template", title: "Save Track as Template...", menu: "Track", rule: true }
+    Command { act: .SaveStrip, id: "save-strip", title: "Save Strip Settings...", menu: "Track" }
     Command { act: .Group, id: "group-tracks", title: "Group Tracks", menu: "Track", key: "cmd+g", rule: true }
     Command { act: .Ungroup, id: "ungroup-tracks", title: "Ungroup Tracks", menu: "Track", key: "cmd+shift+g" }
     Command { act: .Fold, id: "fold-group", title: "Fold Group", menu: "Track", key: "cmd+opt+g" }
@@ -245,7 +248,7 @@ pub fn choose_key(mut s: State, ix: u64, key: str) {
 // Doing it
 
 /// Whether a dialog is open, where keys are for its text fields and nothing else happens.
-pub fn State.in_dialog(s: State) -> bool { s.ask.is_some() || s.show_settings || s.menu.is_some() || s.picker.is_some() || s.targets.is_some() || s.export.open || s.freeze.panel.is_some() }
+pub fn State.in_dialog(s: State) -> bool { s.ask.is_some() || s.show_settings || s.menu.is_some() || s.picker.is_some() || s.targets.is_some() || s.export.open || s.freeze.panel.is_some() || s.templates.panel.is_some() }
 
 /// Whether a command does anything now. What is off is grey in the menu.
 pub fn State.can(s: State, act: Act) -> bool {
@@ -260,7 +263,7 @@ priv fn State.edits_notes(s: State) -> bool { s.roll.open && s.roll_clip().is_so
 pub fn State.applies(s: State, act: Act) -> bool {
     let recording = s.engine.recording != 0
     match act {
-        .New | .Open | .SaveAs | .Save | .Import | .Vocal | .Export => !recording
+        .New | .Open | .SaveAs | .Save | .SaveTemplate | .TrackTemplate | .SaveStrip | .Import | .Vocal | .Export => !recording
         .Revert => !recording && !s.project.untitled && s.project.seen != 0
         .Undo => !recording && (!s.history.undo.is_empty() || s.history.open.is_some())
         .Redo => !recording && !s.history.redo.is_empty()
@@ -318,12 +321,13 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
     let step = s.grid().to_i64()
     match act {
         .About => .ShowAbout, .Settings => .Settings(.ToggleSettings)
-        .New => .Project(.NewProject), .Open => .Project(.OpenProject { dir: "" }), .Save => .Project(.Save), .SaveAs => .Project(.SaveAs), .Revert => .Project(.Load), .Import => .Tracks(.Import), .Vocal => .Tracks(.Vocal), .Export => .Export(.OpenExport)
+        .New => .Project(.NewProject), .Open => .Project(.OpenProject { dir: "" }), .Save => .Project(.Save), .SaveAs => .Project(.SaveAs), .SaveTemplate => .Templates(.AskName { kind: .Project, bus: 0 }), .Revert => .Project(.Load), .Import => .Tracks(.Import), .Vocal => .Tracks(.Vocal), .Export => .Export(.OpenExport)
         .Undo => .Undo, .Redo => .Redo, .Cut => .Arrange(.CutClips), .Copy => .Arrange(.CopyClips), .Paste => .Arrange(.PasteClips), .Duplicate => .Arrange(.DuplicateClip), .Split => .Arrange(.SplitClip), .Loop => .Arrange(.LoopClip), .Warp => .Arrange(.ToggleWarp), .Markers => .Arrange(.ToggleMarkers), .PitchUp => .Arrange(.StepPitch { by: 1 }), .PitchDown => .Arrange(.StepPitch { by: -1 }), .Delete => .Delete
         .RenameClip => .Arrange(.BeginClipName), .MuteClip => .Arrange(.MuteClips), .Reverse => .Arrange(.Reverse), .Normalize => .Arrange(.Normalize { db: -1.0, loudness: false }), .StripSilence => .Arrange(.ShowSilence { open: !s.arrange.silence.open }), .Consolidate => .Arrange(.Consolidate)
         .SelectAll => .SelectAllNotes, .Quantize => if s.edits_notes() { .Roll(.Quantize) } else { .Arrange(.QuantizeAudio { grid: 0 }) }, .MuteNotes => .Roll(.MuteNotes)
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)
         .Freeze => .Freeze(.Toggle { track }), .BounceInPlace => .Freeze(.OpenBounce { track: .None })
+        .TrackTemplate => .Templates(.AskName { kind: .Track, bus: s.strip_shown() }), .SaveStrip => .Templates(.AskName { kind: .Strip, bus: s.focus })
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })
         .Mute => .Tracks(.MuteChosen), .Solo => .Tracks(.SoloChosen), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track: s.strip_shown() }), .Takes => .Tracks(.ToggleTakes { track })
@@ -403,6 +407,11 @@ priv fn bind(mut v: ui.View<Msg>, c: Chord, move msg: Msg) {
 priv const RECENT_FROM: u64 = 1000
 priv const CLEAR_RECENT: u64 = 1999
 priv const SHOW_SHORTCUTS: u64 = 2000
+priv const SHOW_TEMPLATES: u64 = 2001
+/// And this and the place of a template among those of its kind.
+priv const PROJECTS_FROM: u64 = 3000
+priv const TRACKS_FROM: u64 = 4000
+priv const STRIPS_FROM: u64 = 5000
 /// How soon the menus show what has changed.
 priv const MENU_MS: u64 = 120
 
@@ -422,6 +431,7 @@ pub fn State.menu_title(s: State, i: u64) -> str {
         .Record => if s.engine.recording != 0 { "Stop Recording" } else { "Record" }
         .Revert => "Revert to Saved"
         .DeleteTrack => if s.group_shown().is_some() { "Delete Group and Its Tracks" } else if s.arrange.beside.is_empty() { "Delete Track" } else { "Delete ${s.chosen_tracks().len()} Tracks" }
+        .TrackTemplate => if s.group_shown().is_some() { "Save Group as Template..." } else { "Save Track as Template..." }
         .RenameTrack => if s.group_shown().is_some() { "Rename Group" } else { "Rename Track" }
         .TrackUp => if s.group_shown().is_some() { "Move Group Up" } else { "Move Track Up" }
         .TrackDown => if s.group_shown().is_some() { "Move Group Down" } else { "Move Track Down" }
@@ -452,6 +462,14 @@ pub fn menu_spec(s: State) -> str {
             let flags: u32 = (if on || (field && edit > 0 && edit < 7) { 1 } else { 0 }) + (if s.ticked(c.act) { 2 } else { 0 }) + (if field && edit > 0 && edit < 7 { 4 } else { 0 })
             if field && c.act == .Delete { flags = 0 }
             item_line(mut out, i, s.menu_title(i), key, flags, edit)
+            if c.act == .New {
+                template_lines(mut out, "New from Template", PROJECTS_FROM, s.templates_of(.Project), s.can(.New))
+                out.push("-\n")
+                item_line(mut out, SHOW_TEMPLATES, "Show Templates Folder", "", if s.can(.New) { 1 } else { 0 }, 0)
+                out.push("E\n")
+            }
+            if c.act == .AddMidi { template_lines(mut out, "New Track from Template", TRACKS_FROM, s.templates.tracks, s.can(.AddMidi)); out.push("E\n") }
+            if c.act == .SaveStrip { template_lines(mut out, "Load Strip Settings", STRIPS_FROM, s.templates.strips, s.can(.SaveStrip) && s.takes_rack(s.focus)); out.push("E\n") }
             if c.act == .Open {
                 out.push("S\tOpen Recent\n")
                 let some = !s.settings.recent.is_empty()
@@ -467,6 +485,24 @@ pub fn menu_spec(s: State) -> str {
         }
     }
     out[0..out.len() - 1].clone()
+}
+
+/// The beginning of a list of templates in the menu bar.
+priv fn template_lines(mut out: str, title: str, from: u64, names: Vec<str>, on: bool) {
+    out.push("S\t$title\n")
+    for k in 0..names.len() { item_line(mut out, from + k, names[k], "", if on { 1 } else { 0 }, 0) }
+    if names.is_empty() { item_line(mut out, from, "None Saved Yet", "", 0, 0) }
+}
+
+/// What choosing a template in the menu bar asks for.
+pub fn State.template_chosen(s: State, n: u64) -> Option<Msg> {
+    if n < PROJECTS_FROM { return .None }
+    let kind: TemplateKind = if n >= STRIPS_FROM { .Strip } else if n >= TRACKS_FROM { .Track } else { .Project }
+    let k = n % 1000
+    let names = s.templates_of(kind)
+    if k >= names.len() { return .None }
+    let name = names[k].clone()
+    .Some(.Templates(match kind { .Track => .AddTracks { name }, .Strip => .LoadStrip { bus: s.focus, name }, .Project => .StartProject { name } }))
 }
 
 /// A project's name, with its folder if another has the same.
@@ -493,6 +529,8 @@ pub fn poll_menus(mut s: State) -> Option<Msg> needs { Audio, std.sys.Stdio } {
     let n = id.to_u64()
     if n < COMMANDS.len() { return .Some(.Do { act: COMMANDS[n].act }) }
     if n == SHOW_SHORTCUTS { return .Some(.Settings(.ShowTab { tab: .Shortcuts })) }
+    if n == SHOW_TEMPLATES { return .Some(.Templates(.ShowFolder)) }
+    if s.template_chosen(n) is .Some(m) { return .Some(m) }
     if n == CLEAR_RECENT { return .Some(.Project(.ClearRecent)) }
     if n >= RECENT_FROM && n - RECENT_FROM < s.settings.recent.len() { return .Some(.Project(.OpenProject { dir: s.settings.recent[n - RECENT_FROM].clone() })) }
     log("warn", "menu.pick", "status=2 no command $n")

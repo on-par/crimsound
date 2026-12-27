@@ -16,7 +16,7 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 ## The way of a request
 
 1. Speech or typing at the Mac, or a paired device, gives text. `request_compose` in `door.blood` takes it or says why not. One request is in flight at a time.
-2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". With **No model**, `read_phrase` takes the rest.
+2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". `template_said` comes before it: "set up a band" uses the template of that name, and is a request like any other if there is none. With **No model**, `read_phrase` takes the rest.
 3. Anything else goes to the provider: `compose_rules`, and `compose_request` with the tracks, tempo and notes there are and the last turns.
 4. `read_plan` reads the answer. If it is no plan, the reason is sent back once.
 5. `apply_plan` puts it on the timeline, and then `do_acts` does what the plan's `do` says. Both are one step of undo. Whether it plays is [decided apart](#when-it-is-done).

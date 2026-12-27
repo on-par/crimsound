@@ -1,0 +1,204 @@
+/// Templates through their files, as `update` does what the menus say.
+namespace daw
+
+priv extern service TemplateBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// What a plugin might have saved: a property list with one number.
+priv fn plugin_text_state() -> str { "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz48cGxpc3QgdmVyc2lvbj0iMS4wIj48ZGljdD48a2V5PmE8L2tleT48aW50ZWdlcj4xPC9pbnRlZ2VyPjwvZGljdD48L3BsaXN0Pg==" }
+
+/// A session with a folder of its own for templates.
+priv fn with_support(dir: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let s = State.new()
+    s.support = dir.clone()
+    s.window_h = 1000.0
+    forget_history(mut s)
+    s
+}
+
+priv fn keep_as(mut s: State, kind: TemplateKind, bus: u64, name: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Templates(.AskName { kind, bus }))
+    update(mut s, .Templates(.TypeName { text: name.clone() }))
+    update(mut s, .Templates(.Save))
+}
+
+test "a track is saved as a template and added again, as one step" {
+    provide { std.sys.Host, Audio, TemplateBench } {
+        assert TemplateBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = with_support(dir.path())
+        s.session.tracks[1].name = "Lead Vocal"
+        s.session.tracks[1].db = -4.0
+        s.session.tracks[1].input = 2
+        s.session.tracks[1].fx.comp.on = true
+        forget_history(mut s)
+        update(mut s, .Templates(.AskName { kind: .Track, bus: 1 }))
+        assert s.templates.panel is .Some(p) && p.text == "Lead Vocal" && !s.replaces_template(p)
+        // Meanwhile the keys are for the name.
+        assert !s.can(.Play)
+        update(mut s, .Templates(.TypeName { text: " " }))
+        update(mut s, .Templates(.Save))
+        assert s.templates.panel.is_some() && s.templates.tracks.is_empty()
+        update(mut s, .Templates(.TypeName { text: "My Vocal" }))
+        update(mut s, .Templates(.Save))
+        assert s.templates.panel.is_none() && s.templates.tracks == ["My Vocal"] && !s.edited()
+        update(mut s, .Templates(.AskName { kind: .Track, bus: 1 }))
+        update(mut s, .Templates(.TypeName { text: "my vocal" }))
+        assert s.templates.panel is .Some(again) && s.replaces_template(again)
+        update(mut s, .Templates(.CloseName))
+        update(mut s, .Templates(.AddTracks { name: "My Vocal" }))
+        assert s.session.tracks.len() == 4 && s.selected_track == 3 && s.focus == 3
+        let t = s.session.tracks[3]
+        assert t.name == "Lead Vocal 2" && t.db == -4.0 && t.input == 2 && t.fx.comp.on
+        assert s.history.undo_names[s.history.undo_names.len() - 1] == "New Track from Template"
+        update(mut s, .Undo)
+        assert s.session.tracks.len() == 3 && s.ask.is_none()
+        update(mut s, .Redo)
+        assert s.session.tracks.len() == 4 && s.session.tracks[3].name == "Lead Vocal 2"
+    }
+}
+
+test "a plugin that is not installed keeps its slot, which says so" {
+    provide { std.sys.Host, Audio, TemplateBench } {
+        assert TemplateBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = with_support(dir.path())
+        s.session.tracks[0].inserts.push(Insert { slot: 2, id: "au:aufx:none:none", name: "Gone", bypass: true, state: plugin_text_state(), status: ERR_NO_PLUGIN })
+        forget_history(mut s)
+        keep_as(mut s, .Track, 0, "With plugin")
+        keep_as(mut s, .Strip, 0, "Rack")
+        update(mut s, .Templates(.AddTracks { name: "With plugin" }))
+        let x = s.session.tracks[3].inserts[0].clone()
+        assert x.slot == 2 && x.name == "Gone" && x.bypass && x.state == plugin_text_state() && x.status == ERR_NO_PLUGIN && status_text(x.status) == "not installed"
+        assert x.uid != s.session.tracks[0].inserts[0].uid && s.message.contains("1 plugin(s) did not start")
+        // So does one of a strip's settings, and undo takes it away.
+        update(mut s, .Templates(.LoadStrip { bus: 1, name: "Rack" }))
+        assert s.session.tracks[1].inserts.len() == 1 && s.session.tracks[1].inserts[0].status == ERR_NO_PLUGIN
+        update(mut s, .Undo)
+        assert s.session.tracks[1].inserts.is_empty()
+        update(mut s, .Redo)
+        assert s.session.tracks[1].inserts[0].state == plugin_text_state()
+    }
+}
+
+test "strip settings change the rack and nothing else" {
+    provide { std.sys.Host, Audio, TemplateBench } {
+        assert TemplateBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = with_support(dir.path())
+        s.session.tracks[0].fx.sat.on = true
+        s.session.tracks[0].db = -9.0
+        s.session.tracks[2].db = -1.0
+        s.session.tracks[2].comp_key = SideKey { source: s.session.tracks[1].uid }
+        s.session.tracks[2].inserts = [Insert { slot: INSTRUMENT_SLOT, id: "au:aumu:none:none", name: "Piano", status: ERR_NO_PLUGIN }, Insert { slot: 0, id: "au:aufx:none:none", name: "Old", status: ERR_NO_PLUGIN }]
+        s.session.tracks[2].autos = [AutoLane { target: Target { kind: PLUGIN, slot: 0, param: 1 }, name: "Old" }, AutoLane { target: Target { kind: PAN }, name: "Pan" }]
+        forget_history(mut s)
+        keep_as(mut s, .Strip, 0, "Warm")
+        assert s.strip_template_rows(2).len() == 1 && !s.strip_template_rows(2)[0].off
+        update(mut s, .Templates(.LoadStrip { bus: 2, name: "Warm" }))
+        let t = s.session.tracks[2]
+        assert t.fx.sat.on && t.db == -1.0 && t.is_midi() && t.comp_key.source == s.session.tracks[1].uid
+        assert t.inserts.len() == 1 && t.inserts[0].name == "Piano" && t.autos.len() == 1
+        // Returns and the master take them too, a frozen track does not.
+        update(mut s, .Templates(.LoadStrip { bus: MASTER_BUS, name: "Warm" }))
+        assert s.session.master.fx.sat.on
+        s.session.tracks[1].frozen = "frozen-1.wav"
+        update(mut s, .Templates(.LoadStrip { bus: 1, name: "Warm" }))
+        assert !s.session.tracks[1].fx.sat.on && s.ask is .Some(.Notice { .. })
+    }
+}
+
+test "a file that cannot be used is refused with the reason, and nothing changes" {
+    provide { std.sys.Host, Audio, TemplateBench } {
+        assert TemplateBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = with_support(dir.path())
+        keep_as(mut s, .Track, 0, "Fine")
+        keep_as(mut s, .Project, 0, "Fine")
+        let text = std.sys.Fs.read_text("${dir.path()}/Templates/Tracks/Fine.json")?
+        let newer = text.replace("\"version\":$PLAIN_VERSION", "\"version\":${PROJECT_VERSION + 1}")
+        assert newer != text
+        for part in ["Tracks", "Projects"] {
+            std.sys.Fs.write_atomic("${dir.path()}/Templates/$part/Newer.json", std.bytes.of_str(newer))?
+            std.sys.Fs.write_atomic("${dir.path()}/Templates/$part/Broken.json", std.bytes.of_str("{"))?
+        }
+        find_templates(mut s)
+        assert s.templates.tracks == ["Broken", "Fine", "Newer"]
+        let before = s.history.now_id
+        for (msg, why) in [(Msg.Templates(.AddTracks { name: "Newer" }), "newer CrimSound"), (.Templates(.AddTracks { name: "Broken" }), "damaged"), (.Templates(.AddTracks { name: "None" }), "could not be read"), (.Templates(.StartProject { name: "Newer" }), "newer CrimSound")] {
+            update(mut s, msg.clone())
+            assert s.ask is .Some(.Notice { text: said, .. }) && said.contains(why)
+            update(mut s, .Project(.Answer { reply: .Yes }))
+        }
+        assert s.session.tracks.len() == 3 && s.history.now_id == before
+    }
+}
+
+test "a project begins from a template, after asking about unsaved changes" {
+    provide { std.sys.Host, Audio, TemplateBench } {
+        assert TemplateBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = with_support(dir.path())
+        find_templates(mut s)
+        assert s.templates_of(.Project) == ["Singer and Guitar", "Band", "Beat", "Podcast"]
+        update(mut s, .Templates(.StartProject { name: "Podcast" }))
+        assert s.session.tracks.len() == 3 && s.session.tracks[0].name == "Host" && s.project.untitled && !s.edited() && s.export.settings.normalize == NORMALIZE_LOUDNESS
+        assert s.session.tracks[2].comp_key.source == s.session.groups[0].uid
+        update(mut s, .Tracks(.AddTrack { kind: .Midi }))
+        s.session.bpm = 101.0
+        s.session.midi_clips.push(MidiClip { track: 3, start: 0, len: BAR_TICKS })
+        keep_as(mut s, .Project, 0, "Band")
+        // One's own takes the place of the built-in one.
+        assert s.templates_of(.Project) == ["Band", "Singer and Guitar", "Beat", "Podcast"]
+        update(mut s, .Templates(.StartProject { name: "Beat" }))
+        assert s.ask is .Some(.Unsaved { .. }) && s.session.tracks[0].name == "Host"
+        update(mut s, .Project(.Answer { reply: .No }))
+        assert s.session.tracks[0].name == "Drums" && s.session.bpm == 90.0 && s.export.settings.normalize == KEEP_LEVEL
+        update(mut s, .Templates(.StartProject { name: "Band" }))
+        assert s.session.tracks.len() == 4 && s.session.bpm == 101.0 && s.session.midi_clips.is_empty() && s.export.settings.name == "Podcast"
+    }
+}
+
+test "Compose uses a template that is named, and asks a model about what is none" {
+    provide { std.sys.Host, Audio, TemplateBench } {
+        assert TemplateBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = with_support(dir.path())
+        s.session.tracks[0].db = -4.0
+        s.session.tracks[0].name = "Lead Vocal"
+        forget_history(mut s)
+        keep_as(mut s, .Track, 0, "Lead Vocal")
+        assert request_compose(mut s, .Tool, "a", "use the lead vocal template").is_none()
+        assert s.session.tracks.len() == 4 && s.session.tracks[3].db == -4.0 && !s.compose.trouble
+        let s2 = with_support(dir.path())
+        find_templates(mut s2)
+        assert request_compose(mut s2, .Tool, "b", "Set up a band.").is_none()
+        // The three empty tracks a project begins with make way, and one undo brings them back.
+        assert s2.session.tracks.len() == 6 && s2.session.tracks[0].name == "Drums" && s2.session.groups.len() == 1
+        assert s2.exchange_of("b") is .Some(i) && s2.compose.log[i].stage == .Done && s2.compose.log[i].step == s2.history.now_id
+        update(mut s2, .Undo)
+        assert s2.session.tracks.len() == 3 && s2.session.groups.is_empty()
+        // There is no such template, so it is a request like any other.
+        assert request_compose(mut s2, .Tool, "c", "set up an orchestra").is_none() && s2.session.tracks.len() == 3
+    }
+}
+
+test "the menu bar lists the templates" {
+    provide { std.sys.Host, Audio, TemplateBench } {
+        assert TemplateBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.templates.tracks = ["Vocal", "Guitar"]
+        let spec = menu_spec(s)
+        assert spec.contains("S\tNew from Template\nI\t3000\tSinger and Guitar\t") && spec.contains("S\tNew Track from Template\nI\t4000\tVocal\t") && spec.contains("S\tLoad Strip Settings\nI\t5000\tNone Saved Yet\t\t0")
+        assert s.template_chosen(4001) is .Some(.Templates(.AddTracks { name })) && name == "Guitar"
+        assert s.template_chosen(3003) is .Some(.Templates(.StartProject { name: podcast })) && podcast == "Podcast"
+        assert s.template_chosen(5000).is_none() && s.template_chosen(12).is_none()
+    }
+}

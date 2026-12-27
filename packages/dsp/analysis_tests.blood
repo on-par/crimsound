@@ -1,0 +1,100 @@
+namespace daw
+
+/// Two seconds of sound, whose sides `play` gives for each frame, as the engine would hear it.
+priv fn heard_as(play: |f64| -> (f32, f32)) -> Vec<SoundBlock> {
+    let ear = SoundEar {}
+    let tap = LoudnessTap {}
+    let out: Vec<SoundBlock> = []
+    for block in 0..20u64 {
+        let l: Vec<f32> = []
+        let r: Vec<f32> = []
+        for i in 0..4800u64 { let (x, y) = play((block * 4800 + i).to_f64() / 48000.0); l.push(x); r.push(y) }
+        let loud = LoudnessBlock {}
+        assert loudness_tap(mut tap, l.view_of(), r.view_of(), mut loud)
+        sound_tap(mut ear, l.view_of(), r.view_of())
+        let b = SoundBlock {}
+        sound_take(mut ear, loud, mut b)
+        out.push(b)
+    }
+    out
+}
+
+priv fn heard_sine(t: f64, hz: f64, level: f32) -> f32 { std.f64.sin(std.f64.TAU * hz * t).to_f32() * level }
+priv fn heard_tone(hz: f64, level: f32) -> Vec<SoundBlock> { heard_as { t => (heard_sine(t, hz, level), heard_sine(t, hz, level)) } }
+
+test "a tone at 1 kHz is in its band at its level, and next to nothing is in the others" {
+    let r = sound_report(heard_tone(1000.0, 0.5))
+    assert (r.bands[5] + 6.02).abs() < 0.5
+    for k in 0..SOUND_BANDS { if k != 5 { assert r.bands[k] < r.bands[5] - 35.0 } }
+    // At this pitch the loudness is that of the sine on both sides.
+    assert (r.integrated + 6.02).abs() < 0.5 && (r.true_peak + 6.02).abs() < 0.2 && (r.crest - 3.01).abs() < 0.2
+    assert r.over == 0 && r.correlation > 0.999 && r.mono_loss > -0.01 && r.sounding == 1.0
+}
+
+test "two tones in one band are in each other's way, and two in different bands are not" {
+    let kick = HeardStrip { name: "Kick", blocks: heard_tone(60.0, 0.4) }
+    let near = masking_among([kick.clone(), HeardStrip { name: "Bass", blocks: heard_tone(75.0, 0.2) }])
+    assert near.len() == 1 && near[0].band == 1 && near[0].share > 0.95 && (near[0].louder - 6.0).abs() < 1.0
+    assert masking_among([kick.clone(), HeardStrip { name: "Flute", blocks: heard_tone(1000.0, 0.4) }]).is_empty()
+    // Far quieter, it is not in the way, and one after the other they never meet.
+    assert masking_among([kick, HeardStrip { name: "Hum", blocks: heard_tone(75.0, 0.01) }]).is_empty()
+    let early = heard_as { t => if t < 1.0 { (heard_sine(t, 60.0, 0.4), 0.0) } else { (0.0, 0.0) } }
+    let late = heard_as { t => if t > 1.1 { (heard_sine(t, 60.0, 0.4), 0.0) } else { (0.0, 0.0) } }
+    assert masking_among([HeardStrip { name: "A", blocks: early }, HeardStrip { name: "B", blocks: late }]).is_empty()
+}
+
+test "what is at full scale is counted, and told with its bar" {
+    let blocks = heard_as { t => let x = std.f32.clamp(heard_sine(t, 100.0, if t > 1.0 { 2.0 } else { 0.1 }), -1.0, 1.0); (x, x) }
+    let r = sound_report(blocks)
+    assert r.over > 1000 && r.peak_block >= 9
+    let bars: Vec<u64> = [if i < 10 { 7 } else { 8 } for i in 0..20u64]
+    let words = std.text.join([f.text.clone() for f in mix_report([HeardStrip { name: "Master", blocks }], bars).findings], "\n")
+    assert words.contains("clips") && words.contains("Master peaks at")
+}
+
+test "what is lost in mono is found where the sides are opposite" {
+    let r = sound_report(heard_as { t => (heard_sine(t, 440.0, 0.5), -heard_sine(t, 440.0, 0.5)) })
+    assert r.correlation < -0.99 && r.mono_loss < -40.0
+    let wide = sound_report(heard_as { t => (heard_sine(t, 440.0, 0.5), heard_sine(t, 550.0, 0.5)) })
+    assert wide.correlation.abs() < 0.05 && (wide.mono_loss + 3.0).abs() < 0.3
+    let text = mix_report([HeardStrip { name: "Master", blocks: heard_as { t => (heard_sine(t, 440.0, 0.5), -heard_sine(t, 440.0, 0.5)) } }], [1]).findings
+    assert [f.text.contains("in mono") for f in text].contains(true)
+}
+
+test "silence is told as such, and the report stays short" {
+    let none = heard_as { _ => (0.0, 0.0) }
+    assert sound_report(none).sounding == 0.0 && sound_report([]).integrated == NO_LOUDNESS
+    assert mix_report([HeardStrip { name: "Master", blocks: none.clone() }], []).findings.len() == 1
+    let strips: Vec<HeardStrip> = []
+    for i in 0..33u64 { strips.push(HeardStrip { name: "Track $i", blocks: heard_tone(60.0, 0.1) }) }
+    let text = mix_report(strips, [1 + i / 2 for i in 0..20u64]).text
+    assert text.split("\n").len() < 100 && text.len() < 20_000
+}
+
+test "loudness is told bar by bar" {
+    let blocks = heard_as { t => let x = heard_sine(t, 1000.0, if t < 1.0 { 0.1 } else { 0.2 }); (x, x) }
+    let loud = bar_loudness(blocks, [if i < 10 { 3 } else { 4 } for i in 0..20u64])
+    assert loud.len() == 2 && loud[0].0 == 3 && loud[1].0 == 4 && (loud[1].1 - loud[0].1 - 6.02).abs() < 0.3
+}
+
+test "the notes a strip plays are found, and where it is silent" {
+    let notes: [f64; 7] = [220.0, 246.94, 261.63, 293.66, 329.63, 349.23, 392.0]
+    let play = heard_as { t => if t >= 1.4 { (0.0, 0.0) } else { let x = heard_sine(t, notes[(t / 0.2).to_u64()], 0.4); (x, x) } }
+    let r = sound_report(play)
+    // The first and the last of fourteen notes: A3 and G4.
+    assert r.lowest == 57.0 && r.highest == 67.0
+    assert silent_bars(play, [1 + i / 2 for i in 0..20u64]) == "8-10"
+    assert mix_report([HeardStrip { name: "Master", blocks: play.clone() }, HeardStrip { name: "Voice", blocks: play }], [1 + i / 2 for i in 0..20u64]).text.contains("plays A3 to G4")
+}
+
+test "what others go through is not in their way" {
+    let kick = HeardStrip { name: "Kick", blocks: heard_tone(60.0, 0.4) }
+    assert masking_among([kick.clone(), HeardStrip { name: "Drums", blocks: heard_tone(60.0, 0.4), sum: true }]).is_empty()
+}
+
+test "a pair that meets in several bands is told once" {
+    let both = heard_as { t => let x = heard_sine(t, 60.0, 0.3) + heard_sine(t, 125.0, 0.3); (x, x) }
+    let found = mix_report([HeardStrip { name: "Master", blocks: both.clone(), sum: true }, HeardStrip { name: "Kick", blocks: both.clone() }, HeardStrip { name: "Bass", blocks: both }], []).findings
+    let pairs = [f.text.clone() for f in found if f.text.contains("both loud")]
+    assert pairs.len() == 1 && pairs[0].contains("63 Hz, 125 Hz") && pairs[0].contains("equally so")
+}

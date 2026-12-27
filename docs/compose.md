@@ -58,7 +58,7 @@ An answer with `ask` changes nothing. The exchange becomes `Stage.Question`, the
 
 ## Step by step
 
-With **Work step by step** in **Settings > Compose**, a program is started with CrimSound's tools and does the work itself: `get_project`, `describe` and `get_notes` to look, `edit_notes` and the other edit tools to change what is there, `write_music` for new parts. This needs the MCP server, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
+With **Work step by step** in **Settings > Compose**, a program is started with CrimSound's tools and does the work itself: `get_project`, `describe` and `get_notes` to look, `analyze` to learn what the mix sounds like, `edit_notes` and the other edit tools to change what is there, `write_music` for new parts. This needs the MCP server, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
 
 - It is told `compose_tool_rules`, and a request without the notes, which it can look up.
 - It gets a token for this request alone, which ties its connection to it: see [mcp.md](mcp.md#programs-that-compose-starts). It has 8 minutes.
@@ -182,7 +182,7 @@ A built-in program that writes a plan is given its text and nothing else: as few
 ## What is sent, and what is kept
 
 - The provider gets the words, the last six requests with their plans, and the names, tempo and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
-- Step by step it is sent the words, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. Never audio or a path.
+- Step by step it is sent the words, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. With `analyze` it is told numbers about the sound of the mix. Never audio or a path.
 - Programs run as the user and use their own sign-in. The app starts them and does not read their credentials, and of what a sign-in check writes it keeps only whether somebody is signed in. The descriptions of Claude Code and Codex take `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` out of their environment, so that they use the plan and not a key.
 - A user's own program gets the same text as the others. What it does with it, only its maker knows.
 - Keys are in the login keychain. Blood code never gets one back: it writes `{key}` in a header, and `ask.m` puts it in. Services need HTTPS, except on this Mac, and redirects are not followed.

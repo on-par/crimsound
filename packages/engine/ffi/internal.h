@@ -69,6 +69,10 @@ void daw_loudness_add(void *stats, const LoudnessBlock *block);
 void daw_loudness_end(void *tap, void *stats); // the peaks of what never filled a block
 void daw_loudness_read(const void *stats, Loudness *out);
 
+// packages/dsp/analysis.blood, never on the audio thread. A block begins and ends with one of the loudness.
+void daw_sound_tap(void *ear, const float *l, size_t l_len, const float *r, size_t r_len);
+void daw_sound_take(void *ear, const LoudnessBlock *loud, void *out);
+
 // Where the playhead is, and since when. Kept by whoever renders. A jump is any start, stop or seek.
 typedef struct {
     uint64_t pos;
@@ -175,6 +179,8 @@ void line_run(Line *line, uint32_t delay, float *l, float *r, uint32_t n);
 
 // master.c: the limiter and the loudness meter behind the master's fader
 int32_t master_init(const DawSizes *sizes);
+uint64_t master_ear_bytes(void); // of what daw_sound_tap takes, and of a block of daw_sound_take
+uint64_t master_block_bytes(void);
 void master_free(void);
 void master_reset(void);     // to silence, while nothing renders
 void master_limit(const PluginTime *now, float *l, float *r, uint32_t n); // follows the master's automation

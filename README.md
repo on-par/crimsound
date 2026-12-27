@@ -210,6 +210,8 @@ Drag along the strip above the ruler to set the loop, and the ruler itself to mo
 
 ## Automation
 
+**Mix Check** at the right of the mixer listens to the loop, or without one to the song from its beginning, 128 bars at most, and lists what stands out: clipping, what is lost in mono, tracks that are loud in the same range at the same time, and a song that is equally loud all the way through. A click on a line shows its strip. It renders the bars as an export does, so it takes a few seconds, does not work while the project plays, and nothing else can be done until it is over or cancelled.
+
 **Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. A group's lanes lie below its row. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 
 - Click in a lane to add a breakpoint, double-click one to delete it. Drag it to move it, on the grid unless Shift is held.
@@ -310,11 +312,11 @@ A paired [iPhone](#the-iphone-app) can send requests as well. Each uses your pla
 
 Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Listen for at most** in **Settings > Compose**. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
 
-Whoever composes is sent your words, the last few requests, and the track names, tempo and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
+Whoever composes is sent your words, the last few requests, and the track names, tempo and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name, and have the mix measured: it is told numbers about the sound, such as loudness and peaks. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 
 ## AI programs
 
-AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks, notes and clips, write music, change single notes, clips, bars and tracks, set the mixer, effects and automation, play and undo. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
+AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks, notes and clips, write music, change single notes, clips, bars and tracks, set the mixer, effects and automation, play and undo. They can have the mix measured, and are told numbers about it, never the sound. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
 
 ## Remote control
 

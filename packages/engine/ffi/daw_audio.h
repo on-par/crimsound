@@ -158,6 +158,7 @@ typedef struct {
     uint64_t synth, synth_params;
     uint64_t limiter, limiter_params;
     uint64_t loudness_tap, loudness_stats;
+    uint64_t sound_ear, sound_block; // what a measuring bounce listens with, and what it makes of 100 ms
     uint64_t tracks, returns, groups; // what it takes bus numbers to mean, checked against the defines above
 } DawSizes;
 
@@ -206,7 +207,8 @@ void daw_audio_reset_loudness(void);
 
 // Bouncing: add the files to write, then start. The graph is taken from the device while a worker
 // thread renders it as fast as it can, so nothing else may change the engine until it has ended.
-enum { DAW_WAV, DAW_FLAC, DAW_MP3 };
+// DAW_MEASURE writes no file: it measures what a file would have in it, for daw_bounce_blocks.
+enum { DAW_WAV, DAW_FLAC, DAW_MP3, DAW_MEASURE };
 enum { DAW_TAIL_NONE, DAW_TAIL_AUTO, DAW_TAIL_FIXED };
 enum { DAW_KEEP_LEVEL, DAW_NORMALIZE_PEAK, DAW_NORMALIZE_TRUE_PEAK };
 enum { DAW_BOUNCE_IDLE, DAW_BOUNCE_RUNNING, DAW_BOUNCE_DONE, DAW_BOUNCE_CANCELLED, DAW_BOUNCE_FAILED };
@@ -243,6 +245,9 @@ int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len);
 int32_t daw_bounce_start(const DawBounceSpec *spec);
 void daw_bounce_cancel(void);
 void daw_bounce_status(DawBounce *out);
+// Once a DAW_MEASURE has ended well: the blocks of 100 ms of what was added as number `index`, the size of each as in
+// DawSizes. Returns how many there are, also if there is not room for all. They are kept until the next start.
+uint64_t daw_bounce_blocks(uint32_t index, void *out, size_t cap);
 uint32_t daw_bounce_has_mp3(void);
 
 // Replaces a bus's automation. Each lane's points must be sorted.

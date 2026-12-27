@@ -1,0 +1,68 @@
+namespace daw
+
+priv fn settings_scene(s: State, w: f32, h: f32) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(8192, w, h)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut scene, s, mut shell, ui.OutlineText {}, draw_settings_panel)
+    scene
+}
+
+test "every page is drawn, and the panel fits into the smallest window" {
+    let s = State.new()
+    s.show_settings = true
+    s.window_h = 700.0
+    s.settings.remote_on = true
+    s.record.input_channels = 8
+    s.mcp.helper = "/Applications/CrimSound.app/Contents/MacOS/crimsound-mcp"
+    for t in SETTINGS_TABS {
+        s.settings_tab = t
+        let w = settings_scene(s, 1200.0, 700.0)
+        let .Some(r) = w.rect_of(ui.key("settings").child("center").child("middle").child("panel")) else { assert false; return }
+        assert r.h <= 700.0 && r.w == SETTINGS_W && w.node_count() > 30
+    }
+    s.show_settings = false
+    assert !s.shows_tab(.Shortcuts) && settings_scene(s, 1200.0, 700.0).node_count() == 0
+}
+
+test "local vocals offer their setup until they are installed" {
+    let s = State.new()
+    s.show_settings = true
+    let controls = ui.key("settings").child("center").child("middle").child("panel").child("page").child("General").child("vocals").child("setup").child("controls")
+    for (state, offers) in [(0u32, true), (VOCALS_INSTALLING, true), (VOCALS_READY, false)] {
+        s.vocals_state = state
+        let w = settings_scene(s, 1200.0, 700.0)
+        assert w.rect_of(controls.child("install")).is_some() == offers && w.rect_of(controls.child("ready")).is_some() != offers
+    }
+    assert Msg.Settings(.SetUpVocals).aside()
+}
+
+test "leaving a page drops what was begun on it" {
+    let s = State.new()
+    s.compose.accounts.key = "sk-1"
+    s.recording_key = .Some(3)
+    s.clash = .Some((3, "v"))
+    leave_tab(mut s)
+    assert s.compose.accounts.key == "" && s.recording_key.is_none() && s.clash.is_none()
+}
+
+test "settings with switches that are gone are still read" {
+    let s = std.json.decode<Settings>(r#"{"last":"/Song","compose_on":false,"remote_compose":true,"mcp_on":false,"tempos_on":true,"kits_on":true,"tune_on":false,"songwriting_on":true,"vocals_on":true,"show_mixer":false}"#)?
+    assert s.last == "/Song" && !s.show_mixer
+}
+
+test "a key that the user gave to another command stays there" {
+    let own: Vec<KeyChoice> = [KeyChoice { act: "rewind", key: "v" }]
+    let holds: u64 = 0
+    for b in bindings_of(own) { if b.key == "v" { holds += 1 } }
+    assert holds == 1
+}
+
+test "only a project with something new is written in the new version" {
+    let s = Session.new()
+    assert project_of(s).version == PLAIN_VERSION
+    s.tracks[0].synth.kit = 1
+    assert project_of(s).version == KIT_VERSION
+    s.tracks[0].synth.kit = 0
+    assert s.set_tempo(BAR_TICKS, 90.0)
+    assert project_of(s).version == KIT_VERSION
+}

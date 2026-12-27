@@ -1,76 +1,41 @@
 /// Compose's page in the settings: who composes, whether they can be asked, and how talking works.
 namespace daw
 
-priv fn compose_switch(s: State, mut v: ui.View<Msg>) {
-    let on = s.settings.compose_on
-    chip(mut v, "switch", if on { "On" } else { "Off" }, on, GREEN, 40.0, .Compose(.ToggleCompose))
-}
-
-/// How high a text is where about so many letters fit beside each other.
-priv fn lines_high(text: str, letters: u64) -> f32 { std.num.max((text.len() + letters - 1) / letters, 1).to_f32() * 15.0 }
-
-priv fn line(mut v: ui.View<Msg>, key: str, text: str, color: u32, letters: u64 = PAGE_LETTERS) {
-    v.text_box(key, text, .Fill, .Fixed { pt: lines_high(text, letters) }, v.style(ink(11.0, ui.FACE_REGULAR, color, .Left)))
-}
-
-/// As many letters as fit across the page, and beside a button.
-priv const PAGE_LETTERS: u64 = 66
-priv const ROW_LETTERS: u64 = 54
-priv const WHO_ROW_H: f32 = 24.0
-/// Half a row, to show that there are more.
-priv const WHO_H: f32 = 3.5 * WHO_ROW_H + 8.0
-priv const CONSENT_H: f32 = 300.0
+priv const WHO_ROW_H: f32 = 32.0
+priv const WHO_W: f32 = 120.0
+priv const CONSENT_H: f32 = 270.0
 /// As many letters of the even font as fit into a line of a description.
-priv const CONSENT_LINE: u64 = 56
+priv const CONSENT_LINE: u64 = 76
 
-priv fn switch_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
-    v.row(key, ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
-        v.text_box("label", label, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
-        chip(mut v, "switch", if on { "On" } else { "Off" }, on, GREEN, 40.0, msg)
-    }
-}
-
-/// What takes the place of the other settings.
 pub fn draw_compose_page(s: State, mut v: ui.View<Msg>) {
     if s.compose.accounts.reading is .Some(p) { draw_consent(s, p, mut v); return }
     let p = s.composer()
-    caption(mut v, "compose_cap", "COMPOSE (EXPERIMENTAL)")
-    v.row("compose", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
-        v.text_box("label", "Compose by talking or typing", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
-        compose_switch(s, mut v)
-    }
-    v.col("who", ui.Box { gap: 4.0 }) { mut v =>
-        caption(mut v, "who_cap", "WHO COMPOSES")
+    v.col("who", page_part()) { mut v =>
+        page_title(mut v, "Who composes")
+        page_text(mut v, "sent", if p.wire == .Offline { "Nothing is sent anywhere." } else if s.uses_tools(p) { "${p.name} sees your words and the project's names, notes and settings. Never audio." } else { "${p.name} is sent your words, the track names, tempo and MIDI notes. Never audio." })
         draw_providers(s, p, mut v)
         let t = s.compose.accounts.trial
-        if t.text != "" { line(mut v, "trial", t.text, if t.bad { AMBER } else { GREEN }) }
-        if p.account != "" { line(mut v, "account", p.account, MUTED) }
+        if t.text != "" { page_text(mut v, "trial", t.text, if t.bad { AMBER } else { GREEN }) }
+        if p.account != "" { page_text(mut v, "account", p.account) }
         draw_account(s, p, mut v)
         if p.wire != .Offline {
-            let hint = if p.model != "" { "Model (${p.model} if empty)" } else if p.is_program() { "Model (its own choice if empty)" } else { "Model (needed)" }
-            draw_entry("model", hint, s.settings.compose_model, mut v) { text => Msg.Compose(.Model { text: text.clone() }) }
+            let hint = if p.model != "" { "${p.model}, unless you name another" } else if p.is_program() { "Its own choice, unless you name one" } else { "Needed" }
+            page_field(mut v, "model", "Model", hint, s.settings.compose_model) { text => Msg.Compose(.Model { text: text.clone() }) }
         }
-        if s.lab(.Mcp) {
-            switch_row(mut v, "tools", "Let it work step by step, through the MCP server", s.settings.compose_tools, .Compose(.ToggleTools))
-            let words = s.tools_words(p)
-            if words != "" { line(mut v, "tools_words", words, MUTED) }
+        let words = s.tools_words(p)
+        page_switch(mut v, "tools", "Work step by step", if words != "" { words } else { "It looks around the project and changes it bit by bit, through the MCP server." }, s.settings.compose_tools, .Compose(.ToggleTools))
+    }
+    v.col("talking", page_part()) { mut v =>
+        page_title(mut v, "Talking")
+        page_switch(mut v, "send", "Compose as soon as I stop talking", "", s.settings.compose_send, .Compose(.ToggleSend))
+        page_row(mut v, "listen", "Listen for at most", "Hold or tap V to talk.", 286.0) { mut v =>
+            for m in listen_choices() { small_chip(mut v, "for$m", if m == 0 { "No limit" } else { "$m min" }, s.settings.compose_listen == m, GREEN, if m == 0 { 62.0 } else { 50.0 }, 24.0, .Compose(.Listen { minutes: m })) }
         }
     }
-    v.col("talking", ui.Box { gap: 3.0 }) { mut v =>
-        caption(mut v, "talk_cap", "TALKING AND HEARING")
-        switch_row(mut v, "send", "Compose as soon as I stop talking", s.settings.compose_send, .Compose(.ToggleSend))
-        v.row("listen", ui.Box { h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center }) { mut v =>
-            v.text_box("label", "Hold or tap V to talk, at most", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
-            for m in listen_choices() { small_chip(mut v, "for$m", if m == 0 { "No limit" } else { "$m min" }, s.settings.compose_listen == m, GREEN, if m == 0 { 56.0 } else { 44.0 }, 20.0, .Compose(.Listen { minutes: m })) }
-        }
-        switch_row(mut v, "speak", "Read answers out (silent while recording or armed)", s.settings.compose_speak, .Compose(.ToggleSpeak))
-        switch_row(mut v, "autoplay", "Play what was composed as soon as it is done (autoplay)", s.settings.compose_autoplay, .Compose(.ToggleAutoplay))
-        line(mut v, "sent", if p.wire == .Offline { "Nothing is sent anywhere." } else if s.uses_tools(p) { "${p.name} sees your words and the project's names, notes and settings. Never audio." } else { "${p.name} is sent your words, the track names, tempo and MIDI notes. Never audio." }, MUTED)
-    }
-    v.row("foot", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
-        chip(mut v, "back", "Back", false, LIT, 64.0, .Compose(.ShowPage { on: false }))
-        v.space()
-        chip(mut v, "close", "Done", true, CRIMSON, 64.0, .Settings(.ToggleSettings))
+    v.col("hearing", page_part()) { mut v =>
+        page_title(mut v, "Hearing")
+        page_switch(mut v, "autoplay", "Play what was composed as soon as it is done", "", s.settings.compose_autoplay, .Compose(.ToggleAutoplay))
+        page_switch(mut v, "speak", "Read answers out", "Silent while recording, or while a track is armed.", s.settings.compose_speak, .Compose(.ToggleSpeak))
     }
 }
 
@@ -95,24 +60,18 @@ pub fn State.provider_words(s: State, p: Provider) -> (str, u32) {
 priv fn draw_providers(s: State, now: Provider, mut v: ui.View<Msg>) {
     let all = s.all_providers()
     let bad = s.compose.accounts.refused
-    let list = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, pad: ui.Insets.all(4.0) })
-    let h = all.len().to_f32() * WHO_ROW_H + 8.0
-    for b in bad { h += lines_high("${b.file}: ${b.why}", PAGE_LETTERS) + 6.0 }
-    v.scroll("list", ui.Box { h: .Fixed { pt: std.f32.min(h, WHO_H) }, style: list }) { mut v =>
+    v.col("list", page_well(mut v)) { mut v =>
         for i in 0..all.len() {
             let p = all[i]
-            v.row_ix(i, ui.Box { h: .Fixed { pt: WHO_ROW_H }, gap: 8.0, align: .Center }) { mut v =>
-                small_chip(mut v, "pick", p.name, p.id == now.id, GREEN, 104.0, 20.0, .Compose(.Choose { provider: p.id.clone() }))
+            v.row_ix(i, ui.Box { h: .Fixed { pt: WHO_ROW_H }, gap: 10.0, align: .Center }) { mut v =>
+                small_chip(mut v, "pick", p.name, p.id == now.id, GREEN, WHO_W, 24.0, .Compose(.Choose { provider: p.id.clone() }))
                 let (text, color) = s.provider_words(p)
-                line(mut v, "state", text, color)
-                if p.own { small_chip(mut v, "read", "Read", false, LIT, 40.0, 18.0, .Compose(.Review { provider: p.id.clone() })) }
-                if s.can_try(p) { small_chip(mut v, "try", "Try", false, LIT, 34.0, 18.0, .Compose(.Try { provider: p.id.clone() })) }
+                v.text_box("state", text, .Fill, .Fixed { pt: 16.0 }, v.style(ink(11.5, ui.FACE_REGULAR, color, .Left)))
+                if p.own { small_chip(mut v, "read", "Read", false, LIT, 48.0, 22.0, .Compose(.Review { provider: p.id.clone() })) }
+                if s.can_try(p) { small_chip(mut v, "try", "Try", false, LIT, 44.0, 22.0, .Compose(.Try { provider: p.id.clone() })) }
             }
         }
-        for i in 0..bad.len() {
-            let text = "${bad[i].file}: ${bad[i].why}"
-            v.row_ix(all.len() + i, ui.Box { h: .Fixed { pt: lines_high(text, PAGE_LETTERS) + 6.0 }, align: .Center }) { mut v => line(mut v, "why", text, AMBER) }
-        }
+        for i in 0..bad.len() { page_text(mut v, "bad$i", "${bad[i].file}: ${bad[i].why}", AMBER, 12.0) }
     }
 }
 
@@ -120,27 +79,28 @@ priv fn draw_providers(s: State, now: Provider, mut v: ui.View<Msg>) {
 priv fn draw_account(s: State, p: Provider, mut v: ui.View<Msg>) {
     if p.wire == .Program {
         let (text, color) = match s.look_of(p.id) {
-            .Yes => ("Ready: you are signed in to ${p.name}.", GREEN)
+            .Yes => ("You are signed in to ${p.name}.", GREEN)
             .No => (if p.sign_in == "" { "Not signed in. Do that in Terminal, then check again." } else { "Not signed in. Run \"${p.sign_in}\" in Terminal, then check again." }, AMBER)
             .Missing => (if p.program == "" { "There is no description of it any more." } else { "Not installed: there is no program \"${p.program}\" on this Mac." }, AMBER)
             .Waiting => ("New or changed. Read what it runs, and allow it, before it is used.", AMBER)
             .Checking => ("Checking...", MUTED)
-            .Unknown => (if !s.settings.compose_on { "Turn Compose on to see whether you are signed in." } else if p.sign_in == "" { "It does not say whether you are signed in." } else { "It does not say whether you are signed in: \"${p.sign_in}\" does that." }, MUTED)
+            .Unknown => (if p.sign_in == "" { "It does not say whether you are signed in." } else { "It does not say whether you are signed in: \"${p.sign_in}\" does that." }, MUTED)
         }
-        v.row("account_row", ui.Box { h: .Fixed { pt: std.f32.max(lines_high(text, ROW_LETTERS), 22.0) }, gap: 6.0, align: .Center }) { mut v =>
-            line(mut v, "state", text, color, ROW_LETTERS)
-            chip(mut v, "check", "Check", false, LIT, 56.0, .Compose(.CheckSignIn))
+        v.row("account_row", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            page_text(mut v, "state", text, color, 80.0)
+            page_button(mut v, "check", "Check", 64.0, .Compose(.CheckSignIn))
         }
         return
     }
     if !p.is_service() { return }
-    if p.url == "" { draw_entry("url", "Address, such as http://localhost:11434/v1/chat/completions", s.settings.compose_url, mut v) { text => Msg.Compose(.Url { text: text.clone() }) } }
-    v.row("key_state", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
-        line(mut v, "state", if s.compose.accounts.has_key { "A key is in your keychain." } else if p.url == "" { "No key. A model on this Mac may not need one." } else { "No key yet. Paste one below." }, if s.compose.accounts.has_key { GREEN } else if p.url == "" { MUTED } else { AMBER })
-        if s.compose.accounts.has_key { chip(mut v, "forget", "Forget Key", false, LIT, 80.0, .Compose(.ForgetKey)) }
-        if s.compose.accounts.key.trim() != "" { chip(mut v, "save", "Save Key", true, CRIMSON, 72.0, .Compose(.SaveKey)) }
+    if p.url == "" { page_field(mut v, "url", "Address", "Such as http://localhost:11434/v1/chat/completions", s.settings.compose_url) { text => Msg.Compose(.Url { text: text.clone() }) } }
+    let has = s.compose.accounts.has_key
+    page_field(mut v, "key", "Key", if has { "Paste another to replace it" } else { "Paste it here" }, s.compose.accounts.key) { text => Msg.Compose(.Key { text: text.clone() }) }
+    v.row("key_state", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+        page_text(mut v, "state", if has { "A key is in your keychain." } else if p.url == "" { "No key. A model on this Mac may not need one." } else { "No key yet. Paste one above." }, if has { GREEN } else if p.url == "" { MUTED } else { AMBER }, 192.0)
+        if has { page_button(mut v, "forget", "Forget Key", 88.0, .Compose(.ForgetKey)) }
+        if s.compose.accounts.key.trim() != "" { page_button(mut v, "save", "Save Key", 80.0, .Compose(.SaveKey), true) }
     }
-    draw_entry("key", if s.compose.accounts.has_key { "Another key" } else { "Key" }, s.compose.accounts.key, mut v) { text => Msg.Compose(.Key { text: text.clone() }) }
 }
 
 // Agreeing to a program of one's own
@@ -180,28 +140,28 @@ priv fn consent_part(mut out: Vec<(bool, str)>, title: str, texts: Vec<str>) {
 
 priv fn draw_consent(s: State, p: Provider, mut v: ui.View<Msg>) {
     let agreed = s.may_run(p)
-    caption(mut v, "consent_cap", "A PROGRAM OF YOUR OWN: ${p.name}")
-    line(mut v, "ask", if agreed { "You allowed this. CrimSound runs it when you compose or check, as you." } else { "Nothing of it has been run. Allow it only if you know what all of this does:" }, if agreed { MUTED } else { AMBER })
-    line(mut v, "as_you", "It runs as you, and can do whatever you can on this Mac.", MUTED)
-    let rows: Vec<(bool, str)> = if p.about is .Some(f) { consent_lines(f, s.compose.accounts.reading_path) } else { [] }
-    let list = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, pad: ui.Insets.all(6.0) })
-    v.scroll("what", ui.Box { h: .Fixed { pt: CONSENT_H }, style: list }) { mut v =>
-        for i in 0..rows.len() {
-            v.row_ix(i, ui.Box { h: .Fixed { pt: if rows[i].0 { 20.0 } else { 15.0 } }, align: .End }) { mut v =>
-                if rows[i].0 { caption(mut v, "title", rows[i].1) } else { v.text_box("text", rows[i].1, .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_TABULAR_MONO, TEXT, .Left))) }
-            }
+    let text = p.text.clone()
+    v.col("consent", page_part()) { mut v =>
+        page_title(mut v, "A program of your own: ${p.name}")
+        page_text(mut v, "ask", if agreed { "You allowed this. CrimSound runs it when you compose or check, as you." } else { "Nothing of it has been run. Allow it only if you know what all of this does:" }, if agreed { MUTED } else { AMBER })
+        page_text(mut v, "as_you", "It runs as you, and can do whatever you can on this Mac.")
+        let rows: Vec<(bool, str)> = if p.about is .Some(f) { consent_lines(f, s.compose.accounts.reading_path) } else { [] }
+        draw_consent_lines(rows, mut v)
+        page_text(mut v, "again", "If its file changes, you are asked again.")
+        v.row("answers", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            page_button(mut v, "not_now", if agreed { "Back" } else { "Not Now" }, 80.0, .Compose(.NotNow))
+            v.space()
+            if !agreed { page_button(mut v, "allow", "Allow", 72.0, .Compose(.Allow { text: text.clone() }), true) }
         }
-    }
-    line(mut v, "again", "If its file changes, you are asked again.", MUTED)
-    v.row("foot", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
-        chip(mut v, "not_now", if agreed { "Back" } else { "Not Now" }, false, LIT, 72.0, .Compose(.NotNow))
-        v.space()
-        if !agreed { chip(mut v, "allow", "Allow", true, CRIMSON, 64.0, .Compose(.Allow { text: p.text.clone() })) }
     }
 }
 
-priv fn draw_entry(key: str, label: str, value: str, mut v: ui.View<Msg>, change: |str| -> Msg) {
-    caption(mut v, "${key}_label", label)
-    let look = v.style(ui.Style { bg: .Some(rgb(CONTROL)), radius: 4.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(6.0, 3.0), ..ink(11.0, ui.FACE_MEDIUM, TEXT, .Left) })
-    v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: 22.0 }, style: look }) { move text => change(text) }
+priv fn draw_consent_lines(rows: Vec<(bool, str)>, mut v: ui.View<Msg>) {
+    v.scroll("what", ui.Box { h: .Fixed { pt: CONSENT_H }, ..page_well(mut v) }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: if rows[i].0 { 24.0 } else { 16.0 } }, align: .End }) { mut v =>
+                if rows[i].0 { caption(mut v, "title", rows[i].1) } else { v.text_box("text", rows[i].1, .Fill, .Fixed { pt: 15.0 }, v.style(ink(10.0, ui.FACE_TABULAR_MONO, TEXT, .Left))) }
+            }
+        }
+    }
 }

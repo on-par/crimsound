@@ -1,6 +1,6 @@
 # Composing by words
 
-Words become a plan, and a plan becomes notes. The model answers with a small JSON object, which is checked, and only then applied, as one step of undo. A program that can be held to CrimSound's own tools may work [step by step](#step-by-step) instead. Either way a model never touches the session itself: all it wants goes through `carry_out`, and so through the messages a click would send. It is off until the user turns it on under **Settings > Labs**. The parts:
+Words become a plan, and a plan becomes notes. The model answers with a small JSON object, which is checked, and only then applied, as one step of undo. A program that can be held to CrimSound's own tools may work [step by step](#step-by-step) instead. Either way a model never touches the session itself: all it wants goes through `carry_out`, and so through the messages a click would send. The parts:
 
 | Where | What |
 |---|---|
@@ -32,7 +32,7 @@ The rules tell a model to set a tempo that the request names. In a long request 
 
 It listens until the person lets go of V or taps it again. How long they pause does not matter: Apple's recognizer may begin its text anew after a pause, or end by itself, and then `heard.h` keeps what was said and `speech.m` starts another one. If the input is unplugged, the next one is opened.
 
-**Hold or tap V to talk, at most** on Compose's page (`Settings.compose_listen`) is 10 minutes at first, or 2, 5, 30 or without a limit. Without one the microphone stays open until somebody ends it, which macOS shows in the menu bar; the sound still never leaves the Mac and is not kept. When the time is up, or the microphone is lost, the words stay in the bar and nothing is sent, whatever **Compose as soon as I stop talking** says. **Compose** sends them, and V goes on from there. The iPhone goes by the Mac's setting, which is in the state it gets, and sends only what the person sends in any case.
+**Listen for at most** in **Settings > Compose** (`Settings.compose_listen`) is 10 minutes at first, or 2, 5, 30 or without a limit. Without one the microphone stays open until somebody ends it, which macOS shows in the menu bar; the sound still never leaves the Mac and is not kept. When the time is up, or the microphone is lost, the words stay in the bar and nothing is sent, whatever **Compose as soon as I stop talking** says. **Compose** sends them, and V goes on from there. The iPhone goes by the Mac's setting, which is in the state it gets, and sends only what the person sends in any case.
 
 A request has at most 16,000 bytes (`MAX_ASK`), about 20 minutes of talking. A longer one is refused with its words kept, and never cut.
 
@@ -42,7 +42,7 @@ New music does not start playing by itself. `State.plays_after` in `finished.blo
 
 | The request | Plays |
 |---|---|
-| Changed the song | If the person's own words ask to hear it, or with **Play what was composed as soon as it is done (autoplay)** on Compose's page (`Settings.compose_autoplay`, off at first) |
+| Changed the song | If the person's own words ask to hear it, or with **Play what was composed as soon as it is done** in **Settings > Compose** (`Settings.compose_autoplay`, off at first) |
 | Changed the song, and the words say "don't play it", or the last order is `stop` | Never |
 | Changed nothing, such as "play me the chorus" | If the model says `play` |
 | Needs no model, such as "play" or "loop bars 1 to 4 and play" | At once |
@@ -57,7 +57,7 @@ An answer with `ask` changes nothing. The exchange becomes `Stage.Question`, the
 
 ## Step by step
 
-With **Let it work step by step** on Compose's page, a program is started with CrimSound's tools and does the work itself: `get_project` and `get_notes` to look, `write_music` and the others to change. This needs the **MCP server** lab, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
+With **Work step by step** in **Settings > Compose**, a program is started with CrimSound's tools and does the work itself: `get_project` and `get_notes` to look, `write_music` and the others to change. This needs the MCP server, since the tools come through it, and a description with `tool_args`. If one of these is missing, or the server cannot listen, the request goes out for a plan as always, exactly the same.
 
 - It is told `compose_tool_rules`, and a request without the notes, which it can look up.
 - It gets a token for this request alone, which ties its connection to it: see [mcp.md](mcp.md#programs-that-compose-starts). It has 8 minutes.
@@ -156,17 +156,16 @@ A built-in program that writes a plan is given its text and nothing else: as few
 
 - 4/4 only, as the rest of the app. Tempo changes jump.
 - 32 parts a plan, 512 bars a part, 4 minutes for an answer, 8 step by step.
-- It is one of the labs: `State.lab` says whether it is there, and is the one place for it, if that should ever depend on more than a setting.
 
 ## Songwriting on Mac
 
-Enable **Compose by talking or typing** and **Songwriting** in Settings > Labs. Open Compose and press **Song**. With no MIDI clip selected, ask for an original verse and chorus, or press **Edit…** to start by hand. The new vocal melody gets its own MIDI track at the current bar or loop start. Select that clip to revise it. Try “keep the verse and rhythm, give the chorus a higher ending”.
+Press **Song** in the Compose bar. With no MIDI clip selected, ask for an original verse and chorus, or press **Edit…** to start by hand. The new vocal melody gets its own MIDI track at the current bar or loop start. Select that clip to revise it. Try “keep the verse and rhythm, give the chorus a higher ending”.
 
 Song uses the configured Compose provider and the checked JSON plan path, even when step-by-step tools are enabled. Sending a Song request includes the selected melody and its complete lyric text alongside normal project and conversation context. Recent answers can travel with subsequent requests. Use **New** to clear conversation context before switching providers. Typing in the lyric editor alone requires no provider. Local rendering is separate.
 
 A Song answer supplies one original vocal part, with one note per syllable, C3–C5 and at least a quarter beat per note. The app chooses the destination, checks for other clips in the way and refuses a stale answer if the project changed. Ask for a complete revised part. The provider can change timing, so check the result and use Undo if needed. AI revisions require a bar-aligned clip on a uniquely named track. Use a single unlooped melody without takes, controllers, hidden or overlapping notes. The editor accepts up to 1024 syllables and 32 KB of text.
 
-The editor keeps the words on the MIDI clip in project format 12. The notes in time order supply pitch, onset and duration. Each Apply or accepted plan makes one undo step when it changes the project. Projects without lyrics still use the earlier format they need. Turning the lab off hides the controls and keeps the melody playable. See [Local vocals](vocal-generation.md#sing-from-the-lyrics-editor) for editing and rendering.
+The editor keeps the words on the MIDI clip in project format 12. The notes in time order supply pitch, onset and duration. Each Apply or accepted plan makes one undo step when it changes the project. Projects without lyrics still use the earlier format they need. See [Local vocals](vocal-generation.md#sing-from-the-lyrics-editor) for editing and rendering.
 
 ### Lyrics from a description
 

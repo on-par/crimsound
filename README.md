@@ -35,7 +35,7 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 - **Timeline** shows the tracks, clips and notes of a project, and opens, plays and saves it without a Mac: drag to scroll, pinch to zoom. Tempo changes are marked on its ruler. It begins with the example in `apps/ios/example`.
 - **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
-- **Compose** sends the Mac what you say or type, such as "four bars of mellow chords in D minor", and shows the conversation: see [Compose](#compose-labs). The Mac composes, with **Compose** and **Compose from paired devices** on there. **Hold to Talk** listens while you hold it. The iPhone turns speech into text itself and sends only that, once you press **Send**. If the connection is lost, the request goes on, and runs once.
+- **Compose** sends the Mac what you say or type, such as "four bars of mellow chords in D minor", and shows the conversation: see [Compose](#compose). The Mac composes. **Hold to Talk** listens while you hold it. The iPhone turns speech into text itself and sends only that, once you press **Send**. If the connection is lost, the request goes on, and runs once.
 
 **Play** plays the project without a Mac, with the same engine as the Mac app, and goes on in the background and while **Remote** is shown. Tap or drag on the ruler to move the playhead. Audio that is still being downloaded joins in once it is there. Audio Units and VST3 plugins do not run on an iPhone. The app says which ones a project misses, as its mix sounds different then. They keep their place and settings in the project.
 
@@ -83,7 +83,7 @@ A project is a folder with `project.json` and the WAV files it uses in `audio/`.
 
 ## Shortcuts
 
-Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a key and press the new one; if another command has it, you are told and can take it over. The menus show the keys as they are set.
+Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd+,). Click a key and press the new one; if another command has it, you are told and can take it over. The menus show the keys as they are set.
 
 | Key | Does |
 |---|---|
@@ -105,7 +105,7 @@ Every command and its key is listed in **CrimSound > Settings** (Cmd+,). Click a
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
 | Cmd+G, Shift+Cmd+G, Option+Cmd+G | Group the selected tracks, ungroup, fold or unfold the group |
 | Cmd+K | Musical typing on or off |
-| Cmd+J, V | With **Labs > Compose** on: type a request; talk while V is held |
+| Cmd+J, V | Type a request; talk while V is held |
 | Cmd+. | Panic: silence every note and controller |
 | Cmd+, | Settings |
 
@@ -192,7 +192,7 @@ Arm as many audio tracks as you like, and one MIDI track with them: each gets a 
 - **Input** lists the inputs of the device (1, 2) and its stereo pairs (1/2): choose what this track records. Its meter shows that input while the track is armed.
 - **Monitor** plays the input through the track's rack, plugins and fader. **Auto** does so while the track is armed, except during playback without recording. Use headphones: through speakers it can howl. It is off at first. What you hear is late by the blocks and latencies of both devices plus about 2 ms, roughly 30 ms with an output block of 512 samples, so use the direct monitoring of your interface if that is in the way.
 
-The input device is chosen in **CrimSound > Settings** (Cmd+,), once for all projects; "System default" follows the system. If the chosen device is not connected, CrimSound says so and waits for it rather than recording from another one. Below it are its inputs and stereo pairs. Give them names, like "Vocals", and switch off those that the tracks' lists should leave out, one by one or all of **Mono** or **Stereo**; a track that already records one goes on doing so. This is kept per device. A project from before the device was a setting still brings its own, unless you have chosen one.
+The input device is chosen in **CrimSound > Settings > Audio** (Cmd+,), once for all projects; "System default" follows the system. If the chosen device is not connected, CrimSound says so and waits for it rather than recording from another one. Below it are its inputs and stereo pairs. Give them names, like "Vocals", and switch off those that the tracks' lists should leave out, one by one or all of **Mono** or **Stereo**; a track that already records one goes on doing so. This is kept per device. A project from before the device was a setting still brings its own, unless you have chosen one.
 
 A take has no length limit but the disk. It is written as 32-bit float WAV while you play, and the file can be opened at any time: after a crash all but about the last second is in `audio/`, without a clip. For a project that was never saved, the recovered session has such takes on a track of their own. When the disk is full, the device is unplugged or the Mac goes to sleep, the take ends there and what was recorded becomes a clip. Quitting during a take ends and keeps it, and then asks whether to save.
 
@@ -200,7 +200,7 @@ Takes are placed by the devices' time stamps and reported latencies, so they lin
 
 The light at the top of a meter comes on above 0 dBFS and stays on until it is clicked or playback starts. Peaks hold for two seconds.
 
-The master plays to the device chosen under **Output** in its mixer strip, in the inspector with the master selected, or in **CrimSound > Settings**, once for all projects. A device with more than two outputs is listed once for every pair, such as 3/4. "System default" follows the system. If the chosen device is not connected, CrimSound says so and plays through the system's default until it is back. The output cannot be changed during a recording.
+The master plays to the device chosen under **Output** in its mixer strip, in the inspector with the master selected, or in **CrimSound > Settings > Audio**, once for all projects. A device with more than two outputs is listed once for every pair, such as 3/4. "System default" follows the system. If the chosen device is not connected, CrimSound says so and plays through the system's default until it is back. The output cannot be changed during a recording.
 
 When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
 
@@ -261,7 +261,7 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
-CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has 24 pitched sounds to start from, in families: **Guitars**, **Bass**, **Pianos & Keys**, **Strings & Brass** and **Synths**, and with **Labs > Drum kits** four kits under **Drums**; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has 24 pitched sounds to start from, in families: **Guitars**, **Bass**, **Pianos & Keys**, **Strings & Brass** and **Synths**, and four kits under **Drums**; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 
 Click a family to see its sounds: that changes nothing you hear until you choose one. The green line marks the family of the sound that plays, and a track opens on it. **Acoustic Guitar**, **Electric Guitar**, **Bass Guitar**, **Grand Piano**, **Tine Keys** and **Bowed Strings** play recordings across the keyboard. **Lap Steel** slides into the note using the clean electric samples. Bend up or down two semitones and raise the mod wheel for more vibrato. **Grand Piano** is in stereo, with five recorded strengths that turn from soft and round to hard and bright, and rings on under the sustain pedal as long as the strings do. **Electric Guitar** is the pickup's own dry signal, soft to hard: put an amp or other effects behind it. Try the sustain pedal with **Felt Piano**, or **Air Keys** for tines layered with a sine an octave up. **Slow Bloom**, **Pulse Lead** and **Octave Bass** use the synth alone.
 
@@ -271,19 +271,15 @@ The recordings replace oscillator 1. Choosing a waveform there switches it back 
 
 For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum kit” for an empty MIDI track or “Four bars of a maple drum groove” for a beat. Use 37 for a cross-stick, 40 for a rimshot and 44 for a foot closure. Try 51 and 59 for rides, 53 for the bell, 49 and 57 for crashes, 52 for china and 55 for splash. Cymbals ring across repeated strokes. Play softly for ghost notes and harder for more stick attack. The rack's **Drums** page has a level, from -24 to 6 dB, and a tuning, of up to an octave down or up, for each of the 16 drums. Of a kit only its whole level can be automated.
 
-## Labs
-
-**Settings > Labs...** has features that are not finished, each with a switch that is off at first: composing by talking or typing, composing from paired devices, a server for AI programs (MCP), tempo changes, drum kits, and auto-tuning. While one is off, it has no menu item, shortcut or control. A project that already uses one plays as it should either way.
-
-## Tempo changes (Labs)
+## Tempo changes
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
 
 The project format is at version 10. A project says the lowest version that has all it holds: 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
-## Auto-tuning (Labs)
+## Auto-tuning
 
-With **Labs > Auto-tuning** on, the rack of an audio track has a page **Tune** beside **Effects**. It moves a voice, or any instrument that plays one note at a time, to the nearest note of a scale. It comes before the EQ.
+The rack of an audio track has a page **Tune** beside **Effects**. It moves a voice, or any instrument that plays one note at a time, to the nearest note of a scale. It comes before the EQ.
 
 - **Amount** is how much of the way to the note it goes: 0 % changes nothing, 100 % is exactly on it. **Speed** is how long it takes, from 1 to 500 ms: slow keeps vibrato and slides, 1 ms is the robot voice. **Gentle**, **Tight** and **Robot** set both. Both can be automated.
 - **Chromatic** tunes to the nearest of all twelve notes. **Major** and **Minor** (natural) only use the notes of the key picked below them.
@@ -291,9 +287,9 @@ With **Labs > Auto-tuning** on, the rack of an audio track has a page **Tune** b
 
 It finds pitches from 70 to 1200 Hz, and leaves chords, breath and consonants as they are. Large shifts change the colour of a voice a little. It makes the track 11 ms late, which the other tracks wait for, and which you hear when you monitor through it.
 
-## Compose (Labs)
+## Compose
 
-Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker" or "add a bass under it". It is off until you turn it on under **Settings > Labs...**. **Set Up...** there chooses who composes:
+Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker" or "add a bass under it". **Settings > Compose** chooses who composes:
 
 - a program that you have installed and signed in to, which uses your own plan: **Claude Code**, **Codex**, **OpenCode** or **GitHub Copilot**. The page says whether you are signed in, where the program can tell. Until you choose, the first that is ready is used.
 - a service with your own key: **OpenRouter**, **OpenAI**, **Anthropic**, or any address that speaks OpenAI's chat format, such as Ollama on this Mac. Keys are kept in your login keychain.
@@ -302,27 +298,27 @@ Say or type what you want to hear, and it is written as MIDI notes on tracks: "f
 
 "Play", "stop", "undo", "loop bars 3 to 6", "mute the bass" and the like are done at once, whoever composes.
 
-When a composition is done, a green message over the timeline says so, with a button to play it. It does not play by itself, unless you say so, as in "a house beat, and play it", or turn on **Play what was composed as soon as it is done (autoplay)** on Compose's page in the settings.
+When a composition is done, a green message over the timeline says so, with a button to play it. It does not play by itself, unless you say so, as in "a house beat, and play it", or turn on **Play what was composed as soon as it is done** in **Settings > Compose**.
 
 If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation. **Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
 
-With **Songwriting** on too, the bar has **Lyrics**: describe a song, such as "a slow country song about leaving home", and it writes the words, to edit and put on a vocal track. **Song** writes words with a melody, or a melody for the words you have.
+The bar also has **Lyrics**: describe a song, such as "a slow country song about leaving home", and it writes the words, to edit and put on a vocal track. **Song** writes words with a melody, or a melody for the words you have.
 
-With **MCP server** on too, Compose's page has **Let it work step by step**. Then Claude Code looks at the tracks and notes itself and changes them bit by bit, with CrimSound's tools and no others: it cannot run commands, read files or use the web. All it changes for one request is still one step of undo. The other programs cannot be limited like that, and write a whole plan at once.
+**Settings > Compose** has **Work step by step**. With it on, Claude Code looks at the tracks and notes itself and changes them bit by bit, with CrimSound's tools and no others: it cannot run commands, read files or use the web. All it changes for one request is still one step of undo. The other programs cannot be limited like that, and write a whole plan at once.
 
-With **Compose from paired devices** on, the [iPhone app](#the-iphone-app) can send requests as well. Each uses your plan or key.
+A paired [iPhone](#the-iphone-app) can send requests as well. Each uses your plan or key.
 
-Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Hold or tap V to talk, at most** on Compose's page. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
+Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Listen for at most** in **Settings > Compose**. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
 
 Whoever composes is sent your words, the last few requests, and the track names, tempo and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 
-## AI programs (Labs)
+## AI programs
 
-With **MCP server** on, AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks and notes, write music, set the mixer, effects and automation, play and undo. They cannot record, export, open, save or touch files or plugins. **Set Up...** has the text that adds CrimSound to each program. Nothing listens on the network, and off, nothing listens at all. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
+AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks and notes, write music, set the mixer, effects and automation, play and undo. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
 
 ## Remote control
 
-**Settings > Let paired devices control CrimSound** is off until you turn it on. Then **Devices... > Pair a Device** shows a code for two minutes, which you type on the device. From then on that device can play, stop, record, move the playhead, set the loop and the tempo, arm, mute and solo tracks, move faders and pans, and undo, and it sees the tracks and their meters. It cannot open, save or read files. The connection is encrypted, and a device that is not paired gets nothing. **Forget** ends a device's access at once.
+**Settings > Remote Control** is off until you turn it on. Then **Pair a Device** shows a code for two minutes, which you type on the device. From then on that device can play, stop, record, move the playhead, set the loop and the tempo, arm, mute and solo tracks, move faders and pans, undo, and [compose](#compose) with your AI plan or key, and it sees the tracks and their meters. It cannot open, save or read files. The connection is encrypted, and a device that is not paired gets nothing. **Forget** ends a device's access at once.
 
 The keys of paired devices are in your login keychain. After you replace CrimSound with another build, macOS may ask whether it may use them.
 

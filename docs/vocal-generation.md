@@ -1,6 +1,6 @@
-# Local vocals in CrimSound (Mac Labs)
+# Local vocals in CrimSound (Mac)
 
-Turn on **Settings > Labs > Local vocals**. The first time, CrimSound asks whether to install what it needs. Choose **Install** and keep working: a small window shows the progress and says when it is ready. If you choose **Not Now**, **Set Up...** stays beside the switch, and CrimSound asks again when you render a vocal. Then choose **File > Render Local Vocal…**.
+Choose **Set Up...** under **Settings > General > Local vocals**. CrimSound asks before it installs what it needs. Choose **Install** and keep working: a small window shows the progress and says when it is ready. If you choose **Not Now**, CrimSound asks again when you render a vocal. Then choose **File > Render Local Vocal…**.
 
 Setup downloads about 1 GB: [Warble](https://github.com/erz0r/warble), [CHiAKi](https://huggingface.co/chiakic/chiaki-diffsinger), a [ContentVec encoder](https://huggingface.co/ozada/onnx_rvc), and a Python of its own. All of it goes into `~/Library/Application Support/CrimSound/Vocals`, about 1.5 GB. Delete that folder to remove it, with your renders. It needs neither Homebrew nor Xcode. After a failure, **Try Again** goes on from the voice files that are already there, and `setup.log` in that folder says what went wrong. Rendering runs locally in a separate process. No recording or lyrics need to be uploaded.
 
@@ -10,7 +10,7 @@ Setup downloads about 1 GB: [Warble](https://github.com/erz0r/warble), [CHiAKi](
 - To convert a recording, select its audio clip (0.2–30 seconds, one take): the result lands at the same place in the song. With nothing selected, choose a dry mono or stereo WAV, which goes to the playhead.
 - Reopen the command to cancel a running render. The result appears on an audio track right below the melody’s and named after it, such as “Vocal 1 (sung)”, at the clip’s start and in time with the song. Rendering over a vocal that is already there makes another track, so mute the one you do not want. One Undo removes the result.
 - The vocal waits while you record, export, drag, edit lyrics or await an answer from Compose. If you open another project before it is done, it is not added there. If the tempo changes meanwhile, the vocal still comes and CrimSound says to render it again.
-- The melody’s own instrument goes on playing: mute its track to hear the vocal alone. The project keeps its own copy of the audio when the lab is turned off. Remove unwanted renders and logs under `Vocals/Renders` manually.
+- The melody’s own instrument goes on playing: mute its track to hear the vocal alone. The project keeps its own copy of the audio. Remove unwanted renders and logs under `Vocals/Renders` manually.
 
 For published work, [CHiAKi’s terms](https://huggingface.co/chiakic/chiaki-diffsinger#terms-of-use-summary) require “Vocal: CHiAKi (DiffSinger)” or “Guide Vocal: CHiAKi (DiffSinger)” after conversion. Check the target voice’s terms separately.
 

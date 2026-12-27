@@ -45,7 +45,7 @@ Each is its length in four bytes, the highest first, and then one JSON object in
 | `release` | | The fader or pan was let go |
 | `ping` | | Does nothing, and is answered even while the Mac is busy: whoever hears nothing can ask whether the Mac is still there |
 
-Requests in words are for Compose, and only `packages/remote/words.blood` reads them. The Mac refuses all four until **Compose**, **Compose from paired devices** and the remote control are on: each request uses the person's AI plan or key.
+Requests in words are for Compose, and only `packages/remote/words.blood` reads them. Whoever is paired may send them: each request uses the person's AI plan or key.
 
 | `cmd` | Fields | |
 |---|---|---|
@@ -62,11 +62,11 @@ There is nothing else: no files, no projects, no plugins. The Mac's own rules ho
 
 **From the Mac**, told apart by `news`:
 
-- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`, `color` (0xRRGGBB as a number). Also `compose`: `on`, `allowed` (devices may use it), `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty), `listen` (for how many minutes it may be listened to, 0 for no limit) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200. Without the permission there is only `on`: no `who`, and nothing of the conversation.
+- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`, `color` (0xRRGGBB as a number). Also `compose`: `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty), `listen` (for how many minutes it may be listened to, 0 for no limit) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200.
 
   A device gets the words of the conversation, also what was said at the Mac itself, and never how it was done: no plan, no notes, no model's name, no key, nothing of an account, no path. What a provider says when it fails may hold any of these, so a device gets `reply` in general words then, and the Mac's bar has the rest. `apps/mac/src/remote/remote_compose.blood` sees to that, and its tests prove it.
 - `meters`: `position`, and `meters` with `id` (0 for the master), `l` and `r`, about 15 times a second while they move. A device that is slow gets fewer, never old ones.
-- `answer`: `id`, and `why`, which is empty if the command was carried out, or `malformed`, `too long`, `version`, `unknown command`, `value`, `track`, `recording` (not during one), `busy` (the Mac asks something, or exports) or `failed`. For requests in words also `compose off`, `not permitted` (devices may not), `no model` (its program is missing, or nobody is signed in) or `working` (on the last one). There an empty `why` means taken, not done: what comes of it is in the state.
+- `answer`: `id`, and `why`, which is empty if the command was carried out, or `malformed`, `too long`, `version`, `unknown command`, `value`, `track`, `recording` (not during one), `busy` (the Mac asks something, or exports) or `failed`. For requests in words also `no model` (its program is missing, or nobody is signed in) or `working` (on the last one). There an empty `why` means taken, not done: what comes of it is in the state.
 
 ## The iPhone's side
 
@@ -79,7 +79,7 @@ There is nothing else: no files, no projects, no plugins. The Mac's own rules ho
 
 **Compose** sends requests in words to the Mac it is connected to, and shows what the Mac's `log` says of them. The iPhone composes nothing itself. The last request, once it is `done` with something in `changed`, is marked green as a finished composition.
 
-- It checks what is missing in this order, and says the first thing that is: a paired Mac, a connection, `on`, `allowed`, `ready`. Until nothing is missing it sends nothing, and keeps the words in the field.
+- It checks what is missing in this order, and says the first thing that is: a paired Mac, a connection, `ready`. Until nothing is missing it sends nothing, and keeps the words in the field.
 - One request is under way at a time. It has a `req` of its own, `ph-` with the time, a random number and a count, and it keeps that name until it is over: after 3 seconds without an answer, and after a new connection, it goes out again under the same name, unless the Mac took it or the `log` has it. The Mac carries out a name once. So a lost connection neither loses a request nor runs it twice. Only the answer to the last try counts.
 - A refused request, and one that was taken but is in no `log`, puts its words back into the field. The iPhone keeps nothing of a request that is over, beyond the `log` the Mac sends. It goes to no other Mac than the one it was meant for.
 - A question from the Mac is answered by the next request. Versions are chosen with `compose_pick`, on the last exchange only, and only on one a device began: the Mac's own start with `mac-`.
@@ -97,7 +97,7 @@ build/remote-client knock     # what has to be refused
 build/remote-client forget
 ```
 
-With **Compose** and **Compose from paired devices** on, and **No model** chosen so that nothing is spent, this shows one request done, one new track, and one undo that takes it back:
+With **No model** chosen so that nothing is spent, this shows one request done, one new track, and one undo that takes it back:
 
 ```sh
 build/remote-client run "compose play Am F C G on strings; wait 2; compose-again; reconnect; compose-again; wait 2; undo; wait 1"

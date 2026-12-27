@@ -1,0 +1,177 @@
+namespace daw
+
+/// Holds the pointer where it is for some ticks of 20 ms, as `update` does with the button down.
+priv fn hold_for(mut s: State, ticks: u64) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    for _ in 0..ticks {
+        s.engine.now_ms += 20
+        if pull_edge(mut s) is .Some(again) { point_at(mut s, again) }
+    }
+}
+
+priv fn point_at(mut s: State, move m: Msg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let at = drag_over(m)
+    match m {
+        .Arrange(a) => update_arrange(mut s, a)
+        .Roll(r) => update_roll(mut s, r)
+        _ => {}
+    }
+    if at is .Some(a) { hold_edge(mut s, a.0, a.1) }
+}
+
+priv fn lane(mut s: State, kind: PointerKind, x: f32) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    point_at(mut s, .Arrange(.Lane { track: 0, p: Pointer { kind, x, y: 40.0 } }))
+}
+
+/// A MIDI track with a clip of two bars from bar 2, at 120 bpm: 96 points a bar.
+priv fn one_clip() -> State {
+    let s = State.new()
+    s.session.bpm = 120.0
+    s.session.tracks = [new_track(.Midi, 1, s.session.auxes.len())]
+    s.session.midi_clips = [MidiClip { track: 0, start: BAR_TICKS, len: 2 * BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 60, velocity: 100 }] }]
+    s
+}
+
+test "a clip held at the right edge goes on under the pointer, and back to the first bar" {
+    provide { std.sys.Host, Audio } {
+        let s = one_clip()
+        let w = s.arrange.lane_w
+        lane(mut s, .Down, 150.0)
+        lane(mut s, .Move, w - PULL_W - 1.0)
+        hold_for(mut s, 20)
+        assert s.arrange.view_start == 0
+        lane(mut s, .Move, w - 5.0)
+        hold_for(mut s, 200)
+        assert s.arrange.view_start > s.bar_start(5)
+        // It was taken 54 points from its start, and keeps to the nearest beat.
+        assert (s.x_of(s.frames_of(s.session.midi_clips[0].start)) + 54.0 - (w - 5.0)).abs() <= 49.0
+        lane(mut s, .Move, -100.0)
+        hold_for(mut s, 2000)
+        assert s.arrange.view_start == 0 && s.session.midi_clips[0].start == 0
+        lane(mut s, .Up, -100.0)
+        assert s.arrange.edge.is_none()
+        hold_for(mut s, 10)
+        assert s.arrange.view_start == 0
+    }
+}
+
+test "what is taken hold of at an edge scrolls only once it goes further out" {
+    provide { std.sys.Host, Audio } {
+        let s = one_clip()
+        s.arrange.view_start = s.bar_start(2)
+        let from = s.arrange.view_start
+        lane(mut s, .Down, 20.0)
+        hold_for(mut s, 10)
+        lane(mut s, .Move, 26.0)
+        hold_for(mut s, 10)
+        assert s.arrange.view_start == from
+        lane(mut s, .Move, 12.0)
+        hold_for(mut s, 10)
+        assert s.arrange.view_start < from
+    }
+}
+
+test "the further out the pointer is, the faster it goes, and a pause makes no leap" {
+    provide { std.sys.Host, Audio } {
+        let went: Vec<u64> = []
+        for out in [10.0f32, 35.0, 90.0] {
+            let s = one_clip()
+            lane(mut s, .Down, 150.0)
+            lane(mut s, .Move, s.arrange.lane_w - PULL_W + out)
+            hold_for(mut s, 10)
+            went.push(s.arrange.view_start)
+        }
+        assert went[0] > 0 && went[1] > went[0] && went[2] > went[1]
+        let s = one_clip()
+        lane(mut s, .Down, 150.0)
+        lane(mut s, .Move, s.arrange.lane_w)
+        s.engine.now_ms += 60000
+        let _ = pull_edge(mut s)
+        assert s.x_of(0) > -60.0
+    }
+}
+
+test "a frame drawn over clips keeps the corner where it began" {
+    provide { std.sys.Host, Audio } {
+        let s = one_clip()
+        lane(mut s, .Down, 20.0)
+        lane(mut s, .Move, s.arrange.lane_w)
+        hold_for(mut s, 100)
+        let .Swipe { from, to, .. } = s.drag else { assert false; return }
+        assert s.arrange.view_start > 0 && from == State.new().frame_at(20.0) && to == s.frame_at(s.arrange.lane_w)
+        assert s.picked() == [.Midi { ix: 0 }]
+    }
+}
+
+test "the loop's edge and the playhead pull the view too" {
+    provide { std.sys.Host, Audio } {
+        let s = one_clip()
+        s.session.loop_from = 1
+        s.session.loop_to = 4
+        s.session.loop_on = true
+        let w = s.arrange.lane_w
+        point_at(mut s, .Arrange(.LoopStrip { p: Pointer { kind: .Down, x: s.x_of(s.bar_start(4)), y: 5.0 } }))
+        point_at(mut s, .Arrange(.LoopStrip { p: Pointer { kind: .Move, x: w, y: 5.0 } }))
+        hold_for(mut s, 100)
+        assert s.session.loop_from == 1 && (s.x_of(s.bar_start(s.session.loop_to)) - w).abs() <= 49.0
+        point_at(mut s, .Arrange(.LoopStrip { p: Pointer { kind: .Up, x: w, y: 5.0 } }))
+        let from = s.arrange.view_start
+        point_at(mut s, .Arrange(.Ruler { p: Pointer { kind: .Down, x: 300.0, y: 5.0 } }))
+        point_at(mut s, .Arrange(.Ruler { p: Pointer { kind: .Move, x: 0.0, y: 5.0 } }))
+        hold_for(mut s, 10)
+        assert s.arrange.view_start < from
+        point_at(mut s, .Arrange(.Ruler { p: Pointer { kind: .Up, x: 0.0, y: 5.0 } }))
+        assert s.drag is .Nothing
+    }
+}
+
+test "a note goes along in the piano roll, and the wheel does not take it from the pointer" {
+    provide { std.sys.Host, Audio } {
+        let s = one_clip()
+        s.roll.open = true
+        select_clip(mut s, .Some(.Midi { ix: 0 }))
+        let y = (s.roll.top - 60.5) * s.roll.row
+        let w = s.roll_width()
+        point_at(mut s, .Roll(.Grid { p: Pointer { kind: .Down, x: 30.0, y } }))
+        point_at(mut s, .Roll(.Grid { p: Pointer { kind: .Move, x: w - 2.0, y } }))
+        hold_for(mut s, 100)
+        assert s.roll.view > 0.0
+        let off = s.roll_x(s.session.midi_clips[0].notes[0].start) + 30.0 - (w - 2.0)
+        assert off.abs() <= s.roll.per_beat * 0.5 + 1.0
+        scroll_roll(mut s, -50.0, 0.0)
+        assert s.drag is .MoveNotes { .. }
+        point_at(mut s, .Roll(.Grid { p: Pointer { kind: .Move, x: w - 60.0, y } }))
+        assert (s.roll_x(s.session.midi_clips[0].notes[0].start) + 30.0 - (w - 60.0)).abs() <= s.roll.per_beat * 0.5 + 1.0
+        let t = one_clip()
+        lane(mut t, .Down, 150.0)
+        lane(mut t, .Move, 300.0)
+        scroll_by(mut t, 480.0)
+        lane(mut t, .Move, 300.0)
+        assert (t.x_of(t.frames_of(t.session.midi_clips[0].start)) + 54.0 - 300.0).abs() <= 49.0
+    }
+}
+
+/// The ruler's scale in a window of its own, and the places it was told of.
+priv struct ScaleTest { s: State, heard: Vec<(PointerKind, f32)> = [], refused: u64 = 0 }
+
+priv fn draw_scale_alone(t: ScaleTest, mut v: ui.View<Msg>) { v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_scale_hit(t.s, mut v) } }
+
+priv fn hear_scale(mut t: ScaleTest, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match m {
+        .Arrange(.Ruler { p }) => { t.heard.push((p.kind, p.x)); t.s.drag = if p.kind == .Up { .Nothing } else { .Playhead } }
+        _ => t.refused += 1
+    }
+    cmds
+}
+
+test "the ruler hears a drag also once it has left it, and nothing without a press" {
+    let t = ScaleTest { s: State.new() }
+    let w = ui.Scene.open<Msg>(4096, 900.0, 100.0)
+    let shell = ui.FakeShell {}
+    let all: [(u32, f32, f32); 5] = [(3, 200.0, 5.0), (4, 200.0, 5.0), (3, 300.0, 50.0), (3, -20.0, 50.0), (5, -20.0, 50.0)]
+    for (kind, x, y) in all {
+        let ev = ui.engine.HostEvent { kind, mods: 0, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 1 }
+        let _kind = ui.Scene.step_outline_with(mut w, t, mut shell, ui.OutlineText {}, draw_scale_alone)
+        let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut t, draw_scale_alone, hear_scale)
+    }
+    assert t.heard == [(.Down, 200.0), (.Move, 300.0), (.Move, -20.0), (.Up, -20.0)] && t.refused == 0
+}

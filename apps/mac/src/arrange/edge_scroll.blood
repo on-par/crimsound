@@ -1,0 +1,91 @@
+/// Scrolling by dragging: what is held near the left or the right edge of the timeline or the piano roll
+/// pulls the view along, for as long as it is held there.
+namespace daw
+
+/// What hears the pointer during a drag.
+@derive(Copy, Eq)
+pub enum DragOver { Lane { track: u64 }, TakeLane { track: u64, take: Option<u64> }, Auto { track: u64, lane: u64 }, Loop, Ruler, Grid, Velocity }
+
+/// Where the pointer was last during a drag. The view scrolls while it is left of `left` or right of
+/// `right`. Those begin where it was pressed if that was near an edge, so that taking hold of something
+/// there does not scroll, and go to `PULL_W` from the edge as the pointer moves away from it.
+@derive(Copy)
+pub struct EdgeHold { over: DragOver, p: Pointer, left: f32, right: f32, last_ms: u64 }
+
+/// How near an edge scrolling begins, in points.
+pub const PULL_W: f32 = 40.0
+/// Points per second where it begins, and what each further `PULL_W` adds, up to three of them.
+priv const SLOWEST: f32 = 80.0
+priv const FASTER: f32 = 600.0
+
+/// The pointer event a message brings, if it is one on something that can scroll sideways.
+pub fn drag_over(m: Msg) -> Option<(DragOver, Pointer)> {
+    match m {
+        .Arrange(.Lane { track, p }) => .Some((.Lane { track }, p))
+        .Arrange(.TakeLane { track, take, p }) => .Some((.TakeLane { track, take }, p))
+        .Arrange(.LoopStrip { p }) => .Some((.Loop, p))
+        .Arrange(.Ruler { p }) => .Some((.Ruler, p))
+        .Auto(.Auto { track, lane, p }) => .Some((.Auto { track, lane }, p))
+        .Roll(.Grid { p }) => .Some((.Grid, p))
+        .Roll(.Velocity { p }) => .Some((.Velocity, p))
+        _ => .None
+    }
+}
+
+priv fn message_of(over: DragOver, p: Pointer) -> Msg {
+    match over {
+        .Lane { track } => .Arrange(.Lane { track, p })
+        .TakeLane { track, take } => .Arrange(.TakeLane { track, take, p })
+        .Loop => .Arrange(.LoopStrip { p })
+        .Ruler => .Arrange(.Ruler { p })
+        .Auto { track, lane } => .Auto(.Auto { track, lane, p })
+        .Grid => .Roll(.Grid { p })
+        .Velocity => .Roll(.Velocity { p })
+    }
+}
+
+priv fn State.in_roll(_s: State, over: DragOver) -> bool { over == .Grid || over == .Velocity }
+
+/// Notes where the pointer is, after what it did there.
+pub fn hold_edge(mut s: State, over: DragOver, p: Pointer) {
+    let w = if s.in_roll(over) { s.roll_width() } else { s.arrange.lane_w }
+    match p.kind {
+        .Down => s.arrange.edge = .Some(EdgeHold { over, p, left: std.f32.min(PULL_W, p.x - DRAG_START), right: std.f32.max(w - PULL_W, p.x + DRAG_START), last_ms: s.engine.now_ms })
+        .Move => if s.arrange.edge is .Some(e) {
+            s.arrange.edge = .Some(EdgeHold { over, p, left: std.f32.max(e.left, std.f32.min(PULL_W, p.x)), right: std.f32.min(e.right, std.f32.max(w - PULL_W, p.x)), last_ms: e.last_ms })
+        }
+        .Up => s.arrange.edge = .None
+    }
+    if s.drag is .Nothing { s.arrange.edge = .None }
+}
+
+/// How fast the view goes, in points per second. Below 0 it goes to the left.
+priv fn edge_speed(e: EdgeHold) -> f32 {
+    let out = if e.p.x < e.left { e.p.x - e.left } else if e.p.x > e.right { e.p.x - e.right } else { return 0.0 }
+    let speed = SLOWEST + FASTER * std.f32.min(out.abs() / PULL_W, 3.0)
+    if out < 0.0 { -speed } else { speed }
+}
+
+/// Scrolls if something is held at an edge, for the time since the last tick. Returns the pointer event
+/// that takes what is dragged along, or nothing if the view stayed.
+pub fn pull_edge(mut s: State) -> Option<Msg> {
+    let .Some(e) = s.arrange.edge else { return .None }
+    // A press on nothing becomes a swipe with its first move. The others go up and down only.
+    if s.drag is .Nothing { s.arrange.edge = .None }
+    if s.drag is .Nothing | .Clear { .. } | .Bend { .. } | .Head { .. } | .ShiftVelocity { .. } { return .None }
+    // Ticks may have paused, and then the view must not leap.
+    let ms = std.num.min(s.engine.now_ms.saturating_sub(e.last_ms), 50)
+    s.arrange.edge = .Some(EdgeHold { last_ms: s.engine.now_ms, ..e })
+    let by = edge_speed(e) * ms.to_f32() / 1000.0
+    if by == 0.0 { return .None }
+    if s.in_roll(e.over) {
+        let was = s.roll.view
+        scroll_roll(mut s, by, 0.0)
+        if s.roll.view == was { return .None }
+    } else {
+        let was = s.arrange.view_start
+        scroll_by(mut s, by)
+        if s.arrange.view_start == was { return .None }
+    }
+    .Some(message_of(e.over, Pointer { kind: .Move, ..e.p }))
+}

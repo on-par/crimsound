@@ -151,7 +151,7 @@ Recording over an audio clip adds a take to it, and recording with the loop on a
 
 **Import...** puts audio files (WAV, AIFF, MP3, M4A, FLAC) on the selected track at the playhead, and files dropped on a lane land where you drop them. They are copied into the project as 48 kHz WAV.
 
-Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). Pinch or Cmd+wheel zooms around the pointer.
+Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). Pinch or Cmd+wheel zooms around the pointer. Hold what you drag near the left or right edge, or beyond it, and the view scrolls along, faster the further out; the piano roll does the same.
 
 ## Tracks
 

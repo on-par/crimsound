@@ -1,0 +1,124 @@
+/// The rack's modulation: a chorus, a flanger or a phaser, which are one slow wave that moves one of three things. The right
+/// side's wave is a quarter round ahead of the left one's, which is what makes it wide.
+///
+/// The chorus and the flanger read a line of audio in the strip's `space`, the phaser needs none. `at` counts the frames written since
+/// the effect last started: reading further back gives silence, so starting afresh clears nothing.
+namespace daw
+
+pub const CHORUS: u32 = 0
+pub const FLANGER: u32 = 1
+pub const PHASER: u32 = 2
+pub const MODS: u32 = 3
+
+/// Frames of the line, a power of two, and floats of `space` for both sides.
+priv const MOD_RING: u64 = 4096
+pub const MOD_LEN: u64 = MOD_RING * 2
+
+/// The chorus' two voices wander around this delay by at most so much, in ms.
+priv const CHORUS_MS: f32 = 14.0
+priv const CHORUS_SWING_MS: f32 = 7.0
+/// The flanger's shortest and longest delay.
+priv const FLANGE_MS: f32 = 0.4
+priv const FLANGE_MOST_MS: f32 = 8.0
+/// The phaser's allpass stages, which leave half as many notches, and the lowest frequency they turn at and how many
+/// octaves they go up from there.
+priv const PHASER_STAGES: u64 = 6
+priv const PHASER_HZ: f32 = 220.0
+priv const PHASER_OCTAVES: f32 = 4.5
+
+/// Frames in which what goes in fades in: 20 ms.
+priv const MOD_BEGIN: f32 = 960.0
+
+/// All zero is one that has not been heard. `phase` counts rounds, from 0 to 1.
+@repr(C) @derive(Copy)
+pub struct ModState {
+    at: u64 = 0
+    phase: f64 = 0.0
+    kind: u32 = 0
+    mix: f32 = 0.0
+    depth: f32 = 0.0
+    feedback: f32 = 0.0
+    back: [f32; 2] = [0.0f32; 2]
+    stages: [f32; 12] = [0.0f32; 12]
+}
+
+/// Where the wave is, from 0 to 1.
+@inline
+priv fn mod_wave(phase: f64) -> f32 { 0.5 - 0.5 * std.f32.cos((phase - std.f64.floor(phase)).to_f32() * std.f32.TAU) }
+
+/// The line `back` frames ago, by a cubic through four frames, which keeps the highs that a straight line would take off.
+@inline
+priv fn ModState.read(s: ModState, line: [f32], side: u64, back: f32) -> f32 {
+    let whole = back.to_u64()
+    let part = back - whole.to_f32()
+    let near: [f32; 4] = [0.0f32; 4]
+    for k in 0..4u64 {
+        let far = whole + k - 1
+        near[k] = if far >= s.at { 0.0 } else { line[((s.at - far) & (MOD_RING - 1)) * 2 + side] }
+    }
+    near[1] + 0.5 * part * (near[2] - near[0] + part * (2.0 * near[0] - 5.0 * near[1] + 4.0 * near[2] - near[3] + part * (3.0 * (near[1] - near[2]) + near[3] - near[0])))
+}
+
+/// The frequency at which the phaser's stages turn by a quarter round.
+pub fn phaser_hz(depth: f32, wave: f32) -> f32 { PHASER_HZ * std.f32.pow(2.0, PHASER_OCTAVES * (0.5 + (wave - 0.5) * depth)) }
+
+/// `line` holds `MOD_LEN` floats of its own.
+priv fn run_mod(mut s: ModState, rack: RackParams, mut line: [f32], mut l: [f32], mut r: [f32]) {
+    let p = rack.fx.mod
+    if !p.on && s.mix < 0.0001 {
+        s = ModState {}
+        return
+    }
+    // Another kind waits until the one before has faded out.
+    if s.at > 0 && s.kind != p.kind && s.mix < 0.001 { s = ModState { phase: s.phase } }
+    if s.at == 0 {
+        s.kind = p.kind
+        s.depth = p.depth
+        s.feedback = p.feedback
+    }
+    let mix = if p.on && s.kind == p.kind { p.mix } else { 0.0 }
+    let step = (if rack.mod_hz > 0.0 { rack.mod_hz } else { p.rate_hz }).to_f64() / SAMPLE_RATE
+    let ms = SAMPLE_RATE.to_f32() / 1000.0
+    for i in 0..l.len() {
+        s.mix += (mix - s.mix) * EASE
+        s.depth += (p.depth - s.depth) * EASE
+        s.feedback += (p.feedback - s.feedback) * EASE
+        s.phase += step
+        if s.phase >= 1.0 { s.phase -= std.f64.floor(s.phase) }
+        // What goes round makes it louder, the more so the closer to 1 it is.
+        let round = s.feedback * s.feedback
+        let even = std.f32.sqrt(1.0 - if s.kind == CHORUS { round * 0.5 } else { round })
+        let wet: [f32; 2] = [0.0f32; 2]
+        s.at += 1
+        // The line begins from silence: without this, a voice that reaches its first frame would click.
+        let begun = std.f32.min(s.at.to_f32() / MOD_BEGIN, 1.0)
+        for side in 0..2u64 {
+            let turn = s.phase + if side == 0 { 0.0 } else { 0.25 }
+            let x = (if side == 0 { l[i] } else { r[i] }) * begun + s.back[side] * s.feedback
+            if s.kind == PHASER {
+                let g = std.f32.tan(std.f32.PI * phaser_hz(s.depth, mod_wave(turn)) / SAMPLE_RATE.to_f32())
+                let a = (g - 1.0) / (g + 1.0)
+                for k in 0..PHASER_STAGES {
+                    let n = side * PHASER_STAGES + k
+                    let y = a * x + s.stages[n]
+                    s.stages[n] = x - a * y
+                    x = y
+                }
+                wet[side] = x
+            } else {
+                line[(s.at & (MOD_RING - 1)) * 2 + side] = x
+                if s.kind == FLANGER {
+                    wet[side] = s.read(line, side, (FLANGE_MS + (FLANGE_MOST_MS - FLANGE_MS) * s.depth * mod_wave(turn)) * ms)
+                } else {
+                    let one = s.read(line, side, (CHORUS_MS + CHORUS_SWING_MS * s.depth * (2.0 * mod_wave(turn) - 1.0)) * ms)
+                    let two = s.read(line, side, (CHORUS_MS * 1.35 + CHORUS_SWING_MS * s.depth * (2.0 * mod_wave(turn + 0.5) - 1.0)) * ms)
+                    wet[side] = (one + two) * 0.70710678
+                }
+            }
+            // Two voices that meet add up to more than one, so what goes round is held below it.
+            s.back[side] = if s.kind == CHORUS { wet[side] * 0.70710678 } else { wet[side] }
+        }
+        l[i] = std.f32.lerp(l[i], wet[0] * even, s.mix)
+        r[i] = std.f32.lerp(r[i], wet[1] * even, s.mix)
+    }
+}

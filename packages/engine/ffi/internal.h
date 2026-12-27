@@ -34,6 +34,8 @@ float daw_dsp_strip(void *state, const void *params, float tempo, float *space, 
                     float *l, size_t l_len, float *r, size_t r_len, float *scope, size_t scope_len);
 // What the tuning in a rack hears and the note it moves that to, as MIDI notes, or 0. On the audio thread.
 void daw_dsp_pitch(const void *state, float *pitch, float *note);
+// The most that the gate and the de-esser took away in the last call of daw_dsp_strip, in dB. On the audio thread.
+void daw_dsp_dynamics(const void *state, float *gate, float *ess);
 // packages/dsp/tune.blood: the delay a rack's settings cause, if it has its `space`.
 uint32_t daw_dsp_latency(const void *params);
 

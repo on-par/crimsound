@@ -124,9 +124,12 @@ Clock clock_behind(const Clock *c, uint32_t lag) {
 // the frame.
 uint32_t engine_chunk(const Clock *c, uint32_t n) {
     const Plan *plan = plan_now();
-    const uint32_t lags[] = {plan->tracks, plan->groups, plan->returns, plan->master, plan->total};
-    for (int i = 0; i < 5; i++)
-        if (lags[i] > c->since && lags[i] - c->since < n) n = (uint32_t)(lags[i] - c->since);
+    const uint32_t lags[] = {plan->returns, plan->master, plan->total};
+    for (uint32_t i = 0; i < 3 + 2 * plan->stage_count; i++) {
+        const Stage *s = &plan->stages[i < 3 ? 0 : (i - 3) / 2];
+        uint32_t lag = i < 3 ? lags[i] : i % 2 ? s->at_tracks : s->at_groups;
+        if (lag > c->since && lag - c->since < n) n = (uint32_t)(lag - c->since);
+    }
     return n;
 }
 
@@ -358,6 +361,7 @@ int32_t daw_audio_prepare(const DawSizes *sizes) {
     int32_t st = midi_init(sizes->synth, sizes->synth_params);
     if (st == 0) st = buses_init(sizes->strip, sizes->strip_params, sizes->space_floats);
     if (st == 0) st = master_init(sizes);
+    if (st == 0) plan_update();
     return st;
 }
 

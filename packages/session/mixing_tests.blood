@@ -1,0 +1,105 @@
+namespace daw
+
+/// The text with a strip changed.
+priv fn mixed(text: str, bus: u64, change: |mut Track, mut LimiterParams| -> ()) -> str fails { std.Malformed, std.json.Bad, Newer } {
+    let s = session_of(read_project(text)?)
+    let t = s.strip(bus).to_owned()
+    let limiter = s.limiter
+    change(mut t, mut limiter)
+    with_strip(text, bus, t, limiter)?
+}
+
+priv fn with_mute(text: str, track: u64, mute: bool) -> str fails { std.Malformed, std.json.Bad, Newer } { mixed(text, track) { mut t, mut _l => t.mute = mute }? }
+
+test "muting a track changes one word of a project, and muting it back none" {
+    let text = saved()
+    for track in 0..3 {
+        let was = read_project(text)?.tracks[track].mute
+        let now = with_mute(text, track, !was)?
+        assert read_project(now)?.tracks[track].mute == !was
+        // The same up to that word, and after it.
+        let same = std.bytes.common_prefix_len(std.bytes.of_str(text).view_of(), std.bytes.of_str(now).view_of())
+        assert now[0..same].ends_with("\"mute\":")
+        assert now[same + (if was { 5 } else { 4 })..now.len()] == text[same + (if was { 4 } else { 5 })..text.len()]
+        assert with_mute(now, track, was)? == text
+    }
+}
+
+test "muting keeps what is not in a session, and what this code does not know" {
+    // Laid out by hand, with fields of others, numbers in other forms, letters beyond ASCII, and an older version.
+    let more = "\"clips\" : [ ],\n \"record_offset_ms\":3.50, \"loop_merge\":true,\"snap\":\"1/16\", \"roll\":{\"grid\":480,\"new\":[1,{\"mute\":false}]},\"export\":{\"bits\":16},\n\"from_later\":{\"tracks\":[{\"mute\":false}]},\"note\":\"R\\u00fcckkopplung – ü \\\"mute\\\":false\""
+    for version in 1..8 {
+        let text = small(version, more)
+        let now = with_mute(text, 1, true)?
+        let p = read_project(now)?
+        assert !p.tracks[0].mute && p.tracks[1].mute && p.version == version
+        assert p.record_offset_ms == 3.5 && p.loop_merge && p.snap == "1/16" && p.roll.grid == 480 && p.export.bits == 16
+        assert now.contains(more)
+        assert now.len() == text.len() - 1
+        assert with_mute(now, 1, false)? == text
+    }
+}
+
+test "a file that names a track's mute twice is not changed on a guess" {
+    let text = small(7, "\"clips\":[]").replace("\"mute\":false", "\"mute\":false,\"mute\":false")
+    let done = try { read_project(with_mute(text, 0, true)?)?.tracks[0].mute } catch { _ => true }
+    assert done
+}
+
+test "every setting of a mixer is written, in every kind of strip, and nothing else changes" {
+    let text = saved()
+    for bus in session_of(read_project(text)?).buses() {
+        let now = mixed(text, bus) { mut t, mut l =>
+            t.db = -7.5
+            t.pan = 0.25
+            if bus != MASTER_BUS { t.solo = !t.solo }
+            for x in mut t.sends { x.db = -11.0 }
+            t.fx.eq.mid_db = 2.5
+            t.fx.reverb.on = !t.fx.reverb.on
+            t.fx.room.kind = HALL
+            if t.is_midi() { t.synth = preset(20) }
+            if bus == MASTER_BUS { l.drive_db = 3.5 }
+        }?
+        let s = session_of(read_project(now)?)
+        let t = s.strip(bus)
+        assert t.db == -7.5 && t.pan == 0.25 && t.fx.eq.mid_db == 2.5 && t.fx.room.kind == HALL
+        for x in t.sends { assert x.db == -11.0 }
+        if t.is_midi() { assert t.synth.preset() == .Some(20) }
+        if bus == MASTER_BUS { assert s.limiter.drive_db == 3.5 }
+        // What the strips hold besides, and the other strips.
+        let back = session_of(read_project(text)?)
+        s.set_mix(bus, back.strip(bus), back.limiter)
+        assert write_project(project_of(s)) == write_project(project_of(back))
+    }
+}
+
+test "settings that a file does not have yet are added" {
+    let text = small(7, "\"clips\":[],\"from_later\":{\"fx\":1}")
+    let now = mixed(text, 1) { mut t, mut _l =>
+        t.fx.comp.on = true
+        t.fx.comp.ratio = 3.0
+    }?
+    let p = read_project(now)?
+    assert p.tracks[1].fx.comp.on && p.tracks[1].fx.comp.ratio == 3.0 && !p.tracks[0].fx.comp.on
+    assert now.contains("\"from_later\":{\"fx\":1}")
+    let master = mixed(text, MASTER_BUS) { mut _t, mut l => l.on = true }?
+    assert read_project(master)?.limiter.on
+}
+
+test "a rack in the old form gets the present one when it is changed, and not before" {
+    // The size alone set the decay then.
+    let text = small(7, "\"clips\":[]").replace("\"mute\":false", "\"mute\":false,\"fx\":{\"reverb\":{\"on\":true,\"size\":0.9}}")
+    let was = session_of(read_project(text)?).tracks[0].fx.room.decay_s
+    let muted = with_mute(text, 0, true)?
+    assert muted.contains("\"size\":0.9") && read_project(muted)?.tracks[0].rack == 0
+    let now = mixed(text, 0) { mut t, mut _l => t.fx.reverb.mix = 0.5 }?
+    assert read_project(now)?.tracks[0].rack == RACK_FORM
+    let fx = session_of(read_project(now)?).tracks[0].fx
+    assert fx.reverb.mix == 0.5 && fx.room.decay_s == was
+}
+
+test "a project says a newer version only when it holds what needs it" {
+    let text = small(7, "\"clips\":[]")
+    assert read_project(mixed(text, 0) { mut t, mut _l => t.fx.reverb.on = true }?)?.version == 7
+    assert read_project(mixed(text, 0) { mut t, mut _l => t.fx.amp.on = true }?)?.version == AMP_VERSION
+}

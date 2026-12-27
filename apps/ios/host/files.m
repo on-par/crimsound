@@ -4,8 +4,8 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // As in src/files/files.blood, where they are explained.
-enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version, Folder };
-enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved };
+enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version, Folder, Named };
+enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved, Share, Leave, AskName };
 
 static NSString *const Bookmark = @"project.bookmark", *const Name = @"project.name";
 
@@ -129,6 +129,9 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
         case Copy: [self copy:b name:parts[0] files:[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]]; break;
         case Draft: [self keep:b]; break;
         case Resolved: [self resolve]; break;
+        case Share: [self share:text]; break;
+        case Leave: [self leave]; break;
+        case AskName: [self askName:parts]; break;
     }
 }
 
@@ -154,6 +157,32 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
             [self tell:Answered a:(int32_t)i - 2 text:nil];
         }]];
     }
+    [self show:alert];
+}
+
+- (void)askName:(NSArray<NSString *> *)parts {
+    if (parts.count < 4) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:parts[0] message:parts[1] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = parts[2];
+        field.autocapitalizationType = UITextAutocapitalizationTypeWords;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.accessibilityLabel = @"Name";
+    }];
+    __weak UIAlertController *asked = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        (void)action;
+        [self tell:Cancelled a:0 text:nil];
+    }]];
+    UIAlertAction *go = [UIAlertAction actionWithTitle:parts[3] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        (void)action;
+        NSString *name = asked.textFields.firstObject.text;
+        // Folder names end at 255 bytes, and a provider may add to them.
+        while ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 200) name = [name substringToIndex:[name rangeOfComposedCharacterSequenceAtIndex:name.length - 1].location];
+        [self tell:Named a:0 text:utf8(name.length ? name : parts[2])];
+    }];
+    [alert addAction:go];
+    alert.preferredAction = go;
     [self show:alert];
 }
 
@@ -242,6 +271,20 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
     [self work:^{ [self findVersion:url]; }];
 }
 
+/// The example is open now, and changes to it must not end up in the folder before.
+- (void)leave {
+    [self stopOpening];
+    [_fetching cancel];
+    _fetching = nil;
+    [_before removeAllObjects];
+    _place = _looking = nil;
+}
+
+- (void)share:(NSString *)path {
+    UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    [self show:sheet];
+}
+
 - (void)tellFolder { [self tell:Folder a:0 text:utf8(_place.url.path)]; }
 
 /// Two devices that save while offline each keep their own: iCloud shows one, and holds on to the other.
@@ -315,7 +358,7 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
         NSURL *folder = [[manager.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES] URLByAppendingPathComponent:name isDirectory:YES];
         BOOL reachable = [place.url checkResourceIsReachableAndReturnError:NULL];
         NSError *error = nil;
-        if (!folder_copy(reachable ? place.url : nil, text, files, folder, &error)) { [self tell:Failed a:0 text:reason(error)]; return; }
+        if (!folder_copy(place ? (reachable ? place.url : nil) : player_project().URLByDeletingLastPathComponent, text, files, folder, &error)) { [self tell:Failed a:0 text:reason(error)]; return; }
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_copy = folder;
             UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[folder] asCopy:NO];

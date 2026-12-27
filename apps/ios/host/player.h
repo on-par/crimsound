@@ -20,4 +20,6 @@ void crimsound_player_set_end(uint64_t frame);
 void crimsound_player_poll(DawStatus *out); // instead of daw_audio_poll
 // The folder of the project the app opens with, and in the simulator a file to export it to. Their lengths, 0 for none.
 int64_t crimsound_player_folder(uint8_t *out, size_t cap);
+// A place for the mix to be shared, for a project of this name. One that was there before is gone.
+int64_t crimsound_player_mix_path(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap);
 int64_t crimsound_player_export(uint8_t *out, size_t cap);

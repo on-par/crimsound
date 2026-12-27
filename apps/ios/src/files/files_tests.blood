@@ -231,3 +231,78 @@ test "the other version of two offline ones becomes a project of its own" {
     hear(mut a, COPIED)
     assert asked(mut a) == [ASK, COPY, RESOLVED] && a.files.name == "Song"
 }
+
+test "a new project is named, put somewhere and opened, and the one before stays until then" {
+    let a = opened_song()
+    let _ = asked(mut a)
+    update_files(mut a, .New)
+    assert a.files.step == .Naming && asked(mut a) == [NAME]
+    hear(mut a, CANCELLED)
+    assert a.files.step == .Idle && a.files.name == "Song"
+    update_files(mut a, .New)
+    let _ = asked(mut a)
+    hear(mut a, NAMED, 0, "Night Drive")
+    assert a.files.wishes[0].a == "Night Drive" && a.files.name == "Song" && a.files.text == text_of("Voice")
+    let made = a.files.wishes[0].b.clone()
+    assert asked(mut a) == [COPY]
+    hear(mut a, COPIED)
+    assert asked(mut a) == [OPEN_COPY]
+    hear(mut a, OPENED, 0, "Night Drive\0$made")
+    assert a.files.name == "Night Drive" && !a.files.edited && a.player.session.tracks.len() == daw.Session.new().tracks.len()
+    assert a.player.session.clips.is_empty() && asked(mut a) == [DRAFT, ACCEPT]
+    // It can be mixed and saved like any other.
+    update_files(mut a, .Mute { track: 0 })
+    assert a.files.edited && daw.read_project(a.files.text)?.tracks[0].mute
+}
+
+test "a new project asks about unsaved changes, and saves them before" {
+    let a = opened_song()
+    update_files(mut a, .Mute { track: 0 })
+    let _ = asked(mut a)
+    update_files(mut a, .New)
+    assert asked(mut a) == [ASK]
+    hear(mut a, ANSWERED, 2)
+    assert asked(mut a).is_empty() && a.files.edited
+    update_files(mut a, .New)
+    hear(mut a, ANSWERED, 0)
+    hear(mut a, THERE, 1, text_of("Voice"))
+    let _ = asked(mut a)
+    hear(mut a, WRITTEN)
+    assert !a.files.edited && asked(mut a).contains(NAME)
+    // Not saved, but the new one is given up: the change is still there.
+    hear(mut a, CANCELLED)
+    update_files(mut a, .Mute { track: 0 })
+    update_files(mut a, .New)
+    hear(mut a, ANSWERED, 1)
+    hear(mut a, NAMED, 0, "X")
+    hear(mut a, CANCELLED)
+    assert a.files.name == "Song" && a.files.edited
+}
+
+test "a mixed demo is saved as a project, and then the new one is begun" {
+    let a = open_project(text_of("Example"))
+    hear(mut a, STARTED, 0)
+    a.play_from("")
+    update_files(mut a, .Mute { track: 0 })
+    update_files(mut a, .New)
+    hear(mut a, ANSWERED, 0)
+    let text = a.files.text.clone()
+    hear(mut a, COPIED)
+    let _ = asked(mut a)
+    hear(mut a, OPENED, 0, "$EXAMPLE\0$text")
+    assert a.files.name == EXAMPLE && a.files.step == .Naming && asked(mut a).contains(NAME)
+    // Given up while saving it, nothing goes on by itself later.
+    let b = open_project(text_of("Example"))
+    hear(mut b, STARTED, 0)
+    b.play_from("")
+    update_files(mut b, .Mute { track: 0 })
+    update_files(mut b, .New)
+    hear(mut b, ANSWERED, 0)
+    hear(mut b, CANCELLED)
+    assert !b.files.next_after && b.files.edited
+}
+
+test "what is typed becomes a name a folder can have" {
+    assert folder_name("  Night Drive ") == "Night Drive" && folder_name("a/b:c") == "a-b-c"
+    assert folder_name("") == "New Project" && folder_name(" .. ") == "New Project" && folder_name(".Äther") == "Äther"
+}

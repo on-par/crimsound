@@ -55,6 +55,7 @@ int32_t crimsound_player_play(void) { daw_audio_play(); return 0; }
 void crimsound_player_set_end(uint64_t frame) { (void)frame; }
 void crimsound_player_poll(DawStatus *out) { daw_audio_poll(out); }
 int64_t crimsound_player_folder(uint8_t *out, size_t cap) { (void)out, (void)cap; return 0; }
+int64_t crimsound_player_mix_path(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) { (void)name, (void)name_len, (void)out, (void)cap; return 0; }
 int64_t crimsound_player_export(uint8_t *out, size_t cap) { (void)out, (void)cap; return 0; }
 
 // For the tests, in ../src/player/joins_tests.blood and groups_tests.blood.

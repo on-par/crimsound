@@ -191,7 +191,7 @@ A built-in program that writes a plan is given its text and nothing else: as few
 ## Limits
 
 - 4/4 only, as the rest of the app. Tempo changes jump.
-- 32 parts a plan, 512 bars a part, 4 minutes for an answer, 8 step by step.
+- 96 parts a plan, 512 bars a part, 4 minutes for an answer, 8 step by step.
 
 ## Songwriting on Mac
 

@@ -1,0 +1,141 @@
+/// The menu of a right click, as `update` does what its rows say.
+namespace daw
+
+priv extern service MenuBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// Tracks A to D, the last a MIDI track, and B and C in a group.
+priv fn four() -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let s = State.new()
+    s.session.tracks = [new_track(.Audio, 1, 2), new_track(.Audio, 2, 2), new_track(.Audio, 3, 2), new_track(.Midi, 1, 2)]
+    let names: [str; 4] = ["A", "B", "C", "D"]
+    for i in 0..4 { s.session.tracks[i].name = names[i].clone() }
+    number_tracks(mut s.session)
+    s.window_h = 1000.0
+    forget_history(mut s)
+    select_track(mut s, 1)
+    pick_track(mut s, 2, true, false)
+    update(mut s, .Tracks(.Group))
+    select_track(mut s, 0)
+    s
+}
+
+priv fn right(mut s: State, bus: u64) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Menu(.OpenMenu { kind: .Strip { bus }, at: ui.Rect.new(300.0, 900.0, 0.0, 0.0) }))
+}
+
+priv fn texts(s: State) -> Vec<str> { if s.menu is .Some(m) { [r.text.clone() for r in s.menu_rows(m.kind)] } else { [] } }
+
+/// Chooses a row, which has to be there and on.
+priv fn take_row(mut s: State, text: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(m) = s.menu else { assert false; return }
+    for r in s.menu_rows(m.kind) { if r.text == text { assert !r.off; update(mut s, r.msg.clone()); return } }
+    assert false
+}
+
+test "the menu is about the row that was clicked, not the one that was selected" {
+    provide { std.sys.Host, Audio, MenuBench } {
+        assert MenuBench.prepare(engine_sizes()) == 0
+        let s = four()
+        right(mut s, 3)
+        assert s.selected_track == 3 && s.focus == 3 && s.menu_open(.Strip { bus: 3 })
+        take_row(mut s, "Rename Track")
+        assert s.menu.is_none() && s.arrange.rename is .Some(r) && r.bus == 3
+        update(mut s, .Tracks(.TypeName { text: "Keys" }))
+        update(mut s, .Tracks(.EndRename { keep: true }))
+        assert s.session.tracks[3].name == "Keys"
+        right(mut s, GROUP_BUS)
+        assert s.focus == GROUP_BUS
+        take_row(mut s, "Rename Group")
+        update(mut s, .Tracks(.TypeName { text: "Drums" }))
+        // A right click elsewhere keeps what was typed, as a click does.
+        right(mut s, 0)
+        assert s.session.groups[0].name == "Drums" && s.arrange.rename.is_none() && s.selected_track == 0
+        take_row(mut s, "Mute")
+        assert s.session.tracks[0].mute && !s.session.tracks[3].mute
+        assert s.history.undo_names[s.history.undo_names.len() - 1] == "Mute"
+        // A track of the group that is in the inspector is clicked by itself.
+        right(mut s, GROUP_BUS)
+        right(mut s, 2)
+        assert s.chosen_tracks() == [2] && s.focus == 2
+        // One that is gone opens nothing.
+        right(mut s, GROUP_BUS + 1)
+        right(mut s, 9)
+        assert s.menu.is_none()
+    }
+}
+
+test "each kind of row has its own settings" {
+    provide { std.sys.Host, Audio, MenuBench } {
+        assert MenuBench.prepare(engine_sizes()) == 0
+        let s = four()
+        right(mut s, 0)
+        let audio = texts(s)
+        assert audio.contains("Input") && audio.contains("Monitor") && audio.contains("Show Takes") && !audio.contains("MIDI Input") && !audio.contains("Straight to Master")
+        take_row(mut s, "Monitor")
+        assert s.menu_open(.TrackMonitor { track: 0 }) && texts(s) == ["Off", "Auto", "On"]
+        // It stays where the click was.
+        assert s.menu is .Some(m) && m.at == ui.Rect.new(300.0, 900.0, 0.0, 0.0)
+        take_row(mut s, "On")
+        assert s.session.tracks[0].monitor == .On && s.menu.is_none()
+        right(mut s, 3)
+        let midi = texts(s)
+        assert midi.contains("MIDI Input") && midi.contains("MIDI Channel") && !midi.contains("Input") && !midi.contains("Show Takes")
+        right(mut s, 1)
+        take_row(mut s, "Straight to Master")
+        assert s.session.tracks[1].direct
+        right(mut s, 3)
+        take_row(mut s, "Group")
+        take_row(mut s, "Group 1")
+        assert s.session.members(0) == [1, 2, 3]
+        right(mut s, GROUP_BUS)
+        let group = texts(s)
+        assert group.contains("Fold Group") && group.contains("Move Group Up") && group[group.len() - 1] == "Delete Group and Its Tracks" && !group.contains("Input") && !group.contains("Duplicate Track") && !group.contains("Show in Inspector")
+        s.show_inspector = false
+        take_row(mut s, "Show in Inspector")
+        assert s.show_inspector && s.focus == GROUP_BUS
+        right(mut s, GROUP_BUS)
+        take_row(mut s, "Ungroup Tracks")
+        assert s.session.groups.is_empty()
+    }
+}
+
+test "several selected tracks stay selected, and the menu has what acts on all" {
+    provide { std.sys.Host, Audio, MenuBench } {
+        assert MenuBench.prepare(engine_sizes()) == 0
+        let s = four()
+        pick_track(mut s, 3, true, false)
+        right(mut s, 0)
+        assert s.chosen_tracks() == [0, 3] && s.selected_track == 0 && s.focus == 0
+        assert texts(s) == ["Mute", "Solo", "Group", "Delete 2 Tracks"]
+        take_row(mut s, "Solo")
+        assert s.session.tracks[0].solo && s.session.tracks[3].solo && !s.session.tracks[1].solo
+        right(mut s, 0)
+        take_row(mut s, "Group")
+        take_row(mut s, "New group")
+        assert s.session.groups.len() == 2 && s.session.members(1).len() == 2
+        // A click beside them is about that one only.
+        select_track(mut s, 0)
+        pick_track(mut s, 1, true, false)
+        right(mut s, 3)
+        assert s.chosen_tracks() == [3]
+    }
+}
+
+test "what cannot be done now is grey, and the arrow keys pass over it" {
+    provide { std.sys.Host, Audio, MenuBench } {
+        assert MenuBench.prepare(engine_sizes()) == 0
+        let s = four()
+        right(mut s, 0)
+        let rows = s.menu_rows(.Strip { bus: 0 })
+        assert rows[2].text == "Move Track Up" && rows[2].off && !rows[3].off
+        update(mut s, .Menu(.StepMenu { by: 1 }))
+        update(mut s, .Menu(.StepMenu { by: 1 }))
+        assert s.menu is .Some(m) && m.row == 3
+        update(mut s, .Menu(.StepMenu { by: -1 }))
+        assert s.menu is .Some(k) && k.row == 1
+        // The commands of the menu bar and the keys still wait for it.
+        assert !s.can(.Mute) && s.applies(.Mute)
+    }
+}

@@ -348,6 +348,8 @@ Say or type what you want to hear, and it is written as MIDI notes on tracks: "f
 - a program of your own, described in a file. You see all that it runs before it does.
 - **No model**: simple phrases only, such as "play Am F C G on strings", "a house beat for 8 bars" or "tempo 96".
 
+**A whole song.** Ask for one, as in "write a whole song: a sad indie ballad in A minor, about three minutes", and you get an outline first: its sections with their length, energy, instruments and chords. Change it on the page or in words, then press **Compose It**. It is written section by section, each fitting what is there, then the transitions and a rough mix. **Stop** keeps what is written, and **Go On** writes the rest, also after the project was closed. "Undo the bridge" takes back that section alone. This takes ten or more requests to whoever composes: **Settings > Compose** limits the requests and minutes.
+
 "Play", "stop", "undo", "loop bars 3 to 6", "mute the bass" and the like are done at once, whoever composes.
 
 When a composition is done, a green message over the timeline says so, with a button to play it. It does not play by itself, unless you say so, as in "a house beat, and play it", or turn on **Play what was composed as soon as it is done** in **Settings > Compose**.

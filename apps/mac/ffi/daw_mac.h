@@ -214,6 +214,15 @@ void daw_plugin_param_set(uint32_t bus, uint32_t slot, uint32_t id, float value)
 // Hands over what was moved in plugin editors since the previous call.
 uint64_t daw_plugin_take_edits(DawPluginEdit *out, size_t cap);
 
+// The output devices, by index, and a number that changes whenever one comes or goes or another one is in use. Names are
+// given as daw_plugin_text gives texts, or -1. DAW_LIVE asks for the name of the one in use.
+uint32_t daw_audio_output_setup(void);
+int64_t daw_audio_output_name(uint32_t ix, uint8_t *out, size_t cap);
+uint32_t daw_audio_output_channels(uint32_t ix);
+// Plays to a device by name, the left side on its channel `left` from 0 and the right on the next, or with an empty
+// name to the system's default. That is also used while the device is not connected.
+int32_t daw_audio_output_choose(const uint8_t *name, size_t len, uint32_t left);
+
 // The input devices, by index, and a number that changes whenever one comes or goes. Names are given as
 // daw_plugin_text gives texts, or -1. DAW_LIVE asks for the name and the channels of the one that is
 // chosen, -1 and 0 if it is not connected.

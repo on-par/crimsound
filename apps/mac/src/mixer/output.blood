@@ -1,0 +1,89 @@
+/// Where the master is played: which output devices there are, and the one that is chosen.
+namespace daw
+
+/// A connected device with outputs.
+pub struct OutputDevice { name: str, channels: u32 }
+
+/// The connected output devices, the shim's count of changes they belong to, and the name of the one in use, "" if
+/// none is.
+pub struct Output {
+    devices: Vec<OutputDevice> = []
+    setup: u32 = 0
+    used: str = ""
+}
+
+/// The chosen device is connected, or it is the system's default.
+pub fn State.output_there(s: State) -> bool {
+    if s.settings.output_device == "" { return true }
+    for d in s.output.devices { if d.name == s.settings.output_device { return true } }
+    false
+}
+
+/// The first channels of a device's stereo pairs. One with a single channel is played to as it is.
+pub fn OutputDevice.pairs(d: OutputDevice) -> Vec<u32> { [p * 2 for p in 0..std.num.max(d.channels / 2, 1)] }
+
+/// A device, and which of its outputs if it has more than a pair: "Scarlett, outputs 3/4".
+pub fn output_text(name: str, channels: u32, left: u32) -> str { if channels > 2 { "$name, outputs ${left + 1}/${left + 2}" } else { name.clone() } }
+
+/// The pair of a device that is played to. Set up otherwise, it may lack the one that was chosen.
+pub fn State.output_left(s: State, d: OutputDevice) -> u32 { if s.settings.output_left + 1 < d.channels { s.settings.output_left } else { 0 } }
+
+/// What is chosen, in the words of the button that opens the list.
+pub fn State.output_choice(s: State) -> str {
+    let own = s.settings.output_device
+    if own == "" { return if s.output.used == "" { "System default" } else { "System default: ${s.output.used}" } }
+    for d in s.output.devices { if d.name == own { return output_text(own, d.channels, s.output_left(d)) } }
+    "$own (not connected)"
+}
+
+/// The button that shows the output and opens the list. It turns amber while something else is played to, or nothing.
+pub fn output_dropdown(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    dropdown(s, mut v, "output", "Output device", s.output_choice(), !s.output_there() || s.engine.output_status != 0, w, h, .Output)
+}
+
+/// The same for the narrow strip of the master, which has no room for more than the device's name.
+pub fn output_strip(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let own = s.settings.output_device
+    dropdown(s, mut v, "output", "Output device", if own == "" { "Default" } else { own.clone() }, !s.output_there() || s.engine.output_status != 0, w, h, .Output)
+}
+
+/// A device's name, empty if it cannot be shown, or nothing without such a device.
+priv fn output_name(ix: u32, mut room: Vec<u8>) -> Option<str> needs { Audio } {
+    let n = Audio.output_name(ix, mut room.items.slice_mut(0, 256))
+    if n < 0 { return .None }
+    .Some(if n <= 256 { std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "" } else { "" })
+}
+
+/// Learns which devices there are after one has come or gone, and tells if the chosen one has.
+pub fn read_outputs(mut s: State) needs { Audio } {
+    let setup = Audio.output_setup()
+    if setup == s.output.setup { return }
+    let first = s.output.setup == 0
+    let was = s.output_there()
+    s.output.setup = setup
+    s.output.devices.clear()
+    let room = Vec.filled<u8>(256, 0)
+    let ix: u32 = 0
+    loop {
+        let .Some(name) = output_name(ix, mut room) else { break }
+        if name != "" { s.output.devices.push(OutputDevice { name, channels: Audio.output_channels(ix) }) }
+        ix += 1
+    }
+    s.output.used = output_name(LIVE_TRACK, mut room) ?? ""
+    let now = s.output_there()
+    if s.engine.recording != 0 || (now == was && !first) { return }
+    if !now { s.message = "${s.settings.output_device} is not connected: playing through the system's default output" }
+    else if !first { s.message = "Playing through ${s.settings.output_device} again" }
+}
+
+/// Tells the engine which device the user has chosen.
+pub fn sync_output(s: State) -> i32 needs { Audio } { Audio.output_choose(std.bytes.of_str(s.settings.output_device), s.settings.output_left) }
+
+pub fn choose_output(mut s: State, name: str, left: u32) needs { Audio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the output"; return }
+    s.settings.output_device = name.clone()
+    s.settings.output_left = left
+    let status = sync_output(s)
+    read_outputs(mut s)
+    s.message = if status != 0 { "${if name == "" { "The default output" } else { name }} could not be opened (status $status)" } else if !s.output_there() { "$name is not connected: playing through the system's default output" } else { "Playing through ${if name == "" { "the system's default output" } else { s.output_choice() }}" }
+}

@@ -46,7 +46,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/record` | Inputs, arming, monitoring, takes | `input.m`, `record.c`, `monitor.c` |
 | `apps/mac/src/synth` | The instrument's page in the rack | |
 | `apps/mac/src/rack` | The effects' controls and pictures | |
-| `apps/mac/src/mixer` | Mixer, inspector, mastering | |
+| `apps/mac/src/mixer` | Mixer, inspector, mastering, and the output device the master plays to (`output`) | |
 | `apps/mac/src/plugins` | Audio Units and VST3 in their slots | `plugins.m`, `plugin_*.m`, `vst3_*` |
 | `apps/mac/src/export` | Export and its presets | |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |

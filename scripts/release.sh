@@ -32,9 +32,6 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 if [[ -z $mac && -z $ios ]]; then mac=1 ios=1; fi
-check_version "$version"
-check_build "$build"
-build=${build:-$(next_build)}
 
 mkdir -p build/release
 RELEASE_RESULTS=$(mktemp build/release/results.XXXXXX)
@@ -42,10 +39,11 @@ RELEASE_RESULTS=$PWD/$RELEASE_RESULTS
 export RELEASE_RESULTS
 
 # Printed however it ends. The children's own lines are in between.
-mac_status=not-attempted ios_status=not-attempted
+mac_status=not-attempted ios_status=not-attempted finished=
 summary() {
     local code=$?
     trap - EXIT
+    if [[ $code -eq 0 && -z $finished ]]; then code=1; fi # bash 3.2 says 0 here when a signal ended it
     if [[ $ios_status != ok ]] && ! grep -q '^ios_testflight=' "$RELEASE_RESULTS"; then echo "ios_testflight=not-attempted" >>"$RELEASE_RESULTS"; fi
     {
         echo "release_status=$([[ $code -eq 0 ]] && echo ok || echo failed)"
@@ -71,6 +69,10 @@ if [[ -n $(git status --porcelain) ]]; then
 fi
 trap summary EXIT
 
+check_version "$version"
+check_build "$build"
+build=${build:-$(next_build)}
+
 arguments=()
 if [[ -n $version ]]; then arguments+=(--version "$version"); fi
 mac_release=(./apps/mac/scripts/release.sh --build "$build" ${arguments[@]+"${arguments[@]}"})
@@ -88,6 +90,7 @@ if [[ -n $ios ]]; then
 fi
 if [[ -n $dry ]]; then
     say "dry run: nothing was built or sent"
+    finished=1
     exit 0
 fi
 : >"$RELEASE_RESULTS" # they say it again
@@ -102,3 +105,4 @@ if [[ -n $ios ]]; then
     "${ios_release[@]}" || fail "the iPhone release failed: see above"
     ios_status=ok
 fi
+finished=1

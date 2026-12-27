@@ -1,6 +1,7 @@
 # shellcheck shell=bash disable=SC2034
 # What the release scripts share. Sourced, by macOS's bash 3.2: PROG is the script's name in its messages.
 # Nothing here asks anything or opens a window: what is missing ends the script with a message.
+{ set +x; } 2>/dev/null # `bash -x` would print the keychain's password and the key's ID
 TEAM=Q7LB49TPBS
 export PATH="$HOME/.blood/bin:$PATH" # as in the Makefile
 
@@ -35,15 +36,25 @@ next_build() {
     git rev-list --count HEAD || fail "git rev-list failed: pass a build number"
 }
 
-# The App Store Connect key from its file, unless the environment has all of it. Its values are never printed.
+# The App Store Connect key from its file, unless the environment has all of it. Lines of NAME=value, of which only these
+# three are taken. The file is not run: the shell would quote a bad line in its message, and export all the others.
 load_asc_env() {
-    local file=${CRIMSOUND_ASC_ENV:-$HOME/.appstoreconnect/ship-it.env}
+    local file=${CRIMSOUND_ASC_ENV:-$HOME/.appstoreconnect/ship-it.env} line name value
     if [[ -n ${ASC_KEY_ID:-} && -n ${ASC_ISSUER_ID:-} && -n ${ASC_KEY_PATH:-} ]]; then return; fi
     [[ -f $file ]] || return 0 # need_asc says what is missing
-    set -a
-    # shellcheck disable=SC1090
-    source "$file"
-    set +a
+    [[ -r $file ]] || fail "$file cannot be read"
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line#export }
+        name=${line%%=*} value=${line#*=}
+        case $name in ASC_KEY_ID | ASC_ISSUER_ID | ASC_KEY_PATH) ;; *) continue ;; esac
+        case $value in \"*\" | \'*\') value=${value:1:${#value}-2} ;; esac
+        case $value in
+            \~/*) value=$HOME/${value:2} ;;
+            \$HOME/*) value=$HOME/${value:6} ;;
+            \$\{HOME\}/*) value=$HOME/${value:8} ;;
+        esac
+        printf -v "$name" %s "$value"
+    done <"$file"
 }
 
 need_asc() {
@@ -81,6 +92,7 @@ unlock_keychain() {
 find_keychain() {
     local identity=$1 chain state list locked=()
     shift
+    export -n CRIMSOUND_KEYCHAIN_PASSWORD # for this script, not for the compilers it starts
     list=$(security list-keychains -d user) || fail "security list-keychains failed (status $?)"
     KEYCHAIN=
     while IFS= read -r chain; do

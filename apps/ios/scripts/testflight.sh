@@ -80,6 +80,7 @@ profile_has_certificate() {
 need_tools blood git codesign ditto plutil security xcodebuild perl osascript
 xcrun --sdk iphoneos --show-sdk-path >/dev/null || fail "Xcode has no iOS SDK (xcrun: status $?)"
 find_keychain "$identity" "${CRIMSOUND_IOS_KEYCHAIN:-$HOME/Library/Keychains/soundbuddy-build.keychain-db}"
+[[ $(security list-keychains) == *"\"$KEYCHAIN\""* ]] || warn "$KEYCHAIN is not in the search list (security list-keychains), where xcodebuild looks when it exports"
 try_signing "$identity" "$work"
 find_profile
 if [[ -n $upload ]]; then need_asc; fi

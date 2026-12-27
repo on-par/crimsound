@@ -27,17 +27,17 @@ Everything is checked before anything is built. What is missing is named, and th
 |---|---|
 | Mac | The certificate `Developer ID Application: On PAR Dev, LLC (Q7LB49TPBS)` with its key, in a keychain that is unlocked. `CRIMSOUND_SIGNING_IDENTITY` names another |
 | iPhone | The certificate `Apple Distribution: On PAR Dev, LLC (Q7LB49TPBS)` with its key. It is looked for in `~/Library/Keychains/soundbuddy-build.keychain-db`, or what `CRIMSOUND_IOS_KEYCHAIN` names, then in the other keychains of the search list. The first unlocked one is used |
-| iPhone | The provisioning profile `CrimSound iOS App Store` for `com.onpar.crimsound.companion`, in `~/Library/MobileDevice/Provisioning Profiles` |
+| iPhone | The provisioning profile `CrimSound iOS App Store` for `com.onpar.crimsound.companion`, in `~/Library/MobileDevice/Provisioning Profiles` or `~/Library/Developer/Xcode/UserData/Provisioning Profiles` |
 | iPhone, to upload | An app with the bundle ID `com.onpar.crimsound.companion` in App Store Connect. Only a person can make it there: **My Apps > +**. This is not checked beforehand: without it, the upload fails and says so, and the `.ipa` is kept |
-| Notarizing and uploading | `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_KEY_PATH`, the App Store Connect API key. If one of them is not set, they are read from `~/.appstoreconnect/ship-it.env`, or the file that `CRIMSOUND_ASC_ENV` names |
+| Notarizing and uploading | `ASC_KEY_ID`, `ASC_ISSUER_ID` and `ASC_KEY_PATH`, the App Store Connect API key. If one of them is not set, they are read from `~/.appstoreconnect/ship-it.env`, or the file that `CRIMSOUND_ASC_ENV` names: one `NAME=value` to a line. The file is not run as a script, so of variables only `~/` and `$HOME/` at the start of a value work |
 | Notarizing, instead | `APPLE_KEYCHAIN_PROFILE`, a profile stored with `xcrun notarytool store-credentials` |
-| A locked keychain | `CRIMSOUND_KEYCHAIN_PASSWORD`, used only if no unlocked keychain has the certificate. The keychain stays unlocked afterwards |
+| A locked keychain | `CRIMSOUND_KEYCHAIN_PASSWORD`, used only if no unlocked keychain has the certificate. The keychain stays unlocked afterwards, also after `--dry-run` |
 
-Xcode with the iOS SDK, Blood (`make setup`) and, for MP3 export, LAME have to be installed. The scripts never print a key, its ID or a password, and never make certificates or profiles.
+Xcode with the iOS SDK, Blood (`make setup`) and, for MP3 export, LAME have to be installed. The scripts never print a key or a password, and never make certificates or profiles.
 
 ## What comes out
 
-In `build/release`: `CrimSound-VERSION.dmg`, `CrimSound-VERSION.zip`, `CrimSound-iOS-VERSION-BUILD.ipa`, and `summary.txt`. The summary is also the last thing printed, whether the release worked or not, one `key=value` to a line:
+In `build/release`: `CrimSound-VERSION.dmg`, `CrimSound-VERSION.zip`, `CrimSound-iOS-VERSION-BUILD.ipa`, and `summary.txt`. The summary is also the last thing printed, whether the release worked or not, one `key=value` to a line. Only an argument that `release.sh` does not know, or one without its value, ends it before that:
 
 ```
 release_status=ok              ok or failed; the exit status agrees

@@ -47,6 +47,8 @@ void master_reset(void) {
 
 uint64_t master_tap_bytes(void) { return sizes.loudness_tap; }
 uint64_t master_stats_bytes(void) { return sizes.loudness_stats; }
+uint64_t master_ear_bytes(void) { return sizes.sound_ear; }
+uint64_t master_block_bytes(void) { return sizes.sound_block; }
 
 static void read_settings(uint32_t *words) {
     for (uint32_t i = 0; i < sizes.limiter_params / 4; i++) words[i] = atomic_load_explicit(&settings[i], memory_order_relaxed);

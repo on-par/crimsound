@@ -19,6 +19,9 @@ pub struct McpLink {
 /// The project as a program left it with its last change, and what the person has changed since it last asked.
 pub struct McpSeen { link: u32, look: SongLook, news: Vec<str> = [] }
 
+/// A call of `analyze` whose answer is still to come.
+pub struct McpWait { link: u32, request: McpRequest }
+
 pub struct Mcp {
     /// The socket was asked for.
     on: bool = false
@@ -28,6 +31,7 @@ pub struct Mcp {
     links: Vec<McpLink> = []
     /// What the programs that have looked at the project last saw of it.
     seen: Vec<McpSeen> = []
+    waits: Option<McpWait> = .None
     /// Where the helper is, looked up when the page is opened, and whether it is there.
     helper: str = ""
     helper_there: bool = false
@@ -50,6 +54,7 @@ pub fn serve_mcp(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.
     if Audio.gate_state(mut clients) != GATE_ON { s.mcp.status = ERR_GATE_FOLDER }
     s.mcp.clients = clients
     for l in s.mcp.links.clone() { if !s.link_lives(l) { Audio.gate_close(l.link); s.mcp.drop_link(l.link) } }
+    answer_wait(mut s)
     if !ticked { return }
     let room: Vec<u8> = []
     for _ in 0..MOST_CALLS {
@@ -80,6 +85,21 @@ pub fn State.holds_something(s: State) -> bool { s.engine.mouse_down != 0 || s.t
 pub fn Mcp.drop_link(mut m: Mcp, link: u32) {
     m.links = [l for l in m.links if l.link != link]
     m.seen = [x.clone() for x in m.seen if x.link != link]
+    if m.waits is .Some(w) { if w.link == link { m.waits = .None } }
+}
+
+/// What a call of `analyze` is told, once the mix has been listened to, and whether that is a failure.
+pub fn State.check_told(s: State) -> Option<(str, bool)> {
+    let c = s.export.check
+    if c.running { return .None }
+    .Some(if c.said == "" { (c.note.clone(), true) } else { (c.said.clone(), false) })
+}
+
+priv fn answer_wait(mut s: State) needs { Audio } {
+    let .Some(w) = s.mcp.waits.clone() else { return }
+    let .Some(told) = s.check_told() else { return }
+    s.mcp.waits = .None
+    send_mcp(w.link, mcp_text(w.request, told.0, told.1))
 }
 
 /// Which work the changes of a helper with this token are, or nothing if the token is not known here. A helper that a
@@ -116,7 +136,12 @@ priv fn answer_mcp(mut s: State, link: u32, line: Vec<u8>) needs { Audio, std.sy
         let .Some(r) = read_mcp(line.view_of())? else { return }
         match r.ask {
             .Call { name, args } => {
-                try { mcp_text(r, call_tool(mut s, at, read_mcp_tool(name, args)?)?, false) } catch { BadCall { why } => mcp_text(r, why, true) }
+                try {
+                    let tool = read_mcp_tool(name, args)?
+                    let said = call_tool(mut s, at, tool)?
+                    if tool is .Analyze { .. } { s.mcp.waits = .Some(McpWait { link, request: r }); return }
+                    mcp_text(r, said, false)
+                } catch { BadCall { why } => mcp_text(r, why, true) }
             }
             _ => mcp_answer(r) ?? return
         }

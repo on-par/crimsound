@@ -2,7 +2,7 @@
 
 AI programs that you run on this Mac (Claude Code, Codex, OpenCode, Copilot, or any other that speaks the [Model Context Protocol](https://modelcontextprotocol.io)) can read and change the project that is open in CrimSound.
 
-What such a program reads goes to the AI behind it: track names, notes, settings, tempo. Never audio, and never the project's folder.
+What such a program reads goes to the AI behind it: track names, notes, settings, tempo, and with `analyze` numbers about the sound, such as its loudness. Never audio, and never the project's folder.
 
 ## Adding it to an AI program
 
@@ -68,6 +68,7 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 | `describe` | What a part is like, without its notes: how many, how high and loud, its rhythm, key, chords or drums, and which bars repeat |
 | `get_clips` | The clips of a track or of all, by number: place, length, and an audio clip's name, gain, fades and warp |
 | `get_automation` | A track's lanes and their points, in the units `write_automation` takes |
+| `analyze` | What some bars sound like, in numbers and words: see [below](#what-analyze-tells) |
 | `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo |
 | `edit_notes` | Changes some notes and leaves the rest: chosen by bars, beats, pitch, voice or drum, and then transposed, shifted, quantized, humanized, made louder or longer, muted, deleted, or with new ones beside them |
 | `edit_clips` | Moves, copies, splits, trims, repeats, mutes and deletes clips, and sets an audio clip's gain and fades |
@@ -89,7 +90,18 @@ Of a clip that repeats, a change of only some rounds writes it out as plain note
 
 All that one connection changes is a single step of undo called "AI Edit", until the program calls `begin_step`, a minute passes without a change, or you change something yourself.
 
-A call is refused, with the reason in words, while you record, while CrimSound exports or asks you something, and for changes also while automation is being recorded. Looking is always possible.
+A call is refused, with the reason in words, while you record, while CrimSound exports, listens to the mix or asks you something, and for changes also while automation is being recorded. Looking is always possible.
+
+## What `analyze` tells
+
+The bars are rendered offline by `packages/engine/ffi/bounce.m`, as for an export, but into no file: every 100 ms of a strip become one `SoundBlock` of `packages/dsp/analysis.blood`, and those become text. This is all that is sent:
+
+- for the master, and for each track, group or return that was named, or all that can be heard: loudness (integrated, and the loudest 3 seconds), true peak, crest factor, samples over full scale, how alike both sides are, what is lost in mono, the level in ten octave bands, the bars in which it is silent, and, if it sounds one note at a time, its range and key;
+- the master's loudness in each bar, or in every few of a long stretch;
+- the tempo of the recordings on audio tracks;
+- what stands out, in words: peaks and clipping, tracks that are loud in the same band at the same time, and a mix without lows, highs or changes. **Mix Check** in the mixer shows the person the same lines.
+
+There is one engine, so nothing can play or be changed meanwhile, and CrimSound shows that it listens, with a button to stop it. The call is refused while the project plays or records, while an export or another `analyze` runs, and while plugins load. It takes at most 128 bars and 6 minutes of music. The answer comes when the bars have been rendered, for which the helper waits 3 minutes instead of 30 seconds.
 
 ## What is left out, on purpose
 

@@ -30,7 +30,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 
 | Folder | What is in it | C code that goes with it, in `apps/mac/ffi` |
 |---|---|---|
-| `packages/dsp` | Effects, tuning, finding a key and finding a beat (`beat`), synth, drum kits, limiter, loudness, automation curves, the EQ's presets and the kinds of reverb (`fx_presets`), the spectrum for a picture, and every setting by number. Pure: no app, no C, no system | |
+| `packages/dsp` | Effects, tuning, finding a key and finding a beat (`beat`), synth, drum kits, limiter, loudness, automation curves, the EQ's presets and the kinds of reverb (`fx_presets`), the spectrum for a picture, what a mix sounds like in numbers and words (`analysis`), and every setting by number. Pure: no app, no C, no system | |
 | `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. `shape` has warped and transposed clips, which play copies named after what they are made from. `saving` has the rules that keep a save from losing anything. No service, no C, no UI | |
 | `packages/engine` | The engine without a device: transport, mixing, clips, streaming, MIDI and bouncing. In Blood, what a `Session` is to it: lists of regions, notes and automation. `ffi/internal.h` says at its end what a program has to bring | in `packages/engine/ffi`: `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `clips.c`, `stream.c`, `midi.c`, `automation.c`, `delays.c`, `master.c`, `bounce.m`, `sink.c`, `tempo.c`, `diag.c` |
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
@@ -51,7 +51,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/rack` | The effects' controls and pictures. `scope` reads the sound before and after the EQ for the spectrum behind its curve | |
 | `apps/mac/src/mixer` | Mixer, inspector, mastering, and the output device the master plays to (`output`) | |
 | `apps/mac/src/plugins` | Audio Units and VST3 in their slots | `plugins.m`, `plugin_*.m`, `vst3_*` |
-| `apps/mac/src/export` | Export and its presets | |
+| `apps/mac/src/export` | Export and its presets, and listening to the mix (`mix_check`), which renders as an export does, into numbers and no file | |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project, and the settings panel: its pages (`tabs`), what they are made of (`settings_kit`), and those of no other feature | |
 | `apps/mac/src/compose` | Compose by words: its bar and page in the settings, the conversation, asking, working with tools (`tools`), speech, applying a plan. `door` is the one way into a session for all that is not the person's own hand | `ask.m`, `speech.m` |

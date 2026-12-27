@@ -321,7 +321,7 @@ It finds pitches from 70 to 1200 Hz, and leaves chords, breath and consonants as
 
 ## Compose
 
-Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker", "add a bass under it" or "change bar 2 to G minor". It sets the key and the [chord track](#key-and-chords) of the song, and pads, basses and arpeggios follow them. **Settings > Compose** chooses who composes:
+Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker", "add a bass under it" or "change bar 2 to G minor". It sets the key and the [chord track](#key-and-chords) of the song, and pads, basses and arpeggios follow them. Say how it is to be played, too: "laid back", "from quiet to loud", "with ghost notes and a fill every four bars", "bend into the high notes", "open the filter over eight bars", "a riser into the chorus". It knows the beats and basses of rock, pop, funk, hip hop, trap, house, techno, disco, drum and bass, reggae, bossa, jazz swing, country and ballads. **Settings > Compose** chooses who composes:
 
 - a program that you have installed and signed in to, which uses your own plan: **Claude Code**, **Codex**, **OpenCode** or **GitHub Copilot**. The page says whether you are signed in, where the program can tell. Until you choose, the first that is ready is used.
 - a service with your own key: **OpenRouter**, **OpenAI**, **Anthropic**, or any address that speaks OpenAI's chat format, such as Ollama on this Mac. Keys are kept in your login keychain.

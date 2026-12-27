@@ -57,6 +57,10 @@ pub struct Player {
     absent: Vec<str> = []
     /// Why there is no sound, or an empty text.
     trouble: str = ""
+    /// What else there is to say, less urgent than `trouble`. `App.record` writes it.
+    note: str = ""
+    /// The engine has yet to be told of what `renew` changed.
+    renewed: bool = false
     wishes: Vec<PlayerMsg> = []
     /// Strips that were mixed since the engine was told of them.
     mixed: Vec<u64> = []
@@ -105,6 +109,34 @@ pub fn Player.hear(mut p: Player, folder: str, file: str, here: bool) {
     if p.reading[i] == .Read { return }
     p.folder = folder.clone()
     p.reading[i] = if here { .Here } else { .Away }
+}
+
+/// Takes over the project after clips or tracks of it were added or removed here. What the engine has read stays.
+pub fn Player.renew(mut p: Player, project: daw.ProjectFile) {
+    let s = daw.session_of(project)
+    s.loop_on = p.session.loop_on
+    let ids: Vec<i32> = []
+    let reading: Vec<Reading> = []
+    for x in mut s.sources {
+        let was = p.session.source_named(x.file)
+        if was is .Some(i) { x.frames = p.session.sources[i].frames }
+        ids.push(if was is .Some(i) { p.ids[i] } else { -1 })
+        reading.push(if was is .Some(i) { p.reading[i] } else { .Awaited })
+    }
+    p.session = move s
+    p.ids = move ids
+    p.reading = move reading
+    p.clips = [copy_clip(c) for c in project.clips]
+    p.version = project.version
+    p.fit_clips()
+    p.renewed = true
+}
+
+/// The engine has read a file that is not in the project yet: `renew` with one that has it follows.
+pub fn Player.add_source(mut p: Player, file: str, got: daw.EngineClip) {
+    p.session.sources.push(daw.Source { file: file.clone(), frames: got.frames })
+    p.ids.push(got.id)
+    p.reading.push(.Read)
 }
 
 /// Files that could not be read are tried once more.
@@ -161,8 +193,11 @@ pub fn end_frame(s: daw.Session) -> u64 {
 
 pub fn Player.playing(p: Player) -> bool { p.status.playing != 0 }
 
+/// Whether a take is on, also while it is being counted in.
+pub fn Player.recording(p: Player) -> bool { p.status.recording != 0 }
+
 /// Whether the next frame may look different from this one.
-pub fn Player.moves(p: Player) -> bool { p.phase == .Loading || (p.phase == .Ready && p.count(.Here) > 0) || p.playing() || p.bouncing is .Some(_) || p.left > 0.0 || p.right > 0.0 }
+pub fn Player.moves(p: Player) -> bool { p.phase == .Loading || (p.phase == .Ready && p.count(.Here) > 0) || p.playing() || p.recording() || p.bouncing is .Some(_) || p.left > 0.0 || p.right > 0.0 }
 
 /// Where the playhead is, in seconds.
 pub fn Player.at(p: Player) -> f64 { frames_s(p.status.position) }
@@ -181,6 +216,11 @@ pub fn run_player(mut p: Player, frame: bool) needs { Engine } {
     if p.phase == .Nothing { return }
     if frame { p.load_late() }
     p.export_if_asked()
+    if p.renewed && p.bouncing is .None {
+        p.renewed = false
+        sync_engine(p.session, p.ids)
+        Engine.set_end(end_frame(p.session))
+    }
     for bus in std.mem.take(mut p.mixed) { sync_mix(p.session, bus) }
     for w in std.mem.take(mut p.wishes) { p.carry_out(w) }
     let was = p.status.now_ms
@@ -235,6 +275,7 @@ priv fn Player.carry_out(mut p: Player, wish: PlayerMsg) needs { Engine } {
         .Export => p.export_mix()
         .PlayOrStop => {
             p.trouble = ""
+            p.note = ""
             if p.playing() { Engine.stop() }
             else if daw.last_frame(p.session) == 0 { p.trouble = "There is nothing in this project to play yet." }
             else if Engine.play() != 0 { p.trouble = "There is no sound now. Another app or a call may be using it." }
@@ -356,7 +397,7 @@ priv fn Player.bounce_to(p: Player, path: str) -> bool needs { Engine } {
 /// The folder of the project the app opens with.
 pub fn first_folder() -> str needs { Engine } { host_text { mut out => Engine.project_folder(mut out) } }
 
-priv fn host_text(read: |mut [u8]| -> i64) -> str {
+pub fn host_text(read: |mut [u8]| -> i64) -> str {
     let bytes = Vec.filled<u8>(1024, 0)
     let n = read(mut bytes.items.slice_mut(0, 1024))
     if n > 0 { std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "" } else { "" }

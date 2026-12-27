@@ -205,6 +205,23 @@ void daw_audio_set_limiter(const void *params);
 void daw_audio_take_master(DawMaster *out);
 void daw_audio_reset_loudness(void);
 
+// A take: add an audio file for every track that records the input, then start, with `midi` if notes are
+// recorded as well. It follows the loop, if that is on: one long take, whose first pass ends at the
+// loop's end. If it does not start, its files are gone again.
+int32_t daw_audio_record_add(uint32_t channel, uint32_t stereo, const uint8_t *path, size_t path_len);
+int32_t daw_audio_record_start(uint32_t midi);
+// Stops the transport and waits for the sound of the last frame. `out` gets the take's span; its events
+// and files are still to be collected, and then it is to be cleared.
+void daw_audio_record_stop(DawClip *out);
+// Keeps the file added as number `ix` as a source. `id` is negative if there is nothing in it. The
+// result says what went wrong with it, which may be only its end.
+int32_t daw_audio_record_take(uint32_t ix, DawClip *out);
+void daw_audio_record_clear(void);
+// Ends a take and forgets it.
+void daw_audio_record_cancel(void);
+// The waveform of a file of the take, as daw_audio_source_peaks gives one, from a bin on.
+uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_t cap);
+
 // Bouncing: add the files to write, then start. The graph is taken from the device while a worker
 // thread renders it as fast as it can, so nothing else may change the engine until it has ended.
 // DAW_MEASURE writes no file: it measures what a file would have in it, for daw_bounce_blocks.

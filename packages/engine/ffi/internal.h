@@ -190,6 +190,10 @@ void master_poll(void);
 uint64_t master_tap_bytes(void);
 uint64_t master_stats_bytes(void);
 
+// record.c: takes. What it reads the input from is in input.h
+int32_t record_status(void); // why the take cannot go on, or 0
+void record_quit(void);
+
 // bounce.c
 void bounce_poll(void);
 void bounce_stop(void);      // cancels and waits, for shutdown
@@ -336,7 +340,7 @@ const void *plugins_instrument(uint32_t track);
 void plugins_poll(void); // destroys plugins the renderer has let go of, and logs render failures
 void plugins_free(void); // once nothing renders any more
 
-// Inputs, and what MIDI devices and the computer's keyboard play
+// Inputs, to which input.h adds what recording needs of them, and what MIDI devices and the computer's keyboard play
 void input_start(void);
 void input_stop(void);
 void input_poll(void); // main thread, often
@@ -345,8 +349,6 @@ int32_t input_status(void);
 void midi_input_start(void);
 void midi_input_stop(void); // also lets go of the keys of the computer's keyboard
 uint32_t midi_input_sources(void);
-int32_t record_status(void);
-void record_quit(void);
 // On the audio thread: reads the input for a chunk, then adds it to a track that wants it.
 void monitor_begin_block(uint32_t frames, uint64_t host_time); // before the chunks of a block that is heard then
 void monitor_begin(const Clock *c, uint32_t n);

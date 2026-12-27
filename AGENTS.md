@@ -8,7 +8,7 @@ A macOS multitrack recorder and MIDI sequencer: a Blood UI over a CoreAudio engi
 make verify    # check, tests, module uses, saving on the iPhone, build
 ```
 
-It must pass on your Mac before you open a pull request, and again before you push to one: nothing else runs all of it. Say in the pull request that it did. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs only `make verify-portable`, on Linux (`.github/workflows/verify.yml`): the types of all Blood code, the packages' tests and the module uses. It compiles no C or Objective-C, builds no app and runs no app's tests, so a green check does not replace `make verify`. If a change should change nothing, as when files move, commit it and run this too:
+It must pass on your Mac before you open a pull request, and again before you push to one: nothing else runs all of it. Say in the pull request that it did. It needs no window and no audio device. `make test` alone takes seconds. GitHub runs only `make verify-portable`, on Linux (`.github/workflows/verify.yml`): the types of all Blood code, the packages' tests, the recorded answers of `make eval-compose` and the module uses. It compiles no C or Objective-C, builds no app and runs no app's tests, so a green check does not replace `make verify`. If a change should change nothing, as when files move, commit it and run this too:
 
 ```sh
 make compare              # BASE=origin/main unless you name another commit
@@ -24,7 +24,7 @@ What is drawn or heard has no tests: say so in the pull request, and say what yo
 
 ## Modules
 
-`apps/` holds the programs, each a Blood package: the Mac app in `apps/mac`, the iPhone app in `apps/ios`, the helper through which AI programs reach the Mac app in `apps/mcp`, and a test client for the Mac's remote control in `apps/remote-client`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
+`apps/` holds the programs, each a Blood package: the Mac app in `apps/mac`, the iPhone app in `apps/ios`, the helper through which AI programs reach the Mac app in `apps/mcp`, a test client for the Mac's remote control in `apps/remote-client`, and what measures composing by words in `apps/compose-eval`. `packages/` holds what they share. An app may use packages, never another app, and a package never uses an app.
 
 A module is a folder. One stream of work should stay inside one or two of them.
 
@@ -63,6 +63,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/ios/src/remote` | Its remote control: Macs and pairing, the transport and the mixer. `remote` has the state and no connection, `remote_wire` ties it to `packages/remote-link` | in `apps/ios/host`: `remote.m` |
 | `apps/ios/src/compose` | Its page for composing on the Mac by talking or typing: what is missing, the request on its way, and the conversation as the Mac tells it. `compose` has the state and no service, `compose_wire` the speech | in `apps/ios/host`: `speech.m` |
 | `apps/ios/src/player` | Playing the project without a Mac: loading its audio, telling the engine what it is, the transport bar, the playhead, and which plugins are missed. `App.show` gives it the project that was opened, and `Player.hear` its audio, file by file as it arrives. Its tests render from the real engine, through `no_host.c` | in `apps/ios/host`: `player.m`, the output on `AVAudioSession` and RemoteIO, and `absent.c`, what the engine asks for and an iPhone lacks. Xcode compiles these and `packages/engine/ffi` |
+| `apps/compose-eval` | Measuring composing by words: `cases`, the `checks` that a program can make of an answer, and the table of the `runs`. It starts nothing: `scripts/eval-compose.py` does what it says. The cases are in `evals/compose` | |
 | `apps/mcp` | The helper that an AI program starts: MCP on its input and output, and the Mac app's socket behind it. It answers by itself what needs no project | its own: `ffi/pipe.c` |
 
 `*_view.blood` draws. `messages.blood` has a feature's messages. Code on the audio thread has rules of its own: read [docs/realtime.md](docs/realtime.md) before you touch `packages/dsp`, `packages/engine` or `apps/mac/ffi/`. [docs/remote.md](docs/remote.md) has the remote control's messages and what keeps strangers out, [docs/compose.md](docs/compose.md) what composing by words sends, and how to add a provider, and [docs/mcp.md](docs/mcp.md) the tools for AI programs and who gets in.

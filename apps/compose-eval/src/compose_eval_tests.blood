@@ -1,0 +1,78 @@
+namespace compose_eval
+
+priv const LOOP: str = r#"{"said": "a loop", "plan": {"tempo": 90, "parts": [
+{"track": "Keys", "instrument": "Grand Piano", "bar": 1, "bars": 4, "repeat": 2, "chords": "Am | F | C | G"},
+{"track": "Bass", "instrument": "Round Bass", "bar": 1, "bars": 4, "repeat": 2, "chords": "Am | F | C | G", "style": "bass-root"},
+{"track": "Drums", "instrument": "Studio Kit", "bar": 1, "bars": 1, "repeat": 8, "drums": [{"hit": "kick", "steps": "x...x...x...x..."}]}]}}"#
+
+priv fn before() -> Vec<Before> { try { [read_before("loop", LOOP)?] } catch { _ => [] } }
+
+/// What is wrong with an answer to a case with these expectations, in the loop.
+priv fn wrong(expect: str, answer: str) -> str {
+    let c = try { read_case("test", "{\"kind\": \"test\", \"said\": \"something\", \"expect\": $expect}")? } catch { BadCase { why } => return "BAD CASE $why" }
+    std.text.join(judge(c, before(), answer), "; ")
+}
+
+test "a case that says something without a meaning is refused" {
+    assert wrong(r#"{"trakcs": ["Keys"]}"#, "{}").contains("trakcs")
+    assert wrong(r#"{"key": "H minor"}"#, "{}").contains("H minor") && wrong(r#"{"has": ["noise"]}"#, "{}").contains("noise") && wrong(r#"{"orders": ["record"]}"#, "{}").contains("record")
+    assert wrong(r#"{"bars": [4, 1]}"#, "{}").contains("bars") && wrong(r#"{"beside": [{"track": "Keys", "is": "nicer"}]}"#, "{}").contains("nicer")
+    // The app does this by itself, so it would measure nothing.
+    assert try { let _ = read_case("test", r#"{"kind": "test", "said": "play"}"#)?; false } catch { BadCase { .. } => true }
+}
+
+test "an answer is held to the tracks and bars that were asked for" {
+    let second = r#"{"tracks": ["Keys"], "bars": [2, 2], "chords": "Dm"}"#
+    assert wrong(second, r#"{"parts": [{"track": "Keys", "bar": 2, "bars": 1, "chords": "Dm"}]}"#) == ""
+    assert wrong(second, r#"{"parts": [{"track": "Keys", "bar": 2, "bars": 2, "chords": "Dm"}]}"#).contains("bars 2-3")
+    assert wrong(second, r#"{"parts": [{"track": "Keys", "bar": 2, "bars": 1, "chords": "E"}]}"#).contains("not the one")
+    assert wrong(second, r#"{"parts": [{"track": "Keys", "bar": 2, "bars": 1, "chords": "Dm"}, {"track": "Bass", "bar": 2, "bars": 1, "chords": "Dm", "style": "bass-root"}]}"#).contains("changed Bass")
+    assert wrong(second, r#"{"parts": [{"track": "Piano", "bar": 2, "bars": 1, "chords": "Dm"}]}"#).contains("left Keys")
+    // Writing the same again is no change.
+    assert wrong(second, r#"{"parts": [{"track": "Keys", "bar": 1, "bars": 2, "chords": "Am | Dm"}]}"#) == ""
+    assert wrong(second, r#"{"tempo": 91, "parts": [{"track": "Keys", "bar": 2, "bars": 1, "chords": "Dm"}]}"#).contains("tempo")
+}
+
+test "notes are held to a key, a register and a kit" {
+    let bass = r#"{"new_least": 1, "key": "A minor", "has": ["bass"]}"#
+    assert wrong(bass, r#"{"parts": [{"track": "Sub Bass", "instrument": "Round Bass", "bar": 1, "bars": 1, "notes": "A1 0 2; E2 2 2"}]}"#) == ""
+    assert wrong(bass, r#"{"parts": [{"track": "Sub Bass", "instrument": "Round Bass", "bar": 1, "bars": 1, "notes": "A#1 0 2; C#2 2 2"}]}"#).contains("A minor")
+    assert wrong(bass, r#"{"parts": [{"track": "Lead", "instrument": "Solo Lead", "bar": 1, "bars": 1, "notes": "A5 0 2; E5 2 2"}]}"#).contains("no bass")
+    let drums = r#"{"tracks": ["Drums"], "hits": ["four", "snare"]}"#
+    assert wrong(drums, r#"{"parts": [{"track": "Drums", "bar": 1, "bars": 8, "drums": [{"hit": "snare", "steps": "....x.......x..."}]}]}"#).contains("every beat")
+    // What was there counts, if it is still played.
+    assert wrong(drums, r#"{"parts": [{"track": "Drums", "mode": "add", "bar": 1, "bars": 8, "drums": [{"hit": "snare", "steps": "....x.......x..."}]}]}"#) == ""
+    assert wrong(drums, r#"{"parts": [{"track": "Drums", "bar": 1, "bars": 8, "velocity": 99, "drums": [{"hit": "kick", "steps": "x..."}, {"hit": "clap", "steps": "....x..."}]}]}"#) == ""
+}
+
+test "an answer that is no music is held to what it should be" {
+    assert wrong(r#"{"answer": "question"}"#, r#"{"ask": "Which one?"}"#) == "" && wrong(r#"{"answer": "question"}"#, r#"{"tempo": 80}"#).contains("did not ask")
+    assert wrong(r#"{"answer": "nothing"}"#, r#"{"say": "I cannot do that."}"#) == "" && wrong(r#"{"answer": "nothing"}"#, r#"{"say": "Done.", "tempo": 80}"#).contains("changed the song")
+    assert wrong(r#"{"answer": "orders", "orders": ["go to bar 5", "play"]}"#, r#"{"do": ["go to bar 5"]}"#) == "did not \"play\""
+    assert wrong("{}", "I cannot.").starts_with("no plan") && wrong("{}", r#"{"ask": "What?"}"#).starts_with("asked back")
+    assert wrong(r#"{"removed": ["Bass"]}"#, r#"{"remove": ["Bass"]}"#) == "" && wrong("{}", r#"{"remove": ["Bass"]}"#).contains("removed Bass")
+}
+
+test "a track is compared with what it was" {
+    let up = r#"{"tracks": ["Keys"], "beside": [{"track": "Keys", "is": "higher"}]}"#
+    assert wrong(up, r#"{"parts": [{"track": "Keys", "bar": 1, "bars": 8, "chords": "Am | F | C | G", "octave": 5}]}"#) == ""
+    assert wrong(up, r#"{"parts": [{"track": "Keys", "bar": 1, "bars": 8, "chords": "Am | F | C | G", "octave": 3}]}"#).contains("not higher")
+    let same = r#"{"tracks": ["Keys"], "sounds": ["strings"], "beside": [{"track": "Keys", "is": "same"}]}"#
+    assert wrong(same, r#"{"parts": [{"track": "Keys", "mode": "keep", "instrument": "Strings"}]}"#) == ""
+    assert wrong(same, r#"{"parts": [{"track": "Keys", "bar": 1, "bars": 8, "chords": "F", "instrument": "Strings"}]}"#).contains("other notes")
+}
+
+test "an answer that is no plan is asked for once more, and one that is lost is not a bad one" {
+    let p = daw.provider_named("claude-code")
+    let bad = Try { ok: true, out: "{\"result\": \"no plan\"}", seconds: 2.0 }
+    let good = Try { ok: true, out: "{\"result\": \"{\\\"tempo\\\": 100}\"}", seconds: 3.0, tokens_out: 40.0 }
+    let lost = Try { ok: false, out: "", errors: "limit reached" }
+    assert next_step(p, "", "", "REQUEST", Run {}).r#do == "run"
+    assert next_step(p, "", "", "REQUEST", Run { tries: [bad.clone()] }).input.contains("could not be used") && next_step(p, "", "", "REQUEST", Run { tries: [good.clone()] }).r#do == "done"
+    assert next_step(p, "", "", "REQUEST", Run { tries: [bad.clone(), bad.clone()] }).r#do == "done" && next_step(p, "", "", "REQUEST", Run { tries: [lost.clone()] }).r#do == "done"
+    let c = read_case("test", r#"{"kind": "tempo", "said": "faster", "expect": {"tempo": 100}}"#)?
+    let r = row_of("test", c, before(), p, [Run { tries: [bad.clone(), good.clone()] }, Run { tries: [lost.clone()] }, Run { tries: [bad.clone(), bad.clone()] }])
+    assert r.runs == 2 && r.good == 1 && r.lost == 1 && r.again == 2 && r.tokens_out == 40.0
+    let table = table_of([r])
+    assert table.contains("| tempo | 1 of 2 | 2 | 1 |") && table.contains("limit reached")
+}

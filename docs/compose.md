@@ -10,6 +10,7 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 | `packages/listen/ffi/heard.h` | What was understood since listening began, for the `speech.m` of both apps. `make test-heard` |
 | `apps/mac/src/compose` | `finished` decides whether a composition plays, and tells that it is done. The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step, `tempo` sets a named tempo that was missed |
 | `packages/mcp`, `apps/mcp`, `apps/mac/src/mcp` | The tools for that, which other AI programs can use too: see [mcp.md](mcp.md) |
+| `apps/compose-eval`, `evals/compose` | How well all of this does: see [Measuring it](#measuring-it) |
 | `apps/ios/src/compose` | The iPhone's page, which sends requests to the Mac: see [remote.md](remote.md) |
 
 ## The way of a request
@@ -134,6 +135,41 @@ With `Settings.compose_speak` the app reads its answers out, if they were asked 
 A file with a field that means nothing, or a letter that cannot be seen, is refused, and the page says why.
 
 **Nothing of a user's own program is started, not even to check its sign-in, before they have agreed.** The page shows its whole path, every argument, what is set and unset, and what goes to its input. What they agree to is the text of the file (`Settings.compose_agreed`), so any change to it asks again. The file is read again before every look and every request, `State.may_run` compares, and `run_provider` in `asking.blood` is the only place that starts a program.
+
+## Measuring it
+
+`evals/compose/cases` has requests, each with the session it starts from and what must hold afterwards. A change to the rules, a new field or another model is judged by them, not by trying a request or two.
+
+```sh
+make eval-compose                                  # the recorded answers: no provider, no network. Part of make verify
+make eval-compose PROVIDER=claude                  # asks the provider, three times each, and writes docs/compose-evals.md
+make eval-compose PROVIDER=claude ARGS="--runs 1 --cases easy,edit-03 --name before"
+```
+
+`PROVIDER` is the beginning of a provider's id, a description of your own (`my-model.json`), or `offline` for what the app does without a model. A service takes its key from `COMPOSE_KEY`, and `custom` its address from `--url`. The answers stay in `build/eval-compose`, in a folder for each provider or `--name`, so that two can be compared. Only a run of all cases without a `--name` changes [compose-evals.md](compose-evals.md). `--go-on` asks only for what is missing after a run was cut off, and `--jobs` says how many are asked at once.
+
+It asks as the app does, plans only: the same rules, the same request, once more if the answer is no plan. What the app adds by itself, such as [a tempo that was missed](#a-tempo-that-is-named), is not in it, nor is working step by step.
+
+`--judge` also asks the provider what no program can check, for the cases that have a `judge`: "Does this sound like bossa?", with the notes as text. The verdicts are in the table, and do not count.
+
+To read what an answer wrote: `build/compose-eval show evals/compose CASE claude build/eval-compose/claude/CASE.1.json`.
+
+### Adding a case
+
+A file in `evals/compose/cases`, whose name begins with its kind:
+
+```json
+{
+  "kind": "edit",
+  "said": "change only the second bar of the keys, to D minor",
+  "from": ["loop"],
+  "expect": {"tracks": ["Keys"], "bars": [2, 2], "chords": "Dm"}
+}
+```
+
+`from` are files in `evals/compose/sessions`, each a request and the plan that came of it: together they make the session, and with `"recalled": true` the conversation too. `here` is the playhead's bar, and `selected` a track. `Expect` in `apps/compose-eval/src/cases.blood` has all that can be expected. What is not said is strict: no other track may change, none may be made, and in a session that is not empty the tempo stays.
+
+Every case needs an answer in `evals/compose/recorded`, or `make verify` fails. `make eval-compose PROVIDER=claude ARGS="--cases NAME --keep"` keeps the first good one of a run. An answer that must be found bad can be written beside it, with part of the reason in `fails`.
 
 ## Which provider is used
 

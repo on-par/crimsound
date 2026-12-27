@@ -1,0 +1,124 @@
+/// What was answered, by whom and at what cost, and the table that is made of it.
+namespace compose_eval
+
+/// What a program or a service gave for one question. `scripts/eval-compose.py` writes them.
+@derive(std.Json)
+pub struct Try { ok: bool, out: str, errors: str = "", seconds: f64 = 0.0, tokens_in: f64 = 0.0, tokens_out: f64 = 0.0 }
+
+/// One go at a case: its answer, and a second one if the first was no plan. `judged` is what a model said of the notes.
+@derive(std.Json)
+pub struct Run { tries: Vec<Try> = [], judged: Option<Try> = .None }
+
+/// Answers that are kept, so that the checks run without a provider. `fails` is part of the reason why one is bad, and
+/// empty for a good one.
+@derive(std.Json)
+pub struct Kept { by: str, fails: str = "", answer: str }
+
+/// What to do next for a run, for a program that can do it.
+@derive(std.Json)
+pub struct Step { r#do: str, program: str = "", args: Vec<str> = [], env: Vec<str> = [], unset: Vec<str> = [], url: str = "", headers: Vec<str> = [], input: str = "" }
+
+pub fn step_of(call: daw.AskCall) -> Step {
+    match call {
+        .Run { program, args, env, unset, input } => Step { r#do: "run", program: program.clone(), args: args.clone(), env: env.clone(), unset: unset.clone(), input: input.clone() }
+        .Post { url, headers, input } => Step { r#do: "post", url: url.clone(), headers: headers.clone(), input: input.clone() }
+        .Nothing => Step { r#do: "done" }
+    }
+}
+
+/// The text of a try, or why there is none.
+pub fn said_in(p: daw.Provider, t: Try) -> str fails { daw.NoAnswer } { daw.answer_of(p, t.ok, t.out, t.errors)? }
+
+/// What to ask next: the request, then once more if the answer was no plan, as the app does.
+pub fn next_step(p: daw.Provider, model: str, url: str, request: str, run: Run) -> Step {
+    let rules = daw.compose_rules()
+    if run.tries.is_empty() { return step_of(daw.ask_of(p, model, url, rules, request)) }
+    if run.tries.len() > 1 { return Step { r#do: "done" } }
+    let text = try { said_in(p, run.tries[0])? } catch { _ => return Step { r#do: "done" } }
+    let why = try { let _ = daw.read_plan(text)?; "".clone() } catch { bad => bad.why.clone() }
+    if why == "" { Step { r#do: "done" } } else { step_of(daw.ask_of(p, model, url, rules, daw.compose_again(request, text, why))) }
+}
+
+priv const JUDGE_RULES: str = r#"You judge MIDI music that a program has written. You see the project afterwards as text: tracks with their sounds, and notes as pitch, beat from 0 (four to a bar), length in beats and velocity. On a drum kit C2 is the kick, D2 the snare, D#2 a clap, C#2 the rim, F#2 the closed and A#2 the open hat. Answer the question about it as a strict but fair musician. Answer with ONE JSON object and nothing else: {"yes": true, "why": "one short sentence"}."#
+
+@derive(std.Json)
+priv struct Verdict { yes: bool, why: str = "" }
+
+/// Asks a model what no program can check. The notes are data, and the case has the question.
+pub fn judge_step(p: daw.Provider, model: str, url: str, c: Case, before: Vec<Before>, answer: str) -> Step {
+    if c.judge == "" { return Step { r#do: "done" } }
+    let o = try { outcome_of(before, c.here, answer)? } catch { _ => return Step { r#do: "done" } }
+    step_of(daw.ask_of(p, model, url, JUDGE_RULES, daw.compose_request(o.after, daw.Here { bar: 0 }, [], "The request was: ${c.said}\nThe question: ${c.judge}")))
+}
+
+priv fn verdict_of(p: daw.Provider, t: Try) -> str {
+    let text = try { said_in(p, t)? } catch { daw.NoAnswer { why } => return "? $why" }
+    let from = try { text.find("{")? } catch { _ => return "?" }
+    let to = try { std.text.rfind(text, "}")? } catch { _ => return "?" }
+    if to < from { return "?" }
+    let v = try { std.json.decode<Verdict>(text[from..to + 1].clone())? } catch { _ => return "?" }
+    if v.yes { "yes" } else { "no: ${v.why}" }
+}
+
+/// How the runs of a case went.
+pub struct Row { name: str, kind: str, runs: u64 = 0, good: u64 = 0, why: Vec<str> = [], again: u64 = 0, lost: u64 = 0, seconds: f64 = 0.0, tokens_in: f64 = 0.0, tokens_out: f64 = 0.0, verdicts: Vec<str> = [] }
+
+/// The answer of a run that counts: the last.
+pub fn answer_in(p: daw.Provider, run: Run) -> str fails { daw.NoAnswer } {
+    if run.tries.is_empty() { fail daw.NoAnswer { why: "There was no answer." } }
+    said_in(p, run.tries[run.tries.len() - 1])?
+}
+
+pub fn row_of(name: str, c: Case, before: Vec<Before>, p: daw.Provider, runs: Vec<Run>) -> Row {
+    let r = Row { name: name.clone(), kind: c.kind.clone() }
+    for run in runs {
+        for t in run.tries { r.seconds += t.seconds; r.tokens_in += t.tokens_in; r.tokens_out += t.tokens_out }
+        // A provider that did not answer says nothing about how it composes.
+        let text = try { answer_in(p, run)? } catch { daw.NoAnswer { why } => { r.lost += 1; add_reason(mut r.why, "no answer: $why"); continue } }
+        r.runs += 1
+        if run.tries.len() > 1 { r.again += 1 }
+        let bad = judge(c, before, text)
+        if bad.is_empty() { r.good += 1 }
+        for b in bad { add_reason(mut r.why, b) }
+        if run.judged is .Some(t) { r.verdicts.push(verdict_of(p, t)) }
+    }
+    r
+}
+
+priv fn add_reason(mut all: Vec<str>, why: str) {
+    let line = why.replace("|", "/").replace("\n", " ")
+    let cut = line[0..line.floor_char_boundary(140)].clone()
+    if !all.contains(cut) { all.push(cut) }
+}
+
+priv fn whole(x: f64) -> str { std.text.fmt_f64_fixed(x, 0) }
+
+/// The table, with the kinds first, the weakest at the top. Reasons that several runs share are told once.
+pub fn table_of(rows: Vec<Row>) -> str {
+    let kinds: Vec<Row> = []
+    let all = Row { name: "All", kind: "" }
+    let judged = false
+    for r in rows {
+        let at: Option<u64> = .None
+        for i in 0..kinds.len() { if kinds[i].kind == r.kind { at = .Some(i) } }
+        if at.is_none() { kinds.push(Row { name: r.kind.clone(), kind: r.kind.clone() }) }
+        let i = at ?? kinds.len() - 1
+        add_row(mut kinds[i], r)
+        add_row(mut all, r)
+        if !r.verdicts.is_empty() { judged = true }
+    }
+    kinds.sort_by { a, b => share_of(a).cmp(share_of(b)) }
+    kinds.push(all)
+    let out = "| Kind | Passed | Asked again | No answer | Seconds each | Tokens in | Tokens out |\n|---|---|---|---|---|---|---|\n"
+    for k in kinds { out.push("| ${k.name} | ${k.good} of ${k.runs} | ${k.again} | ${k.lost} | ${each(k.seconds, k)} | ${each(k.tokens_in, k)} | ${each(k.tokens_out, k)} |\n") }
+    out.push("\n| Case | Kind | Passed | Why not |${if judged { " A model's judgement |" } else { "" }} Seconds | Tokens in / out |\n|---|---|---|---|${if judged { "---|" } else { "" }}---|---|\n")
+    for r in rows { out.push("| ${r.name} | ${r.kind} | ${r.good} of ${r.runs} | ${std.text.join(r.why, "; ")} |${if judged { " ${std.text.join(r.verdicts, "; ").replace("|", "/")} |" } else { "" }} ${each(r.seconds, r)} | ${each(r.tokens_in, r)} / ${each(r.tokens_out, r)} |\n") }
+    out
+}
+
+priv fn share_of(r: Row) -> u64 { if r.runs == 0 { 0 } else { r.good * 1000 / r.runs } }
+priv fn each(sum: f64, r: Row) -> str { if r.runs + r.lost == 0 { "-" } else { whole(sum / (r.runs + r.lost).to_f64()) } }
+priv fn add_row(mut to: Row, r: Row) {
+    to.runs += r.runs; to.good += r.good; to.again += r.again; to.lost += r.lost
+    to.seconds += r.seconds; to.tokens_in += r.tokens_in; to.tokens_out += r.tokens_out
+}

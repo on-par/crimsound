@@ -42,7 +42,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `strip_menu` (what a right click on a track or a group offers), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`). A new button gets a `tip`, which shows when the pointer rests on it | `tips.m` |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
-| `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing. `group_edit` has groups of tracks: choosing several, dragging, grouping. `warp` finds a clip's tempo and has the copies made that warped and transposed clips play. `vocals` has local vocals; the app installs what they need with `apps/mac/vocals/setup.sh` | `shape.c`, `vocals.m`, `vocals_setup.m` |
+| `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing. `group_edit` has groups of tracks: choosing several, dragging, grouping. `edge_scroll` scrolls the timeline and the piano roll while something is held at their edge. `warp` finds a clip's tempo and has the copies made that warped and transposed clips play. `vocals` has local vocals; the app installs what they need with `apps/mac/vocals/setup.sh` | `shape.c`, `vocals.m`, `vocals_setup.m` |
 | `apps/mac/src/automation` | Lanes, recording them, what settings are called | |
 | `apps/mac/src/roll` | The piano roll | |
 | `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi_input.m` |

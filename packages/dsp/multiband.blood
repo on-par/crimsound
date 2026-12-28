@@ -28,16 +28,16 @@ priv const FLAT_Q: f32 = 0.70710678
 priv struct Splits { low: [Coefs; 3], high: [Coefs; 3], all: [Coefs; 2] }
 
 /// The sum of both halves of a split, without splitting: 1 - 2k s / (s s + k s + 1).
-priv fn turned(hz: f32) -> Coefs {
-    let c = coefs(.HighPass, hz, 0.0, FLAT_Q)
+priv fn turned(hz: f32, rate: f32) -> Coefs {
+    let c = coefs(.HighPass, hz, 0.0, FLAT_Q, rate)
     Coefs { a1: c.a1, a2: c.a2, a3: c.a3, m0: 1.0, m1: -2.0 / FLAT_Q, m2: 0.0 }
 }
 
-priv fn splits(hz: [f32; 3]) -> Splits {
+priv fn splits(hz: [f32; 3], rate: f32) -> Splits {
     Splits {
-        low: [coefs(.LowPass, hz[0], 0.0, FLAT_Q), coefs(.LowPass, hz[1], 0.0, FLAT_Q), coefs(.LowPass, hz[2], 0.0, FLAT_Q)]
-        high: [coefs(.HighPass, hz[0], 0.0, FLAT_Q), coefs(.HighPass, hz[1], 0.0, FLAT_Q), coefs(.HighPass, hz[2], 0.0, FLAT_Q)]
-        all: [turned(hz[2]), turned(hz[0])]
+        low: [coefs(.LowPass, hz[0], 0.0, FLAT_Q, rate), coefs(.LowPass, hz[1], 0.0, FLAT_Q, rate), coefs(.LowPass, hz[2], 0.0, FLAT_Q, rate)]
+        high: [coefs(.HighPass, hz[0], 0.0, FLAT_Q, rate), coefs(.HighPass, hz[1], 0.0, FLAT_Q, rate), coefs(.HighPass, hz[2], 0.0, FLAT_Q, rate)]
+        all: [turned(hz[2], rate), turned(hz[0], rate)]
     }
 }
 
@@ -66,16 +66,16 @@ priv fn Splitter.split(mut s: Splitter, c: Splits, x: f32) -> [f32; 4] {
 pub fn MultiParams.band(p: MultiParams, ix: u64) -> BandParams { match ix { 0 => p.low, 1 => p.low_mid, 2 => p.high_mid, _ => p.high } }
 
 /// How far each band was turned down at most in the last block is in `reductions`.
-pub fn run_multi(mut s: MultiState, p: MultiParams, mut l: [f32], mut r: [f32]) {
+pub fn run_multi(mut s: MultiState, p: MultiParams, rate: f32, mut l: [f32], mut r: [f32]) {
     if !p.on && s.wet < 0.0005 {
         s = MultiState {}
         return
     }
     let to = [p.low_hz, p.mid_hz, p.high_hz]
     for i in 0..3u64 { s.hz[i] = if s.hz[i] == 0.0 { to[i] } else { toward(s.hz[i], to[i], to[i] * 0.0005) } }
-    let c = splits(s.hz)
-    let attack = glide(p.attack_ms)
-    let release = glide(p.release_ms)
+    let c = splits(s.hz, rate)
+    let attack = glide(p.attack_ms, rate)
+    let release = glide(p.release_ms, rate)
     let curves = [p.band(0).curve(), p.band(1).curve(), p.band(2).curve(), p.band(3).curve()]
     let gains = [p.low.gain_db, p.low_mid.gain_db, p.high_mid.gain_db, p.high.gain_db]
     for k in 0..BANDS { if s.wet == 0.0 { s.bands[k].gain_db = gains[k] }; s.bands[k].most = 0.0 }
@@ -111,7 +111,7 @@ pub fn MultiState.reductions(s: MultiState) -> [f32; 4] { [s.bands[0].most, s.ba
 pub fn BandParams.curve(b: BandParams) -> CompParams { CompParams { on: true, threshold_db: b.threshold_db, ratio: b.ratio, makeup_db: b.gain_db } }
 
 /// How much of what is only in the difference of both sides stays, and none of it below a frequency.
-pub fn run_stereo(mut s: StereoState, p: StereoParams, mut l: [f32], mut r: [f32]) {
+pub fn run_stereo(mut s: StereoState, p: StereoParams, rate: f32, mut l: [f32], mut r: [f32]) {
     if !p.on && s.wet < 0.0005 {
         s = StereoState {}
         return
@@ -119,7 +119,7 @@ pub fn run_stereo(mut s: StereoState, p: StereoParams, mut l: [f32], mut r: [f32
     if s.wet == 0.0 { s.width = p.width }
     let cuts = p.mono_hz > MONO_HZ.min
     s.hz = if s.hz == 0.0 { p.mono_hz } else { toward(s.hz, p.mono_hz, p.mono_hz * 0.0005) }
-    let c = coefs(.HighPass, s.hz, 0.0, FLAT_Q)
+    let c = coefs(.HighPass, s.hz, 0.0, FLAT_Q, rate)
     let wet = if p.on { 1.0 } else { 0.0 }
     let cut = if cuts { 1.0 } else { 0.0 }
     if s.wet == 0.0 { s.cut = cut }

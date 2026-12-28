@@ -31,10 +31,11 @@ void diag_helper(uint32_t ix, bool on); // on a thread that helps with them, whi
 // Zeroed memory whose pages are all there already, for state the audio thread will write.
 void *alloc_touched(size_t bytes);
 
-// packages/dsp/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
+// packages/dsp/dsp.blood, called on the audio thread. Whatever is in packages/dsp takes the rate its audio is at as `rate`, in frames per
+// second. `space` may be NULL with `space_len` 0.
 // So may `scope`, which else takes 2 * `l_len` floats: the audio before the EQ, then after it, in mono. And so may the keys, else as many
 // interleaved floats: what the compressor and the gate listen to instead of the audio itself.
-float daw_dsp_strip(void *state, const void *params, float tempo, float *space, size_t space_len,
+float daw_dsp_strip(void *state, const void *params, float rate, float tempo, float *space, size_t space_len,
                     float *l, size_t l_len, float *r, size_t r_len, float *scope, size_t scope_len,
                     const float *comp_key, size_t comp_len, const float *gate_key, size_t gate_len);
 // What the tuning in a rack hears and the note it moves that to, as MIDI notes, or 0. On the audio thread.
@@ -57,7 +58,7 @@ uint64_t daw_note_fx(void *state, const void *params, uint32_t scale, double bea
 // packages/dsp/synth.blood, called on the audio thread. Adds to `l` and `r`. False if it had to be reset.
 // `beat` is where the transport is at the first frame, or below 0 while it stands still. `sound` has the samples of a
 // sampler's sound, `own` how they are played. What pads send is added to `send_l` and `send_r`, which are empty for none.
-bool daw_synth_render(void *state, const void *params, const DawOwnSound *own, const float *sound, size_t sound_len, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, float *l, size_t l_len, float *r, size_t r_len, float *send_l, size_t send_l_len, float *send_r, size_t send_r_len);
+bool daw_synth_render(void *state, const void *params, const DawOwnSound *own, const float *sound, size_t sound_len, float rate, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, float *l, size_t l_len, float *r, size_t r_len, float *send_l, size_t send_l_len, float *send_r, size_t send_r_len);
 
 // packages/dsp/params.blood, called on the audio thread: a lane's height at a frame, from 0 to 1 (just before
 // that frame if `before`), and what such a height means to its target.
@@ -65,11 +66,11 @@ float daw_auto_at(const DawPoint *points, size_t count, uint64_t at, uint32_t be
 float daw_auto_value(uint32_t kind, uint32_t param, float height);
 
 // packages/dsp/limiter.blood, called on the audio thread, and the delay its settings cause.
-float daw_limiter(void *state, const void *params, float *l, size_t l_len, float *r, size_t r_len);
-uint32_t daw_limiter_latency(const void *params);
+float daw_limiter(void *state, const void *params, float rate, float *l, size_t l_len, float *r, size_t r_len);
+uint32_t daw_limiter_latency(const void *params, float rate);
 // The same with settings of its own, to bring a mix to a loudness, never on the audio thread. The state begins as zeros.
-void daw_limiter_to(void *state, float drive_db, float ceiling_db, float *l, size_t l_len, float *r, size_t r_len);
-uint32_t daw_limiter_to_latency(void);
+void daw_limiter_to(void *state, float drive_db, float ceiling_db, float rate, float *l, size_t l_len, float *r, size_t r_len);
+uint32_t daw_limiter_to_latency(float rate);
 
 // packages/dsp/loudness.blood. The tap runs on the audio thread; it is true when a block of 100 ms is in `out`.
 typedef struct {
@@ -79,14 +80,14 @@ typedef struct {
 typedef struct {
     float momentary, short_term, integrated, true_peak, sample_peak, correlation;
 } Loudness;
-bool daw_loudness_tap(void *tap, const float *l, size_t l_len, const float *r, size_t r_len, LoudnessBlock *out);
+bool daw_loudness_tap(void *tap, float rate, const float *l, size_t l_len, const float *r, size_t r_len, LoudnessBlock *out);
 void daw_loudness_add(void *stats, const LoudnessBlock *block);
-void daw_loudness_end(void *tap, void *stats); // the peaks of what never filled a block
+void daw_loudness_end(void *tap, void *stats, float rate); // the peaks of what never filled a block
 void daw_loudness_read(const void *stats, Loudness *out);
 
 // packages/dsp/analysis.blood, never on the audio thread. A block begins and ends with one of the loudness.
-void daw_sound_tap(void *ear, const float *l, size_t l_len, const float *r, size_t r_len);
-void daw_sound_take(void *ear, const LoudnessBlock *loud, void *out);
+void daw_sound_tap(void *ear, float rate, const float *l, size_t l_len, const float *r, size_t r_len);
+void daw_sound_take(void *ear, float rate, const LoudnessBlock *loud, void *out);
 
 // Where the playhead is, and since when. Kept by whoever renders. A jump is any start, stop or seek.
 typedef struct {

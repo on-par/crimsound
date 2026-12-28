@@ -26,7 +26,7 @@ OSStatus shape_open(const char *path, ExtAudioFileRef *file, uint32_t *channels)
 OSStatus shape_stretch(const char *from, const char *to, uint64_t frames, double stretch); // shape.c: writes a WAV with exactly so many frames
 
 // For sounds.c: the key of a sound, in Blood. False if none is heard. Not for the audio thread, but it needs no memory.
-bool daw_sound_key(const float *mono, size_t frames, uint32_t *root, uint32_t *scale);
+bool daw_sound_key(const float *mono, size_t frames, float rate, uint32_t *root, uint32_t *scale);
 void app_wake_ui(void); // window.m. Any thread
 
 // surface.c, for midi_input.m, on CoreMIDI's thread. Whole messages of one device as they came: plays what is for no

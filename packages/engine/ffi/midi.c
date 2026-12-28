@@ -916,7 +916,7 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
         uint32_t first = next;
         for (; next < batch->count && (batch->events[next].offset < to || to == n); next++) batch->events[next].offset -= from;
         double beat = now->rolling ? now->beat + from * now->tempo / 60 / DAW_SAMPLE_RATE : -1;
-        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from, sl + from, t->sends ? to - from : 0, sr + from, t->sends ? to - from : 0))
+        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, DAW_SAMPLE_RATE, now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from, sl + from, t->sends ? to - from : 0, sr + from, t->sends ? to - from : 0))
             atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
     }
 }

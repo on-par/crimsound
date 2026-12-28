@@ -1,0 +1,188 @@
+/// Not a test of the app: scripts/same-sound.sh puts this file into two trees, runs it in both and compares what it wrote.
+/// It renders every instrument, every effect and what the engine does around them, and writes a number for the bytes of each file.
+namespace companion
+
+priv const SAME_LENGTH: u64 = 96000
+
+/// FNV-1a.
+priv fn same_number(x: Vec<u8>) -> u64 {
+    let h: u64 = 2166136261
+    for b in x { h = ((h ^ b.to_u64()) * 16777619) & 0xffff_ffff }
+    h
+}
+
+/// Every setting of a rack that has a sound of its own, each by a name.
+priv fn same_racks() -> Vec<(str, daw.FxParams)> {
+    let d = daw.FxParams {}
+    let all: Vec<(str, daw.FxParams)> = []
+    for u in daw.UNITS { for (name, fx) in daw.unit_starts(u) { all.push(("$name", fx)) } }
+    all.push(("eq", daw.FxParams { eq: daw.EqParams { on: true, low_db: 5.0, mid_db: -7.0, high_db: 4.0 }, cut: daw.CutParams { slope: 2, hz: 90.0 }, top: daw.TopParams { slope: 1, hz: 12000.0 }, bells: daw.BellParams { low_mid_db: 3.0, high_mid_db: -3.0, presence_db: 6.0 }, ..d }))
+    all.push(("comp", daw.FxParams { comp: daw.CompParams { on: true, threshold_db: -40.0 }, side: daw.SideParams { comp_hz: 200.0 }, ..d }))
+    all.push(("echo", daw.FxParams { delay: daw.DelayParams { on: true, time_ms: 130.0 }, ..d }))
+    all.push(("synced echo", daw.FxParams { delay: daw.DelayParams { on: true, feedback: 0.7 }, echo: daw.EchoParams { split: true, sync_l: 3, sync_r: 4 }, ..d }))
+    for kind in 0..daw.REVERBS { all.push(("reverb $kind", daw.FxParams { reverb: daw.ReverbParams { on: true, size: 0.3 + kind.to_f32() * 0.12 }, room: daw.RoomParams { kind, pre_ms: kind.to_f32() * 11.0 }, ..d })) }
+    for i in 0..daw.AMP_STARTS { all.push(("amp $i", daw.FxParams { amp: daw.amp_start(i), ..d })) }
+    all.push(("tune", daw.FxParams { tune: daw.TuneParams { on: true, scale: daw.MAJOR, speed_ms: 5.0 }, ..d }))
+    all.push(("tune and all", daw.FxParams { tune: daw.TuneParams { on: true }, amp: daw.AmpParams { on: true, spring: 0.7, drive: 0.4 }, delay: daw.DelayParams { on: true }, reverb: daw.ReverbParams { on: true }, ..d }))
+    all
+}
+
+/// Writes the files of `buses` and adds a line for each to `out`.
+priv fn same_files(dir: str, name: str, s: daw.Session, ids: Vec<i32>, buses: Vec<u64>, spec: daw.BounceSpec, mut out: str) needs { Engine, Lab, std.sys.Fs } {
+    sync_engine(s, ids)
+    Engine.bounce_clear()
+    for bus in buses { assert Engine.bounce_add(bus.to_u32(), std.bytes.of_str("$dir/same-$bus.wav")) == 0 }
+    assert Engine.bounce_start(spec) == 0
+    assert Lab.bounced() == 0
+    let now = daw.BounceStatus {}
+    Engine.bounce_status(mut now)
+    for bus in buses {
+        let file = std.sys.Fs.read("$dir/same-$bus.wav") ?? []
+        assert file.len() > 1000
+        out.push("$name, bus $bus: ${file.len()} bytes, ${same_number(file)}\n")
+    }
+    out.push("$name: ${now.frames} frames, ${now.loudness.integrated} LUFS, ${now.loudness.true_peak} dBTP\n")
+}
+
+/// A file of noise and one of a tone, loaded.
+priv fn same_sources(dir: str) -> Vec<i32> needs { Engine, Lab, Pitched } {
+    let noise = "$dir/noise.wav"
+    let tone = "$dir/tone.wav"
+    assert Lab.noise(std.bytes.of_str(noise), 5, SAME_LENGTH.to_u32()) == 0
+    assert Pitched.sine(std.bytes.of_str(tone), 185.0, SAME_LENGTH.to_u32()) == 0
+    let ids: Vec<i32> = []
+    for path in [noise, tone] {
+        let clip = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str(path), mut clip) == 0
+        ids.push(clip.id)
+    }
+    ids
+}
+
+test "same sound: presets" {
+    provide { std.sys.Host, Engine, Lab, Pitched, Clicks } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        starts()
+        let out = ""
+        // Every preset, with the bend, the wheel and the pedal.
+        let s = daw.Session.new()
+        s.tracks = []
+        s.clips = []
+        s.midi_clips = []
+        s.bpm = 97.0
+        for i in 0..daw.PRESETS {
+            s.tracks.push(daw.new_track(.Midi, i + 1, s.auxes.len()))
+            s.tracks[i].synth = daw.preset(i)
+            let drums = s.tracks[i].synth.kit != 0
+            let notes = [daw.Note { start: n * 240, len: 300 + (n % 3) * 200, pitch: (if drums { 35 + n * 5 % 25 } else { 40 + (n * 7 + i) % 36 }).to_u32(), velocity: (40 + n * 13 % 87).to_u32() } for n in 0..14u64]
+            let c = daw.MidiClip { track: i, start: 0, len: 8 * daw.PPQ, notes }
+            c.tidy()
+            s.midi_clips.push(c)
+        }
+        daw.number_tracks(mut s)
+        let spec = daw.BounceSpec { from: 0, to: SAME_LENGTH, tail: daw.TAIL_NONE }
+        same_files(dir, "presets", s, [], [i for i in 0..daw.PRESETS], spec, mut out)
+        let _ = std.sys.write_text("same-sound-presets.txt", out)?
+    }
+}
+
+test "same sound: effects on noise" {
+    provide { std.sys.Host, Engine, Lab, Pitched, Clicks } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        starts()
+        let out = ""
+        let ids = same_sources(dir)
+        let spec = daw.BounceSpec { from: 0, to: SAME_LENGTH, tail: daw.TAIL_NONE }
+        let racks = same_racks()
+        let source: u64 = 0
+        let s = daw.Session.new()
+        s.tracks = []
+        s.clips = []
+        s.midi_clips = []
+        s.bpm = 133.0
+        s.sources = [daw.Source { file: "noise.wav", frames: SAME_LENGTH }, daw.Source { file: "tone.wav", frames: SAME_LENGTH }]
+        for i in 0..racks.len() {
+            s.tracks.push(daw.new_track(.Audio, i + 1, s.auxes.len()))
+            s.tracks[i].fx = racks[i].1
+            s.tracks[i].db = -20.0
+            s.clips.push(daw.Clip.of(i, 300, source, 0, SAME_LENGTH - 24000))
+        }
+        daw.number_tracks(mut s)
+        same_files(dir, "effects on ${s.sources[source].file}", s, ids, [i for i in 0..racks.len()], spec, mut out)
+        for i in 0..racks.len() { out.push("effect $i is ${racks[i].0}\n") }
+        let _ = std.sys.write_text("same-sound-effects-0.txt", out)?
+    }
+}
+
+test "same sound: effects on a tone" {
+    provide { std.sys.Host, Engine, Lab, Pitched, Clicks } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        starts()
+        let out = ""
+        let ids = same_sources(dir)
+        let spec = daw.BounceSpec { from: 0, to: SAME_LENGTH, tail: daw.TAIL_NONE }
+        let racks = same_racks()
+        let source: u64 = 1
+        let s = daw.Session.new()
+        s.tracks = []
+        s.clips = []
+        s.midi_clips = []
+        s.bpm = 133.0
+        s.sources = [daw.Source { file: "noise.wav", frames: SAME_LENGTH }, daw.Source { file: "tone.wav", frames: SAME_LENGTH }]
+        for i in 0..racks.len() {
+            s.tracks.push(daw.new_track(.Audio, i + 1, s.auxes.len()))
+            s.tracks[i].fx = racks[i].1
+            s.tracks[i].db = -20.0
+            s.clips.push(daw.Clip.of(i, 300, source, 0, SAME_LENGTH - 24000))
+        }
+        daw.number_tracks(mut s)
+        same_files(dir, "effects on ${s.sources[source].file}", s, ids, [i for i in 0..racks.len()], spec, mut out)
+        for i in 0..racks.len() { out.push("effect $i is ${racks[i].0}\n") }
+        let _ = std.sys.write_text("same-sound-effects-1.txt", out)?
+    }
+}
+
+test "same sound: a song" {
+    provide { std.sys.Host, Engine, Lab, Pitched, Clicks } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        starts()
+        let out = ""
+        let ids = same_sources(dir)
+        // What is around them: tempo changes, automation, note effects, a sampler, pads, sends, groups, the limiter and other formats.
+        let s = busy_session(Bench { dir: dir.clone(), session: with_sources(), ids: [ids[0], ids[1]] }, 24, 1)
+        s.tempos = [daw.TempoMark { at: 960, bpm: 140.0, ramp: true }, daw.TempoMark { at: 2400, bpm: 90.0 }]
+        s.tracks[2].autos.push(daw.AutoLane { target: daw.Target { kind: daw.VOLUME }, name: "", points: [daw.AutoPoint { at: 0, value: 0.2 }, daw.AutoPoint { at: 1200, value: 0.9, curve: 0.4 }] })
+        for i in 0..s.tracks.len() {
+            if !s.tracks[i].is_midi() { continue }
+            s.tracks[i].note_fx.arp.on = i % 2 == 0
+            s.tracks[i].note_fx.repeat.on = i % 4 == 1
+            if i % 4 == 0 {
+                s.tracks[i].sampler = .Some(daw.Sampler { loops: true, loop_from: 4800, loop_to: 14400, ..daw.sampler_of("tone.wav", 24000) })
+                s.tracks[i].synth = daw.sampler_params()
+            }
+        }
+        s.limiter.on = true
+        s.limiter.drive_db = 14.0
+        s.master.fx.reverb.on = true
+        same_files(dir, "a song", s, ids, [daw.MASTER_BUS, 0, 5, daw.AUX_BUS], daw.BounceSpec { from: 0, to: SAME_LENGTH, tail: daw.TAIL_AUTO }, mut out)
+        for rate in [44100u32, 88200, 96000] { same_files(dir, "a song at $rate", s, ids, [daw.MASTER_BUS], daw.BounceSpec { from: 100, to: SAME_LENGTH, tail: daw.TAIL_FIXED, tail_seconds: 0.4, rate, bits: 16, dither: 1, normalize: 2 }, mut out) }
+        let clicks = Vec.filled<f32>(512, 0.0)
+        Clicks.clicks(0, mut clicks)
+        for x in clicks { out.push("$x ") }
+        let _ = std.sys.write_text("same-sound-song.txt", out)?
+    }
+}
+
+priv fn with_sources() -> daw.Session {
+    let s = daw.Session.new()
+    s.sources = [daw.Source { file: "noise.wav", frames: SAME_LENGTH }, daw.Source { file: "tone.wav", frames: SAME_LENGTH }]
+    s
+}

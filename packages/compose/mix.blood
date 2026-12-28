@@ -1,0 +1,387 @@
+/// Mixing without a model: what part a track has in the music, how loud such a part is beside the others, where it
+/// stands, which EQ and how much reverb it gets, and what a request in words means for all that. It measures nothing
+/// itself: how loud each track is comes from whoever has listened. docs/compose.md says how it decides.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum MixRole { Vocal, Backing, Lead, Kick, Snare, Drums, Cymbals, Perc, Bass, Keys, Guitar, Pluck, Pad, Strings, Brass, Other }
+
+/// What a rough mix aims at, in LUFS, with room for mastering above it, and the highest true peak it leaves.
+pub const MIX_TARGET: f32 = -18.0
+pub const MIX_PEAK: f32 = -2.0
+/// How far its faders go, and the highest true peak of a single track.
+pub const MIX_LOWEST: f32 = -30.0
+priv const TRACK_PEAK: f32 = -3.0
+
+pub fn role_name(r: MixRole) -> str {
+    match r {
+        .Vocal => "vocal", .Backing => "backing vocal", .Lead => "lead", .Kick => "kick", .Snare => "snare", .Drums => "drums", .Cymbals => "cymbals", .Perc => "percussion"
+        .Bass => "bass", .Keys => "keys", .Guitar => "guitar", .Pluck => "pluck", .Pad => "pad", .Strings => "strings", .Brass => "brass", .Other => "other"
+    }
+}
+
+pub fn is_drum_role(r: MixRole) -> bool { match r { .Kick | .Snare | .Drums | .Cymbals | .Perc => true, _ => false } }
+
+// Which role
+
+/// What the name of a track says, or nothing. Short words count only on their own: a "That" is no hat.
+pub fn role_named(name: str) -> Option<MixRole> {
+    let low = std.text.lower(name)
+    let flat = ""
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        flat.push(if b >= 97 && b <= 122 || b >= 48 && b <= 57 || b >= 128 { low[i..i + 1].clone() } else { " " })
+    }
+    // "gtr2" is a "gtr".
+    let words: Vec<str> = []
+    for w in words_of(flat) {
+        let n = w.len()
+        while n > 0 && w.byte(n - 1) >= 48 && w.byte(n - 1) <= 57 { n -= 1 }
+        words.push(if n == 0 { w.clone() } else { w[0..n].clone() })
+    }
+    // The first that is found counts, so a lead vocal is a vocal, a bass guitar a bass, and a lead guitar a lead.
+    if low.contains("bass drum") { return .Some(.Kick) }
+    let known: [(MixRole, str); 17] = [
+        (.Backing, "backing backup background harmony harmonies choir adlib adlibs bgv bgvs bv bvs ooh oohs aah aahs")
+        (.Vocal, "vocal voc vocs vox voice singer singing rap")
+        (.Drums, "drumkit kit toms tom")
+        (.Kick, "kick bd bassdrum")
+        (.Snare, "snare snr sd clap claps rimshot")
+        (.Cymbals, "hat hats hihat hihats hh cymbal cymbals ride crash overhead overheads oh")
+        (.Perc, "percussion perc shaker tambourine conga congas bongo bongos cowbell clave")
+        (.Drums, "drum beat breakbeat")
+        (.Bass, "bass sub 808 bassline")
+        (.Lead, "lead melody solo hook topline theme flute")
+        (.Guitar, "guitar gtr gtrs strum strums banjo ukulele steel mandolin")
+        (.Strings, "string violin violins viola cello celli orchestra")
+        (.Brass, "brass horn horns trumpet trombone sax saxophone")
+        (.Pluck, "arp arps arpeggio pluck bell bells marimba harp sequence seq glockenspiel")
+        (.Pad, "pad pads atmosphere atmos ambience drone texture swell")
+        (.Keys, "piano keys rhodes organ wurli wurlitzer clav clavinet epiano chord stab stabs")
+        (.Other, "fx sfx noise riser impact")
+    ]
+    for k in known {
+        for stem in words_of(k.1) {
+            if words.contains(stem) { return .Some(k.0) }
+            // Longer ones also as a part of a word, such as "Leadvocal" or "Guitars".
+            if stem.len() > 4 && low.contains(stem) { return .Some(k.0) }
+            if words.contains("${stem}s") { return .Some(k.0) }
+        }
+    }
+    .None
+}
+
+/// What the drums of a part are, if it has only some of a kit.
+priv fn drum_role(notes: Vec<Sound>) -> MixRole {
+    let (kicks, snares, metal, rest) = (0u64, 0u64, 0u64, 0u64)
+    for n in notes {
+        match n.pitch { 35 | 36 => kicks += 1, 37 | 38 | 39 | 40 => snares += 1, 42 | 44 | 46 | 49 | 51 | 52 | 53 | 55 | 57 | 59 => metal += 1, _ => rest += 1 }
+    }
+    let all = kicks + snares + metal + rest
+    if all == 0 { .Drums } else if kicks == all { .Kick } else if snares == all { .Snare } else if metal == all { .Cymbals } else if rest == all { .Perc } else { .Drums }
+}
+
+/// What it plays says the least: low notes one at a time are a bass, long chords a pad, short ones keys, and a line
+/// above that a lead.
+priv fn played_role(notes: Vec<Sound>) -> MixRole {
+    if notes.is_empty() { return .Other }
+    let (high, long, ends) = (0u64, 0u64, 0u64)
+    let starts: Vec<u64> = []
+    for n in notes {
+        high += n.pitch.to_u64()
+        long += n.end - n.start
+        ends = std.num.max(ends, n.end)
+        if !starts.contains(n.start / 60) { starts.push(n.start / 60) }
+    }
+    let (pitch, len) = (high / notes.len(), long / notes.len())
+    let chords = notes.len() * 10 >= starts.len() * 18
+    if chords { return if len >= 2 * PPQ { .Pad } else { .Keys } }
+    if pitch < 50 { .Bass } else if len < PPQ / 3 { .Pluck } else { .Lead }
+}
+
+priv fn preset_role(ix: u64) -> Option<MixRole> {
+    match ix {
+        1 | 2 | 19 | 27 => .Some(.Bass), 3 | 25 | 28 | 29 => .Some(.Lead), 4 | 11 | 24 | 26 => .Some(.Pad), 5 | 10 => .Some(.Pluck)
+        6 | 9 | 20 | 21 | 23 => .Some(.Keys), 7 => .Some(.Brass), 8 | 22 => .Some(.Strings), 16 | 17 | 18 => .Some(.Guitar), _ => .None
+    }
+}
+
+/// Everything a MIDI track plays that is not muted. A long song needs no more than its beginning to be known.
+priv fn played_by(s: Session, track: u64) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    for c in s.midi_clips { if c.track == track && out.len() < 4000 { for n in c.sounds() { if !n.mute { out.push(n) } } } }
+    out
+}
+
+/// What part a track has: from its name, else from its instrument, else from what it plays.
+pub fn role_of(s: Session, track: u64) -> MixRole {
+    let t = s.tracks[track]
+    let named = role_named(t.name)
+    if !t.is_midi() { return named ?? .Other }
+    let kit = t.insert_in(INSTRUMENT_SLOT).is_none() && t.synth.kit != 0
+    if named is .Some(r) && !(kit && r == .Drums) { return r }
+    let notes = played_by(s, track)
+    if kit { return drum_role(notes) }
+    if t.insert_in(INSTRUMENT_SLOT).is_none() && t.synth.preset() is .Some(ix) && preset_role(ix) is .Some(r) { return r }
+    played_role(notes)
+}
+
+/// The lowest note of a track, or nothing for audio and for one without notes.
+priv fn lowest_of(s: Session, track: u64) -> Option<u32> {
+    let least: u32 = 128
+    if s.tracks[track].is_midi() { for n in played_by(s, track) { least = std.num.min(least, n.pitch) } }
+    if least < 128 { .Some(least) } else { .None }
+}
+
+// Levels
+
+/// How loud a part is beside a lead vocal, in LU.
+pub fn role_level(r: MixRole) -> f32 {
+    match r {
+        .Vocal => 0.0, .Lead => -2.0, .Kick | .Bass | .Snare => -4.0, .Drums => -2.0, .Cymbals => -10.0, .Perc => -12.0
+        .Keys | .Guitar => -6.0, .Pluck => -8.0, .Pad | .Strings => -9.0, .Backing | .Brass | .Other => -7.0
+    }
+}
+
+/// A track as it was heard: where its fader stands, and how loud and high it came out with that, in LUFS and dBTP.
+/// `held` leaves its fader where it is.
+@derive(Copy)
+pub struct MixHeard { role: MixRole, db: f32, loud: f32, peak: f32, held: bool = false }
+
+pub fn MixHeard.sounds(h: MixHeard) -> bool { h.loud > -60.0 }
+
+priv fn power(db: f32) -> f64 { std.f64.pow(10.0, db.to_f64() / 10.0) }
+
+/// What the whole should be, in LUFS: the target, or what the peaks leave room for.
+pub fn mix_goal(loud: f32, peak: f32) -> f32 { std.f32.min(MIX_TARGET, loud + MIX_PEAK - peak) }
+
+/// Where the faders belong so that each part is as loud as its role and the whole comes to `goal`. `loud` is how loud
+/// the whole was when the tracks were heard: what it differs from their sum is what returns, groups and the master do,
+/// and is taken to stay. Listening again after that tells how far off this was.
+pub fn mix_faders(all: Vec<MixHeard>, loud: f32, goal: f32) -> Vec<f32> {
+    let out = [h.db for h in all]
+    let sum = 0.0f64
+    for h in all { if h.sounds() { sum += power(h.loud) } }
+    if sum <= 0.0 { return out }
+    let want = power(goal) * sum / power(loud)
+    let fixed = [h.held || !h.sounds() for h in all]
+    // A fader that comes to its end is one that stays, and the others make up for it.
+    for _ in 0..4u64 {
+        let (left, parts) = (want, 0.0f64)
+        for i in 0..all.len() {
+            if !all[i].sounds() { continue }
+            if fixed[i] { left -= power(all[i].loud + out[i] - all[i].db) } else { parts += power(role_level(all[i].role)) }
+        }
+        if parts <= 0.0 { return out }
+        // What stays may be too loud for the target alone. The others are then mixed to it and not to the target.
+        let top = 10.0 * std.f64.log10(std.f64.max(left, want * 0.1) / parts)
+        let ended = false
+        for i in 0..all.len() {
+            if fixed[i] { continue }
+            let h = all[i]
+            let db = h.db + top.to_f32() + role_level(h.role) - h.loud
+            let highest = std.f32.min(DB_TOP, h.db + TRACK_PEAK - h.peak)
+            out[i] = std.f32.clamp(db, MIX_LOWEST, std.f32.max(highest, MIX_LOWEST))
+            if out[i] != db { fixed[i] = true; ended = true }
+        }
+        if !ended { return out }
+    }
+    out
+}
+
+// Places, EQ and space
+
+/// Where the tracks stand, by their roles: what carries the song in the middle, two of a kind on either side.
+pub fn role_pans(roles: Vec<MixRole>) -> Vec<f32> {
+    let out = [0.0f32 for _r in roles]
+    for i in 0..roles.len() {
+        let r = roles[i]
+        let (alone, wide): (f32, f32) = match r {
+            .Guitar => (-0.2, 0.6), .Backing => (0.0, 0.5), .Keys => (0.15, 0.35), .Pluck => (0.25, 0.4), .Perc => (0.3, 0.4), .Brass => (0.2, 0.35), .Strings => (-0.15, 0.35), .Pad => (0.0, 0.4), _ => (0.0, 0.0)
+        }
+        let (before, all) = (0u64, 0u64)
+        for k in 0..roles.len() { if roles[k] == r { all += 1; if k < i { before += 1 } } }
+        // Of an odd number the last stands in the middle, and each pair a little nearer to it than the one before.
+        out[i] = if all == 1 { alone } else if before == all - 1 && all % 2 == 1 { 0.0 } else { wide * std.f32.max(1.0 - 0.3 * (before / 2).to_f32(), 0.2) * if before % 2 == 0 { -1.0 } else { 1.0 } }
+    }
+    out
+}
+
+/// The EQ's preset for a role, 0 for a flat one.
+pub fn role_eq(r: MixRole) -> u64 {
+    match r { .Vocal => 1, .Backing => 2, .Kick => 4, .Snare => 5, .Cymbals | .Perc => 7, .Drums => 8, .Bass => 9, .Guitar => 11, .Keys => 14, .Pad => 16, .Lead => 17, .Strings => 18, .Brass => 19, _ => 0 }
+}
+
+/// Where the low cut of a track goes whose lowest note is this: well below that note, and nowhere for low parts.
+priv fn low_cut(r: MixRole, lowest: Option<u32>) -> f32 {
+    let .Some(note) = lowest else { return 0.0 }
+    if note < 48 || is_drum_role(r) || r == .Bass { return 0.0 }
+    std.f32.min(440.0 * std.f32.pow(2.0, (note.to_f32() - 69.0) / 12.0) * 0.6, 250.0)
+}
+
+/// What a role sends to the reverb and to the delay, in dB, `DB_FLOOR` for nothing.
+pub fn role_sends(r: MixRole) -> (f32, f32) {
+    match r {
+        .Vocal => (-14.0, -22.0), .Lead => (-14.0, -20.0), .Backing => (-12.0, DB_FLOOR), .Strings => (-12.0, DB_FLOOR), .Pad => (-14.0, DB_FLOOR), .Pluck => (-14.0, -20.0)
+        .Keys | .Guitar | .Snare | .Brass => (-16.0, DB_FLOOR), .Perc => (-18.0, DB_FLOOR), .Drums | .Cymbals => (-22.0, DB_FLOOR), .Kick | .Bass | .Other => (DB_FLOOR, DB_FLOOR)
+    }
+}
+
+/// The return with a reverb, or with `echo` a delay, or nothing.
+pub fn space_of(s: Session, echo: bool) -> Option<u64> {
+    for a in 0..s.auxes.len() {
+        let x = s.auxes[a]
+        if !x.mute && if echo { x.fx.delay.on && !x.fx.reverb.on } else { x.fx.reverb.on } { return .Some(a) }
+    }
+    .None
+}
+
+/// The same, made if there is none. Nothing if there are too many returns.
+pub fn make_space(mut s: Session, echo: bool) -> Option<u64> {
+    if space_of(s, echo) is .Some(a) { return .Some(a) }
+    let fx = if echo { FxParams { delay: DelayParams { on: true, mix: 1.0, ..DelayParams {} }, ..FxParams {} } } else { FxParams { reverb: ReverbParams { on: true, mix: 1.0, ..ReverbParams {} }, ..FxParams {} }.with_reverb(HALL) }
+    s.add_return(if echo { "Delay" } else { "Reverb" }, fx)
+}
+
+/// Gives tracks a place, an EQ and some space by their roles, each only where nothing has been set yet. What has a
+/// reverb or a delay of its own sends to none.
+pub fn shape_tracks(mut s: Session, tracks: Vec<u64>, roles: Vec<MixRole>, fresh: Vec<bool>) {
+    let pans = role_pans(roles)
+    let (wash, echo) = (false, false)
+    for i in 0..tracks.len() { if fresh[i] { let sends = role_sends(roles[i]); wash = wash || sends.0 > DB_FLOOR; echo = echo || sends.1 > DB_FLOOR } }
+    let hall: Option<u64> = if wash { make_space(mut s, false) } else { .None }
+    let far: Option<u64> = if echo { make_space(mut s, true) } else { .None }
+    for i in 0..tracks.len() {
+        if !fresh[i] { continue }
+        let r = roles[i]
+        let cut = low_cut(r, lowest_of(s, tracks[i]))
+        let t = s.tracks[tracks[i]].clone()
+        if t.pan == 0.0 && t.lane_of(Target { kind: PAN }).is_none() { t.pan = pans[i] }
+        if !t.fx.eq.on && t.fx.eq_preset() == .Some(0) && (role_eq(r) != 0 || cut > 0.0) {
+            t.fx = t.fx.with_eq_preset(role_eq(r))
+            if cut > t.fx.cut.hz || cut > 0.0 && t.fx.cut.slope == 0 { t.fx.cut = CutParams { slope: std.num.max(t.fx.cut.slope, 1), hz: cut } }
+        }
+        let (wet, late) = role_sends(r)
+        if hall is .Some(a) && wet > DB_FLOOR && !t.fx.reverb.on && t.sends[a].db <= DB_FLOOR { t.sends[a].db = wet }
+        if far is .Some(a) && late > DB_FLOOR && !t.fx.delay.on && t.sends[a].db <= DB_FLOOR { t.sends[a].db = late }
+        s.tracks[tracks[i]] = t
+    }
+}
+
+// In words
+
+pub fn mix_db(db: f32) -> str { if db <= DB_FLOOR { "off" } else { "${std.text.fmt_f32_fixed(db, 1)} dB" } }
+
+pub fn pan_said(pan: f32) -> str {
+    let p = std.f32.round(pan * 100.0)
+    if p == 0.0 { "in the middle" } else { "${std.text.fmt_f32_fixed(std.f32.abs(p), 0)}% ${if p < 0.0 { "left" } else { "right" }}" }
+}
+
+/// What a mix has done to a track, or "" for nothing.
+pub fn mix_done(was: Track, now: Track, auxes: Vec<Track>) -> str {
+    let out: Vec<str> = []
+    if std.f32.abs(was.db - now.db) >= 0.05 { out.push("from ${mix_db(was.db)} to ${mix_db(now.db)}") }
+    if was.pan != now.pan { out.push(pan_said(now.pan)) }
+    if !was.fx.eq.on && now.fx.eq.on {
+        let name = ""
+        for i in 1..EQ_PRESETS { let p = now.fx.with_eq_preset(i); if name == "" && p.eq == now.fx.eq && p.bells == now.fx.bells { name = eq_preset_name(i) } }
+        let cut = if now.fx.cut.slope > 0 { "nothing below ${hz_said(now.fx.cut.hz)}" } else { "" }
+        if name != "" { out.push("EQ $name${if cut == "" { "" } else { ", $cut" }}") } else if cut != "" { out.push(cut) }
+    }
+    for a in 0..std.num.min(now.sends.len(), auxes.len()) {
+        let old = if a < was.sends.len() { was.sends[a].db } else { DB_FLOOR }
+        if old != now.sends[a].db { out.push("${auxes[a].name} at ${mix_db(now.sends[a].db)}") }
+    }
+    std.text.join(out, ", ")
+}
+
+/// The tracks that words such as "the bass", "vocals" or "Keys 2" mean: the one of that name, else those that have it
+/// in their name, else those with that role. One thing means one track, more of them all.
+pub fn tracks_meant(s: Session, said: str) -> Vec<u64> {
+    let low = std.text.lower(said).trim()
+    if low.starts_with("the ") { low = low[4..low.len()].trim() }
+    let out: Vec<u64> = []
+    if low == "" { return out }
+    for i in 0..s.tracks.len() { if same_name(s.tracks[i].name, low) { return [i] } }
+    let many = low.len() > 3 && low.ends_with("s") && !low.ends_with("ss")
+    let stem = if many { low[0..low.len() - 1].clone() } else { low.clone() }
+    for i in 0..s.tracks.len() { if std.text.lower(s.tracks[i].name).contains(stem) { out.push(i) } }
+    let role = role_named(low)
+    if role is .Some(r) && (out.is_empty() || r == .Drums) {
+        for i in 0..s.tracks.len() { let x = role_of(s, i); if !out.contains(i) && (x == r || r == .Drums && is_drum_role(x)) { out.push(i) } }
+    }
+    if !many && role != .Some(.Drums) && out.len() > 1 {
+        // "The vocal" is the one that leads, not its harmonies.
+        for i in out { if role_of(s, i) == (role ?? .Other) { return [i] } }
+        return [out[0]]
+    }
+    out
+}
+
+/// Does what a request says of levels, places and space. Returns what it did, or fails with why it cannot be done.
+pub fn mix_by_words(mut s: Session, act: PhraseAct) -> str fails { NoMix } {
+    let said = match act { .Nudge { track, .. } | .Wash { track, .. } | .Place { track, .. } | .Apart { track } => track.clone(), _ => fail NoMix { why: "That is not about the mix." } }
+    let these = tracks_meant(s, said)
+    if these.is_empty() { fail NoMix { why: "There is no track called \"$said\"." } }
+    if act is .Apart { .. } && these.len() < 2 { fail NoMix { why: "There is only one track like \"$said\", so there is nothing to pan apart." } }
+    let line = match act { .Wash { .. } => SEND, .Nudge { .. } => VOLUME, _ => PAN }
+    let done: Vec<str> = []
+    for k in 0..these.len() {
+        let i = these[k]
+        let name = s.tracks[i].name.clone()
+        for l in s.tracks[i].autos { if l.target.kind == line && line != SEND && !l.points.is_empty() { fail NoMix { why: "$name follows its automation there: change that instead." } } }
+        match act {
+            .Nudge { by, .. } => { s.tracks[i].db = std.f32.clamp(std.f32.max(s.tracks[i].db, -40.0) + by.to_f32(), DB_FLOOR, DB_TOP); done.push("$name at ${mix_db(s.tracks[i].db)}") }
+            .Place { to, .. } => { s.tracks[i].pan = to.to_f32() / 100.0; done.push("$name ${pan_said(s.tracks[i].pan)}") }
+            .Apart { .. } => {
+                let middle = k + 1 == these.len() && these.len() % 2 == 1
+                s.tracks[i].pan = if middle { 0.0 } else { std.f32.max(0.6 - 0.2 * (k / 2).to_f32(), 0.2) * if k % 2 == 0 { -1.0 } else { 1.0 } }
+                done.push("$name ${pan_said(s.tracks[i].pan)}")
+            }
+            .Wash { echo, by, .. } => {
+                let own = if echo { s.tracks[i].fx.delay.on } else { s.tracks[i].fx.reverb.on }
+                let what = if echo { "delay" } else { "reverb" }
+                if own {
+                    // One of its own is turned up or down, and not one more added.
+                    let step = by.to_f32() * 0.025
+                    let mix = std.f32.clamp((if echo { s.tracks[i].fx.delay.mix } else { s.tracks[i].fx.reverb.mix }) + step, 0.0, 1.0)
+                    if echo { s.tracks[i].fx.delay.mix = mix } else { s.tracks[i].fx.reverb.mix = mix }
+                    done.push("$name $what ${std.text.fmt_f32_fixed(mix * 100.0, 0)}%")
+                    continue
+                }
+                let there = space_of(s, echo)
+                if by < 0 && (there.is_none() || s.tracks[i].sends[there ?? 0].db <= DB_FLOOR) { fail NoMix { why: "$name has no $what to take away." } }
+                let .Some(a) = make_space(mut s, echo) else { fail NoMix { why: "There is no room for another return." } }
+                let now = s.tracks[i].sends[a].db
+                let next = if now <= DB_FLOOR { -14.0f32 } else { std.f32.min(now + by.to_f32(), DB_TOP) }
+                s.tracks[i].sends[a].db = if next < -40.0 { DB_FLOOR } else { next }
+                done.push("$name $what ${mix_db(s.tracks[i].sends[a].db)}")
+            }
+            _ => {}
+        }
+    }
+    std.text.join(done, ", ")
+}
+
+pub struct NoMix { why: str }
+
+/// The EQ preset of this name, or nothing.
+pub fn eq_named(name: str) -> Option<u64> {
+    for i in 0..EQ_PRESETS { if same_name(eq_preset_name(i), name) { return .Some(i) } }
+    .None
+}
+
+/// Carries out what a plan says of the mix. Tracks that are not there are passed over.
+pub fn apply_mix(mut s: Session, rows: Vec<PlanMix>) {
+    for m in rows {
+        for i in 0..s.tracks.len() {
+            if !same_name(s.tracks[i].name, m.track) { continue }
+            if m.volume is .Some(db) { s.tracks[i].db = std.f32.clamp(db.to_f32(), DB_FLOOR, DB_TOP) }
+            if m.pan is .Some(at) { s.tracks[i].pan = std.f32.clamp(at.to_f32(), -1.0, 1.0) }
+            if eq_named(m.eq) is .Some(ix) { s.tracks[i].fx = s.tracks[i].fx.with_eq_preset(ix) }
+            if m.reverb is .Some(db) && make_space(mut s, false) is .Some(a) { s.tracks[i].sends[a].db = std.f32.clamp(db.to_f32(), DB_FLOOR, DB_TOP) }
+            if m.delay is .Some(db) && make_space(mut s, true) is .Some(a) { s.tracks[i].sends[a].db = std.f32.clamp(db.to_f32(), DB_FLOOR, DB_TOP) }
+            break
+        }
+    }
+}

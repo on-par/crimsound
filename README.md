@@ -108,6 +108,7 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | C, K | Loop, metronome |
 | B | Hear the reference song instead of the mix, and back |
 | M, S, A | Mute or solo the selected tracks or group, show the automation |
+| Shift+B | The mix as it was before the last rough mix, and back |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
@@ -244,6 +245,8 @@ Drag along the strip above the ruler to set the loop, and the ruler itself to mo
 ## Automation
 
 **Mix Check** at the right of the mixer listens to the loop, or without one to the song from its beginning, 128 bars at most, and lists what stands out: clipping, what is lost in mono, tracks that are loud in the same range at the same time, and a song that is equally loud all the way through. A click on a line shows its strip. It renders the bars as an export does, so it takes a few seconds, does not work while the project plays, and nothing else can be done until it is over or cancelled.
+
+**Track > Rough Mix**, also in the panel of Mix Check, sets a balance to work on: levels, places, EQ and reverb by what each track is, at about -18 LUFS with room above it. It finds out from names, instruments and notes, listens to the result and corrects it, and lists what it did to each track. Faders you have moved since the last one stay as they are. **Shift+B** plays the mix from before it and back, equally loud, until the next change. At the bar, "mix this", "master this to -14", which also drives the limiter until the song is that loud, "the bass is too loud", "more reverb on the vocal" and "pan the guitars apart" work without a model too. How it decides is in [docs/compose.md](docs/compose.md#mixing).
 
 **Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. A group's lanes lie below its row. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 

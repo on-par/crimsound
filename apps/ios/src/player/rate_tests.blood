@@ -12,10 +12,11 @@ priv extern service RateLab {
 
 priv const RATES: [u32; 4] = [48000, 44100, 88200, 96000]
 
-/// A second of a file that is a second long, played from the start on a track without effects and written at `rate`.
-priv fn second_of(path: str, id: i32, frames: u64, rate: u32) -> Vec<f32> needs { Engine, RateLab } {
+/// A second of a file that is a second long, played from the start on a track and written at `rate`.
+priv fn second_of(path: str, id: i32, frames: u64, rate: u32, fx: daw.FxParams = daw.FxParams {}) -> Vec<f32> needs { Engine, RateLab } {
     let s = daw.Session.new()
     s.tracks = [daw.new_track(.Audio, 1, s.auxes.len())]
+    s.tracks[0].fx = fx
     s.midi_clips = []
     s.sources = [daw.Source { file: "tone.wav", frames }]
     s.clips = [daw.Clip.of(0, 0, 0, 0, frames)]
@@ -61,6 +62,32 @@ test "at every rate a file sounds as high and lasts as long, and the beat stays 
             assert clicks[513] != 0.0
             if round == 0 { first = x } else if round == 4 { assert x == first }
         }
+        Engine.sources_clear()
+    }
+}
+
+test "a rack has the lines of audio that each rate takes, also when it goes up and down again" {
+    provide { std.sys.Host, Engine, RateLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (tone, out) = ("${tmp.path()}/tone.wav", "${tmp.path()}/out.wav")
+        // Off by 36 cents: the tuning brings it to 493.9 Hz.
+        assert RateLab.sine(std.bytes.of_str(tone), 483.8, 48000) == 0
+        let _ = Engine.init(daw.engine_sizes())
+        let fx = daw.FxParams { tune: daw.TuneParams { on: true, speed_ms: 1.0, ..daw.TuneParams {} }, reverb: daw.ReverbParams { on: true, mix: 0.0, ..daw.ReverbParams {} }, ..daw.FxParams {} }
+        let first: Vec<f32> = []
+        for round in 0..5u64 {
+            let rate = RATES[round % 4]
+            assert Engine.set_rate(rate) == 0
+            let clip = daw.EngineClip {}
+            assert Engine.source_load(std.bytes.of_str(tone), mut clip) == 0
+            let x = second_of(out, clip.id, clip.frames, rate, fx)
+            let half: Vec<f32> = [x[i] for i in rate.to_u64() / 4..rate.to_u64() * 3 / 4]
+            let (ups, _) = waves(half)
+            assert ups >= 245 && ups <= 249
+            if round == 0 { first = x } else if round == 4 { assert x == first }
+        }
+        assert Engine.set_rate(48000) == 0
         Engine.sources_clear()
     }
 }

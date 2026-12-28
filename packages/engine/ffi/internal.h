@@ -50,6 +50,10 @@ typedef struct {
     uint8_t status, a, b, spare;
 } DawMidi;
 
+// packages/dsp/note_fx.blood, called on the audio thread: a track's MIDI effects. `beat` is below 0 while the transport
+// stands still, and `let_go` says that it has stopped or jumped.
+uint64_t daw_note_fx(void *state, const void *params, uint32_t scale, double beat, double per_beat, bool let_go, const DawMidi *events, size_t count, DawMidi *out, size_t cap, uint64_t n);
+
 // packages/dsp/synth.blood, called on the audio thread. Adds to `l` and `r`. False if it had to be reset.
 // `beat` is where the transport is at the first frame, or below 0 while it stands still.
 bool daw_synth_render(void *state, const void *params, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, float *l, size_t l_len, float *r, size_t r_len);
@@ -258,7 +262,7 @@ void bounce_poll(void);
 void bounce_stop(void);      // cancels and waits, for shutdown
 
 // midi.c
-int32_t midi_init(uint64_t state_bytes, uint64_t params_bytes);
+int32_t midi_init(const DawSizes *sizes);
 void midi_poll(void); // frees note lists the renderer has let go of, and logs faults
 void midi_free(void); // once nothing renders any more
 // Audio thread: first the block, then each chunk of it, then each track. In a take, `pos` counts on

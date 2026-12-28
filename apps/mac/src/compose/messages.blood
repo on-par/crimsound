@@ -25,6 +25,20 @@ pub enum ComposeMsg {
     Pick { req: str, version: u64 }
     /// The conversation, over the bar.
     ShowLog { on: bool }
+    /// The brief and the rules of this song, a rule by its place from 0. An added one is what `TypeRule` has left.
+    Brief { text: str }
+    Rule { ix: u64, text: str }
+    TypeRule { text: str }
+    AddRule
+    DropRule { ix: u64 }
+    /// The line that the last request suggested goes into the brief, or not.
+    TakeOffer
+    DropOffer
+    /// Selects what an exchange changed, or takes it back.
+    ShowChange { req: str }
+    UndoChange { req: str }
+    /// Forgets the conversation, in its file too.
+    ClearTalk
     /// Puts a plan's parts on the timeline, those without a place at a bar, from 0.
     Apply { plan: Plan, bar: u64 }
     /// The outline of a whole song: its page, agreeing to it, saying what to change, and giving it up.
@@ -62,6 +76,9 @@ pub enum ComposeMsg {
     /// Plays what the message on the finished composition is about, or only puts that away.
     Hear
     PutAway
+    /// A rough mix, and hearing the mix from before it.
+    Mix
+    Before
     /// Shows what a program of the person's own would run, agrees to that text, or puts it off.
     Review { provider: str }
     Allow { text: str }
@@ -71,9 +88,12 @@ pub enum ComposeMsg {
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
-pub fn ComposeMsg.aside(m: ComposeMsg) -> bool { match m { .SaveLyrics { .. } | .Apply { .. } | .WriteSong { .. } => false, _ => true } }
+pub fn ComposeMsg.aside(m: ComposeMsg) -> bool { match m { .SaveLyrics { .. } | .Apply { .. } | .WriteSong { .. } | .Brief { .. } | .Rule { .. } | .AddRule | .DropRule { .. } | .TakeOffer => false, _ => true } }
 
-pub fn ComposeMsg.step_name(m: ComposeMsg, _s: State) -> Option<str> { match m { .SaveLyrics { .. } => .Some("Edit Lyrics and Melody"), .Apply { .. } => .Some("Compose"), .WriteSong { song, .. } => .Some("Compose ${song.outline.title}"), _ => .None } }
+/// Typing in the brief or in one rule is one step.
+pub fn ComposeMsg.gesture(m: ComposeMsg, _s: State) -> Option<Gesture> { match m { .Brief { .. } => .Some(.Brief { line: 0 }), .Rule { ix, .. } => .Some(.Brief { line: ix + 1 }), _ => .None } }
+
+pub fn ComposeMsg.step_name(m: ComposeMsg, _s: State) -> Option<str> { match m { .SaveLyrics { .. } => .Some("Edit Lyrics and Melody"), .Apply { .. } => .Some("Compose"), .WriteSong { song, .. } => .Some("Compose ${song.outline.title}"), .Brief { .. } | .Rule { .. } | .AddRule | .DropRule { .. } | .TakeOffer => .Some("Edit Brief"), _ => .None } }
 
 pub fn update_compose(mut s: State, move m: ComposeMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     match m {
@@ -113,6 +133,19 @@ pub fn update_compose(mut s: State, move m: ComposeMsg) needs { Audio, std.sys.F
         .WriteSong { song, plan } => { let from = song.from; s.session.song = .Some(song); if !plan.is_empty() { apply_plan(mut s, plan, from) } }
         .SongMinutes { minutes } => s.settings.compose_song_minutes = minutes
         .SongRequests { requests } => s.settings.compose_song_requests = requests
+        .Brief { text } => s.session.brief = cut_text(text, MAX_BRIEF)
+        .Rule { ix, text } => if ix < s.session.rules.len() { s.session.rules[ix] = cut_text(text, MAX_RULE) }
+        .TypeRule { text } => s.compose.rule = text
+        .AddRule => {
+            let rule = s.compose.rule.trim()
+            if rule != "" && s.session.rules.len() < MAX_RULES { s.session.rules.push(cut_text(rule, MAX_RULE)); s.compose.rule = "" }
+        }
+        .DropRule { ix } => s.session.rules = [s.session.rules[i].clone() for i in 0..s.session.rules.len() if i != ix]
+        .TakeOffer => take_offer(mut s)
+        .DropOffer => s.compose.offer = ""
+        .ShowChange { req } => show_change(mut s, req)
+        .UndoChange { req } => undo_change(mut s, req)
+        .ClearTalk => clear_talk(mut s)
         .OpenPage => open_settings(mut s, .Compose)
         .Choose { provider } => choose_provider(mut s, provider)
         .Model { text } => s.settings.compose_model = text
@@ -128,6 +161,8 @@ pub fn update_compose(mut s: State, move m: ComposeMsg) needs { Audio, std.sys.F
         .ToggleAutoplay => s.settings.compose_autoplay = !s.settings.compose_autoplay
         .Hear => hear_finished(mut s)
         .PutAway => s.compose.finished = .None
+        .Mix => mix_song(mut s)
+        .Before => toggle_before(mut s)
         .Review { provider } => review_program(mut s, provider)
         .Allow { text } => allow_program(mut s, text)
         .NotNow => s.compose.accounts.reading = .None

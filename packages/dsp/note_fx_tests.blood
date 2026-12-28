@@ -1,0 +1,300 @@
+namespace daw
+
+/// A key as it is held, in ticks.
+@derive(Copy)
+priv struct Hold { from: u64, to: u64, pitch: u32, velocity: u32 = 100 }
+
+/// What the instrument heard of a note, in ticks.
+@derive(Copy, Eq)
+priv struct Blip { from: u64, to: u64, pitch: u32, velocity: u32 }
+
+/// A song that rolls from tick 0 at a tempo, in stretches of `chunk` frames, and what comes out of the effects. It checks
+/// on its way that all is in order and that every note that begins also ends.
+priv struct Play { s: NoteFxState = NoteFxState {}, frame: u64 = 0, per_beat: f64 = 24000.0, open: Vec<(u32, u64, u32)> = [], blips: Vec<Blip> = [], stands: bool = false, scale: u32 = 0b1010_1011_0101 }
+
+priv fn frame_of(tick: u64, per_beat: f64) -> u64 { std.f64.round(tick.to_f64() * per_beat / 960.0).to_u64() }
+
+priv fn Play.tick(x: Play, frame: u64) -> u64 { std.f64.round(frame.to_f64() * 960.0 / x.per_beat).to_u64() }
+
+priv fn Play.hear(mut x: Play, events: [MidiEvent], count: u64) {
+    let all: Vec<MidiEvent> = [events[i] for i in 0..count]
+    // As the engine puts them in order: ends first at one offset.
+    let ranked: Vec<(u64, u64)> = [(all[i].offset.to_u64() * 2 + if all[i].status == 0x90 { 1 } else { 0 }, i) for i in 0..count]
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for r in ranked {
+        let e = all[r.1]
+        let at = x.frame + e.offset.to_u64()
+        if e.status == 0x90 {
+            for o in x.open { assert o.0 != e.a.to_u32() }
+            x.open.push((e.a.to_u32(), at, e.b.to_u32()))
+        } else if e.status == 0x80 {
+            let kept: Vec<(u32, u64, u32)> = []
+            for o in x.open { if o.0 == e.a.to_u32() { assert at > o.1; x.blips.push(Blip { from: x.tick(o.1), to: x.tick(at), pitch: o.0, velocity: o.2 }) } else { kept.push(o) } }
+            x.open = kept
+        }
+    }
+}
+
+/// Plays `n` frames with these events, whose offsets count from here.
+priv fn Play.run(mut x: Play, p: NoteFx, events: Vec<MidiEvent>, n: u64, let_go: bool = false) {
+    let out: Vec<MidiEvent> = Vec.filled<MidiEvent>(768, MidiEvent { offset: 0, status: 0, a: 0, b: 0 })
+    let beat = if x.stands { -1.0 } else { x.frame.to_f64() / x.per_beat }
+    let count = note_fx(mut x.s, p, x.scale, beat, x.per_beat, let_go, events.view_of(), mut out, n)
+    x.hear(out.view_of(), count)
+    x.frame += n
+}
+
+priv fn Play.keys(mut x: Play, p: NoteFx, held: Vec<Hold>, ticks: u64, chunk: u64) {
+    let all: Vec<(u64, u32, u32)> = []
+    for h in held { all.push((frame_of(h.to, x.per_beat) * 2, h.pitch, 0)); all.push((frame_of(h.from, x.per_beat) * 2 + 1, h.pitch, h.velocity)) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let first = x.frame
+    let last = first + frame_of(ticks, x.per_beat)
+    while x.frame < last {
+        let events: Vec<MidiEvent> = []
+        for e in all {
+            let at = first + e.0 / 2
+            if at >= x.frame && at < x.frame + chunk { events.push(MidiEvent { offset: (at - x.frame).to_u32(), status: if e.2 > 0 { 0x90 } else { 0x80 }, a: e.1.to_u8(), b: e.2.to_u8() }) }
+        }
+        x.run(p, events, chunk)
+    }
+    x.blips.sort_by { a, b => if a.from == b.from { a.pitch.cmp(b.pitch) } else { a.from.cmp(b.from) } }
+}
+
+priv fn played(p: NoteFx, held: Vec<Hold>, ticks: u64, bpm: f64 = 120.0, chunk: u64 = 512) -> Vec<Blip> {
+    let x = Play { per_beat: 2_880_000.0 / bpm }
+    x.keys(p, held, ticks, chunk)
+    assert x.open.is_empty()
+    x.blips
+}
+
+priv fn starts(all: Vec<Blip>) -> Vec<(u64, u32)> { [(b.from, b.pitch) for b in all] }
+
+priv fn chord_held(to: u64) -> Vec<Hold> { [Hold { from: 0, to, pitch: 64 }, Hold { from: 0, to, pitch: 60 }, Hold { from: 0, to, pitch: 67 }] }
+
+priv fn arp(mode: u32, rate: f32 = 9.0, octaves: f32 = 1.0) -> NoteFx { NoteFx { arp: ArpFx { on: true, mode, rate, span: 0.5, octaves } } }
+
+test "an arpeggio of a held chord has the right notes at the right ticks at every tempo and in every size of stretch" {
+    for bpm in [40.0f64, 97.3, 120.0, 128.0, 173.21, 240.0] {
+        for chunk in [64u64, 441, 512] {
+            assert starts(played(arp(ARP_UP), chord_held(960), 2000, bpm, chunk)) == [(0, 60), (240, 64), (480, 67), (720, 60)]
+            // Triplets, and up and down without striking the ends twice.
+            assert starts(played(arp(ARP_UP_DOWN, 8.0), chord_held(1920), 2400, bpm, chunk)) == [(0, 60), (320, 64), (640, 67), (960, 64), (1280, 60), (1600, 64)]
+        }
+    }
+    let all = played(arp(ARP_DOWN, 6.0, 2.0), chord_held(3840), 4400)
+    assert [b.pitch for b in all] == [79, 76, 72, 67, 64, 60, 79, 76]
+    for b in all { assert b.to - b.from == 240 }
+    assert [b.pitch for b in played(arp(ARP_PLAYED, 3.0), chord_held(2880), 3000)] == [64, 60, 67]
+}
+
+test "a random arpeggio is the same each time, and uses what is held" {
+    let one = played(arp(ARP_RANDOM), chord_held(3840), 4000)
+    assert one == played(arp(ARP_RANDOM), chord_held(3840), 4000, 120.0, 100) && one.len() == 16
+    let seen: Vec<u32> = []
+    for b in one { if !seen.contains(b.pitch) { seen.push(b.pitch) } }
+    assert seen.len() == 3
+}
+
+test "a chord that changes on a line is heard from that line on, never the one before" {
+    for bpm in [77.7f64, 101.0, 133.33, 187.5] {
+        let held: Vec<Hold> = [Hold { from: 0, to: 960, pitch: 60 }, Hold { from: 960, to: 1920, pitch: 72 }]
+        assert starts(played(arp(ARP_UP), held, 2400, bpm)) == [(0, 60), (240, 60), (480, 60), (720, 60), (960, 72), (1200, 72), (1440, 72), (1680, 72)]
+    }
+}
+
+test "who is a little late for a line is heard at once, and then in time" {
+    assert starts(played(arp(ARP_UP), [Hold { from: 40, to: 700, pitch: 60 }], 1000)) == [(40, 60), (240, 60), (480, 60)]
+    assert starts(played(arp(ARP_UP), [Hold { from: 200, to: 700, pitch: 60 }], 1000)) == [(240, 60), (480, 60)]
+}
+
+test "while the song stands still an arpeggio begins with the first key" {
+    let x = Play { stands: true }
+    x.frame = 1000
+    x.keys(arp(ARP_UP), [Hold { from: 111, to: 700, pitch: 60 }, Hold { from: 111, to: 700, pitch: 62 }], 1200, 512)
+    let first = x.blips[0].from
+    assert [(b.from - first, b.pitch) for b in x.blips] == [(0, 60), (240, 62), (480, 60)] && x.open.is_empty()
+}
+
+test "what is held goes on after the keys, until others are pressed or the song stops" {
+    let p = arp(ARP_UP)
+    p.arp.hold = true
+    let x = Play {}
+    x.keys(p, [Hold { from: 0, to: 100, pitch: 60 }, Hold { from: 0, to: 120, pitch: 64 }, Hold { from: 960, to: 1000, pitch: 72 }], 1440, 512)
+    assert starts(x.blips).len() >= 5 && x.blips[3].pitch == 64 && x.blips[4].pitch == 72 && x.blips[5].pitch == 72
+    let before = x.blips.len()
+    x.stands = true
+    x.run(p, [], 512, true)
+    for _ in 0..40u64 { x.run(p, [], 512) }
+    assert x.open.is_empty() && x.blips.len() <= before + 1
+}
+
+test "keys that the song lets go of as it stops are not held on" {
+    let p = arp(ARP_UP)
+    p.arp.hold = true
+    let x = Play {}
+    x.run(p, [MidiEvent { offset: 0, status: 0x90, a: 60, b: 90 }], 512)
+    x.stands = true
+    x.run(p, [MidiEvent { offset: 0, status: 0x80, a: 60, b: 0 }], 512, true)
+    for _ in 0..60u64 { x.run(p, [], 512) }
+    assert x.open.is_empty() && x.blips.len() == 1
+}
+
+test "a chord adds its notes, and one that two keys stand for ends with the last of them" {
+    let p = NoteFx { chord: ChordFx { on: true, first: 4.0, second: 7.0 } }
+    let all = played(p, [Hold { from: 0, to: 480, pitch: 60 }, Hold { from: 240, to: 960, pitch: 64 }], 1000)
+    // 64 is struck again by the second key, and 67 is heard once as each of them has it.
+    let mine = [b for b in all if b.pitch == 64]
+    assert mine.len() == 2 && mine[0].from == 0 && mine[1].from == 240 && mine[1].to == 960
+    let ends = [b.to for b in all if b.pitch == 60]
+    assert ends == [480]
+    for b in all { if b.pitch == 71 { assert b.to == 960 } }
+}
+
+test "notes go to the nearest of the key" {
+    // C major.
+    let keys: u32 = 0b1010_1011_0101
+    assert in_key(keys, 60) == 60 && in_key(keys, 61) == 60 && in_key(keys, 66) == 65 && in_key(0, 61) == 61
+    let p = NoteFx { scale: ScaleFx { on: true } }
+    assert [b.pitch for b in played(p, [Hold { from: 0, to: 100, pitch: 61 }, Hold { from: 200, to: 300, pitch: 70 }], 400)] == [60, 69]
+}
+
+priv fn with(f: ForceFx) -> Vec<u32> {
+    let held: Vec<Hold> = [Hold { from: 0, to: 100, pitch: 60, velocity: 40 }, Hold { from: 200, to: 300, pitch: 60, velocity: 120 }]
+    [b.velocity for b in played(NoteFx { force: f }, held, 400)]
+}
+
+test "velocities are squeezed, spread, fixed and scattered" {
+    assert with(ForceFx { on: true, centre: 80.0, shape: -1.0 }) == [80, 80]
+    assert with(ForceFx { on: true, centre: 80.0, shape: -0.5 }) == [60, 100]
+    assert with(ForceFx { on: true, centre: 80.0, shape: 0.5 }) == [20, 127]
+    let loose = with(ForceFx { on: true, centre: 80.0, random: 0.3 })
+    assert loose != [40, 120] && loose == with(ForceFx { on: true, centre: 80.0, random: 0.3 })
+}
+
+test "a repeat strikes all that is held at every step" {
+    let p = NoteFx { repeat: RepeatFx { on: true, rate: 6.0, span: 0.5 } }
+    let all = played(p, [Hold { from: 0, to: 960, pitch: 36 }, Hold { from: 480, to: 960, pitch: 42 }], 1200)
+    assert starts(all) == [(0, 36), (480, 36), (480, 42)]
+}
+
+test "switched on and off with keys down, nothing hangs and what is held is heard" {
+    let off = NoteFx {}
+    let x = Play {}
+    x.run(off, [MidiEvent { offset: 3, status: 0x90, a: 60, b: 90 }, MidiEvent { offset: 3, status: 0x90, a: 64, b: 90 }], 512)
+    assert x.open.len() == 2
+    for _ in 0..30u64 { x.run(arp(ARP_UP), [], 512) }
+    assert x.open.len() <= 1 && x.blips.len() >= 3
+    x.run(off, [], 512)
+    x.run(off, [], 512)
+    // Both sound again, now as they are.
+    assert x.open.len() == 2
+    x.run(NoteFx { chord: ChordFx { on: true } }, [], 512)
+    assert x.open.len() == 5
+    x.run(off, [], 512)
+    assert x.open.len() == 2
+    x.run(off, [MidiEvent { offset: 0, status: 0x80, a: 60, b: 0 }, MidiEvent { offset: 9, status: 0x80, a: 64, b: 0 }], 512)
+    assert x.open.is_empty()
+}
+
+test "panic ends everything, and controllers go through" {
+    let x = Play {}
+    let p = arp(ARP_UP)
+    p.arp.hold = true
+    p.arp.span = 1.0
+    x.run(p, [MidiEvent { offset: 0, status: 0x90, a: 60, b: 90 }, MidiEvent { offset: 9, status: 0xb0, a: 1, b: 9 }], 512)
+    assert x.open.len() == 1
+    x.run(p, [MidiEvent { offset: 5, status: 0xb0, a: 123, b: 0 }], 512)
+    for _ in 0..60u64 { x.run(p, [], 512) }
+    assert x.open.is_empty() && x.blips.len() == 1
+}
+
+priv fn roll_die(mut seed: u64, most: u64) -> u64 { seed = (seed * 1103515245 + 12345) % 2147483648; seed / 7 % most }
+
+test "whatever is played and switched, and however full it gets, every note that begins ends" {
+    let seed: u64 = 12345
+    for _ in 0..12u64 {
+        let x = Play { per_beat: 12000.0 + roll_die(mut seed, 30000).to_f64() }
+        let down: Vec<u32> = []
+        let p = NoteFx {}
+        for _ in 0..150u64 {
+            if roll_die(mut seed, 5) == 0 {
+                p = NoteFx {
+                    chord: ChordFx { on: roll_die(mut seed, 2) == 0, third: 10.0, fourth: 12.0 }
+                    scale: ScaleFx { on: roll_die(mut seed, 2) == 0 }
+                    arp: ArpFx { on: roll_die(mut seed, 2) == 0, mode: roll_die(mut seed, 5).to_u32(), rate: roll_die(mut seed, 14).to_f32() - 1.0, span: roll_die(mut seed, 12).to_f32() * 0.1, octaves: roll_die(mut seed, 5).to_f32(), hold: roll_die(mut seed, 2) == 0 }
+                    repeat: RepeatFx { on: roll_die(mut seed, 2) == 0, rate: 11.0 }
+                    force: ForceFx { on: roll_die(mut seed, 2) == 0, random: 1.0, shape: 1.0 }
+                }.clamped()
+            }
+            let events: Vec<MidiEvent> = []
+            let at: u64 = 0
+            for _ in 0..roll_die(mut seed, 90) {
+                at = std.num.min(at + roll_die(mut seed, 20) + 1, 511)
+                let pitch = roll_die(mut seed, 128).to_u32()
+                if down.contains(pitch) { down = [d for d in down if d != pitch]; events.push(MidiEvent { offset: at.to_u32(), status: 0x80, a: pitch.to_u8(), b: 0 }) }
+                else if at < 511 { down.push(pitch); events.push(MidiEvent { offset: at.to_u32(), status: 0x90, a: pitch.to_u8(), b: (1 + roll_die(mut seed, 127)).to_u8() }) }
+            }
+            if roll_die(mut seed, 11) == 0 { x.stands = !x.stands; x.run(p, events, 512, true) } else { x.run(p, events, 512) }
+        }
+        let ends: Vec<MidiEvent> = [MidiEvent { offset: 0, status: 0x80, a: d.to_u8(), b: 0 } for d in down]
+        x.stands = true
+        x.run(p, ends, 512, true)
+        for _ in 0..500u64 { x.run(p, [], 512) }
+        assert x.open.is_empty()
+    }
+}
+
+test "every setting has a range that it is pulled into, a number that finds it, and starts within it" {
+    let wild = NoteFx { chord: ChordFx { first: 99.0, second: -99.0 }, arp: ArpFx { mode: 77, rate: 99.0, span: -3.0, octaves: 1.4 }, force: ForceFx { centre: 0.0, shape: 9.0 } }
+    let tame = wild.clamped()
+    assert tame.chord.first == 24.0 && tame.chord.second == -24.0 && tame.arp.mode < ARP_MODES && tame.arp.rate == 11.0 && tame.arp.octaves == 1.0 && tame.force.centre == 1.0 && tame.force.shape == 1.0
+    assert NoteFx {}.clamped() == NoteFx {}
+    let count: u64 = 0
+    for i in 0..NOTE_FX_WORDS {
+        let .Some(r) = note_fx_range(i) else { continue }
+        count += 1
+        let p = NoteFx {}
+        p.set(i, r.max)
+        assert p.get(i) == r.max && auto_value(NOTE_FX, i, 1.0) == r.max
+        for k in 0..NOTE_FX_WORDS { if k != i { assert p.get(k) == NoteFx {}.get(k) } }
+    }
+    assert count == 12
+}
+
+test "while the tempo glides or jumps, every step is heard once and near its line" {
+    // From 60 to 240 and back in two beats each, and at once a little before a line.
+    for glides in [true, false] {
+        for chunk in [64u64, 500, 512] {
+            let s = NoteFxState {}
+            let p = NoteFx { arp: ArpFx { on: true, mode: ARP_UP, rate: 11.0, span: 0.5 } }
+            let (beat, steps, frame) = (0.0f64, 0u64, 0u64)
+            let out: Vec<MidiEvent> = Vec.filled<MidiEvent>(768, MidiEvent { offset: 0, status: 0, a: 0, b: 0 })
+            while beat < 128.0 {
+                let bpm = bpm_on_the_way(beat, glides)
+                let keys: Vec<MidiEvent> = if frame == 0 { [MidiEvent { offset: 0, status: 0x90, a: 60, b: 100 }] } else { [] }
+                let count = note_fx(mut s, p, 0, beat, 2_880_000.0 / bpm, false, keys.view_of(), mut out, chunk)
+                // Where each frame of the stretch really is.
+                let at: Vec<f64> = []
+                for _ in 0..chunk { at.push(beat); beat += bpm_on_the_way(beat, glides) / 2_880_000.0 }
+                for i in 0..count {
+                    if out[i].status != 0x90 { continue }
+                    // In frames. Over a jump at the faster tempo, which is the one that carries a step past its place.
+                    let off = (at[out[i].offset.to_u64()] - steps.to_f64() / 8.0).abs() * 2_880_000.0 / if glides { bpm } else { 240.0 }
+                    assert off < if glides { 8.0 } else { chunk.to_f64() }
+                    steps += 1
+                }
+                frame += chunk
+            }
+            // The last may still be to come.
+            let due = std.f64.ceil(beat * 8.0).to_u64()
+            assert steps == due || steps + 1 == due
+        }
+    }
+}
+
+priv fn bpm_on_the_way(beat: f64, glides: bool) -> f64 {
+    let x = beat / 4.0 - std.f64.floor(beat / 4.0)
+    if !glides { return if x < 0.499 { 60.0 } else { 240.0 } }
+    if x < 0.5 { 60.0 + 360.0 * x } else { 420.0 - 360.0 * x }
+}

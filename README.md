@@ -108,11 +108,12 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | C, O, K | Loop, punch, metronome |
 | B | Hear the reference song instead of the mix, and back |
 | M, S, A | Mute or solo the selected tracks or group, show the automation |
+| Shift+B | The mix as it was before the last rough mix, and back |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
 | Cmd+N, Cmd+O, Cmd+S, Shift+Cmd+S | New, Open, Save, Save As |
-| Shift+Cmd+I, Cmd+B | Import audio, export |
+| Shift+Cmd+I, Cmd+B | Import audio or MIDI, export |
 | Cmd+Z, Shift+Cmd+Z | Undo, redo |
 | Cmd+X, Cmd+C, Cmd+V, Cmd+D | Cut, copy, paste at the playhead, duplicate |
 | Cmd+A | Select all clips, or all notes with the piano roll open |
@@ -187,9 +188,13 @@ Recording over an audio clip adds a take to it, and recording with the loop on a
 
 **Warp markers** fix playing that drifts. Choose **Show markers** in the Warp menu, or press Option+M: thin lines show where sounds begin in the selected clip. Double-click one to pin it, and drag its marker to where it should be; it keeps to the grid unless Shift is held. The sound between two markers is stretched to fit, and beside the outer ones the clip keeps its tempo, so a single marker moves the whole clip. Another double click removes a marker. **Quantize to 1/4**, **1/8** or **1/16** pins every beat it hears to the nearest grid line, as far as **Quantize strength** says and with the piano roll's swing; Cmd+U does the same on the timeline's grid. **Keep tones smooth** suits voices, guitars and chords, and **Keep beats sharp** suits drums: it leaves the beginning of every sound as it was played. Clips with markers have one take: flatten the takes of others first.
 
-**Pitch** beside it transposes the clip by up to 24 semitones either way, and its length stays; Option+Up and Option+Down go by one. Both work on all selected audio clips. The sound is worked out in the background each time you let go, and the clip is silent for that moment. The result is a file beside the recording, which itself is never changed; those no longer used stay in the project's `audio` folder. A clip also follows a tempo that changes in its middle, unless it has several takes: then only its two ends are exact until you flatten them. Takes recorded over a warped or transposed clip become clips of their own.
+**Pitch** beside it transposes the clip by up to 24 semitones either way, and its length stays; Option+Up and Option+Down go by one. Both work on all selected audio clips. The sound is worked out in the background each time you let go, and the clip is silent for that moment. The result is a file beside the recording, which itself is never changed; those no longer used stay in the project's `audio` folder. A clip also follows a tempo that changes or glides in its middle, unless it has several takes: then only its two ends are exact until you flatten them. Takes recorded over a warped or transposed clip become clips of their own.
 
 **Import...** puts audio files (WAV, AIFF, MP3, M4A, FLAC) on the selected track at the playhead, and files dropped on a lane land where you drop them. They are copied into the project as 48 kHz WAV.
+
+**Import...** and dropping also take standard MIDI files (`.mid`), of type 0 and 1. Each track of the file becomes a MIDI track with a clip of its own, named as in the file, with its notes, pedal, wheels, bend and pressure; a file of type 0 gets a track per channel. CrimSound asks first whether to take the file's tempos and time signatures or keep the song's, and whether its tracks should sound like the file's: the nearest built-in sound for each General MIDI program, and a drum kit for channel 10. A file that is damaged is refused with the reason.
+
+**File > Export MIDI...** writes the selected clips, the selected tracks or the whole song as a `.mid` file of type 1, with the song's tempo changes. Loops are written out, and muted notes are left out. To give one clip to another program, drag it off CrimSound's window and drop it in the Finder or on that program.
 
 Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). Pinch or Cmd+wheel zooms around the pointer. Hold what you drag near the left or right edge, or beyond it, and the view scrolls along, faster the further out; the piano roll does the same.
 
@@ -276,6 +281,8 @@ A right click on the red strip, or the Transport menu, sets **pre-roll** and **p
 
 **Mix Check** at the right of the mixer listens to the loop, or without one to the song from its beginning, 128 bars at most, and lists what stands out: clipping, what is lost in mono, tracks that are loud in the same range at the same time, and a song that is equally loud all the way through. A click on a line shows its strip. It renders the bars as an export does, so it takes a few seconds, does not work while the project plays, and nothing else can be done until it is over or cancelled.
 
+**Track > Rough Mix**, also in the panel of Mix Check, sets a balance to work on: levels, places, EQ and reverb by what each track is, at about -18 LUFS with room above it. It finds out from names, instruments and notes, listens to the result and corrects it, and lists what it did to each track. Faders you have moved since the last one stay as they are. **Shift+B** plays the mix from before it and back, equally loud, until the next change. At the bar, "mix this", "master this to -14", which also drives the limiter until the song is that loud, "the bass is too loud", "more reverb on the vocal" and "pan the guitars apart" work without a model too. How it decides is in [docs/compose.md](docs/compose.md#mixing).
+
 **Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. A group's lanes lie below its row. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 
 - Click in a lane to add a breakpoint, double-click one to delete it. Drag it to move it, on the grid unless Shift is held.
@@ -321,6 +328,7 @@ In the piano roll, **Draw** adds a note of the last used length where you click 
 - **Grid** goes from 1/1 to 1/64, with triplets and dotted values, or follows the zoom. Shift moves and draws without it.
 - **Quantize** moves the starts of the selected notes, or of all if none is selected, to the grid. The Grid panel has its strength and swing; 100% swing is a triplet's feel.
 - **Scale Lock** keeps drawn and moved notes to a scale and darkens the rows outside it. With **Key of the song** in its list it takes the song's key, and goes with it. The grid, quantizing and the scale are saved with the project.
+- **Feel** changes the selected notes, or all if none is selected. **Humanize** moves them a little off the grid and varies how hard they are struck, another way at each click. **Legato** makes each note last until the next one. **Strum** plays the notes of a chord one after the other, the low or the high ones first. **Groove** lays a swing of an MPC, a laid back or a pushed feel over them, as strongly as **Amount** says. **Take from here** keeps the timing and velocities of a clip as a groove, and **Taken** lays it on another, until the app is closed.
 - **Fit to chords** moves the selected notes, or all if none is selected, to the nearest note of the [chord track](#key-and-chords), and between the beats also to one of the key.
 - The lane below shows velocities, the pedal, mod wheel, pitch bend or pressure. Drag across velocities to draw a ramp; drag one of several selected notes to change them together, or with Option to draw a ramp over the selected ones alone. In the other lanes click or drag to add points on the grid, drag a point to move it, double-click it to delete it, and drag with Option to rub points out.
 - Scroll with the wheel or two fingers, zoom in time with Command and in pitch with Option held. **View** has the same as buttons, and **Fit clip**.
@@ -342,6 +350,15 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
+**MIDI Effects** on the same page change notes on their way to the instrument, a plugin's too, played live and from clips alike. The notes in the clips stay as they are. They work in this order:
+
+- **Chord** adds up to four notes to each, and **Scale** moves notes to the nearest of the song's key.
+- **Arpeggio** plays what is held one note at a time: up, down, up and down, at random, or as it was played, from 1/1 to 1/32, over up to four octaves. **Gate** is how much of a step a note lasts. **Hold** goes on without the keys, until you press others or the song stops.
+- **Repeat** strikes all that is held at every step. It waits while the arpeggiator is on.
+- **Velocity** brings velocities nearer to **Centre** or further from it, at -100 % all are the same, and **Random** scatters them.
+
+The bars can be automated. **Apply** writes what is heard into the track's clips, loops written out, and switches the effects off. What **Hold** plays where the track has no clip is not written. It takes the settings as they stand: automation of the effects is not written.
+
 CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has 26 pitched sounds to start from, in families: **Guitars**, **Bass**, **Pianos & Keys**, **Orchestral** and **Synths**, and four kits under **Drums**; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 
 Click a family to see its sounds: that changes nothing you hear until you choose one. The green line marks the family of the sound that plays, and a track opens on it. **Acoustic Guitar**, **Electric Guitar**, **Bass Guitar**, **Grand Piano**, **Tine Keys** and **Bowed Strings** play recordings across the keyboard. **Lap Steel** slides into the note using the clean electric samples. Bend up or down two semitones and raise the mod wheel for more vibrato. **Grand Piano** is in stereo, with five recorded strengths that turn from soft and round to hard and bright, and rings on under the sustain pedal as long as the strings do. **Electric Guitar** is the pickup's own dry signal, soft to hard: put an amp or other effects behind it. Try the sustain pedal with **Felt Piano**, or **Air Keys** for tines layered with a sine an octave up. **Slow Bloom**, **Pulse Lead** and **Octave Bass** use the synth alone.
@@ -354,9 +371,13 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 ## Tempo changes
 
-**Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
+**Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is, unless it is warped.
 
-The project format is at version 25. A project says the lowest version that has all it holds: 25 with a punch or a pre-roll, 24 with a frozen track, 23 with warp markers or a clip that is stretched the second way, 22 with a clip that has a name, a colour or a mute, or is reversed or normalized, 21 with the outline of a song, 20 with a part that is played with a feel of its own, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+A tempo jumps, or it glides there from the change before, evenly in time: **Transport > Glide to Tempo Change** switches the one that holds at the playhead. For a slowing end, add a change where the slowing begins, and one with a glide where it ends.
+
+**View > Tempo Lane** (T) shows the tempo as a line above the tracks. A click adds a change there, a drag moves it, a double click or Delete takes it away. An Option-click on a point lets the tempo glide there or jump again, and so does its right-click menu. Shift lets go of the grid and of whole beats per minute. The first point is the tempo the project begins with, and only goes up and down.
+
+The project format is at version 27. A project says the lowest version that has all it holds: 27 with a punch or a pre-roll, 26 with a frozen track, 25 with warp markers or a clip that is stretched the second way, 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Time signatures
 
@@ -389,7 +410,11 @@ Say or type what you want to hear, and it is written as MIDI notes on tracks: "f
 
 When a composition is done, a green message over the timeline says so, with a button to play it. It does not play by itself, unless you say so, as in "a house beat, and play it", or turn on **Play what was composed as soon as it is done** in **Settings > Compose**.
 
-If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation. **Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
+If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation, with what each request changed: **Show** selects it, **Undo This** takes back the last one. It is saved with the project, until **Clear**.
+
+**Brief** says what the song is, with rules such as "never change the drums", and goes with every request. After "from now on, no strings" CrimSound offers to keep that as a rule. To keep a track as it is, right-click it and choose **Lock Against Compose**: AI programs cannot change it either.
+
+**Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
 
 The bar also has **Lyrics**: describe a song, such as "a slow country song about leaving home", and it writes the words, to edit and put on a vocal track. **Song** writes words with a melody, or a melody for the words you have.
 

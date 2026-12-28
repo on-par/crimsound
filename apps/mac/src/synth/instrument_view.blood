@@ -3,10 +3,11 @@ namespace daw
 
 /// What the rack shows of the built-in synth. A drum kit has only the presets and the drums, which no other sound has.
 @derive(Copy, Eq)
-pub enum SynthPage { Presets, Sound, Motion, Drums }
+pub enum SynthPage { Presets, Sound, Motion, Drums, Effects }
 
 /// The page there is for a sound, where `picked` is the one that was asked for last.
 priv fn page_for(p: SynthParams, picked: SynthPage) -> SynthPage {
+    if picked == .Effects { return picked }
     if (p.kit != 0) == (picked == .Drums) { return picked }
     .Presets
 }
@@ -23,13 +24,19 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
     if own is .Some(ix) {
         // Five panels stand where the effects have four.
         let w = wide - 2.0
+        if s.synth_page == .Effects {
+            let each = std.f32.floor((room - PAGE_COLUMNS * GAP - 10.0 * PAD) / (PAGE_COLUMNS + 1.0))
+            draw_source(t, track, own, each, mut v)
+            draw_note_fx(s, track, each, mut v)
+            return
+        }
         draw_source(t, track, own, last - 2.0, mut v)
-        draw_unit(t.inserts[ix], s.badge_of(t.inserts[ix].id), w, mut v)
+        draw_unit(t.inserts[ix], s.badge_of(t.inserts[ix].id), t.note_fx.any(), w, mut v)
         return
     }
     // Every panel takes padding, and every bar but the first a gap.
     let page = page_for(t.synth, s.synth_page)
-    let panels: f32 = match page { .Presets | .Drums => 2.0, .Sound => 5.0, .Motion => 4.0 }
+    let panels: f32 = match page { .Presets | .Drums => 2.0, .Sound => 5.0, .Motion => 4.0, .Effects => 5.0 }
     let columns = PAGE_COLUMNS + 2.0
     let w = std.f32.floor((room - (columns - 1.0) * GAP - 2.0 * panels * PAD) / columns)
     let p = t.synth
@@ -48,6 +55,7 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
             draw_lfo(s, p, track, w, mut v)
         }
         .Drums => draw_drums(p, track, w, mut v)
+        .Effects => draw_note_fx(s, track, w, mut v)
     }
 }
 
@@ -56,7 +64,10 @@ priv fn draw_synth_source(s: State, page: SynthPage, track: u64, w: f32, mut v: 
     let t = s.session.tracks[track]
     let name = if t.synth.kit != 0 { kit_name(t.synth.kit) } else if t.synth.preset() is .Some(ix) { "Instrument: ${preset_name(ix)}" } else { "Instrument" }
     section(mut v, "source", name, 2.0, w) { mut v =>
-        draw_choice_of(t, track, .None, w, mut v)
+        column(mut v, "choice", w) { mut v =>
+            draw_choice_chips(t, track, .None, w, mut v)
+            effects_chip(mut v, page == .Effects, t.note_fx.any(), w)
+        }
         column(mut v, "pages", w) { mut v =>
             if t.synth.kit != 0 {
                 synth_knob(s, track, LEVEL_IX, w, 0.0, 0.0, mut v)
@@ -76,21 +87,30 @@ priv fn draw_source(t: Track, track: u64, own: Option<u64>, w: f32, mut v: ui.Vi
 }
 
 priv fn draw_choice_of(t: Track, track: u64, own: Option<u64>, w: f32, mut v: ui.View<Msg>) {
-    column(mut v, "choice", w) { mut v =>
-        small_chip(mut v, "synth", if w < 110.0 { "Poly16" } else { "CrimSound Poly16" }, own.is_none(), GREEN, w, ROW_H, .Synth(.UseSynth { track }))
-        small_chip(mut v, "unit", "Plugin...", own.is_some(), GREEN, w, ROW_H, .Plugins(.PickPlugin { bus: track, slot: INSTRUMENT_SLOT }))
-        let runs = if own is .Some(ix) { t.inserts[ix].status == 0 } else { false }
-        if runs { small_chip(mut v, "edit", "Open Editor", false, LIT, w, ROW_H, .Plugins(.EditInsert { bus: track, slot: INSTRUMENT_SLOT })) }
-    }
+    column(mut v, "choice", w) { mut v => draw_choice_chips(t, track, own, w, mut v) }
 }
 
-priv fn draw_unit(x: Insert, badge: str, w: f32, mut v: ui.View<Msg>) {
+/// Opens the page of MIDI effects, or goes back from it. It is lit while one is on.
+priv fn effects_chip(mut v: ui.View<Msg>, open: bool, any: bool, w: f32) {
+    small_chip(mut v, "effects", if open { "< Instrument" } else { "MIDI Effects" }, open || any, if open { LIT } else { AMBER }, w, ROW_H, .Synth(.ShowSynth { page: if open { .Presets } else { .Effects } }))
+    tip(mut v, "MIDI effects: arpeggiator, chord, scale, note repeat and velocity")
+}
+
+priv fn draw_choice_chips(t: Track, track: u64, own: Option<u64>, w: f32, mut v: ui.View<Msg>) {
+    small_chip(mut v, "synth", if w < 110.0 { "Poly16" } else { "CrimSound Poly16" }, own.is_none(), GREEN, w, ROW_H, .Synth(.UseSynth { track }))
+    small_chip(mut v, "unit", "Plugin...", own.is_some(), GREEN, w, ROW_H, .Plugins(.PickPlugin { bus: track, slot: INSTRUMENT_SLOT }))
+    let runs = if own is .Some(ix) { t.inserts[ix].status == 0 } else { false }
+    if runs { small_chip(mut v, "edit", "Open Editor", false, LIT, w, ROW_H, .Plugins(.EditInsert { bus: track, slot: INSTRUMENT_SLOT })) }
+}
+
+priv fn draw_unit(x: Insert, badge: str, any: bool, w: f32, mut v: ui.View<Msg>) {
     section(mut v, "unit", x.name, 7.0, w) { mut v =>
         column(mut v, "text", 500.0) { mut v =>
             let runs = x.status == 0
             let line = if runs { "$badge instrument, running" } else { "$badge instrument: ${status_text(x.status)}" }
             v.text("state", line, v.style(ink(12.0, ui.FACE_MEDIUM, if runs { GREEN } else { AMBER }, .Left)))
             v.text("help", "Its sound is set in its own window. The project keeps those settings.", v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+            effects_chip(mut v, false, any, 110.0)
         }
     }
 }
@@ -427,7 +447,7 @@ priv fn draw_shape(mut c: ui.canvas.Ctx, e: Envelope, w: f32, h: f32) {
 }
 
 /// A rack panel without a bypass button.
-priv fn section(mut v: ui.View<Msg>, key: str, title: str, columns: f32, w: f32, body: |mut ui.View<Msg>| -> ()) {
+pub fn section(mut v: ui.View<Msg>, key: str, title: str, columns: f32, w: f32, body: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 5.0, pad: ui.Insets.xy(PAD, PAD) })
     v.col(key, ui.Box { w: .Fixed { pt: columns * w + (columns - 1.0) * GAP + 2.0 * PAD }, h: .Fill, gap: 6.0, style: st }) { mut v =>
         v.text_box("title", title, .Fill, .Fixed { pt: 18.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))

@@ -1,0 +1,146 @@
+namespace daw
+
+test "a role is found from the name" {
+    let known: [(str, MixRole); 30] = [
+        ("Kick", .Kick), ("bass drum", .Kick), ("BD 2", .Kick), ("Snare top", .Snare), ("Claps", .Snare), ("Hi-Hat", .Cymbals), ("hats", .Cymbals), ("OH L", .Cymbals), ("Drums", .Drums), ("808 Kit", .Drums)
+        ("Shaker", .Perc), ("Bass", .Bass), ("Bass Guitar", .Bass), ("808", .Bass), ("Sub", .Bass), ("Lead Vocal", .Vocal), ("vox", .Vocal), ("Backing Vocals", .Backing), ("Harmony 2", .Backing), ("Choir", .Backing)
+        ("Lead Guitar", .Lead), ("Melody", .Lead), ("Guitars", .Guitar), ("gtr2", .Guitar), ("Warm Pad", .Pad), ("Violins", .Strings), ("Grand Piano", .Keys), ("Arp", .Pluck), ("Horns", .Brass), ("Riser", .Other)
+    ]
+    for k in known { assert role_named(k.0) == .Some(k.1) }
+    for name in ["Audio 1", "MIDI 3", "That", "Take", ""] { assert role_named(name).is_none() }
+}
+
+priv fn mix_song(parts: [(str, u64, u32, u64)]) -> Session {
+    let s = Session.new()
+    s.tracks.clear()
+    for p in parts {
+        let t = new_track(.Midi, 1, s.auxes.len())
+        t.name = p.0.clone()
+        t.synth = preset(p.1)
+        s.tracks.push(t)
+        let track = s.tracks.len() - 1
+        s.midi_clips.push(MidiClip { track, start: 0, len: BAR_TICKS, notes: [Note { start: k * p.3, len: p.3, pitch: p.2, velocity: 100 } for k in 0..BAR_TICKS / p.3] })
+    }
+    number_tracks(mut s)
+    s
+}
+
+test "without a telling name the instrument says it, and then what it plays" {
+    let s = mix_song([("MIDI 1", 12, 36, PPQ), ("MIDI 2", 12, 42, PPQ), ("MIDI 3", 20, 60, PPQ), ("MIDI 4", 0, 36, PPQ), ("MIDI 5", 0, 72, PPQ), ("MIDI 6", 0, 72, PPQ / 4), ("MIDI 7", 0, 60, 4 * PPQ), ("Voice", 12, 60, PPQ)])
+    s.midi_clips[6].notes = [Note { start: 0, len: 4 * PPQ, pitch: p, velocity: 90 } for p in [60u32, 64, 67]]
+    let roles = [role_of(s, i) for i in 0..8u64]
+    assert roles == [.Kick, .Cymbals, .Keys, .Bass, .Lead, .Pluck, .Pad, .Vocal]
+    // An instrument that is a plugin says nothing, and audio only has its name.
+    s.tracks[0].kind = .Audio
+    assert role_of(s, 0) == .Other
+}
+
+test "faders bring each part to its place beside the others and the sum to the goal" {
+    let all: Vec<MixHeard> = [MixHeard { role: .Vocal, db: 0.0, loud: -20.0, peak: -8.0 }, MixHeard { role: .Bass, db: -3.0, loud: -10.0, peak: -2.0 }, MixHeard { role: .Pad, db: 0.0, loud: -16.0, peak: -9.0 }]
+    // The master takes 2 dB away from the sum.
+    let sum = 10.0 * std.f64.log10(power(-20.0) + power(-10.0) + power(-16.0))
+    let faders = mix_faders(all, sum.to_f32() - 2.0, -18.0)
+    let now = [all[i].loud + faders[i] - all[i].db for i in 0..3u64]
+    assert std.f32.abs(now[0] - now[1] - 4.0) < 0.01 && std.f32.abs(now[0] - now[2] - 9.0) < 0.01
+    let whole = 10.0 * std.f64.log10(power(now[0]) + power(now[1]) + power(now[2])) - 2.0
+    assert std.f64.abs(whole + 18.0) < 0.01
+}
+
+test "a fader that is held stays, one that ends stays there, and silence is left alone" {
+    let all: Vec<MixHeard> = [MixHeard { role: .Vocal, db: -4.0, loud: -24.0, peak: -14.0, held: true }, MixHeard { role: .Keys, db: 0.0, loud: -45.0, peak: -40.0 }, MixHeard { role: .Bass, db: 0.0, loud: -12.0, peak: -3.0 }, MixHeard { role: .Pad, db: -7.0, loud: NO_LOUDNESS, peak: NO_LOUDNESS }]
+    let faders = mix_faders(all, -11.8, -18.0)
+    assert faders[0] == -4.0 && faders[1] == DB_TOP && faders[3] == -7.0
+    // The bass makes up for the rest, but no peak of a track goes above -3 dBTP.
+    assert faders[2] < 0.0 && faders[2] > -8.0
+    let spiky = mix_faders([MixHeard { role: .Snare, db: 0.0, loud: -30.0, peak: 1.0 }], -30.0, -18.0)
+    assert std.f32.abs(spiky[0] + 4.0) < 0.001
+    assert mix_goal(-10.0, 0.0) == MIX_TARGET && mix_goal(-22.0, 0.0) == -24.0
+}
+
+test "two of a kind stand apart, and what carries the song in the middle" {
+    let pans = role_pans([.Kick, .Guitar, .Bass, .Guitar, .Vocal, .Backing, .Backing, .Backing, .Keys])
+    assert pans[0] == 0.0 && pans[2] == 0.0 && pans[4] == 0.0
+    assert pans[1] == -0.6 && pans[3] == 0.6 && pans[5] == -pans[6] && pans[7] == 0.0 && pans[8] > 0.0
+}
+
+test "an EQ, a place and sends are given only where there are none" {
+    let s = mix_song([("Vocal", 3, 72, PPQ), ("Bass", 1, 36, PPQ), ("Keys", 20, 60, PPQ), ("Pad", 4, 60, PPQ)])
+    s.tracks[2].fx = s.tracks[2].fx.with_eq_preset(3)
+    s.tracks[2].pan = -0.4
+    s.tracks[3].fx.reverb.on = true
+    let was = s.clone()
+    shape_tracks(mut s, [0, 1, 2, 3], [.Vocal, .Bass, .Keys, .Pad], [true, true, true, true])
+    assert s.tracks[0].fx.eq.on && s.tracks[0].fx.cut.hz > 200.0 && s.tracks[0].sends[1].db == -14.0 && s.tracks[0].sends[0].db == -22.0
+    assert s.tracks[1].fx.eq_preset() == .Some(9) && s.tracks[1].sends[1].db == DB_FLOOR
+    assert s.tracks[2].fx.eq_preset() == .Some(3) && s.tracks[2].pan == -0.4
+    assert s.tracks[3].sends[1].db == DB_FLOOR && s.auxes.len() == 2
+    assert mix_done(was.tracks[0], s.tracks[0], s.auxes).contains("EQ Lead Vocal, nothing below") && mix_done(was.tracks[3], was.tracks[3], s.auxes) == ""
+    // Not fresh, so left alone.
+    let again = was.clone()
+    shape_tracks(mut again, [0], [.Vocal], [false])
+    assert !again.tracks[0].fx.eq.on && again.tracks[0].sends[1].db == DB_FLOOR
+    // A frozen one keeps its rack, which is in its file, and gets a place and a send.
+    let cold = was.clone()
+    cold.tracks[0].frozen = "frozen-1.wav"
+    shape_tracks(mut cold, [0], [.Vocal], [true])
+    assert !cold.tracks[0].fx.eq.on && cold.tracks[0].sends[1].db == -14.0
+    // Without a return one is made.
+    was.auxes = []
+    for t in mut was.tracks { t.sends = [] }
+    shape_tracks(mut was, [0], [.Vocal], [true])
+    assert was.auxes.len() == 2 && was.tracks[0].sends[0].db == -14.0 && was.tracks[3].sends.len() == 2
+}
+
+test "words about the mix are read, and others are left to a model" {
+    let known: [(str, PhraseAct); 19] = [
+        ("mix this", .MixAll { groups: false, anew: false, master: .None }), ("Mix the song please", .MixAll { groups: false, anew: false, master: .None }), ("make a rough mix with groups", .MixAll { groups: true, anew: false, master: .None }), ("mix it from scratch", .MixAll { groups: false, anew: true, master: .None })
+        ("master this", .MixAll { groups: false, anew: false, master: .Some(-14.0) }), ("Master the song to -16 LUFS.", .MixAll { groups: false, anew: false, master: .Some(-16.0) })
+        ("more reverb on the vocal", .Wash { track: "vocal", echo: false, by: 4 }), ("a bit less delay on Lead 2", .Wash { track: "Lead 2", echo: true, by: -2 }), ("add reverb to the snare", .Wash { track: "snare", echo: false, by: 4 })
+        ("the bass is too loud", .Nudge { track: "bass", by: -3 }), ("the vocal is buried", .Nudge { track: "vocal", by: 3 }), ("The keys are way too quiet.", .Nudge { track: "keys", by: 6 }), ("turn the drums up", .Nudge { track: "drums", by: 2 })
+        ("turn down the pad a lot", .Nudge { track: "pad", by: -4 }), ("make the bass louder", .Nudge { track: "bass", by: 2 }), ("bass quieter", .Nudge { track: "bass", by: -2 })
+        ("pan the guitars apart", .Apart { track: "guitars" }), ("pan the keys hard left", .Place { track: "keys", to: -100 }), ("pan the bass to the center", .Place { track: "bass", to: 0 })
+    ]
+    for k in known { let read = read_act(k.0); assert read == .Some(k.1.clone()) }
+    for text in ["the drums are too loud in the chorus", "the drums are too loud next to the keys", "turn the bass up at bar 9", "make the piano louder than the pad", "it is too loud", "make it louder", "mix in some strings", "a loud snare", "write a soft piano", "more reverb", "pan the keys", "a remix of this", "is the bass too loud and muddy", "turn the chorus into a verse"] { assert read_act(text).is_none() }
+    assert read_acts("Mix and master this to -12") == [PhraseAct.MixAll { groups: false, anew: false, master: .Some(-12.0) }]
+    // A plan has "mix" for it.
+    assert read_order("the bass is too loud").is_none() && read_order("mix this").is_none()
+}
+
+test "words find their tracks by name, and else by role" {
+    let s = mix_song([("Kick", 12, 36, PPQ), ("Hats", 12, 42, PPQ), ("Low End", 1, 36, PPQ), ("Gtr L", 16, 60, PPQ), ("Gtr R", 16, 60, PPQ), ("Backing Vocal", 3, 72, PPQ), ("Lead Vocal", 3, 72, PPQ)])
+    assert tracks_meant(s, "the bass") == [2] && tracks_meant(s, "guitars") == [3, 4] && tracks_meant(s, "vocal") == [6] && tracks_meant(s, "the drums") == [0, 1]
+    assert tracks_meant(s, "vocals") == [5, 6] && tracks_meant(s, "tuba").is_empty() && tracks_meant(s, "gtr r") == [4]
+}
+
+test "what words ask of the mix is done, or it is said why not" {
+    let s = mix_song([("Bass", 1, 36, PPQ), ("Guitar 1", 16, 60, PPQ), ("Guitar 2", 16, 60, PPQ), ("Vocal", 3, 72, PPQ)])
+    assert mix_by_words(mut s, .Nudge { track: "bass", by: -3 })? == "Bass at -3.0 dB" && s.tracks[0].db == -3.0
+    let _ = mix_by_words(mut s, .Apart { track: "guitars" })?
+    assert s.tracks[1].pan == -0.6 && s.tracks[2].pan == 0.6
+    let _ = mix_by_words(mut s, .Wash { track: "vocal", echo: false, by: 4 })?
+    assert s.tracks[3].sends[1].db == -14.0
+    let _ = mix_by_words(mut s, .Wash { track: "vocal", echo: false, by: 4 })?
+    assert s.tracks[3].sends[1].db == -10.0
+    // One of its own is turned instead.
+    s.tracks[0].fx.reverb.on = true
+    let mix = s.tracks[0].fx.reverb.mix
+    let _ = mix_by_words(mut s, .Wash { track: "bass", echo: false, by: 4 })?
+    assert s.tracks[0].fx.reverb.mix > mix && s.tracks[0].sends[1].db == DB_FLOOR
+    let trouble = [try { mix_by_words(mut s, a)? } catch { NoMix { why } => why.clone() } for a in [PhraseAct.Nudge { track: "tuba", by: 2 }, PhraseAct.Apart { track: "bass" }, PhraseAct.Wash { track: "guitar 1", echo: true, by: -4 }]]
+    assert trouble[0].contains("no track called") && trouble[1].contains("only one") && trouble[2].contains("no delay")
+    s.tracks[0].autos = [AutoLane { name: "Volume", target: Target { kind: VOLUME }, points: [AutoPoint { at: 0, value: 0.5 }] }]
+    assert (try { mix_by_words(mut s, .Nudge { track: "bass", by: 2 })? } catch { NoMix { why } => why }).contains("automation")
+}
+
+test "a plan can mix, and what it says of the mix is checked" {
+    let plan = read_plan(r#"{"say":"Done","mix":[{"track":"vocal","volume":-4,"reverb":-12,"eq":"lead vocal"},{"track":"Nobody","pan":1}]}"#)?
+    assert !plan.is_empty()
+    let s = mix_song([("Vocal", 3, 72, PPQ)])
+    let notes = s.midi_clips[0].notes.len()
+    assert plan_session(mut s, plan, 0).is_none()
+    assert s.tracks[0].db == -4.0 && s.tracks[0].sends[1].db == -12.0 && s.tracks[0].fx.eq_preset() == .Some(1) && s.midi_clips[0].notes.len() == notes && s.tracks.len() == 1
+    for bad in [r#"{"mix":[{"track":"A","volume":12}]}"#, r#"{"mix":[{"track":"A","eq":"Tuba"}]}"#, r#"{"mix":[{"track":" "}]}"#, r#"{"mix":[{"track":"A","pan":-2}]}"#] {
+        assert (try { let _ = read_plan(bad)?; false } catch { BadPlan { why } => why.contains("mix") })
+    }
+}

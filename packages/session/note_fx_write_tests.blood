@@ -1,0 +1,74 @@
+namespace daw
+
+/// Two clips of a chord, of which the first repeats, and a track of its own beside them.
+priv fn chords_played() -> Session {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, 2), new_track(.Midi, 2, 2)]
+    let notes: Vec<Note> = [Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }, Note { start: 0, len: PPQ, pitch: 64, velocity: 90 }, Note { start: 7, len: 3, pitch: 90, velocity: 90, mute: true }]
+    s.midi_clips = [MidiClip { track: 0, start: 0, len: 2 * PPQ, loop_len: PPQ, notes: notes.clone() }, MidiClip { track: 0, start: BAR_TICKS, len: BAR_TICKS, notes: notes.clone() }, MidiClip { track: 1, start: 0, len: BAR_TICKS, notes }]
+    for c in mut s.midi_clips { c.tidy() }
+    s
+}
+
+test "what an arpeggio plays is written into the clips, and the effects are off then" {
+    let s = chords_played()
+    let other = s.midi_clips[2].notes.clone()
+    s.tracks[0].note_fx.arp = ArpFx { on: true, rate: 6.0, span: 0.5 }
+    assert s.write_note_fx(0, 0) == .Some(6)
+    let heard = [(x.start, x.end, x.pitch) for x in s.midi_clips[0].sounds() if !x.mute]
+    assert heard == [(0, 240, 60), (480, 720, 64), (960, 1200, 60), (1440, 1680, 64)]
+    assert s.midi_clips[0].loop_len == 0 && [n.start for n in s.midi_clips[0].notes if n.mute] == [7, PPQ + 7]
+    assert [(x.start, x.pitch) for x in s.midi_clips[1].sounds() if !x.mute] == [(BAR_TICKS, 60), (BAR_TICKS + 480, 64)]
+    assert !s.tracks[0].note_fx.any() && s.tracks[0].note_fx.arp.rate == 6.0 && s.midi_clips[2].notes == other
+}
+
+test "one that is latched is written as far as its clip goes" {
+    let s = chords_played()
+    s.midi_clips = [s.midi_clips[1].clone()]
+    s.tracks[0].note_fx.arp = ArpFx { on: true, rate: 3.0, hold: true }
+    assert s.write_note_fx(0, 0) == .Some(4)
+    assert [(x.start - BAR_TICKS, x.pitch) for x in s.midi_clips[0].sounds() if !x.mute] == [(0, 60), (960, 64), (1920, 60), (2880, 64)]
+    for x in s.midi_clips[0].sounds() { assert x.end <= 2 * BAR_TICKS }
+}
+
+test "MIDI effects and their automation are saved, and need the version that has them" {
+    let s = chords_played()
+    assert !write_project(project_of(s)).contains("\"version\":$PROJECT_VERSION")
+    s.tracks[0].note_fx = NoteFx { chord: ChordFx { on: true, third: 12.0 }, arp: ArpFx { on: true, mode: ARP_RANDOM, hold: true } }
+    s.tracks[0].autos = [AutoLane { target: Target.notes(ARP_GATE_IX), name: "MIDI Arp gate", points: [AutoPoint { at: 0, value: 0.5 }] }]
+    let text = write_project(project_of(s))
+    assert text.contains("\"version\":$PROJECT_VERSION")
+    let back = session_of(read_project(text)?)
+    assert back.tracks[0].note_fx == s.tracks[0].note_fx && back.tracks[1].note_fx == NoteFx {} && back.tracks[0].autos[0].target == Target.notes(ARP_GATE_IX)
+}
+
+test "every setting of the effects that can be automated has a name" {
+    for i in 0..NOTE_FX_WORDS { assert (note_fx_name(i) != "") == note_fx_range(i).is_some() }
+}
+
+test "a muted clip is neither written nor written into" {
+    let s = chords_played()
+    s.midi_clips[1].mute = true
+    let kept = s.midi_clips[1].notes.clone()
+    s.tracks[0].note_fx.arp = ArpFx { on: true, rate: 3.0, hold: true }
+    assert s.write_note_fx(0, 0).is_some() && s.midi_clips[1].notes == kept && s.midi_clips[1].mute
+    for n in s.midi_clips[0].notes { assert n.start < 2 * PPQ }
+    s.midi_clips[0].mute = true
+    assert !s.has_notes_on(0) && s.has_notes_on(1)
+}
+
+test "a lock covers a track's MIDI effects, and the key when they follow it" {
+    let s = chords_played()
+    number_tracks(mut s)
+    s.tracks[0].locked = true
+    assert locked_touched(s, s.clone()).is_none()
+    let next = s.clone()
+    next.tracks[0].note_fx.arp.on = true
+    assert locked_touched(s, next).is_some()
+    next = s.clone()
+    next.key = .Some(SongKey { root: 9, scale: 2 })
+    assert locked_touched(s, next).is_none()
+    s.tracks[0].note_fx.scale.on = true
+    next.tracks[0].note_fx.scale.on = true
+    assert locked_touched(s, next).is_some()
+}

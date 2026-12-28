@@ -75,6 +75,8 @@ void daw_app_vocals_setup(void);
 void daw_app_choose_audio(void);
 // The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);
+// Lets the mouse button that is held drag a file of this name and content out of the window. 0, or why it cannot.
+int32_t daw_app_drag_file(const uint8_t *name, size_t name_len, const uint8_t *data, size_t len);
 
 // Folders: CrimSound's own in Application Support and in Music, the app bundle if there is one, and what
 // the command line names. They return the path's length, 0 if there is none.

@@ -4,8 +4,11 @@ namespace daw
 pub enum TracksMsg {
     BeginRename
     AddTrack { kind: TrackKind }
-    /// Asks for audio files to put on the selected track.
+    /// Asks for audio files to put on the selected track, or MIDI files.
     Import
+    /// For the MIDI file that is asked about: what to take of it, and whether it comes in.
+    MidiTaking { taking: MidiTaking }
+    EndMidiFile { keep: bool }
     Vocal
     /// Unfolds or folds a track's lanes.
     ToggleTakes { track: u64 }
@@ -19,6 +22,8 @@ pub enum TracksMsg {
     PutInGroup { track: u64, group: Option<u64> }
     /// Lets a track go past its group, with all that are selected if it is.
     Direct { track: u64, on: bool }
+    /// Keeps Compose and AI programs from changing a track, with all that are selected if it is.
+    Lock { track: u64, on: bool }
     FoldGroup { group: u64 }
     SelectGroup { group: u64 }
     /// Mutes or solos all that is selected.
@@ -40,7 +45,7 @@ pub enum TracksMsg {
 /// True for messages that change nothing undo covers, or see to it themselves.
 pub fn TracksMsg.aside(m: TracksMsg) -> bool {
     match m {
-        .Import | .Vocal | .FocusName | .TypeName { .. } => true
+        .Import | .MidiTaking { .. } | .Vocal | .FocusName | .TypeName { .. } => true
         _ => false
     }
 }
@@ -58,6 +63,7 @@ pub fn TracksMsg.gesture(m: TracksMsg, _s: State) -> Option<Gesture> {
 pub fn TracksMsg.step_name(m: TracksMsg, s: State) -> Option<str> {
     .Some(match m {
         .AddTrack { .. } => "Add Track"
+        .EndMidiFile { .. } => "Import MIDI"
         .Head { .. } => "Move Track"
         .GroupHead { .. } => "Move Group"
         .MoveTrack { .. } => if is_group(s.focus) { "Move Group" } else { "Move Track" }
@@ -66,6 +72,7 @@ pub fn TracksMsg.step_name(m: TracksMsg, s: State) -> Option<str> {
         .Ungroup => "Ungroup Tracks"
         .PutInGroup { .. } => "Change Group"
         .Direct { .. } => "Track Output"
+        .Lock { on, .. } => if on { "Lock Track" } else { "Unlock Track" }
         .Paint { bus, .. } => if is_group(bus) { "Group Color" } else { "Track Color" }
         .MuteChosen => "Mute"
         .SoloChosen => "Solo"
@@ -86,11 +93,14 @@ pub fn update_tracks(mut s: State, move m: TracksMsg) needs { Audio, std.sys.Fs,
                 number_tracks(mut s.session)
                 select_track(mut s, track)
                 sync_track(s.session.tracks[track], track, s.session.bpm)
+                sync_note_fx(s, track)
                 for a in 0..s.session.auxes.len() { sync_send(s, track, a) }
                 if kind == .Midi && !recording { arm_track(mut s, track, true) }
             } else { s.message = "$MAX_TRACKS tracks is the limit" }
         }
         .Import => { s.compare.choosing = false; Audio.app_choose_audio() }
+        .MidiTaking { taking } => if !s.arrange.midi_files.is_empty() { s.arrange.midi_files[0].taking = taking }
+        .EndMidiFile { keep } => end_midi_file(mut s, keep)
         .Vocal => if s.can(.Vocal) { render_vocal(mut s) }
         .ToggleTakes { track } => { s.session.tracks[track].show_takes = !s.session.tracks[track].show_takes; reveal_track(mut s, track) }
         .Head { track, p } => head_pointer(mut s, track, false, p)
@@ -100,6 +110,7 @@ pub fn update_tracks(mut s: State, move m: TracksMsg) needs { Audio, std.sys.Fs,
         .Ungroup => ungroup(mut s)
         .PutInGroup { track, group } => put_in_group(mut s, s.with_chosen(track), group)
         .Direct { track, on } => set_direct(mut s, s.with_chosen(track), on)
+        .Lock { track, on } => for i in s.with_chosen(track) { s.session.tracks[i].locked = on }
         .FoldGroup { group } => { s.session.groups[group].folded = !s.session.groups[group].folded; reveal_group(mut s, group) }
         .SelectGroup { group } => select_group(mut s, group)
         .Paint { bus, color } => paint_strip(mut s, bus, color)

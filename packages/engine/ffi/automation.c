@@ -44,7 +44,7 @@ int32_t daw_audio_set_autos(uint32_t bus, const DawLane *lanes, size_t lane_coun
         memcpy(fresh->points, points, point_count * sizeof *points);
         for (size_t i = 0; i < lane_count; i++) {
             const DawLane *lane = &lanes[i];
-            if (lane->count == 0 || lane->kind > DAW_AUTO_LIMITER || lane->slot > DAW_INSTRUMENT_SLOT || (uint64_t)lane->first + lane->count > point_count) {
+            if (lane->count == 0 || lane->kind > DAW_AUTO_NOTES || lane->slot > DAW_INSTRUMENT_SLOT || (uint64_t)lane->first + lane->count > point_count) {
                 daw_log("warn", "auto.set", (int32_t)i, "a lane without a usable target or points was left out");
                 continue;
             }

@@ -119,7 +119,7 @@ typedef struct {
 } DawRegion;
 
 // What an automation lane drives. The numbers are those of `Target` in packages/dsp/params.blood.
-enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN, DAW_AUTO_LIMITER };
+enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN, DAW_AUTO_LIMITER, DAW_AUTO_NOTES };
 
 // `param` is a return, a word of the rack's or synth's settings, or a plugin's own parameter id.
 typedef struct {
@@ -160,6 +160,7 @@ typedef struct {
 typedef struct {
     uint64_t strip, strip_params, space_floats;
     uint64_t synth, synth_params;
+    uint64_t note_fx, note_fx_params; // a track's MIDI effects
     uint64_t limiter, limiter_params;
     uint64_t loudness_tap, loudness_stats;
     uint64_t sound_ear, sound_block; // what a measuring bounce listens with, and what it makes of 100 ms
@@ -329,6 +330,8 @@ int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t 
 
 int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);
 void daw_midi_set_synth(uint32_t track, const void *params);
+// What happens to a track's notes before its instrument. `scale` has a bit per note of the octave from C in the song's key.
+void daw_midi_set_note_fx(uint32_t track, const void *params, uint32_t scale);
 // Replaces a track's notes and controllers, each sorted by time.
 int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count, const DawControl *controls, size_t control_count);
 // Chooses the track that hears CoreMIDI and musical typing.

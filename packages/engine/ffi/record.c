@@ -101,8 +101,8 @@ static int32_t write_head(const Strand *s) {
     p = put(p, "fmt ", 18, 4);
     p = put(p, NULL, 3, 2); // floating point
     p = put(p, NULL, s->channels, 2);
-    p = put(p, NULL, DAW_SAMPLE_RATE, 4);
-    p = put(p, NULL, (uint64_t)DAW_SAMPLE_RATE * frame, 4);
+    p = put(p, NULL, engine_rate(), 4);
+    p = put(p, NULL, (uint64_t)engine_rate() * frame, 4);
     p = put(p, NULL, frame, 2);
     p = put(p, NULL, 32, 2);
     p = put(p, NULL, 0, 2);
@@ -207,7 +207,7 @@ static double place_at(uint64_t host) {
     return (double)w.seen + ns * w.in->rate / 1e9;
 }
 
-static double step(void) { return w.in->rate / DAW_SAMPLE_RATE * (1 + w.drift); }
+static double step(void) { return w.in->rate / engine_rate() * (1 + w.drift); }
 
 // Finds out how far `at` is from where it should be. One clock leaves no drift, but the output may still
 // have paused or changed its delay, which both times calls for a jump.
@@ -223,11 +223,11 @@ static void follow(void) {
         w.at += apart * w.in->rate;
         w.off = 0;
         w.apart = 0;
-        daw_log("info", "record.align", (int32_t)lround(apart * DAW_SAMPLE_RATE), "frames: the output paused or changed its delay, and the take follows it");
+        daw_log("info", "record.align", (int32_t)lround(apart * engine_rate()), "frames: the output paused or changed its delay, and the take follows it");
         return;
     }
     w.off = 0;
-    double since = (double)(w.done - w.followed) / DAW_SAMPLE_RATE;
+    double since = (double)(w.done - w.followed) / engine_rate();
     w.followed = w.done;
     if (w.one_clock) return;
     // A loop of about a second: deaf to the jitter of the time stamps, and quick to learn how far the
@@ -254,7 +254,7 @@ static bool convert(void) {
         w.rolled = true;
     }
     uint64_t limit = engine_take_length(), left = limit > w.done ? limit - w.done : 0;
-    bool plain = w.one_clock && w.in->rate == DAW_SAMPLE_RATE;
+    bool plain = w.one_clock && w.in->rate == engine_rate();
     if (plain) w.at = (double)llround(w.at);
     const Kernel *k = w.in->kernel;
     double by = step();
@@ -306,7 +306,7 @@ static void *write_on(void *ctx) {
             while (convert()) {}
             if (w.rolled && !last) follow();
         }
-        if (w.done - saved > DAW_SAMPLE_RATE) {
+        if (w.done - saved > (uint64_t)engine_rate()) {
             saved = w.done;
             for (uint32_t s = 0; s < strand_count; s++)
                 if (strands[s].status == 0 && (strands[s].status = write_head(&strands[s])) != 0) {

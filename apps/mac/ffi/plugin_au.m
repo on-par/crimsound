@@ -15,6 +15,8 @@ typedef struct {
     const float *const *in;
     uint32_t in_frames;
     double sample_time;
+    int32_t rate;      // main thread: what it was set up for
+    bool stuck;        // it does not run at the engine's rate. Changes only while nothing renders
     uint32_t channels; // it gives: 2, or 1, which is heard on both sides
     // What the host callbacks tell. A unit may ask on any thread, so each is an atomic of its own.
     struct {
@@ -103,7 +105,7 @@ static OSStatus beat_and_tempo(void *ctx, Float64 *beat, Float64 *tempo) {
 
 static OSStatus musical_time(void *ctx, UInt32 *to_next_beat, Float32 *beats, UInt32 *unit, Float64 *downbeat) {
     double tempo = TOLD(tempo), beat = TOLD(beat);
-    if (to_next_beat) *to_next_beat = (UInt32)llround((ceil(beat) - beat) * 60 / tempo * DAW_SAMPLE_RATE);
+    if (to_next_beat) *to_next_beat = (UInt32)llround((ceil(beat) - beat) * 60 / tempo * engine_rate());
     if (beats) *beats = TOLD(bar_beats);
     if (unit) *unit = TOLD(bar_unit);
     if (downbeat) *downbeat = TOLD(bar);
@@ -215,6 +217,7 @@ static void move_params(AuPlugin *au, const PluginTime *now, uint32_t n) {
 
 static OSStatus au_render(Plugin *p, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n) {
     AuPlugin *au = (AuPlugin *)p;
+    if (au->stuck) return kAudioUnitErr_FormatNotSupported; // so the dry signal passes
     move_params(au, now, n);
     au->in = in;
     au->in_frames = n;
@@ -252,7 +255,7 @@ static double seconds_of(AuPlugin *au, AudioUnitPropertyID property, const char 
 }
 
 static uint32_t au_latency(Plugin *p) {
-    return (uint32_t)fmin(round(seconds_of((AuPlugin *)p, kAudioUnitProperty_Latency, "au.latency") * DAW_SAMPLE_RATE), UINT32_MAX);
+    return (uint32_t)fmin(round(seconds_of((AuPlugin *)p, kAudioUnitProperty_Latency, "au.latency") * engine_rate()), UINT32_MAX);
 }
 
 static double au_tail(Plugin *p) { return seconds_of((AuPlugin *)p, kAudioUnitProperty_TailTime, "au.tail"); }
@@ -262,8 +265,16 @@ static void au_silence(Plugin *p) {
     if (st != noErr) plugin_log("warn", "au.reset", st, p->id, @"may carry sound over");
 }
 
+static OSStatus set_up(AuPlugin *au);
+
 static void au_reset(Plugin *p, bool offline) {
     AuPlugin *au = (AuPlugin *)p;
+    if (au->stuck || au->rate != engine_rate()) {
+        OSStatus set = AudioUnitUninitialize(au->unit);
+        if (set == noErr) set = set_up(au);
+        au->stuck = set != noErr;
+        if (set != noErr) plugin_log("warn", "au.rate", set, p->id, @"does not run at this sample rate: the sound passes it");
+    }
     UInt32 on = offline;
     OSStatus st = AudioUnitSetProperty(au->unit, kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global, 0, &on, sizeof on);
     // Many units have no such property, because they render the same either way.
@@ -518,7 +529,7 @@ static bool gives_stereo(AudioUnit unit) {
 
 static OSStatus set_up(AuPlugin *au) {
     AudioUnit unit = au->unit;
-    AudioStreamBasicDescription fmt = {DAW_SAMPLE_RATE, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
+    AudioStreamBasicDescription fmt = {engine_rate(), kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked | kAudioFormatFlagIsNonInterleaved,
                                        4, 1, 4, 2, 32, 0};
     UInt32 most = CHUNK;
     AURenderCallbackStruct input = {feed, au};
@@ -539,6 +550,7 @@ static OSStatus set_up(AuPlugin *au) {
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &most, sizeof most);
     if (st == noErr && fed) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &input, sizeof input);
     if (st != noErr) return st;
+    au->rate = engine_rate();
     double beat;
     atomic_store(&au->host.tempo, tempo_at(engine_position(), &beat)); // it may ask before the first block
     DawSignature bar = signature_at(beat);

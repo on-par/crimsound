@@ -44,14 +44,14 @@ static double slope_of(const DawTempo *marks, size_t count, size_t k) {
 // The tempo `at` frames after a mark, and how many beats there are until then: at the mean of both tempos.
 static double glide(const DawTempo *m, double slope, double at, double *beats) {
     double bpm = m->bpm + slope * at;
-    *beats = at / DAW_SAMPLE_RATE * (m->bpm + bpm) / 120;
+    *beats = at / engine_rate() * (m->bpm + bpm) / 120;
     return bpm;
 }
 
 // The other way round: the frames that `beats` last from a mark on. Before it, its own tempo counts.
 static double glide_frames(const DawTempo *m, double slope, double beats) {
-    double square = beats > 0 ? m->bpm * m->bpm + 120 * DAW_SAMPLE_RATE * slope * beats : m->bpm * m->bpm;
-    return beats * DAW_SAMPLE_RATE * 120 / (m->bpm + sqrt(fmax(square, 0)));
+    double square = beats > 0 ? m->bpm * m->bpm + 120 * engine_rate() * slope * beats : m->bpm * m->bpm;
+    return beats * engine_rate() * 120 / (m->bpm + sqrt(fmax(square, 0)));
 }
 
 double tempo_at(uint64_t frame, double *beat) {
@@ -95,7 +95,7 @@ void engine_add_click(uint64_t pos, float gain, float *l, float *r, uint32_t fra
         // Beats of this signature since it began, and the last of them as a place in quarter notes.
         const DawSignature *s = &signatures[j];
         double nth = floor((now - s->beat) * s->unit / 4), beat = s->beat + nth * 4 / s->unit;
-        float t = (float)((at - glide_frames(&marks[k], slope, beat - marks[k].beat)) / DAW_SAMPLE_RATE);
+        float t = (float)((at - glide_frames(&marks[k], slope, beat - marks[k].beat)) / engine_rate());
         if (t > 0.04f) continue;
         float hz = fmod(nth, s->beats) == 0.0 ? 1760.0f : 1175.0f;
         float v = gain * 0.35f * sinf(2.0f * (float)M_PI * hz * t) * expf(-t * 110.0f);

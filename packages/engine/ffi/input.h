@@ -13,7 +13,7 @@ typedef struct {
     float table[];
 } Kernel;
 #define MOST_TAPS 512
-Kernel *kernel_new(double rate); // of what is read; it is heard at DAW_SAMPLE_RATE
+Kernel *kernel_new(double rate); // of what is read; it is heard at the engine's rate
 // What the `taps` samples around a place `frac` past sample 0 count for. They begin at
 // sample 1 - taps / 2. Real-time safe.
 void kernel_weights(const Kernel *k, double frac, float *out);

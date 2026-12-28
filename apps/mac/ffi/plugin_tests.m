@@ -13,6 +13,7 @@ uint64_t engine_epoch(void) { static uint64_t now; return now += 4; }
 bool engine_detached(void) { return false; }
 bool engine_wait_quiescent(void) { return true; }
 bool engine_cycle(uint64_t *from, uint64_t *to) { *from = *to = 0; return false; }
+int32_t engine_rate(void) { return DAW_SAMPLE_RATE; }
 double tempo_at(uint64_t pos, double *beat) { *beat = (double)pos / DAW_SAMPLE_RATE * 2; return 120; }
 DawSignature signature_at(double beat) { (void)beat; return (DawSignature){0, 4, 4}; }
 uint32_t pool_here(void) { return 0; }

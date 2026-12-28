@@ -52,9 +52,9 @@ OSStatus mic_attach(AudioUnit unit) {
     let_go();
     if (mic) return DAW_ERR_BUSY;
     // RemoteIO converts from the route's own rate, as it does for the output.
-    mic = input_new(DAW_SAMPLE_RATE, 1, MOST_FRAMES, 0);
+    mic = input_new(engine_rate(), 1, MOST_FRAMES, 0);
     if (!mic) return DAW_ERR_NO_MEMORY;
-    AudioStreamBasicDescription fmt = {DAW_SAMPLE_RATE, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked, 4, 1, 4, 1, 32, 0};
+    AudioStreamBasicDescription fmt = {engine_rate(), kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked, 4, 1, 4, 1, 32, 0};
     AURenderCallbackStruct cb = {on_input, mic};
     UInt32 on = 1;
     source = unit;

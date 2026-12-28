@@ -59,7 +59,7 @@ typedef uint64_t Keys[CHANNELS][2]; // a bit per pitch
 
 // The sounds of a track's pads, one after the other in stereo. Main thread: `users` are the `OwnSound`s that play them.
 #define PADS 16
-#define MOST_PAD (10u * DAW_SAMPLE_RATE)
+#define MOST_PAD (10u * (uint32_t)engine_rate())
 typedef struct {
     uint32_t users;
     DawPadPart parts[PADS];
@@ -252,7 +252,7 @@ void daw_midi_panic(void) {
 }
 
 static int64_t frames_in(int64_t ns) {
-    int64_t frames = (llabs(ns) * (DAW_SAMPLE_RATE / 1000) + 500000) / 1000000;
+    const int64_t rate = engine_rate(), much = llabs(ns), frames = much / 1000000000 * rate + (much % 1000000000 * rate + 500000000) / 1000000000;
     return ns < 0 ? -frames : frames;
 }
 
@@ -277,7 +277,7 @@ static void add_to_take(const LiveEvent *e, uint64_t pos, uint64_t output_time) 
     if (e->status != SOURCE_GONE && kind != 0x80 && kind != 0x90 && kind != 0xd0 && kind != 0xe0 && (kind != 0xb0 || e->a >= CC_MODES)) return;
     int64_t frame = (int64_t)pos + frames_in(ns_between(output_time, e->host_time)) - (int64_t)plan_now()->total;
     int64_t first = (int64_t)engine_roll_frame();
-    if (kind == 0x90 && frame < first - EARLY_MS * (DAW_SAMPLE_RATE / 1000)) return;
+    if (kind == 0x90 && frame < first - EARLY_MS * engine_rate() / 1000) return;
     take_push((uint64_t)(frame < first ? first : frame), e->status, e->a, e->b, e->source);
 }
 
@@ -361,7 +361,7 @@ static void empty(Ring *ring) { atomic_store_explicit(&ring->tail, atomic_load_e
 // its stamp less the most that has lately been ahead of the clock: later calls were merely held up.
 static uint64_t block_time(uint64_t host_time, uint32_t frames) {
     uint64_t now = AudioGetCurrentHostTime();
-    int64_t ahead = ns_between(now, host_time), block = (int64_t)frames * 1000000 / (DAW_SAMPLE_RATE / 1000);
+    int64_t ahead = ns_between(now, host_time), block = (int64_t)ns_of_frames(frames);
     int64_t much = 2 * block > 20000000 ? 2 * block : 20000000;
     if (!lead_known || ahead > lead || ahead < lead - much) lead = ahead; // or it is another device
     else lead -= (lead - ahead) / 512;
@@ -424,7 +424,7 @@ void midi_begin_chunk(uint32_t from) {
 static uint64_t heard_at(uint32_t offset, uint32_t lateness) {
     uint32_t total = plan_now()->total;
     uint64_t frames = (uint64_t)chunk_from + offset + (total > lateness ? total - lateness : 0);
-    return block_time_out + AudioConvertNanosToHostTime(frames * 1000000 / (DAW_SAMPLE_RATE / 1000));
+    return block_time_out + AudioConvertNanosToHostTime(ns_of_frames(frames));
 }
 
 uint32_t midi_lateness(uint32_t track) { return atomic_load(&tracks[track].instrument) == DAW_HARDWARE_INSTRUMENT ? atomic_load(&tracks[track].lateness) : 0; }
@@ -435,7 +435,7 @@ void midi_clock(const Clock *c, uint32_t n) {
         ticker.on = false;
     }
     if (!c->rolling) return;
-    double beat, tick = DAW_SAMPLE_RATE * 60.0 / tempo_at(c->pos, &beat) / 24;
+    double beat, tick = engine_rate() * 60.0 / tempo_at(c->pos, &beat) / 24;
     if (!ticker.on) {
         // Hardware can begin on a sixteenth only. It waits for the first tick, which comes there.
         uint64_t sixteenth = (uint64_t)ceil(beat * 4 - 1e-6);
@@ -915,8 +915,8 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
         }
         uint32_t first = next;
         for (; next < batch->count && (batch->events[next].offset < to || to == n); next++) batch->events[next].offset -= from;
-        double beat = now->rolling ? now->beat + from * now->tempo / 60 / DAW_SAMPLE_RATE : -1;
-        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, DAW_SAMPLE_RATE, now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from, sl + from, t->sends ? to - from : 0, sr + from, t->sends ? to - from : 0))
+        double beat = now->rolling ? now->beat + from * now->tempo / 60 / engine_rate() : -1;
+        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, engine_rate(), now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from, sl + from, t->sends ? to - from : 0, sr + from, t->sends ? to - from : 0))
             atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
     }
 }
@@ -934,7 +934,7 @@ static void run_note_fx(MidiTrack *t, const PluginTime *now, Batch *out, bool re
     }
     before_fx.count = out->count;
     memcpy(before_fx.events, out->events, out->count * sizeof *out->events);
-    double per_beat = DAW_SAMPLE_RATE * 60.0 / now->tempo;
+    double per_beat = engine_rate() * 60.0 / now->tempo;
     out->count = (uint32_t)daw_note_fx(t->fx, params, GET(t->fx_scale), now->rolling ? now->beat : -1, per_beat, rests, before_fx.events, before_fx.count, out->events, MAX_EVENTS, n);
     in_order(out);
 }

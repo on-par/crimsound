@@ -172,7 +172,8 @@ int32_t sink_open(Sink **out, const char *path, const DawBounceSpec *spec) {
         daw_log("error", "export.open", kAudio_ParamError, "no such format, or the path is too long");
         return kAudio_ParamError;
     }
-    if (s->rate != DAW_SAMPLE_RATE && !(s->convert = convert_new(DAW_SAMPLE_RATE, s->rate))) {
+    const uint32_t from = (uint32_t)engine_rate();
+    if (s->rate != from && !(s->convert = convert_new(from, s->rate))) {
         daw_log("error", "export.open", DAW_ERR_NO_MEMORY, "for another sample rate");
         return DAW_ERR_NO_MEMORY;
     }

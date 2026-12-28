@@ -93,7 +93,7 @@ static OSStatus set_up(bool listen) {
         return st;
     }
     // RemoteIO converts to whatever rate the route has, and goes on when that changes.
-    AudioStreamBasicDescription fmt = {DAW_SAMPLE_RATE, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked, 8, 1, 8, 2, 32, 0};
+    AudioStreamBasicDescription fmt = {engine_rate(), kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked, 8, 1, 8, 2, 32, 0};
     AURenderCallbackStruct cb = {on_render, NULL};
     UInt32 most = 4096; // what a locked iPhone asks for at once
     st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
@@ -142,7 +142,7 @@ static int32_t open_device(bool listen) {
         return (int32_t)error.code;
     }
     // Only a wish.
-    [session setPreferredSampleRate:DAW_SAMPLE_RATE error:NULL];
+    [session setPreferredSampleRate:engine_rate() error:NULL];
     if (listen && !session.inputAvailable) {
         [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:NULL];
         return DAW_ERR_NO_INPUT;
@@ -170,7 +170,7 @@ static int32_t open_device(bool listen) {
     dispatch_source_set_event_handler(watch, ^{ poll_in_background(); });
     dispatch_resume(watch);
     char line[120];
-    snprintf(line, sizeof line, "48000 Hz stereo, on a route at %.0f Hz with %.1f ms at a time", session.sampleRate, session.IOBufferDuration * 1000);
+    snprintf(line, sizeof line, "%d Hz stereo, on a route at %.0f Hz with %.1f ms at a time", engine_rate(), session.sampleRate, session.IOBufferDuration * 1000);
     daw_log("info", "output.start", 0, line);
     return 0;
 }
@@ -223,6 +223,9 @@ void output_stop(void) {
     close_device(true);
     stop_idler();
 }
+
+// The next play opens it again.
+void output_rate_changed(void) { if (unit) close_device(true); }
 
 int32_t output_status(void) { return 0; }
 

@@ -8,7 +8,7 @@
 
 #define SPARE 48.0         // frames of input to be left at the tightest moment, twice as many after each gap
 #define MOST_SPARE 1536.0
-#define WATCH 9600         // frames
+#define WATCH 0.2          // seconds
 #define MOST_BEND 0.003    // of the speed, a twentieth of a semitone
 #define JUMP 0.01          // seconds the output may be off before the time is found anew
 #define STALLED 0.1        // seconds without input after which its time stamps say nothing
@@ -36,6 +36,11 @@ static void watch_again(void) {
     least = 1e12;
 }
 
+void monitor_forget(void) {
+    source = NULL;
+    watch_again();
+}
+
 void monitor_begin_block(uint32_t frames, uint64_t host) {
     const Input *in = input_now();
     if (in != source) {
@@ -47,9 +52,9 @@ void monitor_begin_block(uint32_t frames, uint64_t host) {
     uint32_t block = in ? atomic_load_explicit(&in->block_head, memory_order_acquire) : 0;
     if (block == 0 || frames == 0) return;
     const InputBlock *b = &in->blocks[(block - 1) & (INPUT_BLOCKS - 1)];
-    double step = in->rate / DAW_SAMPLE_RATE, now = (double)b->at + seconds(b->host, host) * in->rate;
+    double step = in->rate / engine_rate(), now = (double)b->at + seconds(b->host, host) * in->rate;
     if (running) {
-        double off = (now - behind - at) / in->rate, since = (double)frames / DAW_SAMPLE_RATE;
+        double off = (now - behind - at) / in->rate, since = (double)frames / engine_rate();
         if (fabs(off) < JUMP) {
             apart += (off - apart) * fmin(1, since / 0.5);
             learned = fmax(-MOST_BEND, fmin(MOST_BEND, learned + apart * since / 8));
@@ -66,7 +71,7 @@ void monitor_begin_block(uint32_t frames, uint64_t host) {
     double need = now + frames * step + in->kernel->taps / 2 + 1 - (double)(b->at + b->frames);
     most = fmax(most, need);
     least = fmin(least, need);
-    if ((watched += frames) < WATCH) return;
+    if ((watched += frames) < (uint32_t)(WATCH * engine_rate())) return;
     // With one clock the blocks stay where they lie. Otherwise the worst will come sooner or later.
     behind = (atomic_load(&in->one_clock) ? most : fmax(most, least + in->block)) + spare;
     at = now - behind;
@@ -94,7 +99,7 @@ void monitor_begin(const Clock *c, uint32_t n) {
     if (!running) return;
     uint64_t head = atomic_load_explicit(&in->head, memory_order_acquire);
     const Kernel *k = in->kernel;
-    double step = in->rate / DAW_SAMPLE_RATE * (1 + bend);
+    double step = in->rate / engine_rate() * (1 + bend);
     double left = (double)head - (at + (n - 1) * step + k->taps / 2 + 1);
     if (left < 0 || (double)head - at > in->size / 2) {
         if (!idle) daw_note(NOTE_RENDER, "warn", "monitor.read", (int32_t)left, "the input came too late: a gap in what is monitored");

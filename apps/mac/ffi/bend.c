@@ -294,7 +294,7 @@ static void bend_tones(Bender *b) {
 
 OSStatus bend_file(const DawBend *job) {
     Bender b = {.job = job, .length = job->bends[2 * job->bend_count - 1]};
-    b.failed = shape_open(job->from, &b.in, &b.channels);
+    b.failed = shape_open(job->from, job->hz, &b.in, &b.channels);
     SInt64 whole = 0;
     UInt32 size = sizeof whole;
     if (!b.failed) b.failed = ExtAudioFileGetProperty(b.in, kExtAudioFileProperty_FileLengthFrames, &size, &whole);
@@ -302,7 +302,7 @@ OSStatus bend_file(const DawBend *job) {
     b.held = malloc((size_t)HELD * 2 * sizeof *b.held);
     if (!b.failed && !b.held) b.failed = DAW_ERR_NO_MEMORY;
     AudioStreamBasicDescription fmt = {
-        .mSampleRate = DAW_SAMPLE_RATE, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
+        .mSampleRate = job->hz, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
         .mBytesPerPacket = 4 * b.channels, .mFramesPerPacket = 1, .mBytesPerFrame = 4 * b.channels, .mChannelsPerFrame = b.channels, .mBitsPerChannel = 32,
     };
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)job->to, (CFIndex)strlen(job->to), false);

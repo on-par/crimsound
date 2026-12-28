@@ -1,0 +1,66 @@
+/// The real engine at other sample rates than 48 kHz.
+namespace companion
+
+priv extern service RateLab {
+    fn bounced() -> i32 = "crimsound_test_bounced"
+    fn render(blocks: u32) -> f32 = "crimsound_test_render"
+    fn read(path: [u8], mut out: [f32]) -> i64 = "crimsound_test_read"
+    fn sine(path: [u8], hz: f32, frames: u32) -> i32 = "crimsound_test_sine"
+    fn clicks(from: u64, mut out: [f32]) = "crimsound_test_clicks"
+    fn beat(frame: u64) -> f64 = "crimsound_test_beat"
+}
+
+priv const RATES: [u32; 4] = [48000, 44100, 88200, 96000]
+
+/// A second of a file that is a second long, played from the start on a track without effects and written at `rate`.
+priv fn second_of(path: str, id: i32, frames: u64, rate: u32) -> Vec<f32> needs { Engine, RateLab } {
+    let s = daw.Session.new()
+    s.tracks = [daw.new_track(.Audio, 1, s.auxes.len())]
+    s.midi_clips = []
+    s.sources = [daw.Source { file: "tone.wav", frames }]
+    s.clips = [daw.Clip.of(0, 0, 0, 0, frames)]
+    s.limiter.on = false
+    daw.number_tracks(mut s)
+    sync_engine(s, [id])
+    Engine.bounce_clear()
+    assert Engine.bounce_add(0, std.bytes.of_str(path)) == 0
+    assert Engine.bounce_start(daw.BounceSpec { from: 0, to: rate.to_u64(), tail: daw.TAIL_NONE, rate }) == 0
+    // Not while it renders.
+    assert Engine.set_rate(if rate == 48000 { 96000 } else { 48000 }) != 0
+    assert RateLab.bounced() == 0
+    let out = Vec.filled<f32>(rate.to_u64() + 100, 0.0)
+    let got = RateLab.read(std.bytes.of_str(path), mut out)
+    assert got == rate.to_i64()
+    out
+}
+
+test "at every rate a file sounds as high and lasts as long, and the beat stays where it is" {
+    provide { std.sys.Host, Engine, RateLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (tone, out) = ("${tmp.path()}/tone.wav", "${tmp.path()}/out.wav")
+        assert RateLab.sine(std.bytes.of_str(tone), 480.0, 48000) == 0
+        let _ = Engine.init(daw.engine_sizes())
+        assert Engine.set_rate(32000) != 0
+        let first: Vec<f32> = []
+        for round in 0..5u64 {
+            let rate = RATES[round % 4]
+            assert Engine.set_rate(rate) == 0
+            let clip = daw.EngineClip {}
+            assert Engine.source_load(std.bytes.of_str(tone), mut clip) == 0
+            // Within a millisecond of a second.
+            assert (clip.frames.to_f64() - rate.to_f64()).abs() <= rate.to_f64() / 1000.0
+            let x = second_of(out, clip.id, clip.frames, rate)
+            let (ups, _) = waves(x)
+            assert ups >= 478 && ups <= 481
+            // Half a second is a beat, and a click begins with it.
+            assert (RateLab.beat(rate.to_u64()) - 2.0).abs() < 0.000001
+            let clicks = Vec.filled<f32>(1024, 0.0)
+            RateLab.clicks(rate.to_u64() / 2 - 512, mut clicks)
+            for i in 0..512 { assert clicks[i] == 0.0 }
+            assert clicks[513] != 0.0
+            if round == 0 { first = x } else if round == 4 { assert x == first }
+        }
+        Engine.sources_clear()
+    }
+}

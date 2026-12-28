@@ -22,6 +22,9 @@ static _Atomic bool detached, rendering;
 static _Atomic uint32_t block_frames;
 static _Atomic float load; // of the busiest block since the last poll
 static Clock live; // audio thread only
+static _Atomic int32_t rate = DAW_SAMPLE_RATE;
+
+int32_t engine_rate(void) { return atomic_load_explicit(&rate, memory_order_relaxed); }
 
 // The loop. The UI thread writes all of it or, as far as others can tell, nothing: `loop_edits` is odd
 // while it does.
@@ -164,7 +167,7 @@ static void render_chunk(float *out, uint32_t n) {
 
 void engine_flush_denormals(void) { __builtin_arm_wsr64("fpcr", __builtin_arm_rsr64("fpcr") | FLUSH_TO_ZERO); }
 
-static uint64_t frames_to_host(uint64_t frames) { return AudioConvertNanosToHostTime(frames * 1000000 / (DAW_SAMPLE_RATE / 1000)); }
+static uint64_t frames_to_host(uint64_t frames) { return AudioConvertNanosToHostTime(ns_of_frames(frames)); }
 
 static void tell_take_clock(uint64_t frame, uint64_t host) {
     uint32_t edits = atomic_load_explicit(&take_edits, memory_order_relaxed);
@@ -241,12 +244,12 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     atomic_fetch_add(&epoch, 1);
     __builtin_arm_wsr64("fpcr", fpcr);
     uint64_t ns = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime() - begun);
-    float took = frames ? (float)ns * (DAW_SAMPLE_RATE / 1e9f) / (float)frames : 0;
+    float took = frames ? (float)ns * (engine_rate() / 1e9f) / (float)frames : 0;
     if (frames) {
         if (took > atomic_load_explicit(&load, memory_order_relaxed)) atomic_store_explicit(&load, took, memory_order_relaxed);
         atomic_store_explicit(&block_frames, frames, memory_order_relaxed);
     }
-    pool_end_block(ns, frames * (1e9 / DAW_SAMPLE_RATE));
+    pool_end_block(ns, frames * (1e9 / engine_rate()));
     diag_end_render(ns, took);
     atomic_store(&rendering, false);
 }
@@ -327,7 +330,7 @@ static double engine_beat(uint64_t pos, uint32_t *bar) {
     double at, bpm = tempo_at(pos, &at);
     DawSignature s = signature_at(at);
     if (bar) *bar = s.beats;
-    return DAW_SAMPLE_RATE * 60.0 / bpm * 4 / s.unit;
+    return engine_rate() * 60.0 / bpm * 4 / s.unit;
 }
 
 static void stay_awake(void) { app_keep_awake(AWAKE_TRANSPORT, atomic_load(&playing) || atomic_load(&recording)); }
@@ -378,6 +381,36 @@ int32_t daw_audio_prepare(const DawSizes *sizes) {
     if (st == 0) st = master_init(sizes);
     if (st == 0) plan_update();
     return st;
+}
+
+int32_t daw_audio_set_rate(uint32_t wanted) {
+    if (wanted != 44100 && wanted != 48000 && wanted != 88200 && wanted != 96000) {
+        daw_log("warn", "audio.rate", DAW_ERR_LIMIT, "not a sample rate that the engine has");
+        return DAW_ERR_LIMIT;
+    }
+    if ((int32_t)wanted == engine_rate()) return 0;
+    daw_audio_stop();
+    int32_t st = engine_take_open() || bounce_running() ? DAW_ERR_BUSY : 0;
+    if (st == 0) {
+        daw_audio_preview_stop();
+        if (!clips_clear() || !engine_detach()) st = DAW_ERR_BUSY;
+    }
+    if (st != 0) {
+        daw_log("warn", "audio.rate", st, "it stays as it is");
+        return st;
+    }
+    atomic_store(&rate, (int32_t)wanted);
+    bounce_silence(false);
+    memset(&live, 0, sizeof live);
+    atomic_store(&position, 0);
+    atomic_store(&heard, 0);
+    atomic_store(&seek_to, -1);
+    output_rate_changed();
+    engine_attach();
+    char line[40];
+    snprintf(line, sizeof line, "%u Hz", wanted);
+    daw_log("info", "audio.rate", 0, line);
+    return 0;
 }
 
 int32_t daw_audio_init(const DawSizes *sizes) {

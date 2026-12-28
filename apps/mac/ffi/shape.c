@@ -18,6 +18,7 @@ enum { HOP = 512 };
 typedef struct {
     char from[PATH_MAX], to[PATH_MAX], part[PATH_MAX];
     uint64_t frames;
+    double hz;    // the engine's rate when it was asked for, which is that of the copy, and what `frames` are in
     double rate;  // how much faster it goes
     float cents, gain;
     bool reversed, sharp;
@@ -78,9 +79,9 @@ static UInt32 pull(Input *in, float *to, UInt32 frames) {
 // DAW_SHAPE_*, or a status below 0.
 static _Atomic int32_t state = DAW_SHAPE_IDLE;
 
-static AudioStreamBasicDescription format(uint32_t channels, bool planar) {
+static AudioStreamBasicDescription format(double hz, uint32_t channels, bool planar) {
     return (AudioStreamBasicDescription){
-        .mSampleRate = DAW_SAMPLE_RATE,
+        .mSampleRate = hz,
         .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kAudioFormatFlagsNativeFloatPacked | (planar ? kAudioFormatFlagIsNonInterleaved : 0),
         .mBytesPerPacket = 4 * (planar ? 1 : channels),
@@ -110,7 +111,7 @@ static OSStatus open_unit(AudioUnit *unit, Input *in, const Job *job) {
     AudioComponentDescription want = {kAudioUnitType_FormatConverter, kAudioUnitSubType_NewTimePitch, kAudioUnitManufacturer_Apple, 0, 0};
     AudioComponent found = AudioComponentFindNext(NULL, &want);
     OSStatus st = found ? AudioComponentInstanceNew(found, unit) : DAW_ERR_NO_PLUGIN;
-    AudioStreamBasicDescription fmt = format(in->channels, true);
+    AudioStreamBasicDescription fmt = format(job->hz, in->channels, true);
     AURenderCallbackStruct from = {feed, in};
     UInt32 most = HOP;
     if (!st) st = AudioUnitSetProperty(*unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
@@ -125,7 +126,7 @@ static OSStatus open_unit(AudioUnit *unit, Input *in, const Job *job) {
     return st;
 }
 
-OSStatus shape_open(const char *path, ExtAudioFileRef *file, uint32_t *channels) {
+OSStatus shape_open(const char *path, double hz, ExtAudioFileRef *file, uint32_t *channels) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
     AudioStreamBasicDescription src = {0};
     UInt32 size = sizeof src;
@@ -133,7 +134,7 @@ OSStatus shape_open(const char *path, ExtAudioFileRef *file, uint32_t *channels)
     if (url) CFRelease(url);
     if (!st) st = ExtAudioFileGetProperty(*file, kExtAudioFileProperty_FileDataFormat, &size, &src);
     *channels = src.mChannelsPerFrame > 1 ? 2 : 1;
-    AudioStreamBasicDescription fmt = format(*channels, false);
+    AudioStreamBasicDescription fmt = format(hz, *channels, false);
     if (!st) st = ExtAudioFileSetProperty(*file, kExtAudioFileProperty_ClientDataFormat, sizeof fmt, &fmt);
     return st;
 }
@@ -157,8 +158,8 @@ static OSStatus shape_file(const Job *job) {
     bool plain = job->rate == 1 && job->cents == 0;
     AudioUnit unit = NULL;
     ExtAudioFileRef out = NULL;
-    OSStatus st = shape_open(job->from, &in.file, &in.channels);
-    AudioStreamBasicDescription fmt = format(in.channels, false);
+    OSStatus st = shape_open(job->from, job->hz, &in.file, &in.channels);
+    AudioStreamBasicDescription fmt = format(job->hz, in.channels, false);
     float *planes = calloc(HOP * 2, sizeof *planes), *woven = calloc(HOP * 2, sizeof *woven);
     in.room = calloc(HOP * 2, sizeof *in.room);
     if (job->reversed) in.turn = malloc(TURN * 2 * sizeof *in.turn);
@@ -176,7 +177,7 @@ static OSStatus shape_file(const Job *job) {
     if (!st && plain) st = copy_file(&in, job->frames, out);
     if (!st && !plain) st = AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &late, &size);
     // Measured with clicks: slower than the original it is early beyond what it says, by 9 ms for each time the length.
-    int64_t early = llround((1 / job->rate - 1) * 426), lag = llround(late * DAW_SAMPLE_RATE);
+    int64_t early = llround((1 / job->rate - 1) * 426), lag = llround(late * job->hz);
     uint64_t skip = lag > early ? (uint64_t)(lag - early) : 0, written = 0;
     AudioTimeStamp at = {.mFlags = kAudioTimeStampSampleTimeValid};
     double due = 0; // what it should have read
@@ -217,8 +218,8 @@ static OSStatus shape_file(const Job *job) {
 }
 
 // For sounds.c, on a thread of its own: beside a copy that is being made for a clip it is another job.
-OSStatus shape_stretch(const char *from, const char *to, uint64_t frames, double stretch) {
-    Job job = {.frames = frames, .rate = 1 / stretch, .gain = 1};
+OSStatus shape_stretch(const char *from, const char *to, uint64_t frames, double hz, double stretch) {
+    Job job = {.hz = hz, .frames = frames, .rate = 1 / stretch, .gain = 1};
     if (snprintf(job.from, sizeof job.from, "%s", from) >= (int)sizeof job.from || snprintf(job.to, sizeof job.to, "%s", to) >= (int)sizeof job.to ||
         snprintf(job.part, sizeof job.part, "%s.part", to) >= (int)sizeof job.part) return DAW_ERR_LIMIT;
     return shape_file(&job);
@@ -229,7 +230,7 @@ static OSStatus run(const Job *job) {
     if (!job->bend_count) return shape_file(job);
     Job rest = *job;
     if (snprintf(rest.from, sizeof rest.from, "%s.bent", job->to) >= (int)sizeof rest.from) return DAW_ERR_LIMIT;
-    DawBend bend = {.from = job->from, .to = rest.from, .bends = job->bends, .bend_count = job->bend_count, .anchors = job->anchors, .anchor_count = job->anchor_count, .gain = job->gain, .reversed = job->reversed, .sharp = job->sharp};
+    DawBend bend = {.hz = job->hz, .from = job->from, .to = rest.from, .bends = job->bends, .bend_count = job->bend_count, .anchors = job->anchors, .anchor_count = job->anchor_count, .gain = job->gain, .reversed = job->reversed, .sharp = job->sharp};
     OSStatus st = bend_file(&bend);
     rest.rate = rest.gain = 1;
     rest.reversed = false;
@@ -262,6 +263,7 @@ int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to,
     memcpy(job->to, to, to_len);
     snprintf(job->part, sizeof job->part, "%s.part", job->to);
     job->frames = frames;
+    job->hz = engine_rate();
     job->rate = 1 / stretch;
     job->cents = (float)(semitones * 100);
     job->gain = (float)gain;

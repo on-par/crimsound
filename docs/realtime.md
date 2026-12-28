@@ -16,4 +16,6 @@ A plugin leaves its slot through one atomic pointer and is destroyed only after 
 
 The engine is in `packages/engine` and knows no device: `ffi/internal.h` declares at its end what the program around it brings, such as an output that calls `engine_render`, and the plugins, inputs and monitoring that a chunk goes through. The functions among them that run on the audio thread keep to the same rules.
 
+The engine has one sample rate, `engine_rate()`, which C code reads wherever it needs one and hands to `packages/dsp`. `daw_audio_set_rate` changes it: it is refused during a take or a bounce, stops playback, waits until the renderer is detached, puts everything back to silence, and has the devices, the input and the plugins started anew. So nothing on the audio thread sees it change, and state that depends on it may be kept from block to block. A job on another thread, such as one that stretches a clip, reads it once when it is asked for.
+
 The structs that cross over are written twice, in `packages/engine/engine.blood` or `packages/dsp` and in `packages/engine/ffi/daw_audio.h` or `internal.h`. Those that only the Mac has are in `apps/mac/src/engine/audio.blood` and `apps/mac/ffi/daw_mac.h`. Change both. `engine_sizes` in `engine.blood` tells the C side how large the opaque ones are.

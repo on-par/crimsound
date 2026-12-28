@@ -17,12 +17,12 @@ static double bessel(double x) {
 
 Kernel *kernel_new(double rate) {
     // Coming from a higher rate it has to remove what ours cannot hold, which takes more samples.
-    uint32_t taps = 64 * (uint32_t)ceil(fmax(1, rate / DAW_SAMPLE_RATE));
+    uint32_t taps = 64 * (uint32_t)ceil(fmax(1, rate / engine_rate()));
     if (taps > MOST_TAPS) taps = MOST_TAPS;
     Kernel *k = alloc_touched(sizeof *k + (PHASES + 1) * taps * sizeof(float));
     if (!k) return NULL;
     k->taps = taps;
-    double cut = 0.95 * fmin(1, DAW_SAMPLE_RATE / rate), half = taps / 2;
+    double cut = 0.95 * fmin(1, engine_rate() / rate), half = taps / 2;
     for (uint32_t p = 0; p <= PHASES; p++) {
         float *row = k->table + p * taps;
         double sum = 0, value[MOST_TAPS];

@@ -52,6 +52,7 @@ int32_t output_start(void) {
 
 void output_stop(void) {}
 void output_watch(void) {}
+void output_rate_changed(void) {}
 int32_t output_status(void) { return 0; }
 int32_t crimsound_player_play(void) { daw_audio_play(); return 0; }
 uint32_t crimsound_player_aloud(void) { return 1; }
@@ -63,7 +64,7 @@ static int32_t refusal;
 static uint64_t mic_frames, mic_since;
 static char takes[1024];
 
-static uint64_t host_after(uint64_t since, uint64_t frames) { return since + AudioConvertNanosToHostTime(frames * 1000000000 / DAW_SAMPLE_RATE); }
+static uint64_t host_after(uint64_t since, uint64_t frames) { return since + AudioConvertNanosToHostTime(frames * 1000000000 / engine_rate()); }
 
 // It hears 0.25 from its frame `from` on, and silence before.
 static void mic_hear(uint64_t from) {
@@ -92,7 +93,7 @@ void crimsound_test_mic(int32_t why, const uint8_t *folder, size_t len) {
 int32_t crimsound_player_record(void) {
     if (refusal) return refusal;
     daw_audio_stop();
-    mic = input_new(DAW_SAMPLE_RATE, 1, 512, 0);
+    mic = input_new(engine_rate(), 1, 512, 0);
     mic_since = AudioGetCurrentHostTime();
     mic_frames = 0;
     mic_hear(UINT64_MAX);
@@ -202,7 +203,7 @@ static uint64_t sent_since;
 static uint32_t sent_rendered;
 
 static void note_sent(uint32_t track, uint64_t host, uint8_t status, uint8_t a, uint8_t b) {
-    int64_t frame = host < sent_since ? -1 : (int64_t)((AudioConvertHostTimeToNanos(host - sent_since) * 48 + 500000) / 1000000);
+    int64_t frame = host < sent_since ? -1 : (int64_t)((AudioConvertHostTimeToNanos(host - sent_since) * (uint64_t)engine_rate() + 500000000) / 1000000000);
     if (sent_count < sizeof sent / sizeof *sent) sent[sent_count++] = (Sent){frame, track, status, a, b, 0};
 }
 void midi_out_send(uint32_t track, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b) { note_sent(track, host_time, status, a, b); }

@@ -8,6 +8,7 @@ priv extern service SampleLab {
     fn read(path: [u8], mut out: [f32]) -> i64 = "crimsound_test_read"
     fn sine(path: [u8], hz: f32, frames: u32) -> i32 = "crimsound_test_sine"
     fn allocations() -> u32 = "crimsound_test_allocations"
+    fn plugin(bus: u32, slot: u32, frames: u32, gain: f32) = "crimsound_test_plugin"
 }
 
 /// One key held for two beats at 120, from the start, over half a second of a tone recorded at C4.
@@ -25,10 +26,10 @@ priv fn keyed(key: u32) -> daw.Session {
     s
 }
 
-priv fn played_by(path: str, s: daw.Session, ids: Vec<i32>) -> Vec<f32> needs { Engine, SampleLab } {
+priv fn played_by(path: str, s: daw.Session, ids: Vec<i32>, bus: u64 = 0) -> Vec<f32> needs { Engine, SampleLab } {
     sync_engine(s, ids)
     Engine.bounce_clear()
-    assert Engine.bounce_add(0, std.bytes.of_str(path)) == 0
+    assert Engine.bounce_add(bus.to_u32(), std.bytes.of_str(path)) == 0
     assert Engine.bounce_start(daw.BounceSpec { from: 0, to: 60000, tail: daw.TAIL_NONE }) == 0
     assert SampleLab.bounced() == 0
     let out = Vec.filled<f32>(60000, 0.0)
@@ -131,6 +132,122 @@ test "a sampler whose file is missing opens, and the app says so" {
     let p = Player {}
     p.open(daw.read_project(daw.write_project(daw.project_of(s)))?, "/nowhere")
     assert p.session.tracks[0].sampler.is_some() && p.session.sources.len() == 1 && p.ids == [-1]
+    p.reading[0] = .Unreadable
+    assert unreadable_files(p.count(.Unreadable)) != ""
+}
+
+/// Drum pads: the first plays the tone for half a second, the second a short piece of it and chokes the first.
+priv fn drummed(first: u64, second: u64) -> daw.Session {
+    let s = keyed(36)
+    let notes: Vec<daw.Note> = [daw.Note { start: first, len: 100, pitch: 36, velocity: 127 }, daw.Note { start: second, len: 100, pitch: 37, velocity: 127 }]
+    s.midi_clips[0].notes = notes
+    s.midi_clips[0].tidy()
+    let p = daw.empty_pads()
+    p.pads[0] = daw.Pad { file: "tone.wav", name: "Open", to: 24000, choke: 1 }
+    p.pads[1] = daw.Pad { file: "tone.wav", name: "Closed", from: 2000, to: 3000, choke: 1 }
+    s.tracks[0].pads = .Some(p)
+    s.tracks[0].synth = daw.pad_params()
+    s
+}
+
+test "a closed hat cuts off the open one, and pads whose files are missing are silent" {
+    provide { std.sys.Host, Engine, SampleLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (tone, out) = ("${tmp.path()}/tone.wav", "${tmp.path()}/out.wav")
+        assert SampleLab.sine(std.bytes.of_str(tone), 480.0, 24000) == 0
+        let _ = Engine.init(daw.engine_sizes())
+        SampleLab.set_cores(1)
+        Engine.sources_clear()
+        let got = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str(tone), mut got) == 0
+        // A quarter of a second in, the second pad ends both.
+        let (_, last) = waves(played_by(out, drummed(0, 480), [got.id]))
+        assert last > 12000 && last < 13400
+        let s = drummed(0, 480)
+        if s.tracks[0].pads is .Some(p) { let q = daw.Pads { aux: 1, pads: p.pads.clone() }; q.pads[1].choke = 0; s.tracks[0].pads = .Some(q) }
+        let (_, rings) = waves(played_by(out, s, [got.id]))
+        assert rings > 23800
+        assert waves(played_by(out, drummed(0, 480), [-1])) == (0, 0)
+    }
+}
+
+test "what a pad sends is heard at the same time as the track, however late its plugins are" {
+    provide { std.sys.Host, Engine, SampleLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (tone, out) = ("${tmp.path()}/tone.wav", "${tmp.path()}/out.wav")
+        assert SampleLab.sine(std.bytes.of_str(tone), 480.0, 24000) == 0
+        let _ = Engine.init(daw.engine_sizes())
+        SampleLab.set_cores(1)
+        Engine.sources_clear()
+        let got = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str(tone), mut got) == 0
+        let s = drummed(0, 1900)
+        for a in 0..s.auxes.len() { s.auxes[a].fx = daw.FxParams {} }
+        let quiet = s.tracks[0].pads.clone() ?? daw.empty_pads()
+        for i in 0..2u64 { quiet.pads[i].db = -12.0 }
+        s.tracks[0].pads = .Some(quiet)
+        let dry = played_by(out, s, [got.id], daw.MASTER_BUS)
+        let p = s.tracks[0].pads.clone() ?? daw.empty_pads()
+        p.pads[0].send_db = 0.0
+        s.tracks[0].pads = .Some(p)
+        let wet = played_by(out, s, [got.id], daw.MASTER_BUS)
+        // A return without effects doubles the first pad and leaves the second as it was.
+        for i in 2000..20000u64 { assert (wet[i] - 2.0 * dry[i]).abs() < 0.002 }
+        SampleLab.plugin(0, 0, 777, 1.0)
+        let late = played_by(out, s, [got.id], daw.MASTER_BUS)
+        SampleLab.plugin(0, 0, 0, 1.0)
+        for i in 2000..20000u64 { assert (late[i] - wet[i]).abs() < 0.002 }
+        // A muted track sends nothing.
+        s.tracks[0].mute = true
+        assert waves(played_by(out, s, [got.id], daw.MASTER_BUS)) == (0, 0)
+        s.tracks[0].mute = false
+        s.tracks[0].db = daw.DB_FLOOR
+        assert waves(played_by(out, s, [got.id], daw.MASTER_BUS)) == (0, 0)
+    }
+}
+
+test "pads are turned, filled and cleared while they play, and the audio thread allocates nothing" {
+    provide { std.sys.Host, Engine, SampleLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let tone = "${tmp.path()}/tone.wav"
+        assert SampleLab.sine(std.bytes.of_str(tone), 480.0, 24000) == 0
+        let _ = Engine.init(daw.engine_sizes())
+        SampleLab.set_cores(1)
+        Engine.sources_clear()
+        let got = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str(tone), mut got) == 0
+        let s = drummed(0, 480)
+        for a in 0..s.auxes.len() { s.auxes[a].fx = daw.FxParams {} }
+        sync_engine(s, [got.id])
+        Engine.seek(0)
+        assert Engine.play() == 0
+        let _ = SampleLab.render(4)
+        let before = SampleLab.allocations()
+        for round in 0..24u64 {
+            let p = s.tracks[0].pads.clone() ?? daw.empty_pads()
+            p.pads[0].db = -(round % 5).to_f32()
+            p.pads[0].send_db = if round % 2 == 0 { -6.0 } else { daw.DB_FLOOR }
+            p.pads[2 + round % 8] = daw.Pad { file: if round % 3 == 0 { "" } else { "tone.wav" }, to: 1000 + round }
+            s.tracks[0].pads = .Some(p)
+            sync_sound(s, [got.id], 0)
+            Engine.seek(0)
+            assert SampleLab.render(6) > 0.05
+        }
+        assert SampleLab.allocations() == before
+        Engine.stop()
+        let _ = SampleLab.render(40)
+        assert SampleLab.render(1) < 0.00001
+        Engine.sources_clear()
+    }
+}
+
+test "pads whose file is missing open, and the app says so" {
+    let p = Player {}
+    p.open(daw.read_project(daw.write_project(daw.project_of(drummed(0, 480))))?, "/nowhere")
+    assert p.session.tracks[0].pads.is_some() && p.session.sources.len() == 1 && p.ids == [-1]
     p.reading[0] = .Unreadable
     assert unreadable_files(p.count(.Unreadable)) != ""
 }

@@ -19,17 +19,30 @@ pub const OWN_SOUND: u32 = 13
 pub const FIRST_SLICE: u32 = 36
 pub const MAX_SLICES: u64 = 64
 
+/// The synth's wave that plays pads: a sound on each of 16 keys from `FIRST_PAD` on, for as long as it is.
+pub const PADS: u32 = 14
+pub const FIRST_PAD: u32 = 36
+pub const PAD_COUNT: u64 = 16
+
+/// A pad's part of the sound, in frames, and none if that is empty: its gains, how much of it goes to a return, and how many
+/// semitones it is moved. Pads with the same `choke` above 0 cut each other off.
+@repr(C) @derive(Copy, Eq)
+pub struct PadSound { from: u32 = 0, to: u32 = 0, left: f32 = 0.0, right: f32 = 0.0, send: f32 = 0.0, tune: f32 = 0.0, choke: u32 = 0 }
+
 /// How a synth plays one: which part, how many channels it has, interleaved, and with `shot` to its end, whenever the key is let go.
 /// Cut into `slices`, it has one on each key from `FIRST_SLICE` on, as it was recorded: from one of the `cuts` to the next.
+/// For `PADS` only `pads` count, and with `sends` the return `aux` hears some of them.
 @repr(C) @derive(Copy, Eq)
-pub struct OwnSound { span: SampleSpan = SampleSpan {}, channels: u64 = 1, shot: bool = false, slices: u32 = 0, cuts: [u32; 65] = [0; 65] }
+pub struct OwnSound { span: SampleSpan = SampleSpan {}, channels: u64 = 1, shot: bool = false, slices: u32 = 0, cuts: [u32; 65] = [0; 65], sends: bool = false, aux: u32 = 0, pads: [PadSound; 16] = [PadSound {}; 16] }
 
 /// Fitted to so many samples of all channels together. A loop would never come to its end, so it is held.
 pub fn OwnSound.within(o: OwnSound, samples: u64) -> OwnSound {
     let channels = std.num.clamp(o.channels, 1, 2)
     let span = o.span.within(samples / channels)
     let slices = std.num.min(o.slices, MAX_SLICES.to_u32())
-    OwnSound { span, channels, shot: o.shot && (slices > 0 || !span.loops), slices, ..o }
+    let pads = o.pads
+    for i in 0..PAD_COUNT { pads[i].to = std.num.min(pads[i].to.to_u64(), samples / channels).to_u32() }
+    OwnSound { span, channels, shot: o.shot && (slices > 0 || !span.loops), slices, pads, ..o }
 }
 
 /// What a key plays of a sound with so many `frames`: the span, and how fast. A key without a slice has none.
@@ -40,6 +53,22 @@ pub fn OwnSound.for_key(o: OwnSound, key: u32, pitch: f32, frames: u64) -> (Samp
     let s = SampleSpan { from: o.cuts[i].to_u64(), to: o.cuts[i + 1].to_u64(), root: key.to_f32(), reverse: o.span.reverse }.within(frames)
     (s, s.speed(pitch))
 }
+
+/// The pad on a key, if there is a sound on it.
+pub fn OwnSound.pad(o: OwnSound, key: u32) -> Option<u64> {
+    if key < FIRST_PAD || key - FIRST_PAD >= PAD_COUNT.to_u32() { return .None }
+    let i = (key - FIRST_PAD).to_u64()
+    if o.pads[i].to > o.pads[i].from { .Some(i) } else { .None }
+}
+
+/// What a pad plays, and how fast, with the keyboard `bent` by so many semitones.
+pub fn PadSound.span(p: PadSound, bent: f32) -> (SampleSpan, f64) {
+    let s = SampleSpan { from: p.from.to_u64(), to: p.to.to_u64(), loop_from: p.from.to_u64(), loop_to: p.to.to_u64() }
+    (s, s.speed(60.0 + p.tune + bent))
+}
+
+/// The settings pads begin with, which leave their sounds as they are.
+pub fn pad_params() -> SynthParams { SynthParams { wave: PADS, voices: 32, ..sampler_params() } }
 
 /// The settings a new sampler begins with, which leave the sound as it is.
 pub fn sampler_params() -> SynthParams {

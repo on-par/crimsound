@@ -1,0 +1,63 @@
+namespace daw
+
+/// Pad 1 is an open hat, pad 2 a closed one that chokes it, pad 3 a sound with nothing in common with them, all steady.
+priv fn three_pads() -> (OwnSound, Vec<f32>) {
+    let sound: Vec<f32> = []
+    for i in 0..60000u64 { let x: f32 = if i < 48000 { 0.5 } else if i < 48480 { 0.0 } else { 0.25 }; sound.push(x); sound.push(x) }
+    let pads: [PadSound; 16] = [PadSound {}; 16]
+    pads[0] = PadSound { from: 0, to: 48000, left: 1.0, right: 1.0, choke: 1 }
+    pads[1] = PadSound { from: 48000, to: 48480, left: 1.0, right: 1.0, choke: 1 }
+    pads[2] = PadSound { from: 48480, to: 60000, left: 1.0, right: 0.0, send: 0.5 }
+    (OwnSound { channels: 2, sends: true, pads }, sound)
+}
+
+priv fn struck_pad(pad: u8, at: u32 = 0) -> MidiEvent { MidiEvent { offset: at, status: 0x90, a: 36 + pad, b: 127 } }
+
+/// The level of the left and right side and of the send at the end of a block.
+priv fn after_block(mut st: SynthState, own: OwnSound, sound: Vec<f32>, events: Vec<MidiEvent>, frames: u64 = 2400) -> (f32, f32, f32) {
+    let l = Vec.filled<f32>(frames, 0.0)
+    let r = l.clone()
+    let (a, b) = (l.clone(), l.clone())
+    assert synth_render_pads(mut st, pad_params(), own, sound, 120.0, -1.0, events, [], mut l, mut r, mut a, mut b)
+    (l[frames - 1], r[frames - 1], a[frames - 1])
+}
+
+test "a pad cuts off those of its choke group and no others" {
+    let (own, sound) = three_pads()
+    let st = SynthState {}
+    let (open, _, _) = after_block(mut st, own, sound, [struck_pad(0), MidiEvent { offset: 10, status: 0x80, a: 36, b: 0 }])
+    assert open > 0.4
+    let (both, _, _) = after_block(mut st, own, sound, [struck_pad(2)])
+    assert both > open + 0.2
+    // The closed hat is silent here, so what is left is pad 3.
+    let (rest, _, _) = after_block(mut st, own, sound, [struck_pad(1)])
+    assert (rest - (both - open)).abs() < 0.01
+    // Without a group both go on.
+    own.pads[1].choke = 0
+    let other = SynthState {}
+    let _ = after_block(mut other, own, sound, [struck_pad(0)])
+    let (still, _, _) = after_block(mut other, own, sound, [struck_pad(1)])
+    assert still > 0.4
+}
+
+test "a pad has its place and its send, and a key without a sound is silent" {
+    let (own, sound) = three_pads()
+    let st = SynthState {}
+    let (l, r, send) = after_block(mut st, own, sound, [struck_pad(2)])
+    assert l > 0.2 && r == 0.0 && (send - 0.5 * l).abs() < 0.001
+    let quiet = SynthState {}
+    assert after_block(mut quiet, own, sound, [struck_pad(9), MidiEvent { offset: 0, status: 0x90, a: 20, b: 127 }, MidiEvent { offset: 0, status: 0x90, a: 60, b: 127 }]) == (0.0, 0.0, 0.0)
+    for v in quiet.voices { assert v.gain == 0.0 }
+}
+
+test "a pad that is tuned up an octave is over in half the time, and the song's stop ends one" {
+    let (own, sound) = three_pads()
+    own.pads[0].tune = 12.0
+    let st = SynthState {}
+    let _ = after_block(mut st, own, sound, [struck_pad(0)], 23000)
+    assert after_block(mut st, own, sound, [], 2400).0 == 0.0
+    own.pads[0].tune = 0.0
+    let _ = after_block(mut st, own, sound, [struck_pad(0)])
+    let (l, _, _) = after_block(mut st, own, sound, [MidiEvent { offset: 0, status: 0xb0, a: 123, b: 0 }], 24000)
+    assert l < 0.001
+}

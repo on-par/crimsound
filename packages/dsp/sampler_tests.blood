@@ -1,0 +1,166 @@
+namespace daw
+
+/// A sine with `period` frames.
+priv fn own_tone(frames: u64, period: f64) -> Vec<f32> { [std.f64.sin(i.to_f64() / period * std.f64.TAU).to_f32() * 0.5 for i in 0..frames] }
+
+/// What a span sounds like, played in stretches of `chunk` until it is over or `most` frames are reached.
+priv fn hear_span(s: SampleSpan, sound: Vec<f32>, channels: u64, pitch: f32, most: u64, chunk: u64 = 16) -> (Vec<f32>, Vec<f32>) {
+    let h = SampleHead {}
+    let (l, r): (Vec<f32>, Vec<f32>) = ([], [])
+    let goes = true
+    while goes && l.len() < most {
+        let x = Vec.filled<f32>(chunk, 0.0)
+        let y = Vec.filled<f32>(chunk, 0.0)
+        goes = play_span(mut h, s, sound.view_of(), channels, s.speed(pitch), 1.0, 1.0, chunk, mut x, mut y)
+        for i in 0..chunk { l.push(x[i]); r.push(y[i]) }
+    }
+    (l, r)
+}
+
+priv fn upward_crossings(x: Vec<f32>, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from + 1..to { if x[i - 1] < 0.0 && x[i] >= 0.0 { n += 1 } }
+    n
+}
+
+priv fn steepest(x: Vec<f32>, from: u64, to: u64) -> f32 {
+    let most: f32 = 0.0
+    for i in from + 1..to { most = std.f32.max(most, (x[i] - x[i - 1]).abs()) }
+    most
+}
+
+priv fn sounding_frames(x: Vec<f32>) -> u64 {
+    let last: u64 = 0
+    for i in 0..x.len() { if x[i].abs() > 0.0001 { last = i + 1 } }
+    last
+}
+
+test "at its root a sound is what it was, and an octave up twice as high and half as long" {
+    let sound = own_tone(48000, 100.0)
+    let s = SampleSpan { to: 48000, root: 60.0 }.within(48000)
+    let (same, _) = hear_span(s, sound.clone(), 1, 60.0, 100000)
+    for i in 0..47900u64 { assert same[i] == sound[i] }
+    let (up, _) = hear_span(s, sound.clone(), 1, 72.0, 100000)
+    assert (sounding_frames(same).to_i64() - 48000).abs() <= 16 && (sounding_frames(up).to_i64() - 24000).abs() <= 16
+    let (low, high) = (upward_crossings(same, 0, 20000), upward_crossings(up, 0, 20000))
+    assert low >= 199 && low <= 200 && high >= 399 && high <= 400
+    // A quarter tone is told apart from its neighbours.
+    let (bent, _) = hear_span(SampleSpan { root: 59.5, ..s }, sound, 1, 60.0, 100000)
+    assert (sounding_frames(bent).to_i64() - 46634).abs() <= 16
+}
+
+test "a loop goes on without a click at its seam, wherever it was set" {
+    let sound = own_tone(24000, 101.3)
+    let smooth = steepest(sound, 0, 24000)
+    for case in [(5000u64, 9037u64), (5000, 5100), (0, 7777), (10, 24000), (300, 340)] {
+        for reverse in [false, true] {
+            for pitch in [60.0f32, 67.0, 41.0] {
+                let s = SampleSpan { to: 24000, loop_from: case.0, loop_to: case.1, loops: true, reverse, root: 60.0 }.within(24000)
+                let (x, _) = hear_span(s, sound.clone(), 1, pitch, 96000)
+                assert x.len() >= 96000
+                let most = smooth * s.speed(pitch).to_f32()
+                // A short loop fades within a few frames, which is steeper but no jump.
+                assert steepest(x, 0, 96000) < most * 1.1 + 1.0 / std.f32.min((case.1 - case.0).to_f32() / 4.0, 64.0)
+            }
+        }
+    }
+}
+
+test "a loop keeps its length, so that a beat stays in time" {
+    // A click at the beginning of a loop, which has nothing before it, and in the middle of one.
+    for from in [0u64, 4800] {
+        let sound = Vec.filled<f32>(24000, 0.0)
+        sound[from + 1000] = 1.0
+        let s = SampleSpan { to: 24000, loop_from: from, loop_to: from + 12000, loops: true }.within(24000)
+        let (x, _) = hear_span(s, sound, 1, 60.0, 60000)
+        let hits = [i for i in 0..60000u64 if x[i] > 0.5]
+        assert hits == [from + 1000 + k * 12000 for k in 0..hits.len()] && hits.len() >= 4
+    }
+}
+
+test "backwards is the same from the other end, and both channels stay apart" {
+    let both: Vec<f32> = []
+    for i in 0..3000u64 { both.push(i.to_f32() / 3000.0); both.push(-(i.to_f32()) / 6000.0) }
+    let s = SampleSpan { from: 500, to: 2500, reverse: true }.within(3000)
+    let (l, r) = hear_span(s, both.clone(), 2, 60.0, 5000)
+    for i in 0..1900u64 { assert l[i] == both[(2499 - i) * 2] && r[i] == both[(2499 - i) * 2 + 1] }
+    assert sounding_frames(l) <= 2000
+}
+
+test "the size of a stretch makes no difference" {
+    let sound = own_tone(9000, 77.7)
+    let s = SampleSpan { from: 100, to: 9000, loop_from: 3000, loop_to: 6000, loops: true }.within(9000)
+    let (a, _) = hear_span(s, sound.clone(), 1, 64.0, 19200, 16)
+    let (b, _) = hear_span(s, sound, 1, 64.0, 19200, 75)
+    for i in 0..19200u64 { assert a[i] == b[i] }
+}
+
+test "points that make no sense are brought into the sound, and nothing is read outside it" {
+    let sound = own_tone(1000, 50.0)
+    for s in [SampleSpan { from: 900, to: 100 }, SampleSpan { from: 5000, to: 9000, loops: true }, SampleSpan { to: 1000, loop_from: 990, loop_to: 995, loops: true }, SampleSpan { to: 99999, loop_from: 40, loop_to: 99999, loops: true, reverse: true, root: std.f32.NAN }, SampleSpan {}] {
+        let fit = s.within(1000)
+        assert fit.from <= fit.loop_from && fit.loop_from <= fit.loop_to && fit.loop_to <= fit.to && fit.to <= 1000 && std.f32.is_finite(fit.root)
+        for pitch in [0.0f32, 60.0, 127.0] {
+            let (x, _) = hear_span(fit, sound.clone(), 1, pitch, 5000)
+            for v in x { assert v.abs() <= 1.0 }
+        }
+    }
+    // A file that is shorter than it said.
+    let _ = hear_span(SampleSpan { to: 1000 }, own_tone(10, 5.0), 1, 60.0, 3000)
+}
+
+/// What the synth makes of a sound, in tenths of a second: the level of each. `events` have a tenth for their offset.
+priv fn hear_own(own: OwnSound, sound: Vec<f32>, p: SynthParams, events: Vec<MidiEvent>, tenths: u64) -> (Vec<f32>, Vec<f32>) {
+    let st = SynthState {}
+    let (levels, all): (Vec<f32>, Vec<f32>) = ([], [])
+    for tenth in 0..tenths {
+        let l = Vec.filled<f32>(4800, 0.0)
+        let r = Vec.filled<f32>(4800, 0.0)
+        let now: Vec<MidiEvent> = [MidiEvent { offset: 0, ..e } for e in events if e.offset.to_u64() == tenth]
+        assert synth_render_own(mut st, p, own, sound.view_of(), 120.0, -1.0, now.view_of(), [], mut l, mut r)
+        let most: f32 = 0.0
+        for v in l { most = std.f32.max(most, v.abs()); all.push(v) }
+        levels.push(most)
+    }
+    (levels, all)
+}
+
+priv fn key_event(tenth: u32, key: u8, velocity: u8) -> MidiEvent { MidiEvent { offset: tenth, status: if velocity > 0 { 0x90 } else { 0x80 }, a: key, b: velocity } }
+
+test "in the synth a sound is as loud as it was, follows its key, and is held or plays to its end" {
+    let sound = own_tone(24000, 100.0)
+    let p = sampler_params()
+    let own = OwnSound { span: SampleSpan { to: 24000 } }
+    let (held, all) = hear_own(own, sound.clone(), p, [key_event(0, 60, 127)], 8)
+    assert held[1] > 0.42 && held[1] < 0.56 && held[4] > 0.4 && held[6] < 0.0001 && held[7] < 0.0001
+    let (_, up) = hear_own(own, sound.clone(), p, [key_event(0, 72, 127)], 8)
+    let ratio = upward_crossings(up, 1000, 10000).to_f32() / upward_crossings(all, 1000, 10000).to_f32()
+    assert ratio > 1.95 && ratio < 2.05
+    let keys: Vec<MidiEvent> = [key_event(0, 60, 127), key_event(1, 60, 0)]
+    let (short, _) = hear_own(own, sound.clone(), p, keys.clone(), 8)
+    let (shot, _) = hear_own(OwnSound { shot: true, ..own }, sound.clone(), p, keys.clone(), 8)
+    assert short[3] < 0.001 && shot[3] > 0.4 && shot[6] < 0.0001
+    // The song stops: what plays to its end stops as well.
+    keys.push(MidiEvent { offset: 2, status: 0xb0, a: 123, b: 0 })
+    let (stopped, _) = hear_own(OwnSound { shot: true, ..own }, sound.clone(), p, keys, 8)
+    assert stopped[4] < 0.001
+    // A loop is held for as long as the key is.
+    let round = OwnSound { span: SampleSpan { to: 24000, loop_from: 6000, loop_to: 12000, loops: true, ..own.span }, shot: true, ..own }
+    let (long, _) = hear_own(round, sound.clone(), p, [key_event(0, 60, 127), key_event(20, 60, 0)], 26)
+    assert long[19] > 0.4 && long[24] < 0.001
+    // Without a sound there is silence, and no fault.
+    let (none, _) = hear_own(OwnSound {}, [], p, [key_event(0, 60, 127)], 3)
+    assert none[0] == 0.0 && none[2] == 0.0
+}
+
+test "the filter, the envelopes and the LFO work on a sound of your own" {
+    let sound = own_tone(48000, 10.0)
+    let own = OwnSound { span: SampleSpan { to: 48000 } }
+    let p = sampler_params()
+    let (open, _) = hear_own(own, sound.clone(), p, [key_event(0, 60, 127)], 5)
+    let (dark, _) = hear_own(own, sound.clone(), SynthParams { cutoff_hz: 200.0, ..p }, [key_event(0, 60, 127)], 5)
+    let (slow, _) = hear_own(own, sound.clone(), SynthParams { amp: Envelope { attack_ms: 400.0, ..p.amp }, ..p }, [key_event(0, 60, 127)], 5)
+    let (soft, _) = hear_own(own, sound.clone(), p, [key_event(0, 60, 40)], 5)
+    let (shaken, _) = hear_own(own, sound, SynthParams { lfo_amp: 1.0, lfo_wheel: 0.0, lfo_hz: 1.0, ..p }, [key_event(0, 60, 127)], 9)
+    assert dark[2] < open[2] * 0.1 && slow[0] < open[0] * 0.8 && soft[2] < open[2] * 0.5 && shaken[2] > shaken[7] * 1.5
+}

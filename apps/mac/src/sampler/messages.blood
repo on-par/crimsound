@@ -1,0 +1,68 @@
+/// Messages about a track's sampler: the third kind of instrument, which plays a sound of your own.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum SampleSwitch { Shot, Loops, Reverse }
+
+/// Where a sound is cut: nowhere, where notes begin in it, or so many times in a beat.
+@derive(Copy, Eq)
+pub enum SliceBy { Whole, Onsets, Beats { each: f64 } }
+
+/// What the pointer holds, and which track the file chooser was opened for, by its `uid`, or 0.
+pub struct Sampling { grip: SampleGrip = .From, choosing: u64 = 0 }
+
+pub enum SamplerMsg {
+    /// Plays the track's own sound again, or asks for one if it has none.
+    Use { track: u64 }
+    /// Shows the file chooser.
+    Choose { track: u64 }
+    Switch { track: u64, which: SampleSwitch }
+    Root { track: u64, root: f32 }
+    /// Presses, drags or lets go of the handle that is nearest at the press; `x` goes from 0 to 1 over the whole sound.
+    Point { track: u64, begins: bool, x: f32 }
+    Slice { track: u64, by: SliceBy }
+    /// Adds a clip that plays the slices in their old order.
+    SliceClip { track: u64 }
+    /// The selected audio clip becomes the sound of a new track.
+    OfClip
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn SamplerMsg.aside(m: SamplerMsg) -> bool { m is .Choose { .. } }
+
+/// The gesture a message is part of, if it comes in streams. The numbers are none of the synth's settings.
+pub fn SamplerMsg.gesture(m: SamplerMsg, _s: State) -> Option<Gesture> {
+    match m {
+        .Point { track, .. } => .Some(.Synth { track, param: 1000 })
+        .Root { track, .. } => .Some(.Synth { track, param: 1001 })
+        _ => .None
+    }
+}
+
+/// What undo calls the change.
+pub fn SamplerMsg.step_name(m: SamplerMsg, _s: State) -> Option<str> {
+    .Some(match m {
+        .Use { .. } | .OfClip => "Sampler"
+        .Choose { .. } => return .None
+        .Switch { which, .. } => match which { .Shot => "One-Shot", .Loops => "Loop Sample", .Reverse => "Reverse Sample" }
+        .Root { .. } => "Root Note"
+        .Point { .. } => "Sample Points"
+        .Slice { .. } => "Slice Sample"
+        .SliceClip { .. } => "Slices to Clip"
+    })
+}
+
+pub fn update_sampler(mut s: State, move m: SamplerMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .Use { track } => if s.session.tracks[track].sampler.is_some() { play_own(mut s, track) } else { choose_sound(mut s, track) }
+        .Choose { track } => choose_sound(mut s, track)
+        .Switch { track, which } => change_sampler(mut s, track) { mut p =>
+            match which { .Shot => p.shot = !p.shot, .Loops => p.loops = !p.loops, .Reverse => p.reverse = !p.reverse }
+        }
+        .Root { track, root } => change_sampler(mut s, track) { mut p => p.root = std.f32.clamp(root, 0.0, 127.0) }
+        .Point { track, begins, x } => drag_point(mut s, track, begins, x)
+        .Slice { track, by } => slice_sound(mut s, track, by)
+        .SliceClip { track } => add_slice_clip(mut s, track)
+        .OfClip => if s.audio_clip() is .Some(ix) { let _ = sample_clip(mut s, ix, .None) } else { s.message = "Select an audio clip first" }
+    }
+}

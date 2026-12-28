@@ -56,10 +56,20 @@ typedef struct Notes {
 
 typedef uint64_t Keys[CHANNELS][2]; // a bit per pitch
 
+// A sound of your own that a track's synth plays. The samples are the source's.
+typedef struct OwnSound {
+    struct OwnSound *next_retired;
+    uint64_t retired_at;
+    DawOwnSound how;
+    const float *samples;
+    size_t count;
+} OwnSound;
+
 typedef struct {
     _Atomic uint32_t instrument;
     _Atomic(Notes *) notes;
     _Atomic(void *) synth; // published once, freed at shutdown
+    _Atomic(OwnSound *) own;
     _Atomic uint32_t params[MAX_SYNTH_WORDS];
     _Atomic uint32_t fx_params[MAX_FX_WORDS], fx_scale;
     void *fx; // what its MIDI effects remember
@@ -131,6 +141,7 @@ static uint64_t synth_bytes;
 static uint32_t fx_words;
 static uint64_t fx_bytes;
 static Notes *retired;
+static OwnSound *retired_sounds;
 
 // The take: events the audio thread stamped, for the UI thread to collect.
 static _Atomic uint32_t take_head, take_tail;
@@ -815,6 +826,10 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
     uint32_t params[MAX_SYNTH_WORDS];
     for (uint32_t i = 0; i < synth_words; i++) params[i] = GET(t->params[i]);
     const Autos *a = now->autos && now->autos->kinds & 1u << DAW_AUTO_SYNTH ? now->autos : NULL;
+    static const OwnSound none;
+    static const float nothing[1];
+    const OwnSound *own = atomic_load_explicit(&t->own, memory_order_acquire);
+    if (!own) own = &none;
     uint32_t next = 0;
     for (uint32_t from = 0, to; from < n; from = to) {
         to = autos_step(a, now->pos, now->rolling, from, n);
@@ -833,7 +848,7 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
         uint32_t first = next;
         for (; next < batch->count && (batch->events[next].offset < to || to == n); next++) batch->events[next].offset -= from;
         double beat = now->rolling ? now->beat + from * now->tempo / 60 / DAW_SAMPLE_RATE : -1;
-        if (!daw_synth_render(synth, params, now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from))
+        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from))
             atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
     }
 }
@@ -969,8 +984,34 @@ static void retire(Notes *old) {
     retired = old;
 }
 
+// Main thread.
+static void put_sound(MidiTrack *t, OwnSound *fresh) {
+    OwnSound *old = atomic_exchange(&t->own, fresh);
+    if (!old) return;
+    old->retired_at = engine_epoch();
+    old->next_retired = retired_sounds;
+    retired_sounds = old;
+}
+
+void midi_drop_sounds(void) {
+    for (int i = 0; i < DAW_MAX_TRACKS; i++) put_sound(&tracks[i], NULL);
+}
+
+static void free_sounds(uint64_t before) {
+    for (OwnSound **at = &retired_sounds; *at;) {
+        OwnSound *old = *at;
+        if (before < old->retired_at + 2) {
+            at = &old->next_retired;
+            continue;
+        }
+        *at = old->next_retired;
+        free(old);
+    }
+}
+
 void midi_poll(void) {
     uint64_t epoch = engine_epoch();
+    free_sounds(epoch);
     for (Notes **at = &retired; *at;) {
         Notes *old = *at;
         if (epoch < old->retired_at + 2) {
@@ -1001,7 +1042,9 @@ void midi_free(void) {
         atomic_store(&tracks[i].instrument, DAW_NO_INSTRUMENT);
         free(atomic_exchange(&tracks[i].notes, NULL));
         free(atomic_exchange(&tracks[i].synth, NULL));
+        free(atomic_exchange(&tracks[i].own, NULL));
     }
+    free_sounds(UINT64_MAX);
     while (retired) {
         Notes *old = retired;
         retired = old->next_retired;
@@ -1037,6 +1080,31 @@ void daw_midi_set_synth(uint32_t track, const void *params) {
     uint32_t words[MAX_SYNTH_WORDS];
     memcpy(words, params, synth_words * 4);
     for (uint32_t i = 0; i < synth_words; i++) atomic_store_explicit(&t->params[i], words[i], memory_order_relaxed);
+}
+
+int32_t daw_midi_set_own_sound(uint32_t track, const DawOwnSound *own, int32_t source) {
+    MidiTrack *t = track_at("midi.own_sound", track);
+    if (!t) return DAW_ERR_LIMIT;
+    if (source < 0) {
+        put_sound(t, NULL);
+        return 0;
+    }
+    uint64_t frames;
+    uint32_t channels;
+    const float *samples = clips_whole(source, &frames, &channels);
+    if (!samples) {
+        put_sound(t, NULL);
+        return DAW_ERR_LIMIT;
+    }
+    OwnSound *fresh = malloc(sizeof *fresh);
+    if (!fresh) {
+        daw_log("error", "midi.own_sound", DAW_ERR_NO_MEMORY, "no room for a sampler: the track keeps what it had");
+        return DAW_ERR_NO_MEMORY;
+    }
+    *fresh = (OwnSound){.how = *own, .samples = samples, .count = frames * channels};
+    fresh->how.channels = channels;
+    put_sound(t, fresh);
+    return 0;
 }
 
 void daw_midi_set_note_fx(uint32_t track, const void *params, uint32_t scale) {

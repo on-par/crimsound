@@ -1,0 +1,87 @@
+namespace daw
+
+priv fn with_sampler() -> Session {
+    let s = Session.new()
+    s.bpm = 120.0
+    s.tracks = [new_track(.Midi, 1, s.auxes.len())]
+    number_tracks(mut s)
+    s.sources = [Source { file: "loop.wav", frames: 96000 }]
+    s.tracks[0].sampler = .Some(sampler_of("loop.wav", 96000))
+    s.tracks[0].synth = sampler_params()
+    s
+}
+
+test "a sampler is saved with its file, in version 29, and read back" {
+    let s = with_sampler()
+    let p = Sampler { from: 100, to: 90000, loop_from: 200, loop_to: 80000, loops: true, reverse: true, shot: true, root: 57.25, cuts: [100, 4000, 90000], ..sampler_of("loop.wav", 96000) }
+    s.tracks[0].sampler = .Some(p.clone())
+    let file = project_of(s)
+    assert file.version == SAMPLER_VERSION && file.heard_files() == ["loop.wav"] && file.all_files().contains("loop.wav")
+    let again = session_of(read_project(write_project(file))?)
+    assert again.tracks[0].sampler == .Some(p) && again.source_named("loop.wav").is_some()
+    s.tracks[0].sampler = .None
+    assert project_of(s).version < SAMPLER_VERSION
+}
+
+test "a sampler that no app could have written is refused" {
+    let good = sampler_of("a.wav", 1000)
+    assert good.valid()
+    for bad in [Sampler { file: "" }, Sampler { file: "../a.wav" }, Sampler { file: "a", from: 2, to: 1 }, Sampler { file: "a", loop_from: 2 }, Sampler { file: "a", root: 128.0 }, Sampler { file: "a", cuts: [5] }, Sampler { file: "a", cuts: [5, 5] }, Sampler { file: "a", cuts: [i for i in 0..66u64] }] { assert !bad.valid() }
+    let file = project_of(with_sampler())
+    file.tracks[0].kind = "audio"
+    assert !file.valid()
+}
+
+test "a template leaves a sampler's sound out, and a frozen track is made anew for another" {
+    let s = with_sampler()
+    let was = s.frozen_name(0)
+    s.tracks[0].sampler = .Some(Sampler { reverse: true, ..sampler_of("loop.wav", 96000) })
+    let turned = s.frozen_name(0)
+    assert turned != was
+    // Not while the synth plays something else.
+    s.tracks[0].synth = SynthParams {}
+    let other = s.frozen_name(0)
+    s.tracks[0].sampler = .None
+    assert s.frozen_name(0) == other
+    s.tracks[0].sampler = .Some(sampler_of("loop.wav", 96000))
+    assert project_template(project_of(s)).tracks[0].sampler.is_none()
+}
+
+test "points stop at each other, and slices stay between start and end" {
+    let p = sampler_of("a.wav", 1000)
+    p.loops = true
+    p.move_point(.LoopFrom, 300, 1000)
+    p.move_point(.LoopTo, 100, 1000)
+    assert p.loop_from == 300 && p.loop_to == 332
+    p.move_point(.From, 310, 1000)
+    assert p.from == 310 && p.loop_from == 310 && p.loop_to == 332
+    p.move_point(.To, 0, 1000)
+    assert p.to == 342 && p.loop_to == 332 && p.valid()
+    p.move_point(.To, 5000, 1000)
+    assert p.to == 1000
+    p.cuts = [310, 500, 800, 1000]
+    p.move_point(.From, 600, 1000)
+    assert p.cuts == [600, 800, 1000]
+    p.move_point(.To, 700, 1000)
+    assert p.cuts == [600, 700] && p.valid()
+}
+
+test "a sound is cut evenly, a rest of a few frames goes with the last slice" {
+    let p = sampler_of("a.wav", 96010)
+    assert p.cut_evenly(24000.0) == [0, 24000, 48000, 72000, 96010]
+    assert p.cut_evenly(0.0) == [] && p.cut_evenly(std.f64.NAN) == []
+    let many = p.cut_evenly(100.0)
+    assert many.len() == MAX_SLICES + 1 && many[MAX_SLICES] == 6400
+    p.cuts = many
+    assert p.valid() && p.sound().slices == 64 && p.sound().cuts[64] == 6400
+}
+
+test "a clip plays the slices one after the other from C2 up, as long as they were" {
+    let s = with_sampler()
+    s.tracks[0].sampler = .Some(Sampler { cuts: [0, 24000, 36000, 96000], ..sampler_of("loop.wav", 96000) })
+    let .Some(c) = s.slices_clip(0, BAR_TICKS) else { assert false; return }
+    assert c.start == BAR_TICKS && c.len == BAR_TICKS
+    assert [(n.start, n.len, n.pitch) for n in c.notes] == [(0, PPQ, 36), (PPQ, PPQ / 2, 37), (PPQ * 3 / 2, PPQ * 5 / 2, 38)]
+    s.tracks[0].sampler = .Some(sampler_of("loop.wav", 96000))
+    assert s.slices_clip(0, 0).is_none()
+}

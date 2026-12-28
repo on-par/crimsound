@@ -1,0 +1,179 @@
+/// What a track's sampler plays, and how that is changed.
+namespace daw
+
+/// The longest sound a sampler takes: the engine keeps all of it in memory.
+pub const LONGEST_SOUND: u64 = 60 * 48_000
+
+pub fn change_sampler(mut s: State, track: u64, change: (mut Sampler) -> ()) needs { Audio } {
+    let .Some(p) = s.session.tracks[track].sampler.clone() else { return }
+    change(mut p)
+    s.session.tracks[track].sampler = .Some(p)
+    sync_sound(s, track)
+}
+
+/// The place of a sampler's file among the sources, if it could be read.
+pub fn State.sound_of(s: State, track: u64) -> Option<u64> {
+    let p = s.session.tracks[track].sampler ?? return .None
+    let ix = s.session.source_named(p.file) ?? return .None
+    if s.loaded[ix].id >= 0 { .Some(ix) } else { .None }
+}
+
+/// Has the track's synth play its sampler, with settings that leave the sound as it is unless it did already.
+pub fn play_own(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    if s.session.tracks[track].insert_in(INSTRUMENT_SLOT).is_some() { remove_insert(mut s, track, INSTRUMENT_SLOT) }
+    if s.session.tracks[track].synth.wave != OWN_SOUND || s.session.tracks[track].synth.kit != 0 { s.session.tracks[track].synth = sampler_params() }
+    sync_sound(s, track)
+    let status = sync_instrument(s.session.tracks[track], track)
+    if status != 0 { s.message = "No memory for a synth (status $status)" }
+}
+
+pub fn choose_sound(mut s: State, track: u64) needs { Audio } {
+    s.compare.choosing = false
+    s.sampling.choosing = s.session.tracks[track].uid
+    Audio.app_choose_audio()
+}
+
+/// The MIDI track that a file from the chooser is for, once.
+pub fn take_chosen(mut s: State) -> Option<u64> {
+    let uid = std.mem.replace(mut s.sampling.choosing, 0)
+    if uid == 0 { return .None }
+    for i in 0..s.session.tracks.len() { if s.session.tracks[i].uid == uid && s.session.tracks[i].is_midi() { return .Some(i) } }
+    .None
+}
+
+/// Puts a part of a source into a track's sampler. Its root is what is heard in it.
+pub fn take_sound(mut s: State, track: u64, source: u64, from: u64, to: u64) -> bool needs { Audio, std.sys.Stdio } {
+    let file = s.session.sources[source].file.clone()
+    let frames = s.session.sources[source].frames
+    let id = s.loaded[source].id
+    if id < 0 { s.message = "$file has no readable audio"; return false }
+    if frames > LONGEST_SOUND { s.message = "A sampler takes files of up to a minute. Consolidate the clip, or export a part of it, to use less"; return false }
+    let p = sampler_of(file, frames)
+    p.to = std.num.min(to, frames)
+    p.from = std.num.min(from, p.to)
+    p.loop_from = p.from
+    p.loop_to = p.to
+    let count = std.num.min(p.to - p.from, ROOT_FRAMES)
+    let part = Vec.filled<f32>(count, 0.0)
+    let status = Audio.source_mono(id, p.from, mut part.items.slice_mut(0, count))
+    if status != 0 { log("error", "sampler.listen", "status=$status $file") }
+    let root = if status == 0 { find_root(part) } else { Option<f32>.None }
+    p.root = root ?? 60.0
+    s.session.tracks[track].sampler = .Some(p)
+    play_own(mut s, track)
+    s.message = "${s.session.tracks[track].name} plays $file${if root is .Some(r) { ", recorded at ${root_text(r)}" } else { ". No note was heard in it, so C4 plays it as it is" }}"
+    true
+}
+
+/// A key and what the sound is beside it.
+pub fn root_text(root: f32) -> str {
+    let key = std.f32.round(root)
+    let cents = std.f32.round((root - key) * 100.0).to_i32()
+    "${key_name(key.to_u32())}${key.to_i32() / 12 - 1}${if cents == 0 { "" } else if cents > 0 { " +$cents" } else { " $cents" }}"
+}
+
+/// Puts what an audio clip plays first into a sampler: of `onto`, or of a new track under the clip's.
+pub fn sample_clip(mut s: State, ix: u64, onto: Option<u64>) -> bool needs { Audio, std.sys.Stdio } {
+    let c = s.session.clips[ix].clone()
+    let runs = c.runs()
+    if runs.is_empty() { s.message = "There is no sound in that clip"; return false }
+    let t = c.takes[runs[0].take]
+    let from = t.src + (runs[0].from - t.at)
+    let source = t.source
+    // Asked before there is a track for nothing.
+    if s.loaded[source].id < 0 { s.message = "The clip has no readable audio yet"; return false }
+    if s.session.sources[source].frames > LONGEST_SOUND { s.message = "Its recording is longer than the minute a sampler takes. Consolidate the clip first, which gives it a file of its own"; return false }
+    let track = onto ?? add_sampler_track(mut s) ?? return false
+    if !take_sound(mut s, track, source, from, from + (runs[0].to - runs[0].from)) { return false }
+    select_track(mut s, track)
+    s.synth_page = .Sample
+    if runs.len() > 1 { s.message.push(". Only the clip's first part is used") }
+    true
+}
+
+priv fn add_sampler_track(mut s: State) -> Option<u64> needs { Audio, std.sys.Stdio } {
+    if s.session.tracks.len() >= MAX_TRACKS { s.message = "$MAX_TRACKS tracks is the limit"; return .None }
+    let t = new_track(.Midi, s.session.next_number(.Midi), s.session.auxes.len())
+    t.name = "Sampler"
+    s.session.tracks.push(t)
+    number_tracks(mut s.session)
+    sync_engine(s)
+    .Some(s.session.tracks.len() - 1)
+}
+
+priv fn drag_point(mut s: State, track: u64, begins: bool, x: f32) needs { Audio } {
+    let .Some(source) = s.sound_of(track) else { return }
+    let .Some(p) = s.session.tracks[track].sampler.clone() else { return }
+    let frames = s.session.sources[source].frames
+    let at = (std.f32.clamp(x, 0.0, 1.0).to_f64() * frames.to_f64()).to_u64()
+    if begins {
+        let least = std.u64.MAX
+        // Of two in one place, the one that can go to where the pointer is.
+        for (grip, place) in p.points() {
+            let far = std.num.max(place, at) - std.num.min(place, at)
+            let free = match grip { .From | .LoopFrom => at <= place, _ => at >= place }
+            if far < least || (far == least && free) { least = far; s.sampling.grip = grip }
+        }
+    }
+    let grip = s.sampling.grip
+    change_sampler(mut s, track) { mut p => p.move_point(grip, at, frames) }
+}
+
+/// The stretches a sound is looked at in for where notes begin: a thousand a second.
+priv const STRETCH: u32 = 48
+
+/// Where notes begin in a part of a source.
+priv fn onsets_in(s: State, source: u64, from: u64, to: u64) -> Vec<u64> needs { Audio, std.sys.Stdio } {
+    let count = (to - from) / STRETCH.to_u64()
+    let outline = Vec.filled<f32>(count, 0.0)
+    if count == 0 { return [] }
+    let status = Audio.source_outline(s.loaded[source].id, from, STRETCH, mut outline.items.slice_mut(0, count))
+    if status != 0 { log("error", "sampler.onsets", "status=$status"); return [] }
+    [from + x * STRETCH.to_u64() for x in find_onsets(outline, SAMPLE_RATE / STRETCH.to_f64())]
+}
+
+/// The beginnings of slices for sounds that begin at `onsets`: a slice begins 2 ms early, and the first with the sound.
+pub fn cuts_at(onsets: Vec<u64>, from: u64, to: u64) -> Vec<u64> {
+    let cuts: Vec<u64> = [from]
+    for x in onsets {
+        let at = x.saturating_sub(96)
+        if at >= cuts[cuts.len() - 1] + 1200 && at + 1200 <= to && cuts.len() < MAX_SLICES { cuts.push(at) }
+    }
+    cuts.push(to)
+    cuts
+}
+
+priv fn slice_sound(mut s: State, track: u64, by: SliceBy) needs { Audio, std.sys.Stdio } {
+    let .Some(source) = s.sound_of(track) else { s.message = "There is no sound to cut"; return }
+    let .Some(p) = s.session.tracks[track].sampler.clone() else { return }
+    let cuts: Vec<u64> = match by {
+        .Whole => []
+        .Onsets => cuts_at(onsets_in(s, source, p.from, p.to), p.from, p.to)
+        .Beats { each } => p.cut_evenly(beat_at_bpm(s.tempo_here()) / each)
+    }
+    let n = cuts.len().saturating_sub(1)
+    if by != .Whole && n < 2 { s.message = "Nothing to cut was found in that sound"; return }
+    // A slice is a drum or a note: it is heard in full however short the key is held.
+    change_sampler(mut s, track) { mut p => p.cuts = cuts.clone(); if !cuts.is_empty() { p.shot = true; p.loops = false } }
+    s.message = if n == 0 { "The sound is whole again and plays over all keys" } else { "$n slices, on the keys from C2 up" }
+}
+
+priv fn add_slice_clip(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    let start = s.session.bar_place(s.ticks_at(s.engine.position)).start
+    let .Some(c) = s.session.slices_clip(track, start) else { s.message = "Slice the sound first"; return }
+    let n = c.notes.len()
+    s.session.midi_clips.push(c)
+    select_clip(mut s, .Some(.Midi { ix: s.session.midi_clips.len() - 1 }))
+    sync_notes(s, track)
+    s.message = "A clip on ${s.session.tracks[track].name} plays the $n slices in their order"
+}
+
+pub fn State.slice_rows(s: State, track: u64) -> Vec<MenuRow> {
+    let sliced = if s.session.tracks[track].sampler is .Some(p) { !p.cuts.is_empty() } else { false }
+    let rows = [
+        MenuRow { text: "Whole sound", picked: !sliced, msg: .Sampler(.Slice { track, by: .Whole }) }
+        MenuRow { text: "At every sound", picked: false, msg: .Sampler(.Slice { track, by: .Onsets }), rule: true }
+    ]
+    for (text, each) in [("At every beat", 1.0f64), ("At every eighth", 2.0), ("At every sixteenth", 4.0)] { rows.push(MenuRow { text: text.clone(), picked: false, msg: .Sampler(.Slice { track, by: .Beats { each } }), rule: each == 1.0 }) }
+    rows
+}

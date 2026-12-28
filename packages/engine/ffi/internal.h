@@ -55,8 +55,9 @@ typedef struct {
 uint64_t daw_note_fx(void *state, const void *params, uint32_t scale, double beat, double per_beat, bool let_go, const DawMidi *events, size_t count, DawMidi *out, size_t cap, uint64_t n);
 
 // packages/dsp/synth.blood, called on the audio thread. Adds to `l` and `r`. False if it had to be reset.
-// `beat` is where the transport is at the first frame, or below 0 while it stands still.
-bool daw_synth_render(void *state, const void *params, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, float *l, size_t l_len, float *r, size_t r_len);
+// `beat` is where the transport is at the first frame, or below 0 while it stands still. `sound` has the samples of a
+// sampler's sound, `own` how they are played.
+bool daw_synth_render(void *state, const void *params, const DawOwnSound *own, const float *sound, size_t sound_len, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, float *l, size_t l_len, float *r, size_t r_len);
 
 // packages/dsp/params.blood, called on the audio thread: a lane's height at a frame, from 0 to 1 (just before
 // that frame if `before`), and what such a height means to its target.
@@ -265,6 +266,7 @@ void bounce_stop(void);      // cancels and waits, for shutdown
 int32_t midi_init(const DawSizes *sizes);
 void midi_poll(void); // frees note lists the renderer has let go of, and logs faults
 void midi_free(void); // once nothing renders any more
+void midi_drop_sounds(void); // no track plays a source any more, two blocks from now
 // Audio thread: first the block, then each chunk of it, then each track. In a take, `pos` counts on
 // through the passes of the loop.
 void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time);
@@ -342,6 +344,9 @@ int32_t clips_adopt(const char *path, uint64_t start, uint64_t frames, uint32_t 
 void clips_prepare(uint64_t pos);
 void clips_poll(void); // frees region lists the renderer has let go of
 void clips_free(void); // once nothing renders any more
+// All samples of a source, interleaved, for a sampler: valid until the sources are cleared. A long one is read into memory
+// whole. NULL if it is unknown, too long or cannot be read, which has been logged.
+const float *clips_whole(int32_t id, uint64_t *frames, uint32_t *channels);
 float clips_abs_peak(const float *samples, uint64_t count);
 // Raises `peaks`, one per channel, to those of interleaved samples.
 void clips_raise_peaks(const float *samples, uint64_t frames, uint32_t channels, float *peaks);

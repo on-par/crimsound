@@ -1,0 +1,79 @@
+/// MIDI effects in the real engine: what a track plays through them, against the same written into its clips.
+namespace companion
+
+priv extern service FxLab {
+    fn set_cores(cores: u32) = "daw_audio_set_cores"
+    fn bounced() -> i32 = "crimsound_test_bounced"
+    fn render(blocks: u32) -> f32 = "crimsound_test_render"
+    fn panic() = "daw_midi_panic"
+}
+
+/// Two bars at 120: a chord that is held, one that comes off the grid, and a clip that repeats.
+priv fn played() -> daw.Session {
+    let s = daw.Session.new()
+    s.tracks = [daw.new_track(.Midi, 1, s.auxes.len())]
+    s.key = .None
+    let low: Vec<daw.Note> = [daw.Note { start: 0, len: 1800, pitch: p, velocity: 60 + p / 2 } for p in [48u32, 55, 63]]
+    let high: Vec<daw.Note> = [daw.Note { start: 500, len: 700, pitch: 72, velocity: 40 }, daw.Note { start: 990, len: 300, pitch: 76, velocity: 120 }]
+    s.midi_clips = [daw.MidiClip { track: 0, start: 0, len: 1920, notes: low }, daw.MidiClip { track: 0, start: 1920, len: 3840, loop_len: 1920, notes: high }]
+    for c in mut s.midi_clips { c.tidy() }
+    daw.number_tracks(mut s)
+    s
+}
+
+priv fn exported_to(path: str, s: daw.Session) -> Vec<u8> needs { Engine, FxLab, std.sys.Fs } {
+    sync_engine(s, [])
+    Engine.bounce_clear()
+    assert Engine.bounce_add(0, std.bytes.of_str(path)) == 0
+    assert Engine.bounce_start(daw.BounceSpec { from: 0, to: 150000, tail: daw.TAIL_NONE }) == 0
+    assert FxLab.bounced() == 0
+    std.sys.Fs.read(path) ?? []
+}
+
+test "a track sounds the same through its effects as when they are written into its clips" {
+    provide { std.sys.Host, Engine, FxLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/out.wav"
+        let _ = Engine.init(daw.engine_sizes())
+        FxLab.set_cores(1)
+        let dry = exported_to(path, played())
+        let kinds: Vec<daw.NoteFx> = [
+            daw.NoteFx { chord: daw.ChordFx { on: true } },
+            daw.NoteFx { arp: daw.ArpFx { on: true, mode: daw.ARP_UP_DOWN, octaves: 2.0 } },
+            daw.NoteFx { arp: daw.ArpFx { on: true, mode: daw.ARP_RANDOM, rate: 10.0, span: 1.0 } },
+            daw.NoteFx { repeat: daw.RepeatFx { on: true, rate: 6.0 }, force: daw.ForceFx { on: true, shape: -0.5, random: 0.4 } }
+        ]
+        for fx in kinds {
+            let s = played()
+            s.tracks[0].note_fx = fx
+            let through = exported_to(path, s)
+            assert s.write_note_fx(0, daw.key_bits(s)).is_some() && !s.tracks[0].note_fx.any()
+            assert through.len() > 150000 && through != dry
+            assert exported_to(path, s) == through
+        }
+    }
+}
+
+test "an arpeggio that is latched is quiet after a stop, a loop and a panic" {
+    provide { Engine, FxLab } {
+        let _ = Engine.init(daw.engine_sizes())
+        FxLab.set_cores(1)
+        let s = played()
+        s.tracks[0].note_fx.arp = daw.ArpFx { on: true, hold: true, span: 1.0 }
+        s.loop_on = true
+        s.loop_from = 0
+        s.loop_to = 1
+        sync_engine(s, [])
+        for panics in [false, true] {
+            Engine.seek(0)
+            assert Engine.play() == 0
+            // Over the end of the loop, which is a bar of 187 blocks, and into the middle of a note.
+            assert FxLab.render(220) > 0.001
+            if panics { FxLab.panic(); let _ = FxLab.render(1) }
+            Engine.stop()
+            let _ = FxLab.render(300)
+            assert FxLab.render(1) < 0.00001
+        }
+    }
+}

@@ -1,0 +1,134 @@
+/// A case: a request, the session it is made in, and what must hold afterwards. Each is a file in `evals/compose/cases`,
+/// and what it starts from is in `evals/compose/sessions`, written as the plans that make it.
+namespace compose_eval
+
+/// What was said before, and the plan that came of it. Together they make a session, and with `recalled` they are the
+/// conversation too.
+@derive(std.Json)
+pub struct Before { said: str, plan: std.json.Value }
+
+/// How a track is afterwards beside what it was: `higher`, `lower`, `more`, `fewer`, `louder`, `softer`,
+/// `darker`, or `same` in its notes.
+@derive(std.Json)
+pub struct Beside { track: str, is: str }
+
+@derive(std.Json)
+pub struct Expect {
+    /// `music`, `question`, `nothing` (it says why not, and changes nothing), `orders` or `versions`.
+    answer: str = "music"
+    /// Tracks there are that must change. No other one may, unless `others`.
+    tracks: Vec<str> = []
+    others: bool = false
+    /// How many tracks may be made. `new_most` without a `new_least` allows none too.
+    new_least: u64 = 0
+    new_most: u64 = 0
+    /// The first and last bar, from 1: nothing changes outside them, and none of them stays silent.
+    bars: Vec<u64> = []
+    /// How many bars what was written spans, wherever it is.
+    length: u64 = 0
+    /// Such as `D minor`, and the share of the notes that must be in it.
+    key: str = ""
+    in_key: f64 = 0.9
+    /// Chords that were named, from the first bar that changed, as a plan writes them.
+    chords: str = ""
+    /// The key the song has afterwards, and how many of the tracks that changed must follow the chord track.
+    song_key: str = ""
+    follow: u64 = 0
+    tempo: Option<f64> = .None
+    tempos: Vec<daw.PlanTempo> = []
+    /// The time signature of the beginning, if it is to be another one.
+    signature: str = ""
+    /// What must be among what was written: `drums`, `bass`, `chords`, `melody`.
+    has: Vec<str> = []
+    /// Drums that must be hit, and `four` for a kick on every beat.
+    hits: Vec<str> = []
+    /// Parts of an instrument's name, of which one must be among the tracks that changed.
+    sounds: Vec<str> = []
+    beside: Vec<Beside> = []
+    /// Whether what was written fits the chords that sound with it, on other tracks or its own.
+    agrees: bool = false
+    /// How many of the bars of the drums, or else of all that was written, must differ from one another, and how many
+    /// velocities there must be. From how a last quarter is louder than the first one comes whether it `grows`.
+    distinct: u64 = 0
+    forces: u64 = 0
+    grows: bool = false
+    removed: Vec<str> = []
+    /// What the app must be told to do, and what it must not. Compared by what they mean.
+    orders: Vec<str> = []
+    never: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Case {
+    kind: str
+    said: str
+    from: Vec<str> = []
+    recalled: bool = false
+    /// The bar where the playhead is, from 1.
+    here: u64 = 1
+    selected: str = ""
+    expect: Expect = Expect {}
+    /// What a model may be asked about the notes, if a judgement is wanted. It must be answered with yes to be good.
+    judge: str = ""
+}
+
+pub struct BadCase { why: str }
+
+/// Whether an object has only fields that `like` has. One that is misspelt would be a check that is never made.
+priv fn known_fields(whole: std.json.Value, like: str, name: str) fails { BadCase } {
+    let known = try { std.json.Value.parse(like)? } catch { _ => std.json.Value.Null }
+    if whole is .Object { keys, .. } { for i in 0..keys.len() { let k = keys[i].clone(); if known.get_view(k).is_none() { fail BadCase { why: "$name: \"$k\" means nothing here." } } } }
+    else { fail BadCase { why: "$name is not a JSON object." } }
+}
+
+priv fn one_of(words: str, word: str) -> bool { daw.words_of(words).contains(word) }
+
+pub fn read_case(name: str, text: str) -> Case fails { BadCase } {
+    let whole = try { std.json.Value.parse(text)? } catch { bad => fail BadCase { why: "$name is not JSON: ${bad.format()}" } }
+    known_fields(whole, std.json.encode(Case { kind: "", said: "" }), name)?
+    if whole.get_view("expect") is .Some(e) { known_fields(e.to_owned(), std.json.encode(Expect { tempo: .Some(1.0) }), name)? }
+    let c = try { std.json.decode<Case>(text)? } catch { bad => fail BadCase { why: "$name: ${bad.format()}" } }
+    let e = c.expect
+    if !one_of("music question nothing orders versions", e.answer) { fail BadCase { why: "$name: \"answer\" cannot be \"${e.answer}\"." } }
+    if e.bars.len() != 0 && (e.bars.len() != 2 || e.bars[0] < 1 || e.bars[1] < e.bars[0]) { fail BadCase { why: "$name: \"bars\" are the first and the last." } }
+    if e.key != "" && scale_of(e.key).is_none() { fail BadCase { why: "$name: \"${e.key}\" is not a key." } }
+    if e.signature != "" && daw.signature_named(e.signature).is_none() { fail BadCase { why: "$name: \"${e.signature}\" is not a time signature." } }
+    if e.song_key != "" && daw.song_key_named(e.song_key).is_none() { fail BadCase { why: "$name: \"${e.song_key}\" is not a key." } }
+    for r in e.has { if !one_of("drums bass chords melody", r) { fail BadCase { why: "$name: \"has\" cannot be \"$r\"." } } }
+    for h in e.hits { if h != "four" && daw.drum_of(h).is_none() { fail BadCase { why: "$name: \"$h\" is not a drum." } } }
+    for b in e.beside { if !one_of("higher lower more fewer louder softer darker same", b.is) { fail BadCase { why: "$name: \"is\" cannot be \"${b.is}\"." } } }
+    for all in [e.orders.clone(), e.never.clone()] { for o in all { if daw.read_order(o).is_none() { fail BadCase { why: "$name: \"$o\" is not an order." } } } }
+    if !daw.read_acts(c.said).is_empty() { fail BadCase { why: "$name: the app does \"${c.said}\" without asking anybody." } }
+    c
+}
+
+pub fn read_before(name: str, text: str) -> Before fails { BadCase } {
+    let b = try { std.json.decode<Before>(text)? } catch { bad => fail BadCase { why: "$name: ${bad.format()}" } }
+    let _ = try { daw.read_plan(std.json.encode(b.plan))? } catch { bad => fail BadCase { why: "$name: ${bad.why}" } }
+    b
+}
+
+/// The session a case begins in.
+pub fn session_from(before: Vec<Before>) -> daw.Session {
+    let s = daw.Session.new()
+    for b in before { let plan = try { daw.read_plan(std.json.encode(b.plan))? } catch { _ => continue }; let _ = daw.plan_session(mut s, plan, 0) }
+    s
+}
+
+/// The request as the app sends it.
+pub fn Case.request(c: Case, before: Vec<Before>) -> str {
+    let turns: Vec<daw.Turn> = if c.recalled { [daw.Turn { said: b.said.clone(), plan: std.json.encode(b.plan) } for b in before] } else { [] }
+    daw.compose_request(session_from(before), daw.Here { bar: std.num.max(c.here, 1) - 1, selected: c.selected.clone() }, turns, c.said)
+}
+
+/// The pitch classes of a key such as `F# minor`. Minor has both sevenths and both sixths, as it is played.
+pub fn scale_of(key: str) -> Option<Vec<i32>> {
+    let w = daw.words_of(key)
+    if w.len() != 2 { return .None }
+    let root = (daw.harmony_of(w[0]) ?? return .None).root
+    let steps: Vec<i32> = match w[1] {
+        "major" => [0, 2, 4, 5, 7, 9, 11], "minor" => [0, 2, 3, 5, 7, 8, 9, 10, 11], "dorian" => [0, 2, 3, 5, 7, 9, 10]
+        "blues" => [0, 2, 3, 4, 5, 6, 7, 9, 10], _ => return .None
+    }
+    .Some([(root + s) % 12 for s in steps])
+}

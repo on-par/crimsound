@@ -16,6 +16,12 @@ pub struct McpLink {
     last_ms: u64 = 0
 }
 
+/// The project as a program left it with its last change, and what the person has changed since it last asked.
+pub struct McpSeen { link: u32, look: SongLook, news: Vec<str> = [] }
+
+/// A call of `analyze` whose answer is still to come.
+pub struct McpWait { link: u32, request: McpRequest }
+
 pub struct Mcp {
     /// The socket was asked for.
     on: bool = false
@@ -23,6 +29,9 @@ pub struct Mcp {
     status: i32 = 0
     clients: u32 = 0
     links: Vec<McpLink> = []
+    /// What the programs that have looked at the project last saw of it.
+    seen: Vec<McpSeen> = []
+    waits: Option<McpWait> = .None
     /// Where the helper is, looked up when the page is opened, and whether it is there.
     helper: str = ""
     helper_there: bool = false
@@ -32,6 +41,8 @@ pub struct Mcp {
 priv const MOST_CALLS: u64 = 8
 /// After this long without a change, the next one is a step of undo of its own.
 priv const NEW_STEP_MS: u64 = 60_000
+/// The most lines that are kept of what the person has changed.
+priv const MOST_NEWS: u64 = 100
 
 /// Runs after every message. Calls are only taken with a tick, so that none is carried out within another message, and
 /// not while the person holds something: they wait until it is let go.
@@ -43,6 +54,7 @@ pub fn serve_mcp(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.
     if Audio.gate_state(mut clients) != GATE_ON { s.mcp.status = ERR_GATE_FOLDER }
     s.mcp.clients = clients
     for l in s.mcp.links.clone() { if !s.link_lives(l) { Audio.gate_close(l.link); s.mcp.drop_link(l.link) } }
+    answer_wait(mut s)
     if !ticked { return }
     let room: Vec<u8> = []
     for _ in 0..MOST_CALLS {
@@ -70,7 +82,25 @@ priv fn start_mcp(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 /// Whether the person is in the middle of a movement.
 pub fn State.holds_something(s: State) -> bool { s.engine.mouse_down != 0 || s.touch.is_some() || s.history.open.is_some() || !(s.drag is .Nothing) }
 
-pub fn Mcp.drop_link(mut m: Mcp, link: u32) { m.links = [l for l in m.links if l.link != link] }
+pub fn Mcp.drop_link(mut m: Mcp, link: u32) {
+    m.links = [l for l in m.links if l.link != link]
+    m.seen = [x.clone() for x in m.seen if x.link != link]
+    if m.waits is .Some(w) { if w.link == link { m.waits = .None } }
+}
+
+/// What a call of `analyze` is told, once the mix has been listened to, and whether that is a failure.
+pub fn State.check_told(s: State) -> Option<(str, bool)> {
+    let c = s.export.check
+    if c.running { return .None }
+    .Some(if c.said == "" { (c.note.clone(), true) } else { (c.said.clone(), false) })
+}
+
+priv fn answer_wait(mut s: State) needs { Audio } {
+    let .Some(w) = s.mcp.waits.clone() else { return }
+    let .Some(told) = s.check_told() else { return }
+    s.mcp.waits = .None
+    send_mcp(w.link, mcp_text(w.request, told.0, told.1))
+}
 
 /// Which work the changes of a helper with this token are, or nothing if the token is not known here. A helper that a
 /// person's own AI program started has none, and gets a work of its own. One that Compose started has the token of its
@@ -106,7 +136,12 @@ priv fn answer_mcp(mut s: State, link: u32, line: Vec<u8>) needs { Audio, std.sy
         let .Some(r) = read_mcp(line.view_of())? else { return }
         match r.ask {
             .Call { name, args } => {
-                try { mcp_text(r, call_tool(mut s, at, read_mcp_tool(name, args)?)?, false) } catch { BadCall { why } => mcp_text(r, why, true) }
+                try {
+                    let tool = read_mcp_tool(name, args, s.session.meter())?
+                    let said = call_tool(mut s, at, tool)?
+                    if tool is .Analyze { .. } { s.mcp.waits = .Some(McpWait { link, request: r }); return }
+                    mcp_text(r, said, false)
+                } catch { BadCall { why } => mcp_text(r, why, true) }
             }
             _ => mcp_answer(r) ?? return
         }
@@ -129,11 +164,14 @@ priv fn call_tool(mut s: State, at: u64, tool: McpTool) -> str needs { Audio, st
     l.keep_work(mut s)
     let undoes = tool is .Undo
     if l.fixed && undoes && !s.made_last(l.work) { fail BadCall { why: "The last step is not yours. For this request you can only take back what you changed for it: the person has Undo for the rest." } }
+    if tool is .GetChanges { return news_for(mut s, l.link) }
+    if !only_looks(tool) { hear_news(mut s, l.link) }
     let (before, bar) = (s.history.now_id, s.bar_here())
     if l.fixed && (tool is .Play || tool is .Stop) && s.mcp_refuses(tool).is_none() && hold_play(mut s, tool is .Play) is .Some(text) { return text }
     // What failed half way has changed something too.
     let text = try { run_mcp_tool(mut s, l.work, if l.fixed { "Compose" } else { "AI Edit" }, tool)? } catch { BadCall { why } => {
         if l.fixed && s.history.now_id != before { note_tool(mut s, s.tool_changes(tool, bar), undoes) }
+        if s.history.now_id != before { leave_seen(mut s, l.link) }
         fail BadCall { why }
     } }
     if s.history.now_id != before {
@@ -144,7 +182,39 @@ priv fn call_tool(mut s: State, at: u64, tool: McpTool) -> str needs { Audio, st
         }
     }
     if at < s.mcp.links.len() { s.mcp.links[at] = l }
+    if tool is .GetProject { s.mcp.seen = [x.clone() for x in s.mcp.seen if x.link != l.link]; s.mcp.seen.push(McpSeen { link: l.link, look: look_of(s.session) }) }
+    if s.history.now_id == before { return text }
+    leave_seen(mut s, l.link)
+    for x in s.mcp.seen { if x.link == l.link && !x.news.is_empty() { return "$text The person has changed something meanwhile: get_changes says what." } }
     text
+}
+
+// What the person changes while a program works
+
+/// Notes what is different from what the program last left. Call before it changes something itself.
+priv fn hear_news(mut s: State, link: u32) {
+    let now = look_of(s.session)
+    for x in mut s.mcp.seen {
+        if x.link != link { continue }
+        for line in changes_between(x.look.clone(), now.clone()) { if !x.news.contains(line) { x.news.push(line.clone()) } }
+        while x.news.len() > MOST_NEWS { x.news.drop_front(1) }
+        x.look = now.clone()
+    }
+}
+
+/// Takes the project as it is for what the program knows, after it changed it itself.
+priv fn leave_seen(mut s: State, link: u32) { let now = look_of(s.session); for x in mut s.mcp.seen { if x.link == link { x.look = now.clone() } } }
+
+/// What the person has changed since the program last asked.
+pub fn news_for(mut s: State, link: u32) -> str {
+    hear_news(mut s, link)
+    for x in mut s.mcp.seen {
+        if x.link != link { continue }
+        let news = std.mem.take(mut x.news)
+        return if news.is_empty() { "The person has changed nothing since you last looked." } else { "Changed by the person since you last looked:\n${std.text.join(news, "\n")}" }
+    }
+    s.mcp.seen.push(McpSeen { link, look: look_of(s.session) })
+    "You have not looked at the project yet, so there is nothing to compare it with. Call get_project. From now on, get_changes tells what the person changes."
 }
 
 /// The helper lies beside the app's own program: in the bundle, and in build/ after `make mcp`.

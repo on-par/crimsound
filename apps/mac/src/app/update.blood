@@ -19,6 +19,13 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     if s.menu.is_some() && !match msg { .Tick | .Menu(.StepMenu { .. } | .ScrollMenu { .. }) | .Auto(.HoverPoint { .. }) | .Arrange(.HoverLoop { .. }) | .Panels(.Grip { .. }) => true, _ => false } { s.menu = .None }
     // Doing anything else gives the keys back to the commands. What was typed stays in the field.
     if s.compose.typing && !match msg { .Tick | .Resized { .. } | .Compose(_) | .Arrange(.Wheel { .. } | .HoverLoop { .. }) | .Panels(.Grip { .. }) | .Auto(.HoverPoint { .. }) => true, _ => false } { s.compose.typing = false }
+    // Doing anything else strikes the chord typed so far.
+    if s.arrange.chord_typed.is_some() && !match msg { .Tick | .Resized { .. } | .Arrange(.FocusChord | .TypeChord { .. } | .EndChord { .. } | .Wheel { .. } | .HoverLoop { .. }) => true, .Arrange(.Chords { p }) => p.kind == .Up, _ => false } {
+        end_chord(mut s, true, true)
+        settle_chords(mut s)
+        s.history.label = "Edit Chords"
+        commit(mut s)
+    }
     // Doing anything else gives a track the name typed so far.
     if s.arrange.rename.is_some() && !match msg { .Tick | .Resized { .. } | .Tracks(.FocusName | .TypeName { .. } | .EndRename { .. }) | .Arrange(.Wheel { .. } | .HoverLoop { .. }) => true, .Tracks(.Head { p, .. } | .GroupHead { p, .. }) => p.kind == .Up, _ => false } {
         end_rename(mut s, true)
@@ -40,6 +47,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     let named = if records { msg.step_name(s) ?? "" } else { "" }
     if named != "" { s.history.label = named.clone() }
     let pointer = drag_over(msg)
+    let on_chords = msg_on_chords(msg)
     match msg {
         .Tick => {}
         .Resized { width, height } => {
@@ -50,7 +58,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Do { act } => {}
         .Undo => step(mut s, false)
         .Redo => step(mut s, true)
-        .Delete => if !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clips(mut s) }
+        .Delete => if !delete_chord(mut s) && !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clips(mut s) }
         .SelectAllNotes => if s.roll.open && s.roll_clip().is_some() { select_all_notes(mut s) } else { select_all_clips(mut s) }
         .ShowAbout => Audio.app_about()
         .Transport(m) => update_transport(mut s, m)
@@ -83,8 +91,13 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         if gesture.is_some() {
             s.history.open = gesture
             s.history.last_ms = s.engine.now_ms
-        } else { commit(mut s) }
+        } else {
+            settle_chords(mut s)
+            commit(mut s)
+        }
+        if !on_chords { s.arrange.chord = .None }
     }
+    follow_key(mut s)
     tick(mut s)
     s.keep_pace(ticked)
     // Nothing more comes in while the computer sleeps, or once the input or the disk has given up.

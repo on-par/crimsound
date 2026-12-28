@@ -55,7 +55,7 @@ priv fn clip_file(sources: Vec<Source>, c: Clip) -> ClipFile {
 pub fn track_file(t: Track) -> TrackFile {
     let sends: Vec<SendFile> = []
     for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
-    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: insert_files(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: auto_files(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor), group: if t.group is .Some(g) { g + 1 } else { 0 }, direct: t.direct, folded: t.folded, color: t.color }
+    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: insert_files(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: auto_files(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor), group: if t.group is .Some(g) { g + 1 } else { 0 }, direct: t.direct, folded: t.folded, color: t.color, comp_key: t.comp_key, gate_key: t.gate_key }
 }
 
 /// The strip for a stored one, with exactly `auxes` sends whatever the file held.
@@ -89,6 +89,8 @@ priv fn strip_of(t: TrackFile, auxes: u64) -> Track {
         direct: t.direct && t.group > 0
         folded: t.folded
         color: t.color & 0xffffff
+        comp_key: t.comp_key
+        gate_key: t.gate_key
     }
     if t.rack < RACK_FORM { out.renew_rack() }
     out
@@ -96,7 +98,16 @@ priv fn strip_of(t: TrackFile, auxes: u64) -> Track {
 
 /// The oldest version of the format that has all it holds.
 priv fn Session.file_version(s: Session) -> u64 {
-    for c in s.clips { if c.warp > 0.0 || !c.shape().plain() { return PROJECT_VERSION } }
+    if s.song.is_some() { return PROJECT_VERSION }
+    for c in s.midi_clips { if c.follow is .Some(f) { if f.touch.is_some() { return TOUCH_VERSION } } }
+    if s.signature != (Signature {}) || !s.signatures.is_empty() { return SIGNATURE_VERSION }
+    if s.reference.is_some() { return MASTER_VERSION }
+    for bus in s.buses() { for ix in MASTER_UNITS..UNITS.len() { if !s.strip(bus).fx.same_unit(UNITS[ix], FxParams {}) { return MASTER_VERSION } } }
+    for bus in s.buses() { let t = s.strip(bus); if t.comp_key != (SideKey {}) || t.gate_key != (SideKey {}) || t.fx.side != (SideParams {}) { return KEY_VERSION } }
+    for bus in s.buses() { for u in UNITS { if !s.strip(bus).fx.same_unit(u, FxParams {}) { return UNITS_VERSION } } }
+    if s.key.is_some() || !s.chords.is_empty() { return CHORD_VERSION }
+    for c in s.midi_clips { if c.follow.is_some() { return CHORD_VERSION } }
+    for c in s.clips { if c.warp > 0.0 || !c.shape().plain() { return WARP_VERSION } }
     for bus in s.buses() { if s.strip(bus).fx.amp != (AmpParams {}) { return AMP_VERSION } }
     for c in s.midi_clips { if !c.lyrics.is_empty() { return LYRICS_VERSION } }
     for g in 0..s.groups.len() { if s.has_group(g) { return GROUP_VERSION } }
@@ -114,12 +125,17 @@ pub fn project_of(s: Session) -> ProjectFile {
     let midi_clips: Vec<MidiClipFile> = []
     for c in s.midi_clips {
         let takes = [MidiTakeFile { notes: note_files(t.notes), controls: control_files(t.controls) } for t in c.takes]
-        midi_clips.push(MidiClipFile { lyrics: c.lyrics.clone(), track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: note_files(c.notes), controls: control_files(c.controls), takes, take: c.take })
+        midi_clips.push(MidiClipFile { lyrics: c.lyrics.clone(), track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: note_files(c.notes), controls: control_files(c.controls), takes, take: c.take, follow: c.follow.clone() })
     }
     ProjectFile {
         version: s.file_version()
         bpm: s.bpm
         tempos: s.tempos.clone()
+        key: s.key
+        chords: s.chords.clone()
+        signature: s.signature
+        signatures: s.signatures.clone()
+        song: s.song.clone()
         metronome: s.metronome
         count_in: s.count_in
         loop_on: s.loop_on
@@ -127,6 +143,8 @@ pub fn project_of(s: Session) -> ProjectFile {
         loop_to: s.loop_to
         master_db: s.master.db
         master_fx: s.master.fx
+        master_comp_key: s.master.comp_key
+        master_gate_key: s.master.gate_key
         master_inserts: insert_files(s.master.inserts)
         master_rack: RACK_FORM
         loudness_auto: s.loudness_auto
@@ -135,6 +153,7 @@ pub fn project_of(s: Session) -> ProjectFile {
         master_auto_mode: mode_key(s.master.auto_mode)
         master_show_auto: s.master.show_auto
         limiter: s.limiter
+        reference: s.reference.clone()
         auxes: [track_file(t) for t in s.auxes]
         groups: [track_file(t) for t in s.groups]
         tracks: [track_file(t) for t in s.tracks]
@@ -173,13 +192,19 @@ pub fn Session.take_transport(mut s: Session, p: ProjectFile) {
     s.loop_from = p.loop_from
     s.loop_to = std.num.max(p.loop_to, p.loop_from + 1)
     s.loudness_auto = p.loudness_auto
+    s.reference = p.reference.clone()
 }
 
-/// The strips of a project, whose plugins are not running yet, its limiter and its tempo.
+/// The strips of a project, whose plugins are not running yet, its limiter, its tempo and its time signatures.
 pub fn Session.take_strips(mut s: Session, p: ProjectFile) {
     s.bpm = std.f32.clamp(p.bpm, BPM_MIN, BPM_MAX)
     s.tempos = p.tempos.clone()
-    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), pan: std.f32.clamp(p.master_pan, -1.0, 1.0), fx: p.master_fx.clamped(), inserts: inserts_of(p.master_inserts), autos: lanes_of(p.master_autos), auto_mode: mode_named(p.master_auto_mode) ?? .Read, show_auto: p.master_show_auto }
+    s.key = p.key
+    s.chords = p.chords.clone()
+    s.signature = p.signature
+    s.signatures = p.signatures.clone()
+    s.song = p.song.clone()
+    s.master = Track { name: "Master", db: std.f32.clamp(p.master_db, DB_FLOOR, DB_TOP), pan: std.f32.clamp(p.master_pan, -1.0, 1.0), fx: p.master_fx.clamped(), comp_key: p.master_comp_key, gate_key: p.master_gate_key, inserts: inserts_of(p.master_inserts), autos: lanes_of(p.master_autos), auto_mode: mode_named(p.master_auto_mode) ?? .Read, show_auto: p.master_show_auto }
     if p.master_rack < RACK_FORM { s.master.renew_rack() }
     s.limiter = p.limiter.clamped()
     s.auxes = if p.auxes.is_empty() { default_auxes() } else { [strip_of(t, 0) for t in p.auxes] }
@@ -223,7 +248,7 @@ pub fn clip_of(c: ClipFile, version: u64, sources: Vec<Source>, from: Vec<u64>) 
 
 pub fn midi_clip_of(c: MidiClipFile) -> MidiClip {
     let takes = [MidiTake { notes: notes_of(t.notes), controls: controls_of(t.controls) } for t in c.takes]
-    let clip = MidiClip { lyrics: c.lyrics.clone(), track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: notes_of(c.notes), controls: controls_of(c.controls), takes, take: c.take }
+    let clip = MidiClip { lyrics: c.lyrics.clone(), track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: notes_of(c.notes), controls: controls_of(c.controls), takes, take: c.take, follow: c.follow.clone() }
     clip.tidy()
     clip
 }

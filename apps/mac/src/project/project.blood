@@ -30,6 +30,7 @@ pub fn session_text(s: State) -> str {
     p.loop_to = 0
     p.export = ExportSettings {}
     p.loudness_auto = false
+    p.reference = .None
     p.snap = ""
     p.master_show_auto = false
     for t in mut p.auxes { t.show_auto = false }
@@ -73,7 +74,7 @@ priv fn save_passes(mut files: Vec<AutoFile>, autos: Vec<AutoLane>) {
 
 /// What the engine has been told, in parts that `sync_changes` can compare: per bus its strip, per
 /// track its clips. A bus the session does not have is empty.
-pub struct Parts { strips: Vec<str>, clips: Vec<str>, bpm: f32, tempos: Vec<TempoMark>, limiter: LimiterParams }
+pub struct Parts { strips: Vec<str>, clips: Vec<str>, bpm: f32, tempos: Vec<TempoMark>, signature: Signature, signatures: Vec<SignatureMark>, limiter: LimiterParams }
 
 pub fn parts_of(s: State) -> Parts {
     let strips = Vec.filled<str>(MASTER_BUS + 1, "")
@@ -92,7 +93,7 @@ pub fn parts_of(s: State) -> Parts {
     let p = project_file(s)
     for c in p.clips { clips[c.track].push(std.json.encode(c)) }
     for c in p.midi_clips { clips[c.track].push(std.json.encode(c)) }
-    Parts { strips, clips, bpm: s.session.bpm, tempos: s.session.tempos.clone(), limiter: s.session.limiter }
+    Parts { strips, clips, bpm: s.session.bpm, tempos: s.session.tempos.clone(), signature: s.session.signature, signatures: s.session.signatures.clone(), limiter: s.session.limiter }
 }
 
 /// Replaces the session with the project `text` describes, which is kept at `place`, and returns how many
@@ -123,19 +124,21 @@ priv fn take_project(mut s: State, p: ProjectFile, move place: Project) -> u64 n
     // What is still being sung belongs to the song that goes.
     s.arrange.vocals.clear()
     s.session.take_transport(p)
+    s.compare = Compare {}
     take_strips(mut s, p)
     s.focus = 0
     s.synth_family = .None
     s.first_strip = 0
     s.export.settings = p.export.clamped()
     s.arrange.snap = snap_named(p.snap)
-    s.roll = Roll { snap: p.roll.grid, strength: p.roll.strength, swing: p.roll.swing, root: p.roll.root, scale: p.roll.scale, last_len: 0, menu: .Closed, ..s.roll }
+    s.roll = Roll { snap: p.roll.grid, strength: p.roll.strength, swing: p.roll.swing, root: p.roll.root, scale: p.roll.scale, key: s.session.key, last_len: 0, menu: .Closed, ..s.roll }
     for bus in s.buses() {
         for ix in 0..s.strip(bus).inserts.len() {
             let status = start_insert(bus, s.strip(bus).inserts[ix])
             change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
         }
     }
+    if s.session.reference is .Some(r) { let _ = source_of(mut s, r.file, 0) }
     take_clips(mut s, p)
 }
 
@@ -173,9 +176,11 @@ pub fn restore(mut s: State, text: str) -> bool needs { Audio, std.sys.Stdio } f
     // Where the plugins are by now, which `align` may have moved.
     for i in 0..before.len() { take_seats(mut seats, before[i], i) }
     for i in 0..s.session.auxes.len() {
-        s.session.auxes[i].show_auto = returns[i].show_auto
-        take_seats(mut seats, returns[i], AUX_BUS + i)
+        if i < returns.len() { s.session.auxes[i].show_auto = returns[i].show_auto }
     }
+    // There may be fewer returns now, or more.
+    for i in 0..returns.len() { take_seats(mut seats, returns[i], AUX_BUS + i) }
+    if s.focus >= AUX_BUS && s.focus < GROUP_BUS && s.focus - AUX_BUS >= s.session.auxes.len() { s.focus = s.selected_track }
     for g in 0..groups.len() {
         // A group keeps its place, so another one there is a new one.
         if s.session.has_group(g) && s.session.groups[g].uid == groups[g].uid {
@@ -240,6 +245,8 @@ priv fn take_strips(mut s: State, p: ProjectFile) {
     s.arrange.base = .None
     s.arrange.held.clear()
     s.arrange.rename = .None
+    s.arrange.chord_typed = .None
+    s.arrange.chord = .None
     s.touch = .None
     s.touch2 = .None
     s.curve = .None

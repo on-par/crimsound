@@ -53,7 +53,7 @@ static struct {
     uint64_t left, click_at, click_wait, clicks;
 } lead;
 
-// One writer, its thread, and one reader, daw_audio_poll.
+// Each has one writer, its thread, and one reader, daw_audio_poll.
 #define NOTES 64 // a power of two
 static struct {
     _Atomic uint32_t head, tail, lost;
@@ -70,6 +70,8 @@ void daw_log(const char *level, const char *op, int32_t status, const char *deta
 }
 
 void daw_note(NoteThread thread, const char *level, const char *op, int32_t status, const char *detail) {
+    uint32_t here = thread == NOTE_RENDER ? pool_here() : 0;
+    if (here) thread = NOTE_HELPERS + here - 1;
     uint32_t head = atomic_load_explicit(&notes[thread].head, memory_order_relaxed);
     if (head - atomic_load_explicit(&notes[thread].tail, memory_order_acquire) == NOTES) {
         atomic_fetch_add_explicit(&notes[thread].lost, 1, memory_order_relaxed);
@@ -124,9 +126,12 @@ Clock clock_behind(const Clock *c, uint32_t lag) {
 // the frame.
 uint32_t engine_chunk(const Clock *c, uint32_t n) {
     const Plan *plan = plan_now();
-    const uint32_t lags[] = {plan->tracks, plan->groups, plan->returns, plan->master, plan->total};
-    for (int i = 0; i < 5; i++)
-        if (lags[i] > c->since && lags[i] - c->since < n) n = (uint32_t)(lags[i] - c->since);
+    const uint32_t lags[] = {plan->returns, plan->master, plan->total};
+    for (uint32_t i = 0; i < 3 + 2 * plan->stage_count; i++) {
+        const Stage *s = &plan->stages[i < 3 ? 0 : (i - 3) / 2];
+        uint32_t lag = i < 3 ? lags[i] : i % 2 ? s->at_tracks : s->at_groups;
+        if (lag > c->since && lag - c->since < n) n = (uint32_t)(lag - c->since);
+    }
     return n;
 }
 
@@ -144,6 +149,8 @@ static void render_chunk(float *out, uint32_t n) {
     float l[CHUNK], r[CHUNK];
     buses_render(&live, atomic_load_explicit(&metronome, memory_order_relaxed), NULL, l, r, n);
     if (lead.clicks) add_lead_clicks(l, r, n);
+    Clock then = clock_behind(&live, plan_now()->total); // the frame the mix is at
+    master_compare(&then, l, r, n);
     if (!out) return;
     for (uint32_t i = 0; i < n; i++) {
         out[2 * i] = fmaxf(-1, fminf(1, l[i]));
@@ -154,6 +161,8 @@ static void render_chunk(float *out, uint32_t n) {
 // Decaying filters and tails reach denormals, which are slow enough to miss a deadline, so they count
 // as zero while a block renders. The bits are the ARM64 FPCR's FZ, and FZ16 for half precision.
 #define FLUSH_TO_ZERO ((1ull << 24) | (1ull << 19))
+
+void engine_flush_denormals(void) { __builtin_arm_wsr64("fpcr", __builtin_arm_rsr64("fpcr") | FLUSH_TO_ZERO); }
 
 static uint64_t frames_to_host(uint64_t frames) { return AudioConvertNanosToHostTime(frames * 1000000 / (DAW_SAMPLE_RATE / 1000)); }
 
@@ -236,6 +245,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         if (took > atomic_load_explicit(&load, memory_order_relaxed)) atomic_store_explicit(&load, took, memory_order_relaxed);
         atomic_store_explicit(&block_frames, frames, memory_order_relaxed);
     }
+    pool_end_block(ns, frames * (1e9 / DAW_SAMPLE_RATE));
     diag_end_render(ns, took);
     atomic_store(&rendering, false);
 }
@@ -311,8 +321,13 @@ bool engine_take_clock(uint64_t *frame, uint64_t *host) {
 
 uint64_t engine_take_length(void) { return engine_roll_host_time() != 0 ? atomic_load(&take_rolled) : 0; }
 
-// The length of a beat at a place.
-static double engine_beat(uint64_t pos) { return DAW_SAMPLE_RATE * 60.0 / tempo_at(pos, NULL); }
+// The length of a beat at a place, and with `bar` how many of them a bar has there.
+static double engine_beat(uint64_t pos, uint32_t *bar) {
+    double at, bpm = tempo_at(pos, &at);
+    DawSignature s = signature_at(at);
+    if (bar) *bar = s.beats;
+    return DAW_SAMPLE_RATE * 60.0 / bpm * 4 / s.unit;
+}
 
 static void stay_awake(void) { app_keep_awake(AWAKE_TRANSPORT, atomic_load(&playing) || atomic_load(&recording)); }
 
@@ -321,7 +336,9 @@ void engine_begin_take(bool cycle) {
     // A take that starts beyond the loop never reaches its end, so it runs on in one piece.
     engine_ahead(&pos, &(uint64_t){0}, &(uint64_t){0});
     cycle = cycle && atomic_load(&loop_on) && to > from && pos < to;
-    uint64_t bar = atomic_load(&count_in) && !atomic_load(&playing) ? (uint64_t)llround(4 * engine_beat(pos)) : 0;
+    uint32_t beats;
+    double beat = engine_beat(pos, &beats);
+    uint64_t bar = atomic_load(&count_in) && !atomic_load(&playing) ? (uint64_t)llround(beats * beat) : 0;
     clips_prepare(pos);
     atomic_store(&cycle_start, cycle ? from : 0);
     atomic_store(&cycle_end, cycle ? to : 0);
@@ -358,6 +375,7 @@ int32_t daw_audio_prepare(const DawSizes *sizes) {
     int32_t st = midi_init(sizes->synth, sizes->synth_params);
     if (st == 0) st = buses_init(sizes->strip, sizes->strip_params, sizes->space_floats);
     if (st == 0) st = master_init(sizes);
+    if (st == 0) plan_update();
     return st;
 }
 
@@ -367,6 +385,7 @@ int32_t daw_audio_init(const DawSizes *sizes) {
     midi_input_start();
     input_start();
     app_watch_power();
+    daw_audio_set_cores(0);
     return output_start();
 }
 
@@ -374,9 +393,11 @@ void daw_audio_shutdown(void) {
     record_quit();
     atomic_store(&playing, false);
     bounce_stop();
+    master_wait_measured();
     input_stop();
     midi_input_stop();
     output_stop();
+    pool_stop();
     plugins_free();
     midi_free();
     autos_free();
@@ -423,7 +444,7 @@ void daw_audio_poll(DawStatus *out) {
         .latency = plan_now()->total,
         .block = atomic_load(&block_frames),
         .load = atomic_exchange(&load, 0.0f),
-        .count_in = (uint32_t)ceil((double)left / engine_beat(atomic_load(&roll_frame))),
+        .count_in = (uint32_t)ceil((double)left / engine_beat(atomic_load(&roll_frame), NULL)),
         .interrupted = atomic_exchange(&interrupted, false),
         .input_status = input_status(),
         .take_status = record_status(),

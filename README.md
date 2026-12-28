@@ -31,9 +31,11 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 ## The iPhone app
 
-`apps/ios` is the beginning of a companion app, for iOS 17 or later. It has three pages:
+`apps/ios` mixes a project on an iPhone, and controls CrimSound on a Mac, for iOS 17 or later. It has five pages:
 
-- **Timeline** shows the tracks, clips and notes of a project, and opens, plays and saves it without a Mac: drag to scroll, pinch to zoom. Tempo changes are marked on its ruler. It begins with the example in `apps/ios/example`.
+- **Home** is where it begins: mix on this iPhone, control a Mac, or compose. **New Project** asks for a name and a place, and begins with the same tracks as on the Mac, to [record onto](#recording-on-the-iphone). **Try the Demo** opens the example in `apps/ios/example`, which plays the app's own instruments, and **Back to** the project from before.
+- **Mixer** mixes the open project without a Mac: see [Mixing on the iPhone](#mixing-on-the-iphone).
+- **Timeline** shows the tracks, clips and notes of the project, and opens, plays and saves it: drag to scroll, pinch to zoom. Changes of tempo and time signature are marked on its ruler.
 - **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
 - **Compose** sends the Mac what you say or type, such as "four bars of mellow chords in D minor", and shows the conversation: see [Compose](#compose). The Mac composes. **Hold to Talk** listens while you hold it. The iPhone turns speech into text itself and sends only that, once you press **Send**. If the connection is lost, the request goes on, and runs once.
 
@@ -41,7 +43,21 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 **Open** chooses a project's folder in the Files picker: from iCloud Drive, from **On My iPhone**, or from another provider that lets apps open folders. Google Drive is reported not to. The app opens that folder again next time. It downloads the audio that is heard and marks clips whose audio is missing.
 
-**Mute** is the only edit so far. It is heard at once, and **Save** writes it. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
+What you mix is heard at once, and **Save** writes it. The demo has no folder, so saving it makes a project of your own of it, where you choose. Everything else in `project.json` stays as it was, byte for byte, and the file before it is kept as `project.json.bak`. If the file was changed elsewhere since, the app asks: **Keep Both** makes a project of its own of your version, **Replace** keeps the other one as `project.json.replaced`. What is not saved yet is kept on the iPhone.
+
+### Mixing on the iPhone
+
+Every track, group and return has a fader, pan, mute, solo and meter, and the master stays below them. Controls move with the finger from where they are, so touching one never makes it jump, and a finger that goes up or down scrolls. A tap on a strip's name, or on **FX**, opens all of it: the instrument's sound, sends, tuning, amp, EQ with its curve and presets, compressor with its gain reduction, echo and reverb, and the limiter on the master. The arrows at the top go to the next strip. A control that automation moves cannot be dragged.
+
+Undo and redo take back up to 100 steps, until another project is opened. The button beside them writes the mix to a WAV file, as the project's export settings say, and offers to share it. Keep a project in iCloud Drive to open it on both. Editing clips and notes, automation and plugins need the Mac.
+
+### Recording on the iPhone
+
+**Record**, the red button beside **Play**, records the microphone onto an audio track, or whatever is plugged into the iPhone: its first input, in mono. **R** beside a track on the **Timeline** page chooses which one; without a choice it is the first audio track that is empty. The **+** in the corner above the tracks adds one. While the metronome beside it is on, a take has a click and begins after a bar of it. **Record** or **Stop** ends the take, and so does a call, or headphones that are unplugged. The rest of the project plays along: wear headphones, or the microphone hears it too. You do not hear yourself through the app. The loop is ignored.
+
+As on the Mac, recording over a clip adds a take to it, and a take is placed where you heard the music when you played, by the latencies that iOS reports. **Undo**, which appears after a take, takes it out again until something else is changed. Its file stays in the project's `audio` folder.
+
+A take is written on the iPhone and then moved into the project's folder. If that cannot be reached, the take stays on the iPhone, the title bar says so, and it is tried again whenever you save or come back to the app. **Save** saves the project as after any other change. If CrimSound is ended during a take, it offers what it had recorded at the next start. The demo has no folder: save it as a project first, or begin one.
 
 `make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
 
@@ -90,6 +106,7 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | Space, Enter | Play or stop; go to the start |
 | R | Start or finish a take on every armed track (or the selected one) |
 | C, K | Loop, metronome |
+| B | Hear the reference song instead of the mix, and back |
 | M, S, A | Mute or solo the selected tracks or group, show the automation |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
@@ -130,10 +147,18 @@ Drag the bars between the inspector, the arrange view, the rack and the bottom p
 
 ## Racks and plugins
 
-Every strip has an effects rack, shown for the selected one: a guitar amp, EQ, compressor, stereo delay and reverb, in that order. The amp has a page of its own, behind **Amp** at the rack's left. Each track and each [group](#groups) has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
+Every strip has an effects rack, shown for the selected one: a guitar amp, gate, EQ, de-esser, compressor, multiband compressor, saturation, modulation, stereo delay, reverb and stereo width. That is the order in which they work, and it is fixed. At the rack's left, **Amp** has the amp, and **More** the gate, the de-esser, saturation and modulation. The master and groups have **Bands**, too, with the multiband compressor and the width. Each track and each [group](#groups) has a send per return, tapped before (**PRE**) or after (**POST**) its fader. Dragging a bar or knob sets it; double-clicking the pan knob centres it.
 
 - **Amp**: a guitar amp for audio and MIDI tracks alike, off at first. A click on a **Start** (Clean, Edge of Breakup, Crunch, Lead, Bass) gives a whole sound to turn from. **Drive** is a pedal in front of the amp, **Gain** drives its first tubes and **Master** its last. As they rise the sound breaks up more but stays about as loud: **Level** is for that. **Bass**, **Mid** and **Treble** lie before the last tubes and depend on each other, as in a real one. **Spring** is the amp's own reverb. A voice brings its usual cabinet unless you chose another; **Off** is for a cabinet of your own in a plugin after it. The voices are modelled, not captured from amps. Set the track's level so that it peaks around -12 dB: a louder guitar breaks up sooner.
 - **EQ**: eight bands: a high-pass (**HPF**) and a low-pass (**LPF**) of 12 or 24 dB per octave, a low and a high shelf, and four bells between them. Drag the nodes on the curve for frequency and gain, with Shift or the wheel for Q. Double-click a node to flatten its band, or to switch the high-pass or low-pass. The bars below the curve belong to the band whose chip is lit; a click on a chip or a node chooses another. **Preset** has a starting point for each kind of instrument, from **Lead Vocal** and **Kick** to **Distorted Guitar**, **Piano** and **Strings**. It sets every band, switches the EQ on and leaves the other effects alone; **Flat** undoes them all. Behind the curve is the sound itself: the grey line is what comes into the EQ, the blue area what goes out, so what lies between them is what the EQ does. Both are raised by 3 dB per octave towards the highs, so that music, which falls by about as much, lies level.
+- **Sidechain**: the compressor and the gate can listen to another track or group instead of their own strip, to duck a bass under a kick. Choose it in the list that says **Itself**. **POST** listens after its fader and mute, **PRE** before them, so that a muted track still works as a trigger. **Sidechain HPF** keeps low notes from setting it off, with or without a source. Tracks can be moved and grouped freely; deleting the source ends it. A source that itself needs this strip first cannot be chosen. Plugins do not get a sidechain yet.
+- **Gate**: closes when the sound falls below **Threshold**, and turns it down by **Range**, for hum and noise between the notes. **Attack** is how fast it opens, **Hold** how long it stays open after the sound has gone, and **Release** how slowly it closes.
+- **De-Esser**: turns down only what lies above **Frequency**, and only while an "s" stands out there: by up to **Amount** once it is above **Threshold**. **Listen** plays just what it takes away.
+- **Saturation**: **Tape**, **Tube** or **Clip**, stays about as loud whatever its **Drive**. **Tone** makes what it adds darker or brighter, and **Mix** blends it with the untouched sound.
+- **Modulation**: a **Chorus**, **Flanger** or **Phaser**. The note button beside **Rate** makes it follow the tempo.
+- Each of these four has a list of presets, and is off at first.
+- **Multiband**, on the page **Bands**: a compressor for each of four bands, with a **Threshold**, a **Ratio** and a **Gain** of its own. The three crossovers say where a band ends; with nothing to compress, the bands add up to the level that came in. In the picture the grey line is the bands' gains and the yellow one what is left of them now.
+- **Width**, on the same page: 0 % is mono, 100 % leaves the sides as they are. Everything below **Mono Below** is made mono, so that the bass stays in the middle.
 - **Delay**: **Link L+R** off gives each side its own time, and the note button beside a time makes it follow the tempo, from 1/32 to 1/2 with dotted and triplet lengths. **Hi Cut** darkens the repeats.
 - **Reverb**: Room, Chamber, Hall, Cathedral, Plate or Spring. Choosing one switches the reverb on and gives it the decay, size, pre-delay and damping that belong to it; **Mix** stays, and a click on the lit one brings them back. **Decay** is the time to fall by 60 dB, **Size** the length of the reflections. In projects from before Decay existed, Size and its automation are turned into the decay they stood for.
 
@@ -153,7 +178,7 @@ Recording over an audio clip adds a take to it, and recording with the loop on a
 
 **Import...** puts audio files (WAV, AIFF, MP3, M4A, FLAC) on the selected track at the playhead, and files dropped on a lane land where you drop them. They are copied into the project as 48 kHz WAV.
 
-**Import...** and dropping also take standard MIDI files (`.mid`), of type 0 and 1. Each track of the file becomes a MIDI track with a clip of its own, named as in the file, with its notes, pedal, wheels, bend and pressure; a file of type 0 gets a track per channel. CrimSound asks first whether to take the file's tempos or keep the song's, and whether its tracks should sound like the file's: the nearest built-in sound for each General MIDI program, and a drum kit for channel 10. A file that is damaged is refused with the reason. Times are taken as 4/4.
+**Import...** and dropping also take standard MIDI files (`.mid`), of type 0 and 1. Each track of the file becomes a MIDI track with a clip of its own, named as in the file, with its notes, pedal, wheels, bend and pressure; a file of type 0 gets a track per channel. CrimSound asks first whether to take the file's tempos and time signatures or keep the song's, and whether its tracks should sound like the file's: the nearest built-in sound for each General MIDI program, and a drum kit for channel 10. A file that is damaged is refused with the reason.
 
 **File > Export MIDI...** writes the selected clips, the selected tracks or the whole song as a `.mid` file of type 1, with the song's tempo changes. Loops are written out, and muted notes are left out. To give one clip to another program, drag it off CrimSound's window and drop it in the Finder or on that program.
 
@@ -206,13 +231,19 @@ The light at the top of a meter comes on above 0 dBFS and stays on until it is c
 
 The master plays to the device chosen under **Output** in its mixer strip, in the inspector with the master selected, or in **CrimSound > Settings > Audio**, once for all projects. A device with more than two outputs is listed once for every pair, such as 3/4. "System default" follows the system. If the chosen device is not connected, CrimSound says so and plays through the system's default until it is back. The output cannot be changed during a recording.
 
+**Settings > Audio > Buffer size** says how many samples the output device takes at a time, from 32 to 2048 as far as it can, and how much later you hear what you play. A small buffer answers sooner, a large one leaves more time for plugins: if it crackles, choose a larger one. **The device's own** leaves it as it is.
+
+**Cores for the mix** below it says how many of the Mac's cores work out the tracks beside each other. **Automatic** takes the fast ones, and small songs stay on one. An export then takes all cores, and it is the same to the last bit however many there are.
+
 When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
 
-Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations, lost input and lost events should all stay at 0.
+Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, the longest gap between two frames of the interface, and how busy each thread that works on the mix is now. Overloads, late files, allocations, lost input and lost events should all stay at 0.
 
 Drag along the strip above the ruler to set the loop, and the ruler itself to move the playhead. Drag an edge of the loop to move only that edge, or its middle to move all of it. With Shift held, a drag draws a new loop, also over the old one. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
 
 ## Automation
+
+**Mix Check** at the right of the mixer listens to the loop, or without one to the song from its beginning, 128 bars at most, and lists what stands out: clipping, what is lost in mono, tracks that are loud in the same range at the same time, and a song that is equally loud all the way through. A click on a line shows its strip. It renders the bars as an export does, so it takes a few seconds, does not work while the project plays, and nothing else can be done until it is over or cancelled.
 
 **Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. A group's lanes lie below its row. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 
@@ -232,9 +263,17 @@ A pass changes only the stretch it recorded. Saving does not end it, undo does, 
 
 ## Loudness and export
 
-The loudness panel shows momentary, short-term and integrated loudness (ITU-R BS.1770-4) and the highest true peak, which lights above -1 dBTP. **Auto** resets it whenever playback starts.
+The loudness panel shows momentary, short-term and integrated loudness (ITU-R BS.1770-4) and the highest true peak, which lights above -1 dBTP. **Auto** resets it whenever playback starts. The bar **C** is the correlation of the two sides: +1 is mono, 0 very wide, and below 0 the mix loses sound on a mono speaker.
 
-**Export** writes the mix, stems or both as WAV, FLAC or MP3. **Project** runs from the start to the last clip or breakpoint, whichever is later. The tail **Until silent** ends once every file has stayed below -90 dBFS for 1 s, and for longer than the longest gap between two echoes of the racks' delays or the tail a plugin asks for (10 s of it at most); 30 s is the limit.
+**Ref**, beside **Mix Check**, compares the mix with a finished song. Choose one from the list beside it: it is copied into the project, plays along with the timeline and is brought to the loudness of the mix, as far as its peaks allow. **B** goes from one to the other. The same list says where in the song the timeline begins. The reference goes straight to the output, past the master's rack and limiter, and is never in an export.
+
+**Export** writes the mix, stems or both as WAV, FLAC or MP3. **Project** runs from the start to the last clip or breakpoint, whichever is later, **Loop** over the loop, and **Selected clips** from the first of them to the end of the last, with everything that sounds there. The tail **Until silent** ends once every file has stayed below -90 dBFS for 1 s, and for longer than the longest gap between two echoes of the racks' delays or the tail a plugin asks for (10 s of it at most); 30 s is the limit.
+
+**Normalize > Loudness** brings the mix to -14, -16 or -23 LUFS or a value of your own. The export is measured first. If its peaks would go above the **Highest peak**, a limiter holds them, driven until the loudness is right. It needs the full mix; stems all get one plain gain, and less of it where one would go over that peak.
+
+**Sample rate** writes the files at 44.1, 48, 88.2 or 96 kHz (MP3: 44.1 or 48). A project itself always runs at 48 kHz and is converted as it is written, before the dither. The loudness and peaks shown are those before that, and peaks can come out a trace higher.
+
+**Dither** adds the noise that keeps quiet sounds clean when they are rounded to 16 or 24 bits. **Shaped** moves that noise to where the ear hears less of it: only for the last step, not for a file that will be worked on.
 
 Stems are taken before the master, as far as mute and solo let them be heard, so they sum to what goes into it. With a return soloed, its tracks feed it but get no files unless they are soloed too. A track without clips gets none either.
 
@@ -250,10 +289,17 @@ In the piano roll, **Draw** adds a note of the last used length where you click 
 
 - **Grid** goes from 1/1 to 1/64, with triplets and dotted values, or follows the zoom. Shift moves and draws without it.
 - **Quantize** moves the starts of the selected notes, or of all if none is selected, to the grid. The Grid panel has its strength and swing; 100% swing is a triplet's feel.
-- **Scale Lock** keeps drawn and moved notes to a scale and darkens the rows outside it. The grid, quantizing and the scale are saved with the project.
+- **Scale Lock** keeps drawn and moved notes to a scale and darkens the rows outside it. With **Key of the song** in its list it takes the song's key, and goes with it. The grid, quantizing and the scale are saved with the project.
+- **Fit to chords** moves the selected notes, or all if none is selected, to the nearest note of the [chord track](#key-and-chords), and between the beats also to one of the key.
 - The lane below shows velocities, the pedal, mod wheel, pitch bend or pressure. Drag across velocities to draw a ramp; drag one of several selected notes to change them together, or with Option to draw a ramp over the selected ones alone. In the other lanes click or drag to add points on the grid, drag a point to move it, double-click it to delete it, and drag with Option to rub points out.
 - Scroll with the wheel or two fingers, zoom in time with Command and in pitch with Option held. **View** has the same as buttons, and **Fit clip**.
 - **Follow** pages along with the playhead. It rests while you drag, and once you scroll away from the playhead until you click it or start playback again.
+
+### Key and chords
+
+A song has a key and a chord track, the row under the timeline's ruler. The button at its left chooses the key, or finds it from the notes. Click in the row to type a chord, such as `Dm9`, `F/A` or `G7sus4`, or bars of them, such as `Am | F G`, and press Enter. A double click on a chord types it anew. Drag one to move it, with Option to copy it; Delete takes the selected one away. `NC` is silence until the next chord.
+
+Parts that [Compose](#compose) writes can follow the chords. Change one, and their notes under it are worked out again, in those bars and no others. Notes that you have moved, drawn or deleted stay as you left them, and the piano roll marks with an amber edge those of such a part that are not in the chord. Where you take the chords away, the notes stay. One undo takes back the chord and the notes together.
 
 Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave. Of the shortcuts, only those on these letters are off then; space, R, C, M and the rest go on working. Recording adds what you play to the clip under the playhead, or makes one.
 
@@ -265,7 +311,7 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 
-CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has 24 pitched sounds to start from, in families: **Guitars**, **Bass**, **Pianos & Keys**, **Strings & Brass** and **Synths**, and four kits under **Drums**; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
+CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has 26 pitched sounds to start from, in families: **Guitars**, **Bass**, **Pianos & Keys**, **Orchestral** and **Synths**, and four kits under **Drums**; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 
 Click a family to see its sounds: that changes nothing you hear until you choose one. The green line marks the family of the sound that plays, and a track opens on it. **Acoustic Guitar**, **Electric Guitar**, **Bass Guitar**, **Grand Piano**, **Tine Keys** and **Bowed Strings** play recordings across the keyboard. **Lap Steel** slides into the note using the clean electric samples. Bend up or down two semitones and raise the mod wheel for more vibrato. **Grand Piano** is in stereo, with five recorded strengths that turn from soft and round to hard and bright, and rings on under the sustain pedal as long as the strings do. **Electric Guitar** is the pickup's own dry signal, soft to hard: put an amp or other effects behind it. Try the sustain pedal with **Felt Piano**, or **Air Keys** for tines layered with a sine an octave up. **Slow Bloom**, **Pulse Lead** and **Octave Bass** use the synth alone.
 
@@ -279,7 +325,13 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
 
-The project format is at version 10. A project says the lowest version that has all it holds: 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 19. A project says the lowest version that has all it holds: 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+
+## Time signatures
+
+A click on the signature in the top bar, beside the tempo, opens a list from 2/4 to 12/8. It sets the one that holds at the playhead. **Transport > Add Time Signature Change at Playhead** begins another at the nearest bar line, up to 256 of them, and **Remove Time Signature Change** takes away the one that holds at the playhead. The timeline's ruler marks each.
+
+The ruler, the grids, the loop, the count-in, the click and hosted plugins count in the signature of each bar, with the accent on its first beat. The tempo is always in quarter notes: at 120 BPM a bar of 6/8 lasts a second and a half. Notes, clips and automation stay where they are when a signature changes, and the bars move beneath them. The loop keeps its bar numbers.
 
 ## Auto-tuning
 
@@ -293,12 +345,14 @@ It finds pitches from 70 to 1200 Hz, and leaves chords, breath and consonants as
 
 ## Compose
 
-Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker" or "add a bass under it". **Settings > Compose** chooses who composes:
+Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker", "add a bass under it" or "change bar 2 to G minor". It sets the key and the [chord track](#key-and-chords) of the song, and pads, basses and arpeggios follow them. Say how it is to be played, too: "laid back", "from quiet to loud", "with ghost notes and a fill every four bars", "bend into the high notes", "open the filter over eight bars", "a riser into the chorus". It knows the beats and basses of rock, pop, funk, hip hop, trap, house, techno, disco, drum and bass, reggae, bossa, jazz swing, country and ballads. **Settings > Compose** chooses who composes:
 
 - a program that you have installed and signed in to, which uses your own plan: **Claude Code**, **Codex**, **OpenCode** or **GitHub Copilot**. The page says whether you are signed in, where the program can tell. Until you choose, the first that is ready is used.
 - a service with your own key: **OpenRouter**, **OpenAI**, **Anthropic**, or any address that speaks OpenAI's chat format, such as Ollama on this Mac. Keys are kept in your login keychain.
 - a program of your own, described in a file. You see all that it runs before it does.
 - **No model**: simple phrases only, such as "play Am F C G on strings", "a house beat for 8 bars" or "tempo 96".
+
+**A whole song.** Ask for one, as in "write a whole song: a sad indie ballad in A minor, about three minutes", and you get an outline first: its sections with their length, energy, instruments and chords. Change it on the page or in words, then press **Compose It**. It is written section by section, each fitting what is there, then the transitions and a rough mix. **Stop** keeps what is written, and **Go On** writes the rest, also after the project was closed. "Undo the bridge" takes back that section alone. This takes ten or more requests to whoever composes: **Settings > Compose** limits the requests and minutes.
 
 "Play", "stop", "undo", "loop bars 3 to 6", "mute the bass" and the like are done at once, whoever composes.
 
@@ -314,11 +368,11 @@ A paired [iPhone](#the-iphone-app) can send requests as well. Each uses your pla
 
 Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Listen for at most** in **Settings > Compose**. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
 
-Whoever composes is sent your words, the last few requests, and the track names, tempo and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
+Whoever composes is sent your words, the last few requests, and the track names, tempo, key, chords and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name, and have the mix measured: it is told numbers about the sound, such as loudness and peaks. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 
 ## AI programs
 
-AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks and notes, write music, set the mixer, effects and automation, play and undo. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
+AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks, notes and clips, write music, change single notes, clips, bars and tracks, set the mixer, effects and automation, play and undo. They can have the mix measured, and are told numbers about it, never the sound. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
 
 ## Remote control
 

@@ -1,0 +1,413 @@
+/// What a program can tell of an answer without ears: whether it did what was asked, where it was asked, and nothing
+/// else. Every check gives a reason in words, which is what the table shows.
+namespace compose_eval
+
+/// What came of an answer: the plan, and the session after it.
+pub struct Outcome { plan: daw.Plan, after: daw.Session }
+
+/// Carries an answer out as the app does. Of versions the first is written.
+pub fn outcome_of(before: Vec<Before>, here: u64, answer: str) -> Outcome fails { daw.BadPlan } {
+    let plan = daw.read_plan(answer)?
+    let s = session_from(before)
+    let one = if plan.versions.is_empty() { plan.clone() } else { plan.versions[0].clone() }
+    for name in one.remove { remove_track(mut s, name) }
+    let _ = daw.plan_session(mut s, one, std.num.max(here, 1) - 1)
+    Outcome { plan, after: s }
+}
+
+/// The app has more to do for this, so the package leaves it out.
+priv fn remove_track(mut s: daw.Session, name: str) {
+    if s.tracks.len() < 2 { return }
+    for i in 0..s.tracks.len() {
+        if !daw.same_name(s.tracks[i].name, name) { continue }
+        s.midi_clips = [if c.track > i { daw.MidiClip { track: c.track - 1, ..c.clone() } } else { c.clone() } for c in s.midi_clips if c.track != i]
+        s.tracks = [s.tracks[k].clone() for k in 0..s.tracks.len() if k != i]
+        return
+    }
+}
+
+/// A track afterwards with what is new on it, and what is gone.
+priv struct Changed { track: u64, was: Option<u64>, new: Vec<daw.Sound>, gone: Vec<daw.Sound>, sound: bool }
+
+priv fn notes_on(s: daw.Session, track: u64) -> Vec<daw.Sound> { daw.sounds_in(s, track, 0, 100_000 * daw.BAR_TICKS) }
+
+priv fn same_sound(a: daw.Sound, b: daw.Sound) -> bool { a.start == b.start && a.end == b.end && a.pitch == b.pitch && a.velocity == b.velocity }
+
+/// What is in `a` and not in `b`, both in order of time.
+priv fn missing(a: Vec<daw.Sound>, b: Vec<daw.Sound>) -> Vec<daw.Sound> {
+    let out: Vec<daw.Sound> = []
+    let from: u64 = 0
+    for x in a {
+        while from < b.len() && b[from].start < x.start { from += 1 }
+        let found = false
+        let k = from
+        while k < b.len() && b[k].start == x.start { if same_sound(b[k], x) { found = true }; k += 1 }
+        if !found { out.push(x) }
+    }
+    out
+}
+
+/// How a track sounds, apart from its notes.
+priv fn strip_of(t: daw.Track) -> str { "${daw.sound_said(t)} ${t.db} ${t.pan} ${t.mute} ${t.synth.cutoff_hz} ${t.fx.reverb.on} ${t.fx.reverb.mix}" }
+
+priv fn changes(was: daw.Session, now: daw.Session) -> Vec<Changed> {
+    let out: Vec<Changed> = []
+    for i in 0..now.tracks.len() {
+        let old: Option<u64> = .None
+        for k in 0..was.tracks.len() { if was.tracks[k].uid == now.tracks[i].uid { old = .Some(k) } }
+        let after = notes_on(now, i)
+        if old is .Some(k) {
+            let before = notes_on(was, k)
+            let c = Changed { track: i, was: old, new: missing(after, before), gone: missing(before, after), sound: strip_of(was.tracks[k]) != strip_of(now.tracks[i]) }
+            if c.sound || !c.new.is_empty() || !c.gone.is_empty() { out.push(c) }
+        } else { out.push(Changed { track: i, was: .None, new: after, gone: [], sound: true }) }
+    }
+    out
+}
+
+/// The bars a track changed in, from 1.
+priv fn Changed.bars(c: Changed) -> Option<(u64, u64)> {
+    let first: u64 = 1_000_000
+    let last: u64 = 0
+    for list in [c.new.clone(), c.gone.clone()] { for x in list {
+        let (a, b) = (x.start / daw.BAR_TICKS + 1, (std.num.max(x.end, x.start + 1) - 1) / daw.BAR_TICKS + 1)
+        first = std.num.min(first, a)
+        // What rings on over the end is not in the next bar.
+        last = std.num.max(last, if x.end - x.start < daw.BAR_TICKS && b > a { a } else { b })
+    } }
+    if last == 0 { .None } else { .Some((first, last)) }
+}
+
+/// All that begins in the bars that changed. A note that two chords share is not new, but it belongs to the second too.
+priv fn Changed.written(c: Changed, now: daw.Session) -> Vec<daw.Sound> {
+    let .Some(b) = c.bars() else { return [] }
+    [x for x in notes_on(now, c.track) if x.start / daw.BAR_TICKS + 1 >= b.0 && x.start / daw.BAR_TICKS + 1 <= b.1]
+}
+
+priv fn is_kit(t: daw.Track) -> bool { t.synth.kit != 0 }
+
+/// The mean pitch of notes, or 0.
+priv fn height(all: Vec<daw.Sound>) -> f64 {
+    let sum = 0.0f64
+    for x in all { sum += x.pitch.to_f64() }
+    if all.is_empty() { 0.0 } else { sum / all.len().to_f64() }
+}
+priv fn force(all: Vec<daw.Sound>) -> f64 {
+    let sum = 0.0f64
+    for x in all { sum += x.velocity.to_f64() }
+    if all.is_empty() { 0.0 } else { sum / all.len().to_f64() }
+}
+
+priv fn is_bass(t: daw.Track, notes: Vec<daw.Sound>) -> bool {
+    if is_kit(t) || notes.is_empty() { return false }
+    let name = std.text.lower("${t.name} ${daw.sound_said(t)}")
+    height(notes) < 60.0 && (name.contains("bass") || name.contains("sub") || name.contains("808")) || height(notes) < 45.0
+}
+
+/// How many of the notes begin alone.
+priv fn alone(notes: Vec<daw.Sound>) -> f64 {
+    let n: u64 = 0
+    for i in 0..notes.len() {
+        let near = false
+        // A strum is a few ticks wide.
+        if i > 0 && notes[i].start - notes[i - 1].start < daw.PPQ / 12 { near = true }
+        if i + 1 < notes.len() && notes[i + 1].start - notes[i].start < daw.PPQ / 12 { near = true }
+        if !near { n += 1 }
+    }
+    if notes.is_empty() { 0.0 } else { n.to_f64() / notes.len().to_f64() }
+}
+
+/// Bars in which at least three pitch classes sound, of those that are not silent.
+priv fn full_bars(notes: Vec<daw.Sound>) -> f64 {
+    let bars: Map<u64, Vec<u32>> = Map.new()
+    for x in notes {
+        for b in x.start / daw.BAR_TICKS..(std.num.max(x.end, x.start + 1) - 1) / daw.BAR_TICKS + 1 {
+            let seen = bars.lookup(b) ?? []
+            if !seen.contains(x.pitch % 12) { seen.push(x.pitch % 12) }
+            bars.insert(b, seen)
+        }
+    }
+    let full: u64 = 0
+    for k in bars.keys_view() { if (bars.lookup(k) ?? []).len() >= 3 { full += 1 } }
+    if bars.len() == 0 { 0.0 } else { full.to_f64() / bars.len().to_f64() }
+}
+
+/// How much of `low` sounds below all that `high` has at the same time.
+priv fn below(low: Vec<daw.Sound>, high: Vec<daw.Sound>) -> f64 {
+    let good: u64 = 0
+    let all: u64 = 0
+    for x in low {
+        let over = true
+        let met = false
+        for y in high { if y.start < x.end && y.end > x.start { met = true; if y.pitch < x.pitch { over = false } } }
+        if met { all += 1; if over { good += 1 } }
+    }
+    if all == 0 { 1.0 } else { good.to_f64() / all.to_f64() }
+}
+
+priv fn percent(x: f64) -> str { "${std.text.fmt_f64_fixed(x * 100.0, 0)}%" }
+
+/// All that is wrong with an answer. Nothing if it is as it should be.
+pub fn judge(c: Case, before: Vec<Before>, answer: str) -> Vec<str> {
+    let e = c.expect
+    let o = try { outcome_of(before, c.here, answer)? } catch { daw.BadPlan { why } => return ["no plan: $why"] }
+    let was = session_from(before)
+    let bad: Vec<str> = []
+    if e.answer == "question" {
+        if !o.plan.is_question() { bad.push(if o.plan.is_empty() { "did not ask, and wrote nothing" } else { "did not ask, and wrote music" }) }
+        return bad
+    }
+    if o.plan.is_question() { return ["asked back: ${o.plan.ask}"] }
+    let acts: Vec<daw.PhraseAct> = []
+    for x in o.plan.r#do { if daw.read_order(x) is .Some(a) { acts.push(a.clone()) } }
+    for x in e.orders { if daw.read_order(x) is .Some(a) && !acts.contains(a) { bad.push("did not \"$x\"") } }
+    for x in e.never { if daw.read_order(x) is .Some(a) && acts.contains(a) { bad.push("did \"$x\"") } }
+    if e.answer == "nothing" || e.answer == "orders" {
+        if !o.plan.is_empty() { bad.push("changed the song") }
+        if e.answer == "nothing" && o.plan.say.trim() == "" { bad.push("did not say why") }
+        return bad
+    }
+    if e.answer == "versions" && o.plan.versions.len() < 2 { bad.push("offered no versions") }
+    if e.answer == "music" && !o.plan.versions.is_empty() { bad.push("offered versions") }
+    if o.plan.is_empty() { bad.push("changed nothing: ${o.plan.say}"); return bad }
+    let all = changes(was, o.after)
+    check_tracks(e, was, o.after, all, mut bad)
+    check_bars(e, o.after, all, mut bad)
+    check_tones(e, o.after, all, mut bad)
+    check_parts(e, was, o.after, all, mut bad)
+    check_playing(e, o.after, all, mut bad)
+    check_harmony(e, o.after, all, mut bad)
+    if e.tempo is .Some(bpm) { if std.f64.abs(o.after.bpm.to_f64() - bpm) > 1.0 { bad.push("tempo is ${std.text.fmt_f32_fixed(o.after.bpm, 0)}, not ${std.text.fmt_f64_fixed(bpm, 0)}") } }
+    else if o.after.bpm != was.bpm && !before.is_empty() { bad.push("changed the tempo to ${std.text.fmt_f32_fixed(o.after.bpm, 0)}") }
+    let bars = if e.signature == "" { was.signature.format() } else { e.signature.clone() }
+    if o.after.signature.format() != bars && !(before.is_empty() && e.signature == "") { bad.push("is in ${o.after.signature.format()}, not $bars") }
+    for t in e.tempos {
+        let there = o.after.tempo_at(o.after.bar_tick(t.bar.to_u64() - 1)).to_f64()
+        if std.f64.abs(there - t.bpm) > 1.0 { bad.push("tempo at bar ${std.text.fmt_f64_fixed(t.bar, 0)} is ${std.text.fmt_f64_fixed(there, 0)}") }
+    }
+    bad
+}
+
+priv fn check_tracks(e: Expect, was: daw.Session, now: daw.Session, all: Vec<Changed>, mut bad: Vec<str>) {
+    let fresh: u64 = 0
+    for c in all { if c.was.is_none() { fresh += 1 } }
+    let most = std.num.max(e.new_least, e.new_most)
+    if fresh < e.new_least { bad.push("made $fresh new tracks, not ${e.new_least}") }
+    if fresh > most { bad.push("made $fresh new tracks, not at most $most") }
+    for name in e.tracks {
+        let found = false
+        for c in all { if daw.same_name(now.tracks[c.track].name, name) { found = true } }
+        if !found { bad.push("left $name as it was") }
+    }
+    for t in was.tracks {
+        let there = false
+        for n in now.tracks { if n.uid == t.uid { there = true } }
+        let wanted = false
+        for r in e.removed { if daw.same_name(r, t.name) { wanted = true } }
+        if there && wanted { bad.push("did not remove ${t.name}") }
+        if !there && !wanted { bad.push("removed ${t.name}") }
+    }
+    if e.others { return }
+    for c in all {
+        if c.was.is_none() { continue }
+        let name = now.tracks[c.track].name.clone()
+        let wanted = false
+        for t in e.tracks { if daw.same_name(t, name) { wanted = true } }
+        if !wanted { bad.push("changed $name") }
+    }
+}
+
+priv fn check_bars(e: Expect, now: daw.Session, all: Vec<Changed>, mut bad: Vec<str>) {
+    let first: u64 = 1_000_000
+    let last: u64 = 0
+    let heard: Vec<u64> = []
+    for c in all {
+        if c.bars() is .Some(b) { first = std.num.min(first, b.0); last = std.num.max(last, b.1) }
+        for x in notes_on(now, c.track) { for b in x.start / daw.BAR_TICKS + 1..(std.num.max(x.end, x.start + 1) - 1) / daw.BAR_TICKS + 2 { if !heard.contains(b) { heard.push(b) } } }
+    }
+    if last == 0 { if !e.bars.is_empty() || e.length > 0 { bad.push("wrote no notes") }; return }
+    if e.bars.len() == 2 {
+        if first < e.bars[0] || last > e.bars[1] { bad.push("changed bars $first-$last, not ${e.bars[0]}-${e.bars[1]}") }
+        let silent: Vec<str> = ["$b" for b in e.bars[0]..e.bars[1] + 1 if !heard.contains(b)]
+        if !silent.is_empty() && e.beside.is_empty() { bad.push("nothing in bar ${std.text.join(silent, ", ")}") }
+    }
+    if e.length > 0 {
+        let long = last - first + 1
+        // A last bar that rests, or a pickup.
+        if long > e.length || long + 1 < e.length { bad.push("$long bars, not ${e.length}") }
+    }
+}
+
+priv fn check_tones(e: Expect, now: daw.Session, all: Vec<Changed>, mut bad: Vec<str>) {
+    let tones: Vec<daw.Sound> = []
+    for c in all { if !is_kit(now.tracks[c.track]) { for x in c.written(now) { tones.push(x) } } }
+    if e.key != "" && !tones.is_empty() {
+        let scale = scale_of(e.key) ?? []
+        let good: u64 = 0
+        for x in tones { if scale.contains((x.pitch % 12).to_i32()) { good += 1 } }
+        let share = good.to_f64() / tones.len().to_f64()
+        if share < e.in_key { bad.push("${percent(share)} of the notes in ${e.key}") }
+        // A key is more than its notes: its chord has to be there.
+        let home = false
+        for x in tones { if (x.pitch % 12).to_i32() == scale[0] { home = true } }
+        if !home { bad.push("never plays the root of ${e.key}") }
+    }
+    if e.chords != "" {
+        let first: u64 = 1_000_000
+        for x in tones { first = std.num.min(first, x.start / daw.BAR_TICKS) }
+        let bars = e.chords.split("|").len()
+        let named = try { daw.chords_of(e.chords, bars)? } catch { _ => [] }
+        for h in named {
+            let (from, to) = (first * daw.BAR_TICKS + h.at, first * daw.BAR_TICKS + h.at + h.len)
+            let here: Vec<i32> = []
+            for x in tones { if x.start >= from && x.start < to && !here.contains((x.pitch % 12).to_i32()) { here.push((x.pitch % 12).to_i32()) } }
+            // The root and the third, or whatever stands in its place.
+            for i in 0..2u64 { if !here.contains((h.chord.root + h.chord.tones[i]) % 12) { bad.push("chord ${h.at / daw.BAR_TICKS + 1} is not the one that was named"); break } }
+        }
+    }
+}
+
+priv fn check_parts(e: Expect, was: daw.Session, now: daw.Session, all: Vec<Changed>, mut bad: Vec<str>) {
+    let drums: Vec<daw.Sound> = []
+    let bass: Vec<daw.Sound> = []
+    let rest: Vec<daw.Sound> = []
+    let kinds: Vec<str> = []
+    let chords: u64 = 0
+    let melodies: u64 = 0
+    let both: u64 = 0
+    let names: Vec<str> = []
+    for c in all {
+        let t = now.tracks[c.track]
+        names.push(std.text.lower(daw.sound_said(t)))
+        let wrote = c.written(now)
+        if wrote.is_empty() || c.new.is_empty() { continue }
+        if is_kit(t) {
+            kinds.push("drums")
+            for x in wrote { drums.push(x); if x.pitch < 27 || x.pitch > 87 { bad.push("${t.name} has notes that are no drums"); break } }
+        } else if is_bass(t, wrote) {
+            kinds.push("bass")
+            for x in wrote { bass.push(x) }
+        } else {
+            for x in wrote { rest.push(x) }
+            let (full, line) = (full_bars(wrote) >= 0.5, alone(wrote) >= 0.5)
+            if full { chords += 1 }
+            if line { melodies += 1 }
+            if full && line { both += 1 }
+        }
+    }
+    if chords > 0 { kinds.push("chords") }
+    // An arpeggio may be either, but one track is not both.
+    if melodies > 0 && !(e.has.contains("chords") && chords == 1 && melodies == 1 && both == 1) { kinds.push("melody") }
+    for r in e.has { if !kinds.contains(r) { bad.push("has no $r") } }
+    if !bass.is_empty() {
+        // Against what is there too, if it was not asked for together.
+        let over = rest.clone()
+        if over.is_empty() { for i in 0..now.tracks.len() { let n = notes_on(now, i); if now.tracks[i].is_midi() && !is_kit(now.tracks[i]) && !is_bass(now.tracks[i], n) { for x in n { over.push(x) } } } }
+        let share = below(bass, over)
+        if share < 0.85 { bad.push("the bass is above the chords (${percent(share)} below)") }
+    }
+    for h in e.hits {
+        if h == "four" {
+            let missed: u64 = 0
+            let beats: Vec<u64> = []
+            let end: u64 = 0
+            for x in drums { end = std.num.max(end, x.start); if x.pitch == daw.KICK && x.start % daw.PPQ == 0 { beats.push(x.start) } }
+            let first = if beats.is_empty() { 0 } else { beats[0] }
+            for i in 0..(end - std.num.min(first, end)) / daw.PPQ { if !beats.contains(first + i * daw.PPQ) { missed += 1 } }
+            // A fill or a break may take a few.
+            if beats.len() < 4 || missed * 5 > beats.len() { bad.push("the kick is not on every beat") }
+        } else {
+            let key = daw.drum_of(h) ?? 0
+            let hit = false
+            for x in drums { if x.pitch == key || key == daw.SNARE && (x.pitch == 40 || x.pitch == daw.CLAP) || key == daw.CLOSED_HAT && (x.pitch == 44 || x.pitch == daw.OPEN_HAT) { hit = true } }
+            if !hit { bad.push("no $h") }
+        }
+    }
+    if !e.sounds.is_empty() {
+        let found = false
+        for n in names { for x in e.sounds { if n.contains(std.text.lower(x)) { found = true } } }
+        if !found { bad.push("sounds are ${std.text.join(names, ", ")}, not ${std.text.join(e.sounds, " or ")}") }
+    }
+    for b in e.beside { check_beside(b, was, now, mut bad) }
+}
+
+/// Bars that hold the same notes in the same places are one, whatever their velocities.
+priv fn distinct_bars(notes: Vec<daw.Sound>) -> u64 {
+    let bars: Map<u64, str> = Map.new()
+    for x in notes { let b = x.start / daw.BAR_TICKS; bars.insert(b, "${bars.lookup(b) ?? ""} ${x.start % daw.BAR_TICKS}:${x.pitch}") }
+    let seen: Vec<str> = []
+    for k in bars.keys_view() { let t = bars.lookup(k) ?? ""; if !seen.contains(t) { seen.push(t) } }
+    seen.len()
+}
+
+priv fn check_playing(e: Expect, now: daw.Session, all: Vec<Changed>, mut bad: Vec<str>) {
+    let written: Vec<daw.Sound> = []
+    let drums: Vec<daw.Sound> = []
+    let tones: Vec<daw.Sound> = []
+    for c in all { for x in c.written(now) { written.push(x); if is_kit(now.tracks[c.track]) { drums.push(x) } else { tones.push(x) } } }
+    if e.agrees {
+        // All that is held long enough to be heard as harmony, on any track.
+        let held: Vec<daw.Sound> = []
+        for i in 0..now.tracks.len() { if now.tracks[i].is_midi() && !is_kit(now.tracks[i]) { for x in notes_on(now, i) { if x.end - x.start >= daw.PPQ / 2 { held.push(x) } } } }
+        let (good, met) = (0u64, 0u64)
+        for x in tones {
+            // What passes by between the beats may clash.
+            if x.start % daw.PPQ != 0 || x.end - x.start < daw.PPQ / 2 { continue }
+            met += 1
+            let clash = false
+            for y in held { if y.start < x.start + daw.PPQ / 2 && y.end > x.start { let apart = (x.pitch + 12 - y.pitch % 12) % 12; if apart == 1 || apart == 11 && y.pitch > x.pitch { clash = true } } }
+            if !clash { good += 1 }
+        }
+        if met > 0 && good.to_f64() / met.to_f64() < 0.85 { bad.push("${percent(1.0 - good.to_f64() / met.to_f64())} of the notes on the beat clash") }
+    }
+    if e.distinct > 0 { let n = distinct_bars(if drums.is_empty() { written.clone() } else { drums.clone() }); if n < e.distinct { bad.push("$n different bars, not ${e.distinct}") } }
+    if e.forces > 0 {
+        let seen: Vec<u32> = []
+        for x in written { if !seen.contains(x.velocity) { seen.push(x.velocity) } }
+        if seen.len() < e.forces { bad.push("${seen.len()} velocities, not ${e.forces}") }
+    }
+    if e.grows && !written.is_empty() {
+        let (first, last) = (1_000_000_000u64, 0u64)
+        for x in written { first = std.num.min(first, x.start); last = std.num.max(last, x.start) }
+        let quarter = std.num.max((last - first) / 4, 1)
+        let more = force([x for x in written if x.start + quarter >= last]) - force([x for x in written if x.start < first + quarter])
+        if more < 15.0 { bad.push("does not grow (${std.text.fmt_f64_fixed(more, 0)} louder at the end)") }
+    }
+}
+
+priv fn check_harmony(e: Expect, now: daw.Session, all: Vec<Changed>, mut bad: Vec<str>) {
+    if daw.song_key_named(e.song_key) is .Some(k) {
+        let has = if now.key is .Some(h) { h.said() } else { "not set" }
+        if has != k.said() { bad.push("the key of the song is $has, not ${k.said()}") }
+    }
+    let n: u64 = 0
+    for c in all {
+        let follows = false
+        for m in now.midi_clips { follows = follows || m.track == c.track && m.follow.is_some() }
+        if follows { n += 1 }
+    }
+    if n < e.follow { bad.push("$n tracks follow the chords, not ${e.follow}") }
+}
+
+priv fn check_beside(b: Beside, was: daw.Session, now: daw.Session, mut bad: Vec<str>) {
+    for i in 0..was.tracks.len() { for k in 0..now.tracks.len() {
+        if !daw.same_name(was.tracks[i].name, b.track) || now.tracks[k].uid != was.tracks[i].uid { continue }
+        let (old, new) = (notes_on(was, i), notes_on(now, k))
+        let a = was.tracks[i]
+        let z = now.tracks[k]
+        let so = match b.is {
+            "higher" => height(new) > height(old) + 0.5
+            "lower" => height(new) < height(old) - 0.5
+            "more" => new.len() > old.len()
+            "fewer" => new.len() < old.len()
+            "louder" => z.db > a.db || force(new) > force(old) + 1.0
+            // The notes stay, and something else changes.
+            "same" => missing(new, old).is_empty() && missing(old, new).is_empty()
+            "softer" => z.db < a.db || force(new) < force(old) - 1.0
+            // By its filter, its register, its sound or its chords: any of them will do.
+            _ => z.synth.cutoff_hz < a.synth.cutoff_hz || height(new) < height(old) - 0.5 || daw.sound_said(a) != daw.sound_said(z) || !missing(new, old).is_empty()
+        }
+        if !so { bad.push(if b.is == "same" { "${b.track} has other notes" } else { "${b.track} is not ${b.is}" }) }
+        return
+    } }
+}

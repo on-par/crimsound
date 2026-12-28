@@ -130,13 +130,17 @@ typedef struct Block {
 
 static Block pool[BLOCKS];
 static _Atomic uint64_t taken; // a bit per block in the pool
-static _Atomic(pthread_t) renderer;
+static _Atomic(pthread_t) renderers[POOL_MOST]; // the threads that are rendering a VST3 now
 static _Atomic uint32_t refused;
 static _Atomic(Block *) dead; // let go of on the render thread, which cannot free them
 
-void vst3_rendering(bool on) { atomic_store_explicit(&renderer, on ? pthread_self() : NULL, memory_order_relaxed); }
+void vst3_rendering(bool on) { atomic_store_explicit(&renderers[pool_here()], on ? pthread_self() : NULL, memory_order_relaxed); }
 
-static bool on_renderer(void) { return atomic_load_explicit(&renderer, memory_order_relaxed) == pthread_self(); }
+static bool on_renderer(void) {
+    for (int i = 0; i < POOL_MOST; i++)
+        if (atomic_load_explicit(&renderers[i], memory_order_relaxed) == pthread_self()) return true;
+    return false;
+}
 
 // Written once, so that no page of it is missing on the audio thread.
 void vst3_warm_pool(void) {

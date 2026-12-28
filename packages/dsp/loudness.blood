@@ -98,11 +98,14 @@ priv fn Ear.hear(mut e: Ear, w: Weighting, x: f32, at: u64) -> f32 {
 
 /// The audio thread's half. All zero is its state before any audio.
 @repr(C) @derive(Copy)
-pub struct LoudnessTap { left: Ear = Ear {}, right: Ear = Ear {}, at: u64 = 0, count: u64 = 0, true_peak: f32 = 0.0, sample_peak: f32 = 0.0 }
+pub struct LoudnessTap { left: Ear = Ear {}, right: Ear = Ear {}, at: u64 = 0, count: u64 = 0, true_peak: f32 = 0.0, sample_peak: f32 = 0.0, both: f64 = 0.0, lefts: f64 = 0.0, rights: f64 = 0.0 }
 
-/// 100 ms of audio: each side's K-weighted mean square, and the highest levels of either.
+/// 100 ms of audio: each side's K-weighted mean square, the highest levels of either, and how much alike they are, from -1 to 1.
 @repr(C) @derive(Copy)
-pub struct LoudnessBlock { left: f64 = 0.0, right: f64 = 0.0, true_peak: f32 = 0.0, sample_peak: f32 = 0.0 }
+pub struct LoudnessBlock { left: f64 = 0.0, right: f64 = 0.0, true_peak: f32 = 0.0, sample_peak: f32 = 0.0, correlation: f32 = 0.0 }
+
+/// 0 while a side is silent.
+priv fn alike(both: f64, powers: f64) -> f32 { if powers > 1e-12 { std.f64.clamp(both / std.f64.sqrt(powers), -1.0, 1.0).to_f32() } else { 0.0 } }
 
 /// Listens to at most `TAP_FRAMES` frames. True if they completed a block, which is then in `out`.
 pub fn loudness_tap(mut t: LoudnessTap, l: [f32], r: [f32], mut out: LoudnessBlock) -> bool {
@@ -114,11 +117,17 @@ pub fn loudness_tap(mut t: LoudnessTap, l: [f32], r: [f32], mut out: LoudnessBlo
         let peak = std.f32.max(t.left.hear(w, l[i], at), t.right.hear(w, r[i], at))
         t.true_peak = std.f32.max(t.true_peak, peak)
         t.sample_peak = std.f32.max(t.sample_peak, std.f32.max(l[i].abs(), r[i].abs()))
+        t.both += (l[i] * r[i]).to_f64()
+        t.lefts += (l[i] * l[i]).to_f64()
+        t.rights += (r[i] * r[i]).to_f64()
         t.at = (t.at + 1) & 0xffffffff
         t.count += 1
         if t.count < TAP_FRAMES { continue }
         let n = TAP_FRAMES.to_f64()
-        out = LoudnessBlock { left: t.left.energy / n, right: t.right.energy / n, true_peak: t.true_peak, sample_peak: t.sample_peak }
+        out = LoudnessBlock { left: t.left.energy / n, right: t.right.energy / n, true_peak: t.true_peak, sample_peak: t.sample_peak, correlation: alike(t.both, t.lefts * t.rights) }
+        t.both = 0.0
+        t.lefts = 0.0
+        t.rights = 0.0
         t.left.energy = 0.0
         t.right.energy = 0.0
         t.true_peak = 0.0
@@ -141,11 +150,14 @@ pub struct LoudnessStats {
     energies: [f64; 1000] = [0.0f64; 1000]
     true_peak: f32 = 0.0
     sample_peak: f32 = 0.0
+    /// Of the last blocks, the newest at `(seen - 1) % 4`.
+    alike: [f32; 4] = [0.0f32; 4]
 }
 
-/// LUFS, and the highest levels since the reset in dBTP and dBFS.
+/// LUFS, the highest levels since the reset in dBTP and dBFS, and how much alike the sides are over the last 400 ms: 1 for the
+/// same, 0 for unrelated and -1 for opposite.
 @repr(C) @derive(Copy)
-pub struct Loudness { momentary: f32 = NO_LOUDNESS, short_term: f32 = NO_LOUDNESS, integrated: f32 = NO_LOUDNESS, true_peak: f32 = NO_LOUDNESS, sample_peak: f32 = NO_LOUDNESS }
+pub struct Loudness { momentary: f32 = NO_LOUDNESS, short_term: f32 = NO_LOUDNESS, integrated: f32 = NO_LOUDNESS, true_peak: f32 = NO_LOUDNESS, sample_peak: f32 = NO_LOUDNESS, correlation: f32 = 0.0 }
 
 priv fn lufs(energy: f64) -> f64 { if energy <= 0.0 { NO_LOUDNESS.to_f64() } else { std.f64.max(-0.691 + 10.0 * std.f64.log10(energy), NO_LOUDNESS.to_f64()) } }
 
@@ -160,6 +172,7 @@ priv fn LoudnessStats.last(s: LoudnessStats, n: u64) -> f64 {
 
 pub fn loudness_add(mut s: LoudnessStats, b: LoudnessBlock) {
     s.recent[s.seen % SHORT_TERM] = b.left + b.right
+    s.alike[s.seen % MOMENTARY] = b.correlation
     s.seen += 1
     s.true_peak = std.f32.max(s.true_peak, b.true_peak)
     s.sample_peak = std.f32.max(s.sample_peak, b.sample_peak)
@@ -205,5 +218,6 @@ pub fn loudness_read(s: LoudnessStats, mut out: Loudness) {
         integrated: lufs(s.gated(from)).to_f32()
         true_peak: level_db(s.true_peak)
         sample_peak: level_db(s.sample_peak)
+        correlation: (s.alike[0] + s.alike[1] + s.alike[2] + s.alike[3]) / 4.0
     }
 }

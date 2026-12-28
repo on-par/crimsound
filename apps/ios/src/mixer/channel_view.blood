@@ -1,0 +1,208 @@
+/// One strip with all that shapes its sound: its instrument, tuning, amp, EQ, compressor, echo, reverb and sends.
+namespace companion
+
+priv const SLIDER_H: f32 = 40.0
+priv const NAME_W: f32 = 86.0
+priv const VALUE_W: f32 = 74.0
+priv const CURVE_H: f32 = 96.0
+
+pub fn draw_channel(a: App, bus: u64, h: f32, mut v: ui.View<Msg>) {
+    let s = a.player.session
+    let t = s.strip(bus)
+    let w = a.remote.w - 2.0 * MARGIN
+    v.row("channel head", ui.Box { h: pt(MIX_HEAD_H), gap: 6.0, align: .Center, style: v.style(ui.Style { bg: .Some(rgb(BOX)), pad: ui.Insets.xy(MARGIN, 0.0) }) }) { mut v =>
+        icon_key(mut v, "back", "Back to the mixer", "chevron.left", true, .Mixer(.Close))
+        v.row("name", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.stack("dot", ui.Box { w: pt(10.0), h: pt(10.0) }) { mut v => fill(mut v, 0.0, 0.0, 10.0, 10.0, rgb(strip_color(s, bus)), 5.0) }
+            line(mut v, "text", t.name, 17.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+        }
+        icon_key(mut v, "undo", "Undo", "arrow.uturn.backward", a.can_mix() && !a.mixer.undo.is_empty(), .Mixer(.Undo))
+        icon_key(mut v, "before", "The strip before", "chevron.up", true, .Mixer(.Open { bus: next_strip(s, bus, -1) }))
+        icon_key(mut v, "after", "The next strip", "chevron.down", true, .Mixer(.Open { bus: next_strip(s, bus, 1) }))
+    }
+    channel_scroll(mut v, bus, h) { mut v =>
+        draw_level(a, bus, w, mut v)
+        if t.is_midi() && t.insert_in(daw.INSTRUMENT_SLOT) is .None {
+            part(mut v, "instrument", "Instrument") { mut v => choice_row(mut v, bus, t, "Sound", .Instrument) }
+        }
+        if !t.sends.is_empty() {
+            part(mut v, "sends", "Sends") { mut v =>
+                for i in 0..t.sends.len() { send_row(s, mut v, bus, i, w) }
+            }
+        }
+        if bus < daw.AUX_BUS && !t.is_midi() {
+            unit_card(s, mut v, bus, "Tuning", .Tune) { mut v =>
+                choice_row(mut v, bus, t, "Key", .TuneKey)
+                choice_row(mut v, bus, t, "Scale", .TuneScale)
+                fx_slider(s, mut v, bus, daw.TUNE_AMOUNT_IX, "Amount", 1.0, w)
+                fx_slider(s, mut v, bus, daw.TUNE_SPEED_IX, "Speed", 30.0, w)
+            }
+        }
+        if bus < daw.AUX_BUS && (t.fx.amp.on || !t.is_midi() || t.synth.family() == .Guitars) {
+            unit_card(s, mut v, bus, "Amp", .Amp) { mut v =>
+                choice_row(mut v, bus, t, "Voice", .AmpVoice)
+                fx_slider(s, mut v, bus, daw.AMP_GAIN_IX, "Gain", 0.35, w)
+                fx_slider(s, mut v, bus, daw.AMP_LEVEL_IX, "Level", 0.0, w)
+            }
+        }
+        unit_card(s, mut v, bus, "EQ", .Eq) { mut v =>
+            draw_curve(t.fx, w - 24.0, mut v)
+            choice_row(mut v, bus, t, "Preset", .EqPreset)
+            fx_slider(s, mut v, bus, 2, "Low", 0.0, w)
+            fx_slider(s, mut v, bus, 5, "Mid", 0.0, w)
+            fx_slider(s, mut v, bus, 4, "Mid at", 1000.0, w)
+            fx_slider(s, mut v, bus, 8, "High", 0.0, w)
+            switch_row(s, mut v, bus, "Low cut", .LowCut)
+            if t.fx.cut.slope != 0 { fx_slider(s, mut v, bus, daw.CUT_IX, "Cut below", 80.0, w) }
+        }
+        unit_card(s, mut v, bus, "Compressor", .Comp) { mut v =>
+            draw_reduction(a.player.reduction, w - 24.0, mut v)
+            fx_slider(s, mut v, bus, daw.THRESHOLD_IX, "Threshold", -18.0, w)
+            fx_slider(s, mut v, bus, daw.RATIO_IX, "Ratio", 4.0, w)
+            fx_slider(s, mut v, bus, daw.ATTACK_IX, "Attack", 10.0, w)
+            fx_slider(s, mut v, bus, daw.RELEASE_IX, "Release", 150.0, w)
+            fx_slider(s, mut v, bus, daw.MAKEUP_IX, "Makeup", 0.0, w)
+        }
+        unit_card(s, mut v, bus, "Echo", .Delay) { mut v =>
+            choice_row(mut v, bus, t, "Note", .DelayNote)
+            if t.fx.echo.sync_l == 0 { fx_slider(s, mut v, bus, daw.TIME_IX, "Time", 375.0, w) }
+            fx_slider(s, mut v, bus, daw.FEEDBACK_IX, "Repeats", 0.35, w)
+            fx_slider(s, mut v, bus, daw.DELAY_MIX_IX, "Mix", 0.3, w)
+        }
+        unit_card(s, mut v, bus, "Reverb", .Reverb) { mut v =>
+            choice_row(mut v, bus, t, "Space", .ReverbKind)
+            fx_slider(s, mut v, bus, daw.DECAY_IX, "Decay", 1.6, w)
+            fx_slider(s, mut v, bus, 24, "Mix", 0.3, w)
+        }
+        if bus == daw.MASTER_BUS {
+            unit_card(s, mut v, bus, "Limiter", .Limiter) { mut v =>
+                slider(s, mut v, bus, daw.Target { kind: daw.LIMITER, param: daw.DRIVE_IX }, "Louder", 0.0, w)
+                slider(s, mut v, bus, daw.Target { kind: daw.LIMITER, param: daw.CEILING_IX }, "Ceiling", daw.CEILING_DB.ratio(-1.0), w)
+            }
+        }
+    }
+}
+
+priv fn send_row(s: daw.Session, mut v: ui.View<Msg>, bus: u64, i: u64, w: f32) {
+    v.col_ix(i, ui.Box {}) { mut v => slider(s, mut v, bus, daw.Target { kind: daw.SEND, param: i.to_u32() }, s.auxes[i].name, 0.0, w) }
+}
+
+/// Each strip's page scrolls by itself.
+priv fn channel_scroll(mut v: ui.View<Msg>, bus: u64, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col_ix(bus, ui.Box { h: pt(std.f32.max(h - MIX_HEAD_H, 1.0)) }) { mut v =>
+        v.scroll("channel", ui.Box { h: .Fill, gap: 10.0, style: v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) }) }) { mut v => body(mut v) }
+    }
+}
+
+priv fn part_style(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(rgb(BOX)), radius: 12.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 } }) }
+
+priv fn part(mut v: ui.View<Msg>, key: str, title: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 4.0, style: part_style(mut v) }) { mut v =>
+        line(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, REMOTE_TEXT)
+        body(mut v)
+    }
+}
+
+/// A part of the rack. While it is off only its switch shows, so that what is on is found at a glance.
+priv fn unit_card(s: daw.Session, mut v: ui.View<Msg>, bus: u64, title: str, unit: Unit, body: |mut ui.View<Msg>| -> ()) {
+    let on = unit_on(s, bus, unit)
+    v.col(title, ui.Box { gap: 4.0, style: part_style(mut v) }) { mut v =>
+        switch_row(s, mut v, bus, title, unit)
+        if on { body(mut v) }
+    }
+}
+
+priv fn switch_row(s: daw.Session, mut v: ui.View<Msg>, bus: u64, title: str, unit: Unit) {
+    let on = unit_on(s, bus, unit)
+    v.row("$title switch", ui.Box { h: pt(36.0), align: .Center }) { mut v =>
+        line(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, if on { REMOTE_TEXT } else { SOFT })
+        v.stack("switch", ui.Box { w: pt(58.0), h: pt(36.0) }) { mut v =>
+            fill(mut v, 7.0, 4.0, 48.0, 28.0, rgb(if on { GREEN } else { KEY_EDGE }), 14.0)
+            fill(mut v, if on { 29.0 } else { 9.0 }, 6.0, 24.0, 24.0, rgb(0xf2f4f8), 12.0)
+                    v.button_box("hit", title, .Fill, .Fill, unseen(mut v), .Mixer(.Switch { bus, unit }))
+            v.describe_switch(on)
+        }
+    }
+}
+
+priv fn draw_level(a: App, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let t = a.player.session.strip(bus)
+    v.col("level", ui.Box { gap: 4.0, style: part_style(mut v) }) { mut v =>
+        v.row("top", ui.Box { h: pt(36.0), gap: 6.0, align: .Center }) { mut v =>
+            let auto = driven(t, daw.Target { kind: daw.VOLUME })
+            line(mut v, "db", "${db_text(t.db)}${if auto { ", automated" } else { "" }}", 15.0, ui.FACE_TABULAR_MONO, REMOTE_TEXT)
+            // The master of a project has neither.
+            if bus != daw.MASTER_BUS {
+                let small = Key { w: pt(72.0), h: 34.0, size: 13.0 }
+                mixer_key(mut v, "mute", "Mute", Key { on: t.mute, lit: BLUE, ..small }, .Switch { bus, unit: .Mute })
+                mixer_key(mut v, "solo", "Solo", Key { on: t.solo, lit: AMBER, ..small }, .Switch { bus, unit: .Solo })
+            }
+        }
+        mix_fader(a, mut v, bus, w - 24.0)
+        mix_pan(a, mut v, bus, w - 24.0)
+    }
+}
+
+/// A list of which one entry shows, with the ones beside it a tap away.
+priv fn choice_row(mut v: ui.View<Msg>, bus: u64, t: daw.Track, name: str, choice: Choice) {
+    v.row(name, ui.Box { h: pt(SLIDER_H), gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("name", name, pt(NAME_W - 4.0), pt(18.0), v.style(ink(13.0, ui.FACE_MEDIUM, SOFT)))
+        icon_key(mut v, "less", "$name, the one before", "chevron.left", true, .Mixer(.Step { bus, choice, by: -1 }))
+        v.text_box("value", choice_text(t, choice), .Fill, pt(20.0), v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(rgb(REMOTE_TEXT)), pad: ui.Insets.zero() }))
+        icon_key(mut v, "more", "$name, the next one", "chevron.right", true, .Mixer(.Step { bus, choice, by: 1 }))
+    }
+}
+
+priv fn fx_slider(s: daw.Session, mut v: ui.View<Msg>, bus: u64, param: u32, name: str, home: f32, w: f32) {
+    slider(s, mut v, bus, daw.Target.fx(param), name, daw.fx_range(param).ratio(home), w)
+}
+
+/// `w` is the card's. What can go either way is filled from its middle.
+priv fn slider(s: daw.Session, mut v: ui.View<Msg>, bus: u64, target: daw.Target, name: str, home: f32, w: f32) {
+    let auto = driven(s.strip(bus), target)
+    let at = mix_height(s, bus, target)
+    let value = if auto { "automated" } else { setting_text(s, bus, target) }
+    let way = std.f32.max(w - 24.0 - NAME_W - VALUE_W, 1.0)
+    let from: f32 = if home == 0.5 { 0.5 } else { 0.0 }
+    v.stack(name, ui.Box { h: pt(SLIDER_H) }) { mut v =>
+        let mid = SLIDER_H * 0.5
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(0.0, mid - 9.0, NAME_W - 6.0, 18.0), color: rgb(SOFT), font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Left) })
+        fill(mut v, NAME_W, mid - 3.0, way, 6.0, rgb(WELL), 3.0)
+        fill(mut v, NAME_W + std.f32.min(at, from) * way, mid - 3.0, (at - from).abs() * way, 6.0, rgb(if auto { SOFT } else { CRIMSON }), 3.0)
+        if !auto { fill(mut v, NAME_W + at * way - 9.0, mid - 9.0, 18.0, 18.0, rgb(0xe6e8ec), 9.0) }
+        let _ = v.paint_text(value, ui.PaintText { at: ui.Rect.new(NAME_W + way + 8.0, mid - 8.0, VALUE_W - 8.0, 17.0), color: rgb(REMOTE_TEXT), font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Right) })
+        mix_touch(mut v, name, value, bus, target, home, way)
+    }
+}
+
+/// What the EQ does from 20 Hz to 20 kHz, 18 dB either way.
+priv fn draw_curve(fx: daw.FxParams, w: f32, mut v: ui.View<Msg>) {
+    v.stack("curve", ui.Box { w: pt(w), h: pt(CURVE_H) }) { mut v =>
+        fill(mut v, 0.0, 0.0, w, CURVE_H, rgb(WELL), 6.0)
+        v.canvas_static("lines", ui.Size { w, h: CURVE_H }) { mut c =>
+            for hz in [100.0f32, 1000.0, 10000.0] {
+                let x = std.f32.ln(hz / 20.0) / std.f32.ln(1000.0) * w
+                c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, CURVE_H), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x22262d) })
+            }
+            c.line(ui.canvas.Pt.new(0.0, CURVE_H * 0.5), ui.canvas.Pt.new(w, CURVE_H * 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(KEY_EDGE) })
+            let steps: u64 = 80
+            let was = curve_y(fx, 0.0)
+            for k in 1..=steps {
+                let next = curve_y(fx, k.to_f32() / steps.to_f32())
+                c.line(ui.canvas.Pt.new((k - 1).to_f32() / steps.to_f32() * w, was), ui.canvas.Pt.new(k.to_f32() / steps.to_f32() * w, next), ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0xf87171), caps: 1u32 })
+                was = next
+            }
+        }
+    }
+}
+
+priv fn curve_y(fx: daw.FxParams, x: f32) -> f32 { std.f32.clamp(0.5 - fx.response_db(20.0 * std.f32.pow(1000.0, x)) / 36.0, 0.02, 0.98) * CURVE_H }
+
+/// How much the compressor holds back, from the right as on hardware, up to 20 dB.
+priv fn draw_reduction(db: f32, w: f32, mut v: ui.View<Msg>) {
+    v.stack("reduction", ui.Box { w: pt(w), h: pt(10.0) }) { mut v =>
+        fill(mut v, 0.0, 2.0, w, 6.0, rgb(WELL), 3.0)
+        let part = std.f32.clamp(db.abs() / 20.0, 0.0, 1.0) * w
+        fill(mut v, w - part, 2.0, part, 6.0, rgb(AMBER), 3.0)
+    }
+}

@@ -10,7 +10,7 @@ pub enum Act {
     New, Open, Save, SaveAs, Revert, Import, Vocal, Export, ExportMidi
     Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Delete, SelectAll, Quantize, MuteNotes
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
-    Play, Stop, Record, Rewind, Cycle, Click, CountIn, AddTempo, RemoveTempo, Typing, Panic, Compose, Talk
+    Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, RemoveTempo, AddSignature, RemoveSignature, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
     Pointer, Scissors, Fade, Pencil
     NudgeLeft, NudgeRight, NudgeUp, NudgeDown, BarLeft, BarRight, OctaveUp, OctaveDown
@@ -20,7 +20,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 78] = [
+pub const COMMANDS: [Command; 81] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -69,8 +69,11 @@ pub const COMMANDS: [Command; 78] = [
     Command { act: .Cycle, id: "loop", title: "Loop", menu: "Transport", key: "c", rule: true }
     Command { act: .Click, id: "metronome", title: "Metronome", menu: "Transport", key: "k" }
     Command { act: .CountIn, id: "count-in", title: "Count-In", menu: "Transport" }
+    Command { act: .Compare, id: "compare", title: "Hear the Reference Song", menu: "Transport", key: "b" }
     Command { act: .AddTempo, id: "add-tempo", title: "Add Tempo Change at Playhead", menu: "Transport", rule: true }
     Command { act: .RemoveTempo, id: "remove-tempo", title: "Remove Tempo Change", menu: "Transport" }
+    Command { act: .AddSignature, id: "add-signature", title: "Add Time Signature Change at Playhead", menu: "Transport" }
+    Command { act: .RemoveSignature, id: "remove-signature", title: "Remove Time Signature Change", menu: "Transport" }
     Command { act: .Typing, id: "typing", title: "Musical Typing", menu: "Transport", key: "cmd+k", rule: true }
     Command { act: .Panic, id: "panic", title: "Silence All Notes", menu: "Transport", key: "cmd+." }
     Command { act: .Compose, id: "compose", title: "Compose by Words", menu: "Transport", key: "cmd+j", rule: true }
@@ -253,7 +256,7 @@ pub fn State.applies(s: State, act: Act) -> bool {
         .Paste => !s.arrange.board.audio.is_empty() || !s.arrange.board.midi.is_empty()
         .Loop => s.arrange.selected is .Some(.Midi { .. })
         .Warp | .PitchUp | .PitchDown => s.audio_clip().is_some()
-        .Delete => s.arrange.selected.is_some() || s.point.is_some() || s.roll_clip().is_some()
+        .Delete => s.arrange.selected.is_some() || s.arrange.chord.is_some() || s.point.is_some() || s.roll_clip().is_some()
         .Quantize | .MuteNotes | .Taller | .Lower | .RollFit | .NudgeLeft | .NudgeRight | .NudgeUp | .NudgeDown | .BarLeft | .BarRight | .OctaveUp | .OctaveDown => s.roll.open && s.roll_clip().is_some()
         .DeleteTrack => !recording && s.chosen_tracks().len() < s.session.tracks.len()
         .TrackUp => !recording && s.stepped(-1).is_some()
@@ -267,9 +270,11 @@ pub fn State.applies(s: State, act: Act) -> bool {
         .Fold => s.session.tracks[s.selected_track].group.is_some()
         .DuplicateTrack => !recording && s.session.tracks.len() < MAX_TRACKS && s.arrange.beside.is_empty() && s.group_shown().is_none()
         .AddAudio | .AddMidi => !recording && s.session.tracks.len() < MAX_TRACKS
-        .Arm | .Cycle | .AddTempo => !recording
+        .Arm | .Cycle | .AddTempo | .AddSignature => !recording
         .Talk => !recording
+        .Compare => s.session.reference.is_some()
         .RemoveTempo => !recording && s.session.tempo_mark(s.ticks_at(s.engine.position)).is_some()
+        .RemoveSignature => !recording && s.session.signature_mark(s.session.bar_of(s.ticks_at(s.engine.position))).is_some()
         _ => true
     }
 }
@@ -279,7 +284,7 @@ pub fn State.ticked(s: State, act: Act) -> bool {
     let shown = s.strip(s.strip_shown())
     match act {
         .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes
-        .Cycle => s.session.loop_on, .Click => s.session.metronome, .CountIn => s.session.count_in, .Typing => s.typing
+        .Cycle => s.session.loop_on, .Click => s.session.metronome, .CountIn => s.session.count_in, .Compare => s.compare.on, .Typing => s.typing
         .Inspector => s.show_inspector, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .Diagnostics => s.show_hud
         _ => false
     }
@@ -298,7 +303,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })
         .Mute => .Tracks(.MuteChosen), .Solo => .Tracks(.SoloChosen), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track: s.strip_shown() }), .Takes => .Tracks(.ToggleTakes { track })
-        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
+        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .AddSignature => .Transport(.AddSignature), .RemoveSignature => .Transport(.RemoveSignature), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
         .Compose => .Compose(.Write), .Talk => .Compose(.Talk { by_key: true })
         .Inspector => .Panels(.ToggleInspector), .Rack => .Panels(.ToggleRack), .Mixer => .Panels(.ToggleMixer), .Roll => .Roll(.Toggle), .Diagnostics => .Panels(.ToggleHud), .ResetPanes => .Panels(.ResetPanes)
         .ZoomIn => .Arrange(.Zoom { factor: 1.25 }), .ZoomOut => .Arrange(.Zoom { factor: 0.8 }), .ZoomFit => .Arrange(.ZoomFit)
@@ -306,7 +311,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .Pointer => .Arrange(.PickTool { tool: .Pointer }), .Scissors => .Arrange(.PickTool { tool: .Scissors }), .Fade => .Arrange(.PickTool { tool: .Fade }), .Pencil => .Arrange(.PickTool { tool: .Pencil })
         .NudgeLeft => .Roll(.Nudge { ticks: -step, rise: .Level }), .NudgeRight => .Roll(.Nudge { ticks: step, rise: .Level })
         .NudgeUp => .Roll(.Nudge { ticks: 0, rise: .Steps { n: 1 } }), .NudgeDown => .Roll(.Nudge { ticks: 0, rise: .Steps { n: -1 } })
-        .BarLeft => .Roll(.Nudge { ticks: -BAR_TICKS.to_i64(), rise: .Level }), .BarRight => .Roll(.Nudge { ticks: BAR_TICKS.to_i64(), rise: .Level })
+        .BarLeft => .Roll(.Nudge { ticks: -s.roll_bar().to_i64(), rise: .Level }), .BarRight => .Roll(.Nudge { ticks: s.roll_bar().to_i64(), rise: .Level })
         .OctaveUp => .Roll(.Nudge { ticks: 0, rise: .Semitones { n: 12 } }), .OctaveDown => .Roll(.Nudge { ticks: 0, rise: .Semitones { n: -12 } })
     }
 }
@@ -317,6 +322,11 @@ pub fn shortcuts(s: State, mut v: ui.View<Msg>) {
     if s.arrange.rename.is_some() {
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Tracks(.EndRename { keep: true }))
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Tracks(.EndRename { keep: false }))
+        return
+    }
+    if s.arrange.chord_typed.is_some() {
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Arrange(.EndChord { keep: true }))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Arrange(.EndChord { keep: false }))
         return
     }
     if s.in_dialog() { return }
@@ -396,7 +406,7 @@ pub fn State.menu_title(s: State, i: u64) -> str {
 /// The menu bar as `app_set_menus` takes it.
 pub fn menu_spec(s: State) -> str {
     let out = ""
-    let field = s.arrange.rename.is_some() || s.compose.typing && s.composes()
+    let field = s.arrange.rename.is_some() || s.arrange.chord_typed.is_some() || s.compose.typing && s.composes()
     for menu in ["App", "File", "Edit", "Track", "Transport", "View", "Help"] {
         out.push("M\t$menu\n")
         let first = true

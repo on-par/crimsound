@@ -20,15 +20,17 @@ test "files are told by the end of their names" {
 test "a file is asked about, comes in as one step, and goes again with undo" {
     provide { std.sys.Host, Audio, MidiBench } {
         assert MidiBench.prepare(engine_sizes()) == 0
-        let dir = std.r#test.TempDir.with_prefix("midi")?
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}"
         let s = one_note()
-        std.sys.Fs.write("${dir.path}/tune.mid", write_midi(midi_of_tracks(s.session, [0])))?
-        std.sys.Fs.write("${dir.path}/bad.mid", std.bytes.of_str("MThd, but nothing else"))?
+        std.sys.Fs.write("$dir/tune.mid", write_midi(midi_of_tracks(s.session, [0])))?
+        std.sys.Fs.write("$dir/bad.mid", std.bytes.of_str("MThd, but nothing else"))?
         forget_history(mut s)
-        take_midi_file(mut s, "${dir.path}/bad.mid", 0)
+        take_midi_file(mut s, "$dir/bad.mid", 0)
         assert s.arrange.midi_files.is_empty() && s.message.contains("bad.mid")
-        take_midi_file(mut s, "${dir.path}/tune.mid", 4 * BAR_TICKS)
-        take_midi_file(mut s, "${dir.path}/tune.mid", 4 * BAR_TICKS)
+        take_midi_file(mut s, "$dir/tune.mid", 4 * BAR_TICKS)
+        take_midi_file(mut s, "$dir/tune.mid", 4 * BAR_TICKS)
         // The song has notes already, so its tempo is not touched unless one says so.
         assert s.arrange.midi_files.len() == 2 && !s.arrange.midi_files[0].taking.tempos && s.in_dialog()
         update(mut s, .Tracks(.EndMidiFile { keep: false }))
@@ -38,20 +40,21 @@ test "a file is asked about, comes in as one step, and goes again with undo" {
         assert s.undo_label() == "Undo Import MIDI"
         update(mut s, .Undo)
         assert s.session.tracks.len() == 1 && s.session.midi_clips.len() == 1
-        dir.close()?
     }
 }
 
 test "what is exported is written beside what is there, and can be read" {
     provide { std.sys.Host, Audio } {
-        let dir = std.r#test.TempDir.with_prefix("midi")?
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}"
         let s = one_note()
-        s.export.settings.folder = dir.path.clone()
+        s.export.settings.folder = dir.clone()
         s.export.settings.name = "Tune"
         open_midi_export(mut s)
         write_midi_export(mut s)
         write_midi_export(mut s)
-        assert s.export.file == "${dir.path}/Tune 2.mid" && std.sys.Fs.exists("${dir.path}/Tune.mid")?
+        assert s.export.file == "$dir/Tune 2.mid" && std.sys.Fs.exists("$dir/Tune.mid")?
         let song = read_midi(std.sys.Fs.read(s.export.file)?)?
         assert song.parts.len() == 1 && song.parts[0].notes[0].start == BAR_TICKS
         // One clip begins where it begins.
@@ -60,7 +63,6 @@ test "what is exported is written beside what is there, and can be read" {
         assert s.export.midi is .Some(m) && m.what == .Clips
         write_midi_export(mut s)
         assert read_midi(std.sys.Fs.read(s.export.file)?)?.parts[0].notes[0].start == 0
-        dir.close()?
     }
 }
 

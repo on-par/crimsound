@@ -1,0 +1,154 @@
+/// The rack's second page of effects: the gate, the de-esser, saturation and modulation, each with a picture of what it does
+/// and a list of settings to begin from.
+namespace daw
+
+/// Two columns of bars each, and one more for what the gate listens to. The saturation's and the modulation's second one is wider, for their three kinds.
+priv const UNIT_KINDS: f32 = 1.5
+priv const UNIT_COLUMNS: f32 = 7.0 + 2.0 * UNIT_KINDS
+
+/// Takes the place of the effects' panels, which leave this much for bars.
+pub fn draw_units(s: State, bus: u64, bars: f32, mut v: ui.View<Msg>) {
+    let fx = s.strip(bus).fx
+    let shown = s.shown_fx(bus)
+    let w = std.f32.floor(std.f32.min((bars - 5.0 * GAP) / UNIT_COLUMNS, 190.0))
+    let l = s.meters[bus].levels
+    draw_gate(s, fx, shown.gate, l.gate_db, bus, w, mut v)
+    draw_ess(s, fx, shown.ess, l.ess_db, bus, w, mut v)
+    draw_sat(s, fx, shown.sat, bus, w, mut v)
+    draw_mod(s, fx, shown.mod, bus, w, mut v)
+}
+
+/// The list of what a unit has to begin from, with a mark at the one it is.
+pub fn State.unit_start_rows(s: State, bus: u64, unit_ix: u64) -> Vec<MenuRow> {
+    let unit = UNITS[unit_ix]
+    let fx = s.strip(bus).fx
+    let starts = unit_starts(unit)
+    [MenuRow { text: starts[ix].0.clone(), picked: fx.same_unit(unit, starts[ix].1), msg: .Rack(.UnitStart { bus, unit, ix }) } for ix in 0..starts.len()]
+}
+
+/// The button that opens that list. `unit` is its place in `UNITS`.
+pub fn draw_starts(s: State, bus: u64, unit: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let text = "Preset"
+    for r in s.unit_start_rows(bus, unit) { if r.picked { text = r.text.clone() } }
+    dropdown(s, mut v, "preset", "${unit_name(UNITS[unit])} preset", text, false, w, h, .UnitStart { bus, unit })
+}
+
+/// A row of chips for what there is to choose from.
+priv fn draw_unit_kinds(count: u32, now: u32, w: f32, h: f32, mut v: ui.View<Msg>, name: |u32| -> str, said: |u32| -> str, choose: |u32| -> Msg) {
+    v.row("kinds", ui.Box { h: .Fixed { pt: h }, gap: 2.0, align: .Center }) { mut v =>
+        for kind in 0..count {
+            small_chip(mut v, name(kind), name(kind), kind == now, LIT, (w - 2.0 * (count - 1).to_f32()) / count.to_f32(), 18.0, choose(kind))
+            v.describe(if kind == now { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, said(kind))
+        }
+    }
+}
+
+priv fn draw_gate(s: State, fx: FxParams, shown: GateParams, taken: f32, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = fx.gate
+    let d = GateParams {}
+    let m = s.metrics()
+    panel(mut v, "gate", "CrimSound Gate", p.on, 3.0, w, m, .Rack(.Fx { bus, fx: FxParams { gate: GateParams { on: !p.on, ..p }, ..fx } }), |mut v| { draw_starts(s, bus, 0, 92.0, HEAD_ROW, mut v) }, |mut v, wide| {
+        preview(mut v, wide, m.picture) { mut c =>
+            // What comes out over what goes in, from -90 dB, and how far down it is now.
+            plot(mut c, wide, m.picture, AMBER) { x => (shown.level_after(x * 90.0 - 90.0) + 90.0) / 90.0 }
+        }
+    }) { mut v =>
+        column(mut v, "level", w) { mut v =>
+            fx_knob(s, bus, GATE_IX, w, d.threshold_db, GATE_DB.min, mut v)
+            fx_knob(s, bus, GATE_IX + 1, w, d.range_db, 0.0, mut v)
+            draw_reduction_bar(mut v, "reduction", taken, std.f32.max(p.range_db, 1.0), w, m.row)
+        }
+        column(mut v, "time", w) { mut v => for (param, home) in [(GATE_IX + 2, d.attack_ms), (GATE_IX + 3, d.hold_ms), (GATE_IX + 4, d.release_ms)] { fx_knob(s, bus, param, w, home, fx_range(param).min, mut v) } }
+        draw_side(s, bus, true, w, mut v)
+    }
+}
+
+priv fn draw_ess(s: State, fx: FxParams, shown: EssParams, taken: f32, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = fx.ess
+    let d = EssParams {}
+    let m = s.metrics()
+    panel(mut v, "ess", "CrimSound De-Esser", p.on, 2.0, w, m, .Rack(.Fx { bus, fx: FxParams { ess: EssParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| {
+        preview(mut v, wide, m.picture) { mut c =>
+            for hz in [1000.0f32, 10000.0] { rule(mut c, ess_x(hz) * wide, 0.0, ess_x(hz) * wide, m.picture) }
+            // The most it may take, and what it takes now, down to 24 dB.
+            plot(mut c, wide, m.picture, EDGE) { x => 1.0 + shown.response_db(ess_hz(x), shown.amount_db) / 26.0 }
+            plot(mut c, wide, m.picture, AMBER) { x => 1.0 + shown.response_db(ess_hz(x), taken) / 26.0 }
+        }
+    }) { mut v =>
+        column(mut v, "band", w) { mut v => for (param, home, from) in [(ESS_IX, d.hz, ESS_HZ.min), (ESS_IX + 1, d.threshold_db, 0.0), (ESS_IX + 2, d.amount_db, 0.0)] { fx_knob(s, bus, param, w, home, from, mut v) } }
+        column(mut v, "more", w) { mut v =>
+            small_chip(mut v, "listen", "Listen", p.listen, AMBER, w, m.row, .Rack(.Fx { bus, fx: FxParams { ess: EssParams { listen: !p.listen, ..p }, ..fx } }))
+            tip(mut v, "Hear only what the de-esser takes away")
+            draw_starts(s, bus, 1, w, m.row, mut v)
+            draw_reduction_bar(mut v, "reduction", taken, ESS_DB.max, w, m.row)
+        }
+    }
+}
+
+/// The de-esser's picture goes from 500 Hz to 20 kHz.
+priv fn ess_hz(x: f32) -> f32 { 500.0 * std.f32.pow(40.0, x) }
+priv fn ess_x(hz: f32) -> f32 { std.f32.ln(hz / 500.0) / std.f32.ln(40.0) }
+
+priv fn sat_said(kind: u32) -> str { match kind { SAT_TUBE => "Tube: warm, with even harmonics", SAT_CLIP => "Clip: hard and bright", _ => "Tape: soft, and rounds off the highs" } }
+priv fn mod_said(kind: u32) -> str { match kind { FLANGER => "Flanger: sweeping, like a jet", PHASER => "Phaser: notches that move", _ => "Chorus: several voices at once" } }
+
+priv fn draw_sat(s: State, fx: FxParams, shown: SatParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = fx.sat
+    let d = SatParams {}
+    let m = s.metrics()
+    panel(mut v, "sat", "CrimSound Saturation", p.on, 1.0 + UNIT_KINDS, w, m, .Rack(.Fx { bus, fx: FxParams { sat: SatParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| {
+        preview(mut v, wide, m.picture) { mut c =>
+            rule(mut c, wide * 0.5, 0.0, wide * 0.5, m.picture)
+            rule(mut c, 0.0, m.picture * 0.5, wide, m.picture * 0.5)
+            plot(mut c, wide, m.picture, AMBER) { x => shown.curve(x * 2.0 - 1.0) * 0.5 + 0.5 }
+        }
+    }) { mut v =>
+        column(mut v, "much", w) { mut v => for (param, home, from) in [(SAT_IX, d.drive, 0.0f32), (SAT_IX + 1, d.tone, 0.5), (SAT_IX + 2, d.mix, 0.0)] { fx_knob(s, bus, param, w, home, from, mut v) } }
+        column(mut v, "what", UNIT_KINDS * w) { mut v =>
+            draw_unit_kinds(SATS, p.kind, UNIT_KINDS * w, m.row, mut v, |k| sat_name(k), |k| sat_said(k)) { kind => Msg.Rack(.Fx { bus, fx: FxParams { sat: SatParams { kind, ..p }, ..fx } }) }
+            draw_starts(s, bus, 2, UNIT_KINDS * w, m.row, mut v)
+        }
+    }
+}
+
+/// The rate: a bar in Hertz, or in note lengths while it follows the tempo, which the chip beside it switches.
+priv fn draw_rate(s: State, fx: FxParams, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let p = fx.mod
+    v.row("rate", ui.Box { h: .Fixed { pt: h }, gap: 2.0 }) { mut v =>
+        let bar_w = w - 22.0
+        if p.sync != 0 {
+            let last = (DIVISIONS - 1).to_f32()
+            value_bar(mut v, "note", "Rate", "Rate", division_name(p.sync), Bar { ratio: (p.sync - 1).to_f32() / (last - 1.0), home: 10.0 / (last - 1.0), w: bar_w, h }) { x =>
+                Msg.Rack(.Rack { bus, param: MOD_RATE_IX, fx: FxParams { mod: ModParams { sync: 1 + std.f32.round(x * (last - 1.0)).to_u32(), ..p }, ..fx } })
+            }
+        } else { fx_knob(s, bus, MOD_RATE_IX, bar_w, ModParams {}.rate_hz, MOD_HZ.min, mut v) }
+        // A bar to begin with.
+        small_chip(mut v, "sync", "\u{266a}", p.sync != 0, AMBER, 20.0, h, .Rack(.Fx { bus, fx: FxParams { mod: ModParams { sync: if p.sync != 0 { 0 } else { 11 }, ..p }, ..fx } }))
+        v.describe(0u8, if p.sync != 0 { "The rate follows the tempo" } else { "The rate is in Hertz" })
+    }
+}
+
+priv fn draw_mod(s: State, fx: FxParams, shown: ModParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = fx.mod
+    let d = ModParams {}
+    let m = s.metrics()
+    panel(mut v, "mod", "CrimSound Modulation", p.on, 1.0 + UNIT_KINDS, w, m, .Rack(.Fx { bus, fx: FxParams { mod: ModParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| {
+        preview(mut v, wide, m.picture) { mut c =>
+            rule(mut c, 0.0, m.picture * 0.5, wide, m.picture * 0.5)
+            // Two rounds of the wave on both sides.
+            plot(mut c, wide, m.picture, EDGE) { x => 0.5 - 0.46 * shown.depth * std.f32.cos((x * 2.0 + 0.25) * std.f32.TAU) }
+            plot(mut c, wide, m.picture, LIT) { x => 0.5 - 0.46 * shown.depth * std.f32.cos(x * 2.0 * std.f32.TAU) }
+        }
+    }) { mut v =>
+        column(mut v, "wave", w) { mut v =>
+            draw_rate(s, fx, bus, w, m.row, mut v)
+            fx_knob(s, bus, MOD_DEPTH_IX, w, d.depth, 0.0, mut v)
+            fx_knob(s, bus, MOD_FEEDBACK_IX, w, 0.0, 0.0, mut v)
+        }
+        column(mut v, "what", UNIT_KINDS * w) { mut v =>
+            draw_unit_kinds(MODS, p.kind, UNIT_KINDS * w, m.row, mut v, |k| mod_name(k), |k| mod_said(k)) { kind => Msg.Rack(.Fx { bus, fx: FxParams { mod: ModParams { kind, ..p }, ..fx } }) }
+            fx_knob(s, bus, MOD_MIX_IX, UNIT_KINDS * w, d.mix, 0.0, mut v)
+            draw_starts(s, bus, 3, UNIT_KINDS * w, m.row, mut v)
+        }
+    }
+}

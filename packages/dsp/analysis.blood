@@ -1,0 +1,364 @@
+/// What a mix sounds like, in numbers and in words: how loud, how bright, how wide, and what is in the way of what. A
+/// strip is heard in blocks of 100 ms, `SoundBlock`, while it is rendered offline, and what is told is made from those.
+/// Not for the audio thread.
+namespace daw
+
+/// Bands an octave wide, by the middle of each in Hz.
+pub const SOUND_BANDS: u64 = 10
+pub const BAND_HZ: [f32; 10] = [31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+/// A level that stands for silence, in dB.
+pub const SOUND_NONE: f32 = -120.0
+/// Below this a block is silent, and a band is not heard.
+priv const SOUND_LEAST: f32 = -60.0
+/// Seconds in a block.
+pub const SOUND_SECONDS: f64 = 0.1
+/// Two pictures of the spectrum to a block.
+priv const SOUND_HOP: u64 = 2400
+
+/// 100 ms of a strip. All but the peaks are mean squares; `cross` is that of left times right. `over` counts samples at
+/// or above full scale, and `pitch` is a MIDI note, or 0 where no single note is heard.
+@repr(C) @derive(Copy)
+pub struct SoundBlock { loud: LoudnessBlock = LoudnessBlock {}, bands: [f32; 10] = [0.0f32; 10], left: f32 = 0.0, right: f32 = 0.0, cross: f32 = 0.0, pitch: f32 = 0.0, over: u32 = 0 }
+
+/// What a strip was like in the block that is under way. All zero is its state before any audio.
+@repr(C) @derive(Copy)
+pub struct SoundEar { l: [f32; 4096] = [0.0f32; 4096], r: [f32; 4096] = [0.0f32; 4096], at: u64 = 0, since: u64 = 0, bands: [f32; 10] = [0.0f32; 10], pictures: u32 = 0, over: u32 = 0, left: f64 = 0.0, right: f64 = 0.0, cross: f64 = 0.0, count: u64 = 0, tune: TuneState = TuneState {}, line: [f32; 9216] = [0.0f32; 9216] }
+
+/// Listens. The two sides are equally long.
+pub fn sound_tap(mut e: SoundEar, l: [f32], r: [f32]) {
+    pitch_tap(mut e.tune, mut e.line, l, r)
+    for i in 0..l.len() {
+        let (x, y) = (l[i], r[i])
+        e.l[e.at] = x
+        e.r[e.at] = y
+        e.at = (e.at + 1) % SPECTRUM_FRAMES
+        e.left += x.to_f64() * x.to_f64()
+        e.right += y.to_f64() * y.to_f64()
+        e.cross += x.to_f64() * y.to_f64()
+        if x.abs() >= 1.0 { e.over += 1 }
+        if y.abs() >= 1.0 { e.over += 1 }
+        e.count += 1
+        e.since += 1
+        if e.since == SOUND_HOP { e.since = 0; e.picture() }
+    }
+}
+
+/// Adds the energy of the last frames to the bands.
+priv fn SoundEar.picture(mut e: SoundEar) {
+    let n = SPECTRUM_FRAMES
+    let re = Vec.with_capacity<f32>(n)
+    let im = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let window = 0.5 - 0.5 * std.f32.cos(std.f32.TAU * i.to_f32() / n.to_f32())
+        re.push(e.l[(e.at + i) % n] * window)
+        im.push(e.r[(e.at + i) % n] * window)
+    }
+    transform(mut re, mut im)
+    // The window lets three eighths of the energy through, and each tone is there twice.
+    let scale = 1.0 / (n.to_f64() * n.to_f64() * 0.375)
+    let bin = SAMPLE_RATE / n.to_f64()
+    let sums: [f64; 10] = [0.0f64; 10]
+    let band: u64 = 0
+    for k in 1..n / 2 {
+        let hz = k.to_f64() * bin
+        while band < SOUND_BANDS && hz >= BAND_HZ[band].to_f64() * 1.41421356 { band += 1 }
+        if band == SOUND_BANDS { break }
+        // Both sides are in one transform. Together they have this energy, whatever each has.
+        let m = n - k
+        sums[band] += (re[k] * re[k] + im[k] * im[k] + re[m] * re[m] + im[m] * im[m]).to_f64() * scale
+    }
+    for b in 0..SOUND_BANDS { e.bands[b] += sums[b].to_f32() }
+    e.pictures += 1
+}
+
+/// Ends a block, of which `loud` is known already, and begins the next.
+pub fn sound_take(mut e: SoundEar, loud: LoudnessBlock, mut out: SoundBlock) {
+    let n = std.num.max(e.count, 1).to_f64()
+    out = SoundBlock { loud, left: (e.left / n).to_f32(), right: (e.right / n).to_f32(), cross: (e.cross / n).to_f32(), pitch: pitch_heard(e.tune, e.line), over: e.over }
+    // A mean of both sides, as `level_of` takes it.
+    for b in 0..SOUND_BANDS { out.bands[b] = e.bands[b] / std.num.max(e.pictures, 1).to_f32() * 0.5; e.bands[b] = 0.0 }
+    e.pictures = 0
+    e.over = 0
+    e.left = 0.0
+    e.right = 0.0
+    e.cross = 0.0
+    e.count = 0
+}
+
+/// A mean square in dB, where a sine as high as full scale is 0.
+pub fn level_of(square: f64) -> f32 { if square <= 0.000000000001 { SOUND_NONE } else { (10.0 * std.f64.log10(2.0 * square)).to_f32() } }
+
+priv fn SoundBlock.level(b: SoundBlock) -> f32 { level_of((b.left + b.right).to_f64() * 0.5) }
+priv fn SoundBlock.sounds(b: SoundBlock) -> bool { b.level() > SOUND_LEAST }
+
+// What a strip is like
+
+/// `sum` is a strip that others go through, such as a group: it is not in the way of its own parts.
+pub struct HeardStrip { name: str, blocks: Vec<SoundBlock>, sum: bool = false }
+
+/// LUFS, dBTP and dB. `crest` is how far the peaks stand above the mean. `correlation` goes from 1, the same on both
+/// sides, to -1, opposite. `mono_loss` is what is lost, below 0, if both sides are summed. `sounding` is the share of
+/// the time it is heard at all.
+@derive(Copy)
+pub struct SoundReport {
+    integrated: f32 = NO_LOUDNESS
+    /// The loudest 3 seconds.
+    short_term: f32 = NO_LOUDNESS
+    true_peak: f32 = NO_LOUDNESS
+    peak_block: u64 = 0
+    crest: f32 = 0.0
+    over: u64 = 0
+    bands: [f32; 10] = [SOUND_NONE; 10]
+    correlation: f32 = 1.0
+    mono_loss: f32 = 0.0
+    sounding: f32 = 0.0
+    /// The lowest and the highest note, as MIDI notes, if it sounds one at a time for much of the time, and the key and
+    /// scale those are in.
+    lowest: f32 = 0.0
+    highest: f32 = 0.0
+    key: Option<(u32, u32)> = .None
+}
+
+/// How much of what sounds must have a pitch.
+priv const PITCHED: f32 = 0.4
+priv const PITCH_NAMES: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+/// Finds the notes. A few that are far off are wrong ones, so the outermost do not count.
+priv fn SoundReport.sing(mut r: SoundReport, blocks: Vec<SoundBlock>, heard: u64) {
+    let notes: Vec<f32> = []
+    let tally = NoteTally {}
+    for b in blocks { if b.sounds() && b.pitch > 0.0 { notes.push(b.pitch); tally.hear(b.pitch, SOUND_SECONDS.to_f32()) } }
+    if notes.len() < 5 || notes.len().to_f32() < PITCHED * heard.to_f32() { return }
+    notes.sort_by { x, y => (x * 100.0).to_i64().cmp((y * 100.0).to_i64()) }
+    r.lowest = std.f32.round(notes[notes.len() / 20])
+    r.highest = std.f32.round(notes[notes.len() - 1 - notes.len() / 20])
+    r.key = tally.key()
+}
+
+priv fn pitch_called(note: f32) -> str { let n = note.to_i64(); "${PITCH_NAMES[(n % 12).to_u64()]}${n / 12 - 1}" }
+
+/// The bars in which a strip is not heard at all, as "5-8, 13", or "" if there are none.
+pub fn silent_bars(blocks: Vec<SoundBlock>, bars: Vec<u64>) -> str {
+    let runs: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let n = std.num.min(blocks.len(), bars.len())
+    while i < n {
+        let (bar, any) = (bars[i], false)
+        while i < n && bars[i] == bar { any = any || blocks[i].sounds(); i += 1 }
+        if any { continue }
+        if !runs.is_empty() && runs[runs.len() - 1].1 + 1 == bar { runs[runs.len() - 1] = (runs[runs.len() - 1].0, bar) } else { runs.push((bar, bar)) }
+    }
+    let words = [if a == b { "$a" } else { "$a-$b" } for (a, b) in runs]
+    if words.len() <= 8 { std.text.join(words, ", ") } else { "${std.text.join([words[k].clone() for k in 0..8u64], ", ")} and more" }
+}
+
+/// Blocks in the 3 seconds of a short-term loudness.
+priv const SHORT_BLOCKS: u64 = 30
+
+priv fn lufs_f32(energy: f64) -> f32 { if energy <= 0.0 { NO_LOUDNESS } else { std.f32.max((-0.691 + 10.0 * std.f64.log10(energy)).to_f32(), NO_LOUDNESS) } }
+
+pub fn sound_report(blocks: Vec<SoundBlock>) -> SoundReport {
+    let out = SoundReport {}
+    if blocks.is_empty() { return out }
+    let stats = LoudnessStats {}
+    let recent: f64 = 0.0
+    let (left, right, cross, heard) = (0.0f64, 0.0f64, 0.0f64, 0u64)
+    let bands: [f64; 10] = [0.0f64; 10]
+    let most: f32 = 0.0
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        loudness_add(mut stats, b.loud)
+        recent += b.loud.left + b.loud.right
+        if i >= SHORT_BLOCKS { recent -= blocks[i - SHORT_BLOCKS].loud.left + blocks[i - SHORT_BLOCKS].loud.right }
+        if i + 1 >= SHORT_BLOCKS || i + 1 == blocks.len() { out.short_term = std.f32.max(out.short_term, lufs_f32(recent / SHORT_BLOCKS.to_f64())) }
+        if b.loud.true_peak > most { most = b.loud.true_peak; out.peak_block = i }
+        out.over += b.over.to_u64()
+        if !b.sounds() { continue }
+        heard += 1
+        left += b.left.to_f64()
+        right += b.right.to_f64()
+        cross += b.cross.to_f64()
+        for k in 0..SOUND_BANDS { bands[k] += b.bands[k].to_f64() }
+    }
+    let now = Loudness {}
+    loudness_read(stats, mut now)
+    out.integrated = now.integrated
+    out.true_peak = now.true_peak
+    out.sounding = heard.to_f32() / blocks.len().to_f32()
+    if heard == 0 { return out }
+    let n = heard.to_f64()
+    for k in 0..SOUND_BANDS { out.bands[k] = level_of(bands[k] / n) }
+    let both = (left + right) / n * 0.5
+    out.crest = now.sample_peak - (10.0 * std.f64.log10(std.f64.max(both, 0.000000000001))).to_f32()
+    if left > 0.0 && right > 0.0 { out.correlation = std.f64.clamp(cross / std.f64.sqrt(left * right), -1.0, 1.0).to_f32() }
+    let mono = (left + right + 2.0 * cross) / n * 0.25
+    out.mono_loss = std.f32.clamp((10.0 * std.f64.log10(std.f64.max(mono, 0.000000000001) / std.f64.max(both, 0.000000000001))).to_f32(), -60.0, 0.0)
+    out.sing(blocks, heard)
+    out
+}
+
+// What is in the way of what
+
+/// Two strips that are loud in one band at once, for `share` of the time the one that is heard less is heard there.
+/// `louder` is by how much the first is louder there, in dB.
+@derive(Copy)
+pub struct Masking { a: u64, b: u64, band: u64, share: f32, louder: f32 }
+
+/// How far below a strip's own level a band may be to count as loud in it.
+priv const BAND_COUNTS: f32 = 9.0
+/// A band this much louder in one strip than in the other is not shared: the one is simply not there.
+priv const BAND_SHARED: f32 = 12.0
+priv const MASKING_LEAST: f32 = 0.5
+priv const MOST_MASKING: u64 = 64
+priv const MOST_PAIRS: u64 = 8
+
+/// The pairs that get in each other's way most, the worst first.
+pub fn masking_among(strips: Vec<HeardStrip>) -> Vec<Masking> {
+    let found: Vec<Masking> = []
+    // Which bands of each block count in a strip, and their level.
+    let loud: Vec<Vec<f32>> = []
+    for x in strips {
+        let own = Vec.with_capacity<f32>(x.blocks.len() * SOUND_BANDS)
+        for b in x.blocks {
+            let level = b.level()
+            for k in 0..SOUND_BANDS { let at = level_of(b.bands[k].to_f64()); own.push(if level > SOUND_LEAST && at > level - BAND_COUNTS && at > SOUND_LEAST { at } else { SOUND_NONE }) }
+        }
+        loud.push(own)
+    }
+    for a in 0..strips.len() {
+        for b in a + 1..strips.len() {
+            if strips[a].sum || strips[b].sum { continue }
+            let n = std.num.min(strips[a].blocks.len(), strips[b].blocks.len())
+            for k in 0..SOUND_BANDS {
+                let (in_a, in_b, both, by) = (0u64, 0u64, 0u64, 0.0f32)
+                for i in 0..n {
+                    let (x, y) = (loud[a][i * SOUND_BANDS + k], loud[b][i * SOUND_BANDS + k])
+                    if x > SOUND_NONE { in_a += 1 }
+                    if y > SOUND_NONE { in_b += 1 }
+                    if x > SOUND_NONE && y > SOUND_NONE && (x - y).abs() <= BAND_SHARED { both += 1; by += x - y }
+                }
+                let least = std.num.min(in_a, in_b)
+                // Half a second at least: a single hit is in nobody's way.
+                if both < 5 || least == 0 { continue }
+                let share = both.to_f32() / least.to_f32()
+                if share >= MASKING_LEAST { found.push(Masking { a, b, band: k, share, louder: by / both.to_f32() }) }
+            }
+        }
+    }
+    found.sort_by { x, y => let (p, q) = ((x.share * 1000.0).to_u64(), (y.share * 1000.0).to_u64()); if p == q { x.band.cmp(y.band) } else { q.cmp(p) } }
+    [found[i] for i in 0..std.num.min(found.len(), MOST_MASKING)]
+}
+
+// In words
+
+/// Something worth knowing about the mix, and the strip it is about, by its place in the list.
+pub struct Finding { strip: Option<u64>, text: str }
+
+pub fn hz_said(hz: f32) -> str { if hz >= 1000.0 { "${std.text.fmt_f32_fixed(hz / 1000.0, 0)} kHz" } else { "${std.text.fmt_f32_fixed(hz, 0)} Hz" } }
+
+priv fn db1(x: f32) -> str { std.text.fmt_f32_fixed(x, 1) }
+priv fn signed_db(x: f32) -> str { "${if x > 0.0 { "+" } else { "" }}${db1(x)}" }
+
+priv fn bar_of(bars: Vec<u64>, block: u64) -> u64 { if block < bars.len() { bars[block] } else { 1 } }
+
+/// What stands out.
+priv fn findings_in(strips: Vec<HeardStrip>, reports: Vec<SoundReport>, bars: Vec<u64>) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if strips.is_empty() { return out }
+    let m = reports[0]
+    if m.sounding == 0.0 { out.push(Finding { strip: .Some(0), text: "Nothing is heard in these bars." }); return out }
+    if m.true_peak > -1.0 { out.push(Finding { strip: .Some(0), text: "${strips[0].name} peaks at ${signed_db(m.true_peak)} dBTP in bar ${bar_of(bars, m.peak_block)}${if m.true_peak > 0.0 { ", over full scale" } else { ": above -1 it may clip once it is encoded" }}." }) }
+    if m.over > 0 { out.push(Finding { strip: .Some(0), text: "${strips[0].name} clips: ${m.over} samples are at full scale." }) }
+    if m.integrated > -9.0 { out.push(Finding { strip: .Some(0), text: "${strips[0].name} is very loud: ${db1(m.integrated)} LUFS. Streaming services turn down to about -14." }) }
+    if m.integrated > NO_LOUDNESS && m.integrated < -24.0 { out.push(Finding { strip: .Some(0), text: "${strips[0].name} is quiet: ${db1(m.integrated)} LUFS. Streaming services ask for about -14." }) }
+    for i in 0..strips.len() {
+        let r = reports[i]
+        if r.sounding == 0.0 { out.push(Finding { strip: .Some(i), text: "${strips[i].name} is silent in these bars." }); continue }
+        if i > 0 && r.over > 0 { out.push(Finding { strip: .Some(i), text: "${strips[i].name} goes over 0 dB in bar ${bar_of(bars, r.peak_block)}, peaking at ${signed_db(r.true_peak)} dBTP." }) }
+        if r.mono_loss < -5.0 { out.push(Finding { strip: .Some(i), text: "${strips[i].name} loses ${db1(-r.mono_loss)} dB in mono: its two sides are partly opposite." }) }
+    }
+    let others = [strips[i].clone() for i in 1..strips.len()]
+    let told: Vec<(u64, u64)> = []
+    let found = masking_among(others)
+    for x in found {
+        if told.contains((x.a, x.b)) || told.len() == MOST_PAIRS { continue }
+        told.push((x.a, x.b))
+        // All bands in which these two meet, from low to high.
+        let bands: Vec<u64> = []
+        let (share, by) = (0.0f32, 0.0f32)
+        for y in found { if y.a == x.a && y.b == x.b { bands.push(y.band); share = std.f32.max(share, y.share); by += y.louder } }
+        bands.sort_by { p, q => p.cmp(q) }
+        by /= bands.len().to_f32()
+        let (a, b) = if by >= 0.0 { (x.a + 1, x.b + 1) } else { (x.b + 1, x.a + 1) }
+        out.push(Finding { strip: .Some(b), text: "${strips[a].name} and ${strips[b].name} are both loud around ${std.text.join([hz_said(BAND_HZ[k]) for k in bands], ", ")} for ${std.text.fmt_f32_fixed(share * 100.0, 0)} % of the time${if by.abs() < 1.0 { ", equally so" } else { ". ${strips[a].name} is ${std.text.fmt_f32_fixed(by.abs(), 0)} dB louder there" }}." })
+    }
+    // One strip far above all others.
+    let (first, second, who) = (NO_LOUDNESS, NO_LOUDNESS, 0u64)
+    for i in 1..strips.len() { if strips[i].sum { continue }; let l = reports[i].integrated; if l > first { second = first; first = l; who = i } else if l > second { second = l } }
+    if second > NO_LOUDNESS && first - second > 8.0 { out.push(Finding { strip: .Some(who), text: "${strips[who].name} is ${db1(first - second)} LU louder than any other." }) }
+    let top: f32 = SOUND_NONE
+    for k in 0..SOUND_BANDS { top = std.f32.max(top, m.bands[k]) }
+    if top - m.bands[9] > 55.0 && top - m.bands[8] > 45.0 { out.push(Finding { strip: .Some(0), text: "There is next to nothing above 6 kHz." }) }
+    if top - m.bands[0] > 45.0 && top - m.bands[1] > 40.0 { out.push(Finding { strip: .Some(0), text: "There is next to nothing below 90 Hz." }) }
+    let loud = bar_loudness(strips[0].blocks, bars)
+    if loud.len() >= 16 {
+        let (low, high) = (0.0f32, NO_LOUDNESS)
+        for k in 0..loud.len() / 4 {
+            let mean: f32 = 0.0
+            for i in 0..4u64 { mean += std.f32.max(loud[k * 4 + i].1, -60.0) * 0.25 }
+            low = std.f32.min(low, mean)
+            high = std.f32.max(high, mean)
+        }
+        if high - low < 2.0 { out.push(Finding { strip: .Some(0), text: "It is about as loud all the way through: no four bars differ from any others by 2 LU." }) }
+    }
+    out
+}
+
+/// The loudness of each bar, in LUFS without a gate.
+pub fn bar_loudness(blocks: Vec<SoundBlock>, bars: Vec<u64>) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let i: u64 = 0
+    let n = std.num.min(blocks.len(), bars.len())
+    while i < n {
+        let (bar, sum, count) = (bars[i], 0.0f64, 0u64)
+        while i < n && bars[i] == bar { sum += blocks[i].loud.left + blocks[i].loud.right; count += 1; i += 1 }
+        let mean = sum / count.to_f64()
+        out.push((bar, lufs_f32(mean)))
+    }
+    out
+}
+
+pub struct MixReport { text: str, findings: Vec<Finding> }
+
+/// All there is to tell: a line for each strip, the loudness over time, and what stands out. The first strip is the
+/// master. `bars` has the bar of each block, from 1.
+pub fn mix_report(strips: Vec<HeardStrip>, bars: Vec<u64>) -> MixReport {
+    let reports = [sound_report(x.blocks) for x in strips]
+    if strips.is_empty() { return MixReport { text: "", findings: [] } }
+    let out = "Loudness is in LUFS, peaks in dBTP. Bands are octaves in dB, a full sine at 0: ${std.text.join([hz_said(hz) for hz in BAND_HZ], ", ")}.\n"
+    for i in 0..strips.len() {
+        let r = reports[i]
+        if r.sounding == 0.0 { out.push("${strips[i].name}: silent.\n"); continue }
+        let gone = silent_bars(strips[i].blocks, bars)
+        let quiet = if gone == "" { "" } else { ", silent in bars $gone" }
+        // The sum of many has no pitch worth telling.
+        let sung = if i == 0 || strips[i].sum || r.lowest == 0.0 { "" } else { ", plays ${pitch_called(r.lowest)} to ${pitch_called(r.highest)}${if r.key is .Some(k) { ", mostly in ${PITCH_NAMES[k.0.to_u64()]} ${if k.1 == MINOR { "minor" } else { "major" }}" } else { "" }}" }
+        out.push("${strips[i].name}: ${db1(r.integrated)} LUFS, loudest 3 s ${db1(r.short_term)}, peak ${signed_db(r.true_peak)}, crest ${db1(r.crest)} dB${if r.over > 0 { ", ${r.over} samples over full scale" } else { "" }}, correlation ${std.text.fmt_f32_fixed(r.correlation, 2)}, ${db1(r.mono_loss)} dB in mono${quiet}${sung}. Bands ${std.text.join([if x <= -99.0 { "-" } else { std.text.fmt_f32_fixed(x, 0) } for x in r.bands], " ")}\n")
+    }
+    let loud = bar_loudness(strips[0].blocks, bars)
+    // So that a long song stays short.
+    let each = (loud.len() + 63) / 64
+    let line: Vec<str> = []
+    let k: u64 = 0
+    while k < loud.len() {
+        let end = std.num.min(k + each, loud.len())
+        let mean: f32 = 0.0
+        for i in k..end { mean += std.f32.max(loud[i].1, -70.0) / (end - k).to_f32() }
+        line.push("${loud[k].0}: ${std.text.fmt_f32_fixed(mean, 0)}")
+        k = end
+    }
+    out.push("${strips[0].name} over time, ${if each <= 1 { "each bar" } else { "every $each bars" }}: ${std.text.join(line, ", ")}\n")
+    let all = findings_in(strips, reports, bars)
+    out.push(if all.is_empty() { "Nothing stands out.\n" } else { "What stands out:\n${std.text.join(["- ${f.text}" for f in all], "\n")}\n" })
+    MixReport { text: out, findings: all }
+}

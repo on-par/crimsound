@@ -79,6 +79,8 @@ priv fn draw_roll_bar(s: State, mut v: ui.View<Msg>) {
         let scale = if r.scale == 0 { "Scale Lock Off" } else { "Scale Lock ${key_name(r.root)} ${scale_short(r.scale)}" }
         small_chip(mut v, "scale", scale, r.scale > 0, AMBER, 106.0, 20.0, .Roll(.Menu { menu: .Scale }))
         tip(mut v, "Scale lock: keep notes in a key")
+        small_chip(mut v, "fit", "Fit to chords", false, LIT, 74.0, 20.0, .Roll(.FitToChords))
+        tip(mut v, "Move the selected notes to the nearest of the chord or the key")
         space_by(mut v, "g2", 2.0)
         small_chip(mut v, "mute", "Mute", false, LIT, 36.0, 20.0, .Roll(.MuteNotes))
         tip(mut v, s.with_key("Mute the selected notes", .MuteNotes))
@@ -98,12 +100,12 @@ priv const MENU_ROW: f32 = 20.0
 priv fn draw_menu(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let place = v.style(ui.Style { pad: ui.Insets { left: KEY_W + w - MENU_W - 10.0, top: 6.0 } })
     v.col("place", ui.Box { style: place }) { mut v =>
-        let rows: f32 = match s.roll.menu { .Grid => 5.0, .Scale => 3.0, _ => 3.0 }
+        let rows: f32 = match s.roll.menu { .Grid => 5.0, .Scale => 4.0, _ => 3.0 }
         let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.all(10.0) })
         v.col("menu", ui.Box { w: .Fixed { pt: MENU_W }, h: .Fixed { pt: std.f32.min(20.0 + rows * (MENU_ROW + 5.0) - 5.0, h - 8.0) }, gap: 5.0, style: st }) { mut v =>
             match s.roll.menu {
                 .Grid => draw_grid_menu(s, mut v)
-                .Scale => draw_scale_menu(s.roll, mut v)
+                .Scale => draw_scale_menu(s, mut v)
                 _ => draw_view_menu(s, mut v)
             }
         }
@@ -139,7 +141,8 @@ priv fn draw_grid_menu(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_scale_menu(r: Roll, mut v: ui.View<Msg>) {
+priv fn draw_scale_menu(s: State, mut v: ui.View<Msg>) {
+    let r = s.roll
     menu_row(mut v, "roots", "") { mut v =>
         for root in 0..12u32 { small_chip(mut v, "r$root", key_name(root), r.root == root, LIT, 25.0, 18.0, .Roll(.Scale { root, scale: r.scale })) }
     }
@@ -147,6 +150,10 @@ priv fn draw_scale_menu(r: Roll, mut v: ui.View<Msg>) {
         menu_row(mut v, if half == 0 { "first" } else { "second" }, "") { mut v =>
             for scale in half * 4..half * 4 + 4 { small_chip(mut v, "s$scale", if scale == 0 { "Off (chromatic)" } else { scale_name(scale) }, r.scale == scale, AMBER, 85.0, 18.0, .Roll(.Scale { root: r.root, scale })) }
         }
+    }
+    menu_row(mut v, "song", "") { mut v =>
+        if s.session.key is .Some(k) { small_chip(mut v, "key", "Key of the song: ${k.said()}", r.root == k.root && r.scale == k.scale, AMBER, 200.0, 18.0, .Roll(.Scale { root: k.root, scale: k.scale })) }
+        else { v.text("hint", "The song has no key yet: set it beside the chord track", v.style(ink(10.0, ui.FACE_REGULAR, FAINT, .Left))) }
     }
 }
 
@@ -189,22 +196,39 @@ priv fn draw_no_clip(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// Every multiple of `least`, or of the first power of two times it whose lines stay `gap` apart.
+/// Every bar line of the clip.
+priv fn draw_bars(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let (first, marks) = s.roll_signatures()
+    let bar = bar_over(first, marks.view_of(), s.roll.view.to_u64())
+    while s.roll_x(bar.start) < w {
+        fill(mut v, s.roll_x(bar.start), 0.0, 1.0, h, rgb(0x3a404a))
+        let next = bar
+        while s.roll_x(next.start) - s.roll_x(bar.start) < 7.0 { next = bar_over(first, marks.view_of(), next.end()) }
+        bar = next
+    }
+}
+
+/// Every multiple of `least` from each bar line on, or of the first power of two times it whose lines stay `gap` apart.
 priv fn draw_multiples(s: State, least: u64, gap: f32, color: u32, w: f32, h: f32, mut v: ui.View<Msg>) {
     let step = least
     while (step.to_f32() / PPQ.to_f32()) * s.roll.per_beat < gap { step *= 2 }
-    let tick = s.roll.view.to_u64() / step * step
-    while s.roll_x(tick) < w {
-        fill(mut v, s.roll_x(tick), 0.0, 1.0, h, rgb(color))
-        tick += step
+    let (first, marks) = s.roll_signatures()
+    let bar = bar_over(first, marks.view_of(), s.roll.view.to_u64())
+    while s.roll_x(bar.start) < w {
+        let tick = bar.start + step
+        while tick < bar.end() && s.roll_x(tick) < w {
+            fill(mut v, s.roll_x(tick), 0.0, 1.0, h, rgb(color))
+            tick += step
+        }
+        bar = bar_over(first, marks.view_of(), bar.end())
     }
 }
 
 /// Vertical lines for the grid, beats and bars, as long as they stay apart.
 priv fn draw_lines(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     draw_multiples(s, s.grid(), 7.0, 0x20242b, w, h, mut v)
-    if s.roll.per_beat >= 10.0 { draw_multiples(s, PPQ, 7.0, 0x2a2e36, w, h, mut v) }
-    draw_multiples(s, BAR_TICKS, 7.0, 0x3a404a, w, h, mut v)
+    if s.roll.per_beat >= 10.0 { draw_multiples(s, s.roll_signatures().0.beat_ticks(), 7.0, 0x2a2e36, w, h, mut v) }
+    draw_bars(s, w, h, mut v)
 }
 
 /// Darkens what the clip does not play, before and after its region.
@@ -226,15 +250,26 @@ priv fn draw_playhead(s: State, c: MidiClip, h: f32, mut v: ui.View<Msg>) {
 priv fn draw_scale(s: State, c: MidiClip, w: f32, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { clip_children: true, ..filled(PANEL) })
     v.stack("ruler", ui.Box { h: .Fill, style: st }) { mut v =>
-        let step = if s.roll.per_beat >= 40.0 { PPQ } else { BAR_TICKS }
-        while (step.to_f32() / PPQ.to_f32()) * s.roll.per_beat < 34.0 { step *= 2 }
-        let tick = s.roll.view.to_u64() / step * step
-        while s.roll_x(tick) < w {
-            let x = s.roll_x(tick)
-            let beat = tick / PPQ % BEATS_PER_BAR
-            fill(mut v, x, if beat == 0 { 0.0 } else { 10.0 }, 1.0, ROLL_SCALE_H, rgb(0x4b515c))
-            write_at(mut v, if beat == 0 { "${tick / BAR_TICKS + 1}" } else { "${tick / BAR_TICKS + 1}.${beat + 1}" }, x + 4.0, 3.0, 40.0, 10.0, rgb(if beat == 0 { TEXT } else { MUTED }))
-            tick += step
+        let (first, marks) = s.roll_signatures()
+        let bar = bar_over(first, marks.view_of(), s.roll.view.to_u64())
+        // Counted from the first bar, so that the numbers stay the same while it scrolls.
+        let every: u64 = 1
+        while (every * bar.signature.bar_ticks()).to_f32() / PPQ.to_f32() * s.roll.per_beat < 34.0 { every *= 2 }
+        let n = bar.bar / every * every
+        while s.roll_x(bar_tick_over(first, marks.view_of(), n)) < w {
+            let at = bar_over(first, marks.view_of(), bar_tick_over(first, marks.view_of(), n))
+            let x = s.roll_x(at.start)
+            fill(mut v, x, 0.0, 1.0, ROLL_SCALE_H, rgb(0x4b515c))
+            write_at(mut v, "${n + 1}", x + 4.0, 3.0, 40.0, 10.0, rgb(TEXT))
+            let step = at.signature.beat_ticks()
+            while step.to_f32() / PPQ.to_f32() * s.roll.per_beat < 34.0 { step *= 2 }
+            let tick = at.start + step
+            while every == 1 && s.roll.per_beat >= 40.0 && tick < at.end() && s.roll_x(tick) < w {
+                fill(mut v, s.roll_x(tick), 10.0, 1.0, ROLL_SCALE_H, rgb(0x4b515c))
+                write_at(mut v, "${n + 1}.${(tick - at.start) / at.signature.beat_ticks() + 1}", s.roll_x(tick) + 4.0, 3.0, 40.0, 10.0, rgb(MUTED))
+                tick += step
+            }
+            n += every
         }
         draw_outside(s, c, w, ROLL_SCALE_H, mut v)
         draw_playhead(s, c, ROLL_SCALE_H, mut v)
@@ -330,6 +365,7 @@ priv fn draw_grid(s: State, c: MidiClip, ix: u64, w: f32, h: f32, mut v: ui.View
     v.stack("grid", ui.Box { h: .Fill, style: st }) { mut v =>
         draw_rows(s, w, mut v)
         draw_lines(s, w, h, mut v)
+        let odd = strangers(c)
         for i in c.notes_between(s.roll_tick(0.0).to_u64(), s.roll_tick(w).to_u64() + 1) {
             let n = c.notes[i]
             let y = row_y(s, n.pitch)
@@ -337,8 +373,10 @@ priv fn draw_grid(s: State, c: MidiClip, ix: u64, w: f32, h: f32, mut v: ui.View
             let x1 = std.f32.min(s.roll_x(n.start + n.len), w + 8.0)
             if y <= -row || y >= h || x1 <= x0 { continue }
             let body = velocity_color(n.velocity).with_alpha(if n.mute { 0.28 } else { 1.0 })
-            let edge = if n.selected { rgb(0xffffff) } else { rgb(0x0a0b0d) }
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, y + 0.5, std.f32.max(x1 - x0 - 0.5, 3.0), row - 1.0), fill: body, radius: 2.5, border_w: if n.selected { 1.5 } else { 1.0 }, border_color: edge })
+            // In a part that follows the chords, what a person made of it that is not in them.
+            let off = !odd.is_empty() && odd.contains(i)
+            let edge = if n.selected { rgb(0xffffff) } else if off { rgb(AMBER) } else { rgb(0x0a0b0d) }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, y + 0.5, std.f32.max(x1 - x0 - 0.5, 3.0), row - 1.0), fill: body, radius: 2.5, border_w: if n.selected || off { 1.5 } else { 1.0 }, border_color: edge })
         }
         draw_outside(s, c, w, h, mut v)
         if s.drag is .Marquee { from, pitch, to, to_pitch } {

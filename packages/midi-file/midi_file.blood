@@ -19,8 +19,13 @@ pub struct BadMidi { why: str }
 /// asks for first, from 0. `end` is where the file ends the track, never before its last note.
 pub struct MidiPart { name: str = "", program: Option<u32> = .None, notes: Vec<Note> = [], controls: Vec<Control> = [], end: u64 = 0 }
 
-/// What a file holds: `tempos` as marks in order, of which one may be at 0, and the tracks that have notes or controllers.
-pub struct MidiSong { tempos: Vec<TempoMark> = [], parts: Vec<MidiPart> = [] }
+/// A time signature that counts from a tick on.
+@derive(Copy, Eq)
+pub struct MidiMeter { at: u64, signature: Signature }
+
+/// What a file holds: `tempos` and `meters` in order, of which one each may be at 0, and the tracks that have notes or
+/// controllers.
+pub struct MidiSong { tempos: Vec<TempoMark> = [], meters: Vec<MidiMeter> = [], parts: Vec<MidiPart> = [] }
 
 /// The only channel that a part uses, if it is one.
 pub fn MidiPart.channel(p: MidiPart) -> Option<u32> {
@@ -115,8 +120,8 @@ priv struct Held { first: Vec<u64>, last: Vec<u64>, next: Vec<u64> }
 
 priv const NOBODY: u64 = std.u64.MAX
 
-/// Reads the events of one track. `tempos` gets those it has, with their times.
-priv fn read_track(mut b: Bytes, scale: Scale, mut tempos: Vec<TempoMark>) -> MidiPart fails { BadMidi } {
+/// Reads the events of one track. `song` gets the tempos and time signatures it has, with their times.
+priv fn read_track(mut b: Bytes, scale: Scale, mut song: MidiSong) -> MidiPart fails { BadMidi } {
     let p = MidiPart {}
     let held = Held { first: Vec.filled<u64>(2048, NOBODY), last: Vec.filled<u64>(2048, NOBODY), next: [] }
     let time: u64 = 0
@@ -136,7 +141,12 @@ priv fn read_track(mut b: Bytes, scale: Scale, mut tempos: Vec<TempoMark>) -> Mi
                 0x03 => if p.name == "" { p.name = name_text(b.all[from..from + n]) }
                 0x51 => if n == 3 && !scale.clock {
                     let us = b.all[from].to_u64() * 65536 + b.all[from + 1].to_u64() * 256 + b.all[from + 2].to_u64()
-                    if us > 0 { tempos.push(TempoMark { at, bpm: bpm_of(us) }) }
+                    if us > 0 { song.tempos.push(TempoMark { at, bpm: bpm_of(us) }) }
+                }
+                // The unit is told as a power of two. One that no project may have is passed over.
+                0x58 => if n >= 2 && !scale.clock && b.all[from + 1] < 5 {
+                    let signature = Signature { beats: b.all[from].to_u32(), unit: 1u32 << b.all[from + 1].to_u32() }
+                    if signature.valid() { song.meters.push(MidiMeter { at, signature }) }
                 }
                 _ => {}
             }
@@ -240,6 +250,21 @@ priv fn tidy_tempos(mut marks: Vec<TempoMark>) {
     marks = kept
 }
 
+/// The same for time signatures.
+priv fn tidy_meters(mut marks: Vec<MidiMeter>) {
+    let ranked: Vec<(u64, u64)> = [(marks[i].at, i) for i in 0..marks.len()]
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<MidiMeter> = []
+    for r in ranked {
+        let m = marks[r.1]
+        let n = out.len()
+        if n > 0 && out[n - 1].at == m.at { out[n - 1].signature = m.signature } else { out.push(m) }
+    }
+    let kept: Vec<MidiMeter> = []
+    for m in out { if kept.is_empty() || kept[kept.len() - 1].signature != m.signature { kept.push(m) } }
+    marks = kept
+}
+
 /// Reads a file of type 0 or 1.
 pub fn read_midi(bytes: [u8]) -> MidiSong fails { BadMidi } {
     if bytes.len() > MAX_MIDI_FILE { fail BadMidi { why: "The MIDI file is too large" } }
@@ -265,7 +290,7 @@ pub fn read_midi(bytes: [u8]) -> MidiSong fails { BadMidi } {
         if id == 0 { break }
         let from = b.take(size)?
         if id != 0x4d54726b { continue }
-        let part = read_track(mut Bytes { all: bytes, at: from, end: from + size }, scale, mut song.tempos)?
+        let part = read_track(mut Bytes { all: bytes, at: from, end: from + size }, scale, mut song)?
         if kind == 0 {
             let programs = programs_of(mut Bytes { all: bytes, at: from, end: from + size })?
             for p in move by_channel(part, programs) { song.parts.push(p) }
@@ -273,5 +298,6 @@ pub fn read_midi(bytes: [u8]) -> MidiSong fails { BadMidi } {
     }
     if chunks == 0 { fail BadMidi { why: "The MIDI file has no tracks" } }
     tidy_tempos(mut song.tempos)
+    tidy_meters(mut song.meters)
     song
 }

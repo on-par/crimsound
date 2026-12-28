@@ -1,0 +1,108 @@
+/// The rack's gate and its de-esser. Like all that `dsp_strip` calls, this runs on the audio thread.
+///
+/// Both have one detector for both sides, so the image holds still, and both change nothing at all while they take nothing
+/// away: an open gate and a de-esser that hears no sibilant pass every sample on as it is.
+namespace daw
+
+/// How far below the threshold a gate that is open lets the sound fall before it begins to close, in dB. Without that it
+/// would flutter on a sound that lies at its threshold.
+priv const GATE_SLACK: f32 = 4.0
+/// The share of its level that the detector keeps per frame, so that it does not fall between the two halves of a low
+/// note's wave: about 20 ms.
+priv const GATE_FALL: f32 = 0.999
+
+/// `shut` is how much of the gain is gone: 0 is open. `held` counts the frames since the sound was last loud enough.
+/// `most` is the most that the last block lost, in dB.
+@repr(C) @derive(Copy)
+pub struct GateState { level: f32 = 0.0, shut: f32 = 0.0, held: u32 = 0, closed: bool = false, most: f32 = 0.0, side: Side = Side {} }
+
+priv fn run_gate(mut s: GateState, p: GateParams, side_hz: f32, key: [f32], mut l: [f32], mut r: [f32]) {
+    if !p.on && s.shut == 0.0 {
+        s = GateState {}
+        return
+    }
+    let opens = std.f32.exp(p.threshold_db * LN_PER_DB)
+    let closes = std.f32.exp((p.threshold_db - GATE_SLACK) * LN_PER_DB)
+    let floor = 1.0 - std.f32.exp(-p.range_db * LN_PER_DB)
+    let attack = glide(p.attack_ms)
+    let release = glide(p.release_ms)
+    let hold = (p.hold_ms * SAMPLE_RATE.to_f32() / 1000.0).to_u32()
+    let c = s.side.begin(side_hz)
+    let most: f32 = 0.0
+    for i in 0..l.len() {
+        s.level = std.f32.max(s.side.level(c, key, l, r, i), s.level * GATE_FALL)
+        if s.level > opens || !p.on {
+            s.closed = false
+            s.held = 0
+        } else if !s.closed {
+            if s.level >= closes { s.held = 0 } else if s.held < hold { s.held += 1 } else { s.closed = true }
+        }
+        s.shut = if s.closed { approach(s.shut, floor, release, 0.000001) } else { approach(s.shut, 0.0, attack, 0.0001) }
+        most = std.f32.max(most, s.shut)
+        l[i] *= 1.0 - s.shut
+        r[i] *= 1.0 - s.shut
+    }
+    s.most = -DB_PER_LN * std.f32.ln(std.f32.max(1.0 - most, 0.00001))
+}
+
+/// What a steady level leaves the gate at, in dB. For the UI, which draws it.
+pub fn GateParams.level_after(p: GateParams, level_db: f32) -> f32 { if level_db > p.threshold_db { level_db } else { level_db - p.range_db } }
+
+/// `held` and `reduction` are as in `CompState`, in dB. `heard` goes to 1 while only what is taken away is heard.
+@repr(C) @derive(Copy)
+pub struct EssState { hz: f32 = 0.0, l: Svf = Svf {}, r: Svf = Svf {}, held: f32 = 0.0, reduction: f32 = 0.0, heard: f32 = 0.0, most: f32 = 0.0 }
+
+priv const ESS_ATTACK_MS: f32 = 0.5
+priv const ESS_RELEASE_MS: f32 = 60.0
+
+/// The highs of a sample, and the band between them and the lows.
+@inline
+priv fn highs(mut s: Svf, c: Coefs, x: f32) -> (f32, f32) {
+    let was = s.a
+    let high = filter(mut s, c, x)
+    (high, -0.5 * c.m1 * (was + s.a))
+}
+
+/// Turns down what lies above its frequency while that is louder than the threshold, by as much as it is louder, but no more than
+/// the amount. What is taken away is so much of the highs and of the band between that a high shelf is left.
+priv fn run_ess(mut s: EssState, p: EssParams, mut l: [f32], mut r: [f32]) {
+    if !p.on && s.reduction < 0.01 && s.heard < 0.0005 {
+        s = EssState {}
+        return
+    }
+    if s.hz == 0.0 { s.hz = p.hz }
+    let quiet = std.f32.exp(p.threshold_db * LN_PER_DB)
+    let attack = glide(ESS_ATTACK_MS)
+    let release = glide(ESS_RELEASE_MS)
+    let c = coefs(.HighPass, s.hz, 0.0, 0.70710678)
+    let listens = if p.on && p.listen { 1.0f32 } else { 0.0 }
+    let most: f32 = 0.0
+    for i in 0..l.len() {
+        if i % EQ_STEP == 0 && s.hz != p.hz {
+            s.hz = toward(s.hz, p.hz, p.hz * 0.0005)
+            c = coefs(.HighPass, s.hz, 0.0, 0.70710678)
+        }
+        let (a, mid_l) = highs(mut s.l, c, l[i])
+        let (b, mid_r) = highs(mut s.r, c, r[i])
+        let level = std.f32.max(a.abs(), b.abs())
+        let wanted = if p.on && level > quiet { std.f32.min(std.f32.ln(level) * DB_PER_LN - p.threshold_db, p.amount_db) } else { 0.0 }
+        s.held = std.f32.max(wanted, s.held + (wanted - s.held) * release)
+        s.reduction += (s.held - s.reduction) * attack
+        // A tail too small to hear ends, so that what follows is untouched.
+        if s.held < 0.0001 && s.reduction < 0.0001 { s.held = 0.0; s.reduction = 0.0 }
+        s.heard = approach(s.heard, listens, 0.002, 0.0001)
+        most = std.f32.max(most, s.reduction)
+        let half = std.f32.exp(-0.5 * s.reduction * LN_PER_DB)
+        let (off_l, off_r) = (a * (1.0 - half * half) + mid_l * (1.0 - half), b * (1.0 - half * half) + mid_r * (1.0 - half))
+        l[i] = std.f32.lerp(l[i] - off_l, off_l, s.heard)
+        r[i] = std.f32.lerp(r[i] - off_r, off_r, s.heard)
+    }
+    s.most = most
+}
+
+/// What it does to a frequency while it takes `reduction` dB away, in dB. For the UI, which draws it.
+pub fn EssParams.response_db(p: EssParams, hz: f32, reduction: f32) -> f32 {
+    let c = coefs(.HighPass, p.hz, 0.0, 0.70710678)
+    let half = std.f32.exp(-0.5 * reduction * LN_PER_DB)
+    raised_db(Coefs { m0: half * half, m1: c.m1 * (half * half - half), m2: 1.0 - half * half, ..c }, hz)
+}

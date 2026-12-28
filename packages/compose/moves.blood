@@ -1,0 +1,116 @@
+/// Settings that move while a part plays, and what leads from one section into the next.
+namespace daw
+
+priv const DB_RANGE: Range = Range { min: DB_FLOOR, max: DB_TOP }
+priv const PAN_RANGE: Range = Range { min: -1.0, max: 1.0 }
+
+priv fn range_of(t: Target) -> Range {
+    match t.kind { VOLUME | SEND => DB_RANGE, PAN => PAN_RANGE, FX => fx_range(t.param), _ => synth_range(t.param) }
+}
+
+/// The setting of a MIDI track by the name `list_settings` gives it, or a short one for those a plan names most. `auxes`
+/// are what its sends go to; one is found by part of its name.
+priv fn setting_said(name: str, auxes: Vec<Track>) -> Option<Target> {
+    let said = std.text.lower(name).trim()
+    match said {
+        "volume" | "level" => return .Some(Target { kind: VOLUME }), "pan" => return .Some(Target { kind: PAN })
+        "cutoff" | "filter" | "filter cutoff" => return .Some(Target.synth(CUTOFF_IX)), "resonance" => return .Some(Target.synth(CUTOFF_IX + 1))
+        "reverb" => return .Some(Target.fx(REVERB_MIX_IX)), "delay" => return .Some(Target.fx(DELAY_MIX_IX)), _ => {}
+    }
+    let probe = new_track(.Midi, 1, auxes.len())
+    for t in probe.targets() { if std.text.lower(setting_name(t, auxes)) == said { return .Some(t) } }
+    if said.contains("send") {
+        for w in words_of(said) { if w != "send" && w != "aux" { for i in 0..auxes.len() { if std.text.lower(auxes[i].name).contains(w) { return .Some(Target { kind: SEND, param: i.to_u32() }) } } } }
+    }
+    .None
+}
+
+/// How far a setting goes, or nothing if there is none of the name. A send's name is only known to a session.
+pub fn setting_range(name: str) -> Option<Range> {
+    if words_of(std.text.lower(name)).contains("send") { return .Some(DB_RANGE) }
+    .Some(range_of(setting_said(name, []) ?? return .None))
+}
+
+/// Writes points in place of what a lane has between the first and the last, and up to `end`. What the control was at
+/// before counts again from there on, if anything plays after it: a fade leaves no later part silent.
+priv fn write_points(mut s: Session, track: u64, t: Target, points: Vec<(u64, f64)>, end: u64) {
+    if points.is_empty() || !s.tracks[track].targets().contains(t) { return }
+    let ix = s.tracks[track].lane_of(t) ?? {
+        if s.tracks[track].autos.len() >= MAX_AUTO_LANES { return }
+        s.tracks[track].autos.push(AutoLane { target: t, name: "" })
+        s.tracks[track].autos.len() - 1
+    }
+    let plays_on = false
+    for c in s.midi_clips { plays_on = plays_on || c.track == track && c.end() > end }
+    let range = range_of(t)
+    let stands = if s.tracks[track].autos[ix].points.is_empty() { s.tracks[track].height(t) } else { auto_at(s.tracks[track].autos[ix].points.view_of(), points[0].0, 1) }
+    let empty = s.tracks[track].autos[ix].points.is_empty()
+    let line: Vec<AutoPoint> = [AutoPoint { at: p.0, value: range.ratio(p.1.to_f32()) } for p in points]
+    let last = line[line.len() - 1]
+    if last.at < end { line.push(AutoPoint { at: end, value: last.value }) }
+    let lane = s.tracks[track].autos[ix].clone()
+    lane.begin_pass(line[0].at, stands)
+    for p in line { lane.put(p.at, p.value) }
+    lane.end_pass(0)
+    // At the end of a song nothing comes back, or what rings on would be heard again.
+    if empty && !plays_on { lane.points = [p for p in lane.points if p.at < end || p.value == last.value] }
+    s.tracks[track].autos[ix] = lane
+    s.tracks[track].show_auto = true
+    if s.tracks[track].auto_mode == .Off { s.tracks[track].auto_mode = .Read }
+}
+
+/// Writes it on the track of its part, which plays from tick `start` for `len`.
+pub fn PlanMove.apply(a: PlanMove, mut s: Session, track: u64, start: u64, len: u64) {
+    let t = setting_said(a.setting, s.auxes) ?? return
+    let points = try { a.read("", len)? } catch { BadPlan { .. } => return }
+    // An effect that is off would move unheard.
+    if t == Target.fx(REVERB_MIX_IX) { s.tracks[track].fx.reverb.on = true }
+    if t == Target.fx(DELAY_MIX_IX) { s.tracks[track].fx.delay.on = true }
+    write_points(mut s, track, t, [(start + p.0, p.1) for p in points], start + len)
+}
+
+/// A track of the transitions' own, by its name.
+priv fn noise_track(mut s: Session, name: str, sound: SynthParams) -> Option<u64> {
+    for i in 0..s.tracks.len() { if s.tracks[i].is_midi() && same_name(s.tracks[i].name, name) { return .Some(i) } }
+    if s.tracks.len() >= MAX_TRACKS { return .None }
+    let t = new_track(.Midi, s.next_number(.Midi), s.auxes.len())
+    t.name = name.clone()
+    t.synth = sound
+    t.db = -8.0
+    s.tracks.push(t)
+    number_tracks(mut s)
+    .Some(s.tracks.len() - 1)
+}
+
+/// Carries a transition out on what is there. It ends where its bar begins.
+pub fn PlanTransition.lead(t: PlanTransition, mut s: Session) {
+    let to = std.f64.floor(t.bar).to_u64() - 1
+    let end = s.bar_tick(to)
+    let whole = std.num.min(std.f64.floor(t.bars).to_u64(), to)
+    let from = s.bar_tick(to - whole)
+    // What is left of a bar, in the signature that counts there.
+    if to > whole { from -= std.f64.round((t.bars - std.f64.floor(t.bars)) * s.signature_at(to - whole - 1).bar_ticks().to_f64()).to_u64() }
+    let len = end - from
+    if len == 0 { return }
+    if t.kind == "drum drop" {
+        for i in 0..s.tracks.len() { if s.tracks[i].is_midi() && s.tracks[i].synth.kit != 0 { clear_between(mut s, i, from, end) } }
+        return
+    }
+    let riser = t.kind == "riser"
+    // Noise alone for the cymbal, and for the riser with a tone of the harmony it leads to.
+    let sound = SynthParams {
+        wave: 0, unison: 5, detune: 22.0, spread: 0.9, sub: 0.0, level_db: 0.0, noise: if riser { 0.55 } else { 1.0 }, resonance: if riser { 0.35 } else { 0.0 }
+        cutoff_hz: if riser { 400.0 } else { 4500.0 }, filter_mode: if riser { 0 } else { 2 }, filter_octaves: 0.0, key_track: 0.0, lfo_pitch: 0.0
+        amp: Envelope { attack_ms: 5.0, decay_ms: 50.0, sustain: 1.0, release_ms: 40.0 }
+    }
+    let track = noise_track(mut s, if riser { "Riser" } else { "Reverse Cymbal" }, sound) ?? return
+    let root = if harmony_of(s.chord_at(end)) is .Some(h) { h.root } else if s.key is .Some(k) { k.root.to_i32() } else if key_of_notes(s) is .Some(k) { k.root.to_i32() } else { 0 }
+    clear_between(mut s, track, from, end)
+    let c = MidiClip { track, start: from, len, notes: [Note { start: 0, len, pitch: 60 + root.to_u32(), velocity: 100 }] }
+    c.tidy()
+    s.midi_clips.push(c)
+    let top = s.tracks[track].db.to_f64()
+    // Decibels in a line are a swell that grows faster and faster.
+    write_points(mut s, track, Target { kind: VOLUME }, [(from, top - 34.0), (end, top)], end)
+    if riser { write_points(mut s, track, Target.synth(CUTOFF_IX), [(from, 300.0), (end, 12000.0)], end) }
+}

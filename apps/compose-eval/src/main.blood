@@ -1,0 +1,155 @@
+/// `make eval-compose`: see docs/compose.md. `recorded` checks the answers that are kept. The others are for
+/// `scripts/eval-compose.py`, which asks a provider: `list` the cases, what to do `next` for a run and then to have it
+/// `judged`, `table` of the runs, `keep` them as recorded answers, and `show` what an answer wrote.
+/// `song` says what to ask next for a whole song, and `sung` what came of it.
+namespace compose_eval
+
+priv struct Trouble { why: str }
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => () } }
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Trouble } { try { std.sys.Fs.read_text(path)? } catch { _ => fail Trouble { why: "Cannot read $path" } } }
+
+/// The names of a folder's JSON files, without their ending.
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    try { for e in std.sys.Fs.list(dir)? { if e.name.ends_with(".json") && !e.hidden { out.push(e.name[0..e.name.len() - 5].clone()) } } } catch { _ => () }
+    out.sort()
+    out
+}
+
+priv struct Loaded { c: Case, before: Vec<Before> }
+
+priv fn load(dir: str, name: str) -> Loaded needs { std.sys.Fs } fails { Trouble } {
+    let c = try { read_case(name, read_file("$dir/cases/$name.json")?)? } catch { BadCase { why } => fail Trouble { why }, Trouble { why } => fail Trouble { why } }
+    let before: Vec<Before> = []
+    for f in c.from { before.push(try { read_before(f, read_file("$dir/sessions/$f.json")?)? } catch { BadCase { why } => fail Trouble { why }, Trouble { why } => fail Trouble { why } }) }
+    Loaded { c, before }
+}
+
+/// One of those CrimSound knows, by the start of its id, or the file of a person's own.
+priv fn provider_said(name: str) -> daw.Provider needs { std.sys.Fs } fails { Trouble } {
+    if name.ends_with(".json") {
+        let text = read_file(name)?
+        return daw.provider_of(try { daw.read_program(text)? } catch { bad => fail Trouble { why: "$name: ${bad.why}" } }, text)
+    }
+    for p in daw.providers() { if name != "" && p.id.starts_with(name) { return p.clone() } }
+    fail Trouble { why: "No provider is called \"$name\". There are: ${std.text.join([p.id.clone() for p in daw.providers()], ", ")}, or a .json file" }
+}
+
+priv fn read_run(path: str) -> Run needs { std.sys.Fs } fails { Trouble } {
+    let known = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !known { return Run {} }
+    try { std.json.decode<Run>(read_file(path)?)? } catch { Trouble { why } => fail Trouble { why }, _ => fail Trouble { why: "$path is no run" } }
+}
+
+/// What the app does by itself, as an answer.
+priv fn offline(c: Case) -> str { match daw.read_phrase(c.said, "") { .Make { plan } => std.json.encode(plan), _ => "{\"say\": \"I need a model for that.\"}" } }
+
+/// The runs of a case, which are the files NAME.1.json, NAME.2.json and so on.
+priv fn runs_of(dir: str, name: str) -> Vec<Run> needs { std.sys.Fs } fails { Trouble } {
+    let out: Vec<Run> = []
+    for f in names_in(dir) { if f.starts_with("$name.") { out.push(read_run("$dir/$f.json")?) } }
+    out
+}
+
+/// Holds every kept answer to its case, and says what is not as it was kept.
+priv fn recorded(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let rows: Vec<Row> = []
+    let wrong: Vec<str> = []
+    for name in names_in("$dir/cases") {
+        let l = load(dir, name)?
+        let kept = try { std.json.decode<Vec<Kept>>(read_file("$dir/recorded/$name.json")?)? } catch { Trouble { why } => fail Trouble { why: "$why. Every case needs an answer that is kept: see docs/compose.md" }, _ => fail Trouble { why: "recorded/$name.json is not a list of answers" } }
+        let r = Row { name: name.clone(), kind: l.c.kind.clone() }
+        for k in kept {
+            r.runs += 1
+            let bad = std.text.join(judge(l.c, l.before, k.answer), "; ")
+            if (k.fails == "" && bad == "") || (k.fails != "" && bad.contains(k.fails)) { r.good += 1; continue }
+            wrong.push("$name, by ${k.by}: ${if bad == "" { "it passes, though it should fail with \"${k.fails}\"" } else { bad }}")
+        }
+        rows.push(r)
+    }
+    let (good, all) = (sum_of(rows, true), sum_of(rows, false))
+    for w in wrong { say("eval-compose: $w") }
+    say("eval-compose: ${rows.len()} cases, $good of $all recorded answers are judged as they should be")
+    wrong.is_empty() && !rows.is_empty()
+}
+
+priv fn sum_of(rows: Vec<Row>, good: bool) -> u64 {
+    let n: u64 = 0
+    for r in rows { n += if good { r.good } else { r.runs } }
+    n
+}
+
+/// The argument of a place, or "".
+priv fn arg(a: Vec<str>, i: u64) -> str { if i < a.len() { a[i].clone() } else { "" } }
+
+priv fn work(a: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let dir = arg(a, 1)
+    match arg(a, 0) {
+        "recorded" => return recorded(dir)?
+        "list" => for name in names_in("$dir/cases") { let _ = load(dir, name)?; say(name) }
+        "next" => {
+            let l = load(dir, arg(a, 2))?
+            let p = provider_said(arg(a, 3))?
+            let step = if p.wire == .Offline { Step { r#do: "done" } } else { next_step(p, arg(a, 4), arg(a, 5), l.c.request(l.before), read_run(arg(a, 6))?) }
+            say(std.json.encode(step))
+        }
+        "judged" => {
+            let l = load(dir, arg(a, 2))?
+            let p = provider_said(arg(a, 3))?
+            let text = try { answer_in(p, read_run(arg(a, 6))?)? } catch { Trouble { why } => fail Trouble { why }, _ => "" }
+            say(std.json.encode(judge_step(p, arg(a, 4), arg(a, 5), l.c, l.before, text)))
+        }
+        "table" => {
+            let p = provider_said(arg(a, 2))?
+            let rows: Vec<Row> = []
+            for name in names_in("$dir/cases") {
+                let l = load(dir, name)?
+                let runs: Vec<Run> = if p.wire == .Offline { [Run { tries: [Try { ok: true, out: offline(l.c) }] }] } else { runs_of(arg(a, 3), name)? }
+                if runs.is_empty() { continue }
+                // "No model" has no text to be read, so it is taken for a program that writes its answer.
+                let reader = if p.wire == .Offline { daw.provider_of(daw.ProgramFile { id: "offline", name: "No model", program: "-", args: [] }, "") } else { p.clone() }
+                rows.push(row_of(name, l.c, l.before, reader, runs))
+            }
+            say(table_of(rows))
+        }
+        "keep" => {
+            let p = provider_said(arg(a, 2))?
+            for name in names_in("$dir/cases") {
+                let l = load(dir, name)?
+                for run in runs_of(arg(a, 3), name)? {
+                    let text = try { answer_in(p, run)? } catch { _ => continue }
+                    if !judge(l.c, l.before, text).is_empty() { continue }
+                    let kept: Vec<Kept> = [Kept { by: "${p.name}${if arg(a, 4) != "" { ", ${arg(a, 4)}" } else if p.model != "" { ", ${p.model}" } else { "" }}", answer: text }]
+                    try { std.sys.write_text("$dir/recorded/$name.json", "${std.json.format_pretty(std.json.encode(kept))?}\n")? } catch { _ => fail Trouble { why: "Cannot write recorded/$name.json" } }
+                    break
+                }
+            }
+        }
+        "show" => {
+            let l = load(dir, arg(a, 2))?
+            let text = try { answer_in(provider_said(arg(a, 3))?, read_run(arg(a, 4))?)? } catch { Trouble { why } => fail Trouble { why }, daw.NoAnswer { why } => fail Trouble { why } }
+            say(text)
+            let o = try { outcome_of(l.before, l.c.here, text)? } catch { bad => fail Trouble { why: bad.why } }
+            say(daw.describe_project(o.after, daw.Now {}))
+            for i in 0..o.after.tracks.len() { if daw.last_bar(o.after, i) > 0 { say(daw.describe_notes(o.after, i, 1, daw.last_bar(o.after, i))) } }
+            for bad in judge(l.c, l.before, text) { say("Wrong: $bad") }
+        }
+        "song" | "sung" => {
+            let p = provider_said(arg(a, 1))?
+            let f = try { std.json.decode<SongTries>(read_file(arg(a, 4))?)? } catch { Trouble { why } => fail Trouble { why }, _ => fail Trouble { why: "${arg(a, 4)} is no song" } }
+            let so = song_so_far(p, arg(a, 2), arg(a, 3), f)
+            if arg(a, 0) == "song" { say(std.json.encode(so.ask)) } else { say(song_table(so)) }
+        }
+        _ => fail Trouble { why: "recorded DIR | list DIR | next DIR CASE PROVIDER MODEL URL RUN | judged DIR CASE PROVIDER MODEL URL RUN | table DIR PROVIDER RUNS | keep DIR PROVIDER RUNS MODEL | show DIR CASE PROVIDER RUN | song PROVIDER MODEL URL FILE | sung PROVIDER MODEL URL FILE" }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { work(std.os.args())? } catch { Trouble { why } => { std.sys.Stdio.eprintln("eval-compose: $why"); false } }
+        if ok { 0 } else { 1 }
+    }
+}

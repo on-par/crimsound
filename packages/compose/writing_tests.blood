@@ -1,0 +1,104 @@
+namespace daw
+
+priv fn tiny_song() -> Outline fails { BadPlan } {
+    read_outline(r#"{"title": "Tiny", "key": "C major", "tempo": 120, "tracks": [{"track": "Drums", "instrument": "Studio Kit"}, {"track": "Keys", "instrument": "Grand Piano"}], "sections": [
+        {"name": "Verse", "bars": 2, "energy": 2, "plays": ["Keys"], "chords": "C | F"}, {"name": "Chorus", "bars": 2, "energy": 5, "plays": ["Keys", "Drums"], "chords": "G | C"}]}"#)?.outline
+}
+
+/// Answers as a provider would, by what the request asks for. The keys of the chorus are higher.
+priv fn script(request: str) -> str {
+    if request.contains("Write \"Verse\"") { return r#"{"parts": [{"track": "Keys", "bar": 1, "bars": 2, "follow": "chords", "feel": "loose"}]}"# }
+    if request.contains("Write \"Chorus\"") { return r#"{"parts": [{"track": "Keys", "bar": 3, "bars": 2, "follow": "chords", "octave": 5}, {"track": "Drums", "bar": 3, "bars": 1, "repeat": 2, "beat": "pop", "vary": 1}]}"# }
+    if request.contains("\"transitions\" alone") { return r#"{"transitions": [{"kind": "riser", "bar": 3}]}"# }
+    r#"{"parts": [{"track": "Keys", "volume": -9}, {"track": "Drums", "volume": -6}]}"#
+}
+
+priv struct Played { s: Session, asked: Vec<str> = [], rests: str = "", came: Vec<str> = [] }
+
+/// Drives a song as the app does. Every answer whose place is in `bad` is no plan, and in `dead` there is none. It stops
+/// after `most` requests.
+priv fn drive(s: Session, bad: Vec<u64>, dead: Vec<u64>, most: u64, limit: u64 = 0) -> Played {
+    let p = Played { s: s.clone() }
+    let r = SongRun { most_requests: limit }
+    while p.asked.len() < most || p.asked.len() == 0 && most > 0 {
+        match r.next(p.s, 0) {
+            .Finished => { p.came.push("finished"); break }
+            .Rest { why } => { p.rests = why.clone(); break }
+            .Write { song, plan } => { let _ = plan_session(mut p.s, plan, song.from); p.s.song = .Some(song.clone()) }
+            .Ask { request } => {
+                let n = p.asked.len()
+                p.asked.push(request.clone())
+                r.requests += 1
+                match r.take(p.s, if bad.contains(n) { "I would rather not." } else { script(request) }, if dead.contains(n) { "Nobody is there." } else { "" }) {
+                    .Write { song, plan } => { let _ = plan_session(mut p.s, plan, song.from); p.s.song = .Some(song.clone()); p.came.push("wrote") }
+                    .Again => p.came.push("again")
+                    .Skip { song } => { p.s.song = .Some(song.clone()); p.came.push("skipped") }
+                    .Rest { song, why } => { p.s.song = .Some(song.clone()); p.rests = why.clone(); break }
+                }
+            }
+        }
+    }
+    p
+}
+
+priv fn agreed() -> Session fails { BadPlan } {
+    let s = Session.new()
+    s.song = .Some(song_begun(s, "a tiny song", tiny_song()?))
+    s
+}
+
+test "a song is written step by step, each told of what was written before it" {
+    let p = drive(agreed()?, [], [], 20)
+    assert p.came == ["wrote", "wrote", "wrote", "wrote", "finished"] && p.asked.len() == 4
+    assert p.asked[0].contains("Write \"Verse\", bars 1-2") && !p.asked[0].contains("follows the chords in style")
+    assert p.asked[1].contains("Write \"Chorus\", bars 3-4") && p.asked[1].contains("follows the chords in style") && p.asked[1].contains("Written.")
+    assert p.asked[2].contains("\"transitions\" alone") && p.asked[3].contains("rough mix")
+    let names: Vec<str> = [t.name.clone() for t in p.s.tracks]
+    assert names.contains("Riser") && names.contains("Drums") && p.s.midi_clips.len() == 4
+    let w = p.s.song.clone() ?? fail BadPlan { why: "no song" }
+    assert w.next().is_none() && w.written() == 2 && w.skipped() == ""
+    assert song_done_said(w, SongRun { requests: 4 }, 65_000) == "\"Tiny\" is written: 2 of 2 sections, 0:08, in 4 requests and 1:05."
+}
+
+test "a step that fails is asked for once more with the reason, and then skipped and named" {
+    let once = drive(agreed()?, [1], [], 20)
+    assert once.came == ["wrote", "again", "wrote", "wrote", "wrote", "finished"] && once.asked[2].starts_with(once.asked[1]) && once.asked[2].contains("could not be used: There is no JSON object") && once.asked[2].contains("I would rather not.")
+    // The song is none the worse for it.
+    assert project_of(once.s).version == PROJECT_VERSION && std.json.encode(project_of(once.s)) == std.json.encode(project_of(drive(agreed()?, [], [], 20).s))
+    let twice = drive(agreed()?, [], [1, 2], 20)
+    assert twice.came == ["wrote", "again", "skipped", "wrote", "wrote", "finished"] && twice.asked[2] == twice.asked[1]
+    let w = twice.s.song.clone() ?? fail BadPlan { why: "no song" }
+    assert w.skipped() == "Skipped: Chorus (Nobody is there.)" && w.written() == 1
+}
+
+test "a provider that fails step after step is not asked for the rest of the song" {
+    let p = drive(agreed()?, [], [0, 1, 2, 3, 4, 5], 20)
+    assert p.asked.len() == 4 && p.rests.contains("Two steps in a row") && p.rests.contains("Nobody is there.")
+    // Both are still to be done.
+    let w = p.s.song.clone() ?? fail BadPlan { why: "no song" }
+    assert w.next() == .Some(1) && w.skipped() == ""
+}
+
+test "stopping and going on gives the same song as running through" {
+    let whole = std.json.encode(project_of(drive(agreed()?, [], [], 20).s))
+    for stop in 1..4u64 {
+        let half = drive(agreed()?, [], [], stop).s
+        // Closed and opened in between.
+        let file = try { read_project(std.json.encode(project_of(half)))? } catch { _ => fail BadPlan { why: "it does not open" } }
+        let again = half.clone()
+        again.song = file.song.clone()
+        assert std.json.encode(project_of(drive(again, [], [], 20).s)) == whole
+    }
+}
+
+test "a song keeps to its budget, and is not written on without its outline" {
+    let p = drive(agreed()?, [], [], 20, 2)
+    assert p.asked.len() == 2 && p.rests.contains("2 requests")
+    let r = SongRun { most_ms: 60_000, since_ms: 1000 }
+    let begun = drive(agreed()?, [], [], 1).s
+    assert match r.next(begun, 61_000) { .Rest { why } => why.contains("1 minutes"), _ => false }
+    assert match r.next(begun, 60_999) { .Ask { .. } => true, _ => false }
+    begun.song = .None
+    assert match r.next(begun, 2000) { .Rest { why } => why == SONG_GONE, _ => false }
+    assert match r.take(begun, script("Write \"Chorus\""), "") { .Rest { .. } => true, _ => false }
+}

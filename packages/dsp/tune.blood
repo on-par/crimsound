@@ -150,7 +150,7 @@ priv fn follow_pitch(mut s: TuneState, p: TuneParams, line: [f32]) {
     let period = find_period(s, line)
     if period > 0.0 {
         s.period = period
-        s.pitch = 69.0 + 12.0 * std.f32.log2(SAMPLE_RATE.to_f32() / period / 440.0)
+        s.pitch = pitch_of_period(period)
         s.unsure = 0
         s.held = p.note_for(s.pitch, s.held)
         s.want = (s.held - s.pitch) * p.amount
@@ -178,6 +178,27 @@ priv fn tune_read(s: TuneState, line: [f32], back: f32, side: u64) -> f32 {
     x + 0.5 * part * (y - before + part * (2.0 * before - 5.0 * x + 4.0 * y - after + part * (3.0 * (x - y) + after - before)))
 }
 
+/// Writes a frame down for `find_period`.
+@inline
+priv fn take_in(mut s: TuneState, mut line: [f32], x: f32, y: f32) {
+    let at = (s.at & (TUNE_RING - 1)) * 2
+    line[at] = x
+    line[at + 1] = y
+    // Two gentle low-passes at about 1.5 kHz keep hiss and what lies above the coarse rate out of the search.
+    s.low_a += (x + y - s.low_a) * 0.18
+    s.low_b += (s.low_a - s.low_b) * 0.18
+    s.at += 1
+    if s.at % COARSER == 0 { line[TUNE_RING * 2 + ((s.at / COARSER - 1) & (COARSE_RING - 1))] = s.low_b }
+}
+
+/// Only listens, for `pitch_heard`. `line` holds `TUNE_LEN` floats of its own.
+pub fn pitch_tap(mut s: TuneState, mut line: [f32], l: [f32], r: [f32]) { for i in 0..l.len() { take_in(mut s, mut line, l[i], r[i]) } }
+
+/// The note that sounded last, or 0 if there was no single one.
+pub fn pitch_heard(s: TuneState, line: [f32]) -> f32 { let period = find_period(s, line); if period > 0.0 { pitch_of_period(period) } else { 0.0 } }
+
+priv fn pitch_of_period(period: f32) -> f32 { 69.0 + 12.0 * std.f32.log2(SAMPLE_RATE.to_f32() / period / 440.0) }
+
 /// Tunes a block in place. `line` holds `TUNE_LEN` floats of its own.
 ///
 /// Switching it on fades the sound out and, once there is audio as late as it should be, in again. A project that starts
@@ -191,14 +212,7 @@ pub fn run_tune(mut s: TuneState, p: TuneParams, mut line: [f32], mut l: [f32], 
     let step: f32 = if p.on { 1.0 / LAG } else { -1.0 / LAG }
     let rate = glide(p.speed_ms)
     for i in 0..l.len() {
-        let at = (s.at & (TUNE_RING - 1)) * 2
-        line[at] = l[i]
-        line[at + 1] = r[i]
-        // Two gentle low-passes at about 1.5 kHz keep hiss and what lies above the coarse rate out of the search.
-        s.low_a += (l[i] + r[i] - s.low_a) * 0.18
-        s.low_b += (s.low_a - s.low_b) * 0.18
-        s.at += 1
-        if s.at % COARSER == 0 { line[TUNE_RING * 2 + ((s.at / COARSER - 1) & (COARSE_RING - 1))] = s.low_b }
+        take_in(mut s, mut line, l[i], r[i])
         if s.at % HOP == 0 { follow_pitch(mut s, p, line) }
         s.shift = approach(s.shift, s.want, rate, 0.0001)
         let slip = if s.shift == 0.0 { 0.0 } else { 1.0 - std.f32.exp(s.shift * 0.057762265) }

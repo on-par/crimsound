@@ -90,12 +90,45 @@ FolderResult folder_fetch(NSURL *folder, NSString *file, NSFileCoordinator *coor
     return refused && !is_absent(refused) ? FolderFailed : result;
 }
 
-BOOL folder_copy(NSURL *folder, NSData *text, NSArray<NSString *> *names, NSURL *to, NSError **error) {
+BOOL folder_keep(NSURL *folder, NSURL *take, NSError **error) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    if (!is_there(folder)) { give(error, [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil]); return NO; }
+    NSURL *audio = [folder URLByAppendingPathComponent:@"audio" isDirectory:YES];
+    if (!is_there(audio) && ![files createDirectoryAtURL:audio withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    __block BOOL done = NO;
+    __block NSError *problem = nil;
+    NSError *refused = nil;
+    [[NSFileCoordinator new] coordinateWritingItemAtURL:[audio URLByAppendingPathComponent:take.lastPathComponent isDirectory:NO] options:0 error:&refused byAccessor:^(NSURL *url) {
+        NSError *e = nil;
+        if (is_there(url)) {
+            // From a time when the app was ended before the recording could be removed here.
+            done = [files contentsEqualAtPath:url.path andPath:take.path];
+            if (!done) problem = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteFileExistsError userInfo:nil];
+            return;
+        }
+        NSURL *aside = [files URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:url create:YES error:&e];
+        NSURL *whole = [aside URLByAppendingPathComponent:take.lastPathComponent isDirectory:NO];
+        done = aside && [files copyItemAtURL:take toURL:whole error:&e] && [files moveItemAtURL:whole toURL:url error:&e];
+        if (aside) [files removeItemAtURL:aside error:NULL];
+        problem = e;
+    }];
+    if (done) [files removeItemAtURL:take error:NULL];
+    else give(error, problem ?: refused);
+    return done;
+}
+
+BOOL folder_copy(NSURL *folder, NSURL *takes, NSData *text, NSArray<NSString *> *names, NSURL *to, NSError **error) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *audio = [to URLByAppendingPathComponent:@"audio" isDirectory:YES];
     BOOL done = [files createDirectoryAtURL:audio withIntermediateDirectories:YES attributes:nil error:error];
-    for (NSString *name in folder ? names : @[]) {
+    for (NSString *name in names) {
         if (!done) break;
+        NSURL *take = name.length ? [takes URLByAppendingPathComponent:name isDirectory:NO] : nil;
+        if (take && is_there(take)) {
+            done = [files copyItemAtURL:take toURL:[audio URLByAppendingPathComponent:name isDirectory:NO] error:error];
+            continue;
+        }
+        if (!folder) continue;
         NSError *problem = nil;
         FolderResult got = folder_fetch(folder, name, [NSFileCoordinator new], &problem);
         if (got == FolderMissing) continue;

@@ -17,10 +17,22 @@ pub enum MixerMsg {
     /// Puts out a strip's clip light.
     ResetClip { bus: u64 }
     AutoResetLoudness
+    /// Hears the reference instead of the mix, or the mix again.
+    ToggleReference
+    ChooseReference
+    RemoveReference
+    /// Puts the reference's frame `shift` at the beginning of the timeline.
+    ShiftReference { shift: i64 }
     /// Points the inspector and the rack at another bus.
     Inspect { bus: u64 }
+    /// The same, and pages the mixer to its strip.
+    FindStrip { bus: u64 }
     /// The output device by name, or "" for the default, and its channel for the left side.
     ChooseOutput { name: str, left: u32 }
+    /// How many samples the output device takes at a time, or 0 for its own number.
+    ChooseFrames { frames: u32 }
+    /// How many cores work out the mix, or 0 for as many as there are fast ones.
+    ChooseCores { cores: u32 }
     /// Pages the mixer by this many strips.
     PageMixer { by: i64 }
 }
@@ -63,7 +75,7 @@ pub fn set_control(mut s: State, bus: u64, target: Target, height: f32) needs { 
 /// True for messages that change nothing undo covers, or see to it themselves.
 pub fn MixerMsg.aside(m: MixerMsg) -> bool {
     match m {
-        .ResetLoudness | .ResetClip { .. } | .AutoResetLoudness | .ChooseOutput { .. } | .PageMixer { .. } => true
+        .ResetLoudness | .ResetClip { .. } | .AutoResetLoudness | .ChooseOutput { .. } | .ChooseFrames { .. } | .ChooseCores { .. } | .PageMixer { .. } | .ToggleReference | .ChooseReference | .RemoveReference | .ShiftReference { .. } => true
         _ => false
     }
 }
@@ -103,8 +115,15 @@ pub fn update_mixer(mut s: State, move m: MixerMsg) needs { Audio, std.sys.Fs, s
         .ResetLoudness => Audio.reset_loudness()
         .ResetClip { bus } => s.meters[bus].clipped = false
         .AutoResetLoudness => s.session.loudness_auto = !s.session.loudness_auto
+        .ToggleReference => toggle_reference(mut s)
+        .ChooseReference => { s.compare.choosing = true; Audio.app_choose_audio() }
+        .RemoveReference => { s.session.reference = .None; s.compare = Compare {}; sync_reference(s) }
+        .ShiftReference { shift } => { if s.session.reference.clone() is .Some(r) { s.session.reference = .Some(Reference { shift, ..r }) }; sync_reference(s) }
         .Inspect { bus } => s.focus = bus
+        .FindStrip { bus } => { s.focus = bus; if bus < s.session.tracks.len() || is_group(bus) { reveal_in_mixer(mut s, bus) } }
         .ChooseOutput { name, left } => choose_output(mut s, name, left)
+        .ChooseFrames { frames } => choose_frames(mut s, frames)
+        .ChooseCores { cores } => choose_cores(mut s, cores)
         .PageMixer { by } => {
             let most = (s.desk().len() - s.strips_shown()).to_i64()
             s.first_strip = std.num.clamp(s.first_strip.to_i64() + by, 0, most).to_u64()

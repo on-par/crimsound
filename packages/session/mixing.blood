@@ -1,0 +1,155 @@
+/// Writing what a mixer changed into a project's text, for an app that edits a project without knowing all of it.
+///
+/// Only the settings that differ get a new value, each in its own place, and every other byte stays. So the text keeps
+/// what this code does not know or cannot use: how an app edits the project, plugins of another system, fields added
+/// by others.
+namespace daw
+
+/// What a mixer sets of a strip, under the names it has in the file.
+@derive(std.Json)
+priv struct StripMix { db: f32, pan: f32, mute: bool, solo: bool, sends: Vec<SendFile>, fx: FxParams, synth: SynthParams }
+
+/// The same for the master, whose settings lie in the project itself.
+@derive(std.Json)
+priv struct MasterMix { master_db: f32, master_pan: f32, master_fx: FxParams, limiter: LimiterParams }
+
+/// A rack in the present form, for a strip whose file still has the old one.
+@derive(std.Json)
+priv struct StripRack { fx: FxParams, rack: u32, autos: Vec<AutoFile> }
+@derive(std.Json)
+priv struct MasterRack { master_fx: FxParams, master_rack: u32, master_autos: Vec<AutoFile> }
+
+/// `text` stands in the place of the bytes from `from` to `to`.
+priv struct Splice { from: u64, to: u64, text: str }
+
+/// The text of a project whose strip `bus` is set as `now` is, and with `limiter` if that is the master. `text` is one
+/// that `read_project` accepts and has the strip. Of `now` only what a mixer sets counts.
+pub fn with_strip(text: str, bus: u64, now: Track, limiter: LimiterParams) -> str fails { std.Malformed, std.json.Bad, Newer } {
+    let p = read_project(text)?
+    let s = session_of(p)
+    if !s.buses().contains(bus) { fail std.Malformed { at: 0 } }
+    let (was_text, now_text) = (mix_text(s.strip(bus), bus, s.limiter), mix_text(now, bus, limiter))
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let place = strip_place(root, bus)?
+    let splices: Vec<Splice> = []
+    differences(place, std.json.Cursor.new(std.bytes.of_str(was_text)), std.json.Cursor.new(std.bytes.of_str(now_text)), mut splices)?
+
+    let want = move s
+    let new_rack = std.json.encode(want.strip(bus).fx) != std.json.encode(now.fx)
+    want.set_mix(bus, now, limiter)
+    // The numbers of an old rack mean something else, so it is written anew as a whole.
+    if new_rack && rack_form(p, bus) < RACK_FORM {
+        let key = if bus == MASTER_BUS { "master_fx" } else { "fx" }
+        let old_fx = place.get_field(key)?
+        if old_fx is .Some(at) { splices.retain { x => x.from < at.offset() || x.from >= at.offset() + (at.raw() ?? []).len() } }
+        else { splices.retain { x => !x.text.starts_with("\"$key\":") } }
+        let renewed = rack_text(want.strip(bus), bus)
+        differences(place, std.json.Cursor.new(std.bytes.of_str("{}")), std.json.Cursor.new(std.bytes.of_str(renewed)), mut splices)?
+    }
+    // Before version 7 the number also says how to read the rest.
+    let needs = project_of(want).version
+    if p.version >= PLAIN_VERSION && needs > p.version { replace_value(root.field("version")?, "$needs", mut splices)? }
+
+    let out = spliced(text, splices)
+    // A file made by hand may have a name twice. Then the one that was changed could be the one that does not count.
+    if write_project(project_of(session_of(read_project(out)?))) != write_project(project_of(want)) { fail std.Malformed { at: place.offset() } }
+    out
+}
+
+priv fn send_files(sends: Vec<Send>) -> Vec<SendFile> { [SendFile { db: x.db, pre: x.pre } for x in sends] }
+
+priv fn mix_text(t: Track, bus: u64, limiter: LimiterParams) -> str {
+    if bus == MASTER_BUS { return std.json.encode(MasterMix { master_db: t.db, master_pan: t.pan, master_fx: t.fx, limiter }) }
+    std.json.encode(StripMix { db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends: send_files(t.sends), fx: t.fx, synth: t.synth })
+}
+
+priv fn rack_text(t: Track, bus: u64) -> str {
+    let f = track_file(t)
+    if bus == MASTER_BUS { std.json.encode(MasterRack { master_fx: f.fx, master_rack: RACK_FORM, master_autos: f.autos.clone() }) }
+        else { std.json.encode(StripRack { fx: f.fx, rack: RACK_FORM, autos: f.autos.clone() }) }
+}
+
+priv fn rack_form(p: ProjectFile, bus: u64) -> u32 {
+    if bus == MASTER_BUS { p.master_rack } else if bus >= GROUP_BUS { p.groups[bus - GROUP_BUS].rack } else if bus >= AUX_BUS { p.auxes[bus - AUX_BUS].rack } else { p.tracks[bus].rack }
+}
+
+/// Takes over what a mixer sets.
+pub fn Session.set_mix(mut s: Session, bus: u64, now: Track, limiter: LimiterParams) {
+    if bus == MASTER_BUS { s.limiter = limiter; set_strip(mut s.master, now) }
+    else if bus >= GROUP_BUS { set_strip(mut s.groups[bus - GROUP_BUS], now) }
+    else if bus >= AUX_BUS { set_strip(mut s.auxes[bus - AUX_BUS], now) }
+    else { set_strip(mut s.tracks[bus], now) }
+}
+
+priv fn set_strip(mut t: Track, now: Track) {
+    t.db = now.db
+    t.pan = now.pan
+    t.mute = now.mute
+    t.solo = now.solo
+    t.sends = now.sends.clone()
+    t.fx = now.fx
+    t.synth = now.synth
+}
+
+priv fn strip_place(root: std.json.Cursor, bus: u64) -> std.json.Cursor fails { std.json.Bad } {
+    if bus == MASTER_BUS { return root }
+    if bus >= GROUP_BUS { return root.field("groups")?.index(bus - GROUP_BUS)? }
+    if bus >= AUX_BUS { return root.field("auxes")?.index(bus - AUX_BUS)? }
+    root.field("tracks")?.index(bus)?
+}
+
+/// Finds where `raw` has to change so that all of `now` that is not as in `was` holds there. Both of these are objects
+/// that this code wrote, with the same names in both or none in `was`.
+priv fn differences(raw: std.json.Cursor, was: std.json.Cursor, now: std.json.Cursor, mut out: Vec<Splice>) fails { std.json.Bad } {
+    let fields = now
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let new = std.text.from_utf8_lossy(f.value.raw()?)
+        let old = was.get_field(key)?
+        if old is .Some(o) { if std.text.from_utf8_lossy(o.raw()?) == new { continue } }
+        let there = raw.get_field(key)?
+        if there is .Some(t) {
+            if old is .Some(o) {
+                if t.kind()? == .Object && f.value.kind()? == .Object { differences(t, o, f.value, mut out)?; continue }
+                if t.kind()? == .Array && f.value.kind()? == .Array && count(t)? == count(f.value)? && count(o)? == count(t)? {
+                    // Sends, one by one.
+                    for i in 0..count(t)? { differences(t.index(i)?, o.index(i)?, f.value.index(i)?, mut out)? }
+                    continue
+                }
+            }
+            replace_value(t, new, mut out)?
+        } else {
+            let first = raw.offset() + 1
+            let empty = count(raw)? == 0
+            out.push(Splice { from: first, to: first, text: "\"$key\":$new${if empty { "" } else { "," }}" })
+        }
+    }
+}
+
+/// How many fields an object has, or elements an array.
+priv fn count(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let n: u64 = 0
+    let all = c
+    if c.kind()? == .Object { while all.next_field()? is .Some(_) { n += 1 } } else { while all.next_elem()? is .Some(_) { n += 1 } }
+    n
+}
+
+priv fn replace_value(at: std.json.Cursor, text: str, mut out: Vec<Splice>) fails { std.json.Bad } {
+    out.push(Splice { from: at.offset(), to: at.offset() + at.raw()?.len(), text: text.clone() })
+}
+
+/// Those that go into the same place stay in their order.
+priv fn spliced(text: str, splices: Vec<Splice>) -> str {
+    let order = [i for i in 0..splices.len()]
+    order.sort_by_key { i => (splices[i].from, i) }
+    let out = ""
+    let at: u64 = 0
+    for i in order {
+        let x = splices[i]
+        out.push(text[at..x.from])
+        out.push(x.text)
+        at = x.to
+    }
+    out.push(text[at..text.len()])
+    out
+}

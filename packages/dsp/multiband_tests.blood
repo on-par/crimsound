@@ -1,0 +1,77 @@
+namespace daw
+
+/// The level of a sine after the rack, against the one before, in dB, once it has settled.
+priv fn passed_db(fx: FxParams, hz: f32, amp: f32, side: f32) -> f32 {
+    let st = StripDsp {}
+    let space: Vec<f32> = []
+    let scope: Vec<f32> = []
+    let step = std.f32.TAU * hz / SAMPLE_RATE.to_f32()
+    let was: f32 = 0.0
+    let now: f32 = 0.0
+    for b in 0..120u64 {
+        let l = [0.0f32; 256]
+        let r = [0.0f32; 256]
+        for i in 0..256u64 {
+            l[i] = amp * std.f32.sin(((b * 256 + i).to_f32() * step) % std.f32.TAU)
+            r[i] = l[i] * side
+        }
+        let before = l
+        dsp_strip(mut st, fx.at_tempo(120.0), mut space, mut l, mut r, mut scope)
+        if b < 60 { continue }
+        for i in 0..256u64 { was += before[i] * before[i]; now += l[i] * l[i] }
+    }
+    10.0 * std.f32.log10(std.f32.max(now, 1e-12) / was)
+}
+
+test "the bands of the multiband compressor sum to what came in" {
+    let fx = FxParams { multi: MultiParams { on: true, low: BandParams { ratio: 1.0 }, low_mid: BandParams { ratio: 1.0 }, high_mid: BandParams { ratio: 1.0 }, high: BandParams { ratio: 1.0 } } }
+    for hz in [50.0f32, 90.0, 120.0, 180.0, 400.0, 1000.0, 1500.0, 4000.0, 6000.0, 9000.0, 15000.0] { assert passed_db(fx, hz, 0.5, 1.0).abs() < 0.1 }
+    // Also with the crossovers as near to each other as they get.
+    fx.multi.low_hz = 300.0
+    fx.multi.mid_hz = 300.0
+    fx.multi.high_hz = 3000.0
+    for hz in [100.0f32, 300.0, 700.0, 3000.0, 8000.0] { assert passed_db(fx, hz, 0.5, 1.0).abs() < 0.1 }
+}
+
+test "each band is turned down and up by itself" {
+    let fx = FxParams { multi: MultiParams { on: true, low: BandParams { threshold_db: -30.0, ratio: 20.0 }, high: BandParams { threshold_db: 0.0, ratio: 1.0, gain_db: 6.0 } } }
+    // Half of full scale is 24 dB over the lowest band's threshold.
+    let low = passed_db(fx, 50.0, 0.5, 1.0)
+    assert low < -19.0 && low > -24.0
+    assert (passed_db(fx, 14000.0, 0.01, 1.0) - 6.0).abs() < 0.5
+    let st = StripDsp {}
+    let space: Vec<f32> = []
+    let scope: Vec<f32> = []
+    let l = [0.5f32; 256]
+    let r = [0.5f32; 256]
+    for _ in 0..40u64 { dsp_strip(mut st, fx.at_tempo(120.0), mut space, mut l, mut r, mut scope); l = [0.5f32; 256]; r = [0.5f32; 256] }
+    assert st.multi.reductions()[0] > 15.0 && st.multi.reductions()[3] == 0.0
+}
+
+test "the width narrows and widens the sides, and leaves none below its frequency" {
+    let wide = FxParams { stereo: StereoParams { on: true, width: 2.0 } }
+    // Only on the left: at twice the width the left is one and a half times as loud, and at none half.
+    assert (passed_db(wide, 1000.0, 0.2, 0.0) - 3.52).abs() < 0.05
+    assert (passed_db(FxParams { stereo: StereoParams { on: true, width: 0.0 } }, 1000.0, 0.2, 0.0) + 6.02).abs() < 0.05
+    let mono = FxParams { stereo: StereoParams { on: true, mono_hz: 200.0 } }
+    assert (passed_db(mono, 40.0, 0.2, 0.0) + 6.02).abs() < 0.1 && passed_db(mono, 3000.0, 0.2, 0.0).abs() < 0.05
+    // What both sides share is never touched.
+    assert passed_db(mono, 40.0, 0.2, 1.0).abs() < 0.01 && passed_db(wide, 1000.0, 0.2, 1.0).abs() < 0.01
+}
+
+test "correlation is 1 for the same on both sides, -1 for the opposite, and 0 for neither" {
+    for (right, want) in [(1.0f32, 1.0f32), (-1.0, -1.0), (0.0, 0.0)] {
+        let tap = LoudnessTap {}
+        let stats = LoudnessStats {}
+        let block = LoudnessBlock {}
+        for b in 0..60u64 {
+            let l = [0.0f32; 480]
+            let r = [0.0f32; 480]
+            for i in 0..480u64 { l[i] = 0.3 * std.f32.sin((b * 480 + i).to_f32() * 0.05); r[i] = l[i] * right }
+            if loudness_tap(mut tap, l, r, mut block) { loudness_add(mut stats, block) }
+        }
+        let now = Loudness {}
+        loudness_read(stats, mut now)
+        assert (now.correlation - want).abs() < 0.001
+    }
+}

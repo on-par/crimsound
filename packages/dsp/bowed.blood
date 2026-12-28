@@ -1,0 +1,123 @@
+namespace daw
+
+priv const BOWED_SECTION: u32 = 9
+pub const VIOLIN: u32 = 12
+
+/// A bow stroke. The phases run at control rate, the body modes at audio rate.
+@repr(C) @derive(Copy)
+priv struct Bow {
+    age: f32 = 0.0
+    speed: f32 = 0.0
+    slide: f32 = 0.0
+    stroke: f32 = 0.0
+    pressure: f32 = 0.0
+    phase: [f32; 7] = [0.0; 7]
+    drift: [f32; 7] = [0.0; 7]
+    modes: [Pole; 4] = [Pole {}; 4]
+    friction: f32 = 0.0
+}
+
+priv fn new_bow(st: SynthState, pitch: u32, velocity: u8, wave: u32) -> Bow {
+    let force = velocity.to_f32() / 127.0
+    let b = Bow { speed: force * 0.95 - 0.38, slide: -0.14, pressure: 1.0 }
+    for u in 0..MAX_UNISON {
+        let seed = scatter((st.played & 0xffff).to_u32() * 8 + u.to_u32())
+        b.phase[u] = (seed & 65535).to_f32() / 65536.0
+        b.drift[u] = (seed >> 16).to_f32() / 65536.0
+    }
+    // Carry the left hand's vibrato across an overlapping change of finger.
+    if wave == VIOLIN {
+        // Alternate bow directions. The return stroke takes a little longer to catch.
+        b.stroke = if (st.played & 1) == 0 { 1.0 } else { -1.0 }
+        b.speed += b.stroke * 0.09
+        for i in 0..SLOTS {
+            if st.voices[i].key == 0 || st.voices[i].order != st.played { continue }
+            let gap = st.voices[i].pitch.to_f32() - pitch.to_f32()
+            if gap.abs() <= 12.0 {
+                b.stroke = st.voices[i].bow.stroke
+                b.slide = std.f32.clamp(gap * 0.17, -0.65, 0.65)
+                b.speed = 7.0
+                b.pressure = 0.16
+                b.phase = st.voices[i].bow.phase
+                b.drift = st.voices[i].bow.drift
+                b.age = st.voices[i].bow.age
+            }
+        }
+    }
+    b
+}
+
+priv fn Bow.advance(mut b: Bow, frames: f32) {
+    b.age = std.f32.min(1.0, b.age + frames / 48000.0)
+    b.slide = ease(b.slide, 0.0, frames / 820.0)
+    b.pressure = ease(b.pressure, 0.0, frames / 1900.0)
+}
+
+/// A slow variation in vibrato rate, depth and intonation, in semitones.
+priv fn Bow.motion(mut b: Bow, u: u64, frames: f32) -> f32 {
+    let turn = frames / 48000.0
+    b.drift[u] = step_phase(b.drift[u], turn * (0.63 + 0.079 * u.to_f32()))
+    let wander = sine(b.drift[u])
+    b.phase[u] = step_phase(b.phase[u], turn * (5.35 + 0.17 * u.to_f32() + 0.38 * wander))
+    let depth = std.f32.clamp((b.age - 0.075) * 4.0, 0.0, 1.0)
+    b.slide + 0.032 * wander + depth * (0.165 + 0.04 * wander) * sine(b.phase[u])
+}
+
+/// Start each desk a little way into the recorded attack, then let it move independently.
+priv fn section_step(mut v: Voice, s: Step) -> Step {
+    let players = s
+    for u in 0..MAX_UNISON {
+        if s.now.left[u] == 0.0 && s.now.right[u] == 0.0 { continue }
+        if v.sample.position[u] == 0.0 {
+            v.sample.position[u] = v.bow.drift[u].to_f64() * std.f64.min(2400.0, v.sample.loop_at.to_f64() * 0.15)
+        }
+        let movement = v.bow.motion(u, s.frames)
+        players.now.tune[u] *= 1.0 + movement * 0.036
+        let wander = sine(v.bow.drift[u])
+        let weight = 1.0 + 0.09 * wander - v.bow.pressure * 0.16 * (1.0 + wander)
+        players.now.left[u] *= weight
+        players.now.right[u] *= weight
+    }
+    v.bow.advance(s.frames)
+    players
+}
+
+/// Band-pass response of a body mode, normalized to unity at resonance.
+@inline
+priv fn violin_body(mut p: Pole, x: f32, g: f32, damping: f32) -> f32 {
+    let band = (p.a + g * (x - p.b)) / (1.0 + g * (g + damping))
+    p.a = 2.0 * band - p.a
+    p.b += 2.0 * g * band
+    band * damping
+}
+
+/// Band-limited bridge pulses. A second, weaker reflection follows at a fraction
+/// of the period determined by bow position. Rosin excites the same body modes.
+priv fn play_violin(mut v: Voice, s: Step, dt: f32, n: u64, mut x: [f32; 16], mut y: [f32; 16]) {
+    let motion = v.bow.motion(0, s.frames)
+    let step = std.f32.min(0.45, dt * (1.0 + motion * 0.05776))
+    let grain = 0.034 + v.bow.pressure * (0.18 + 0.16 * v.force)
+    let contact = 0.115 + 0.012 * v.bow.stroke + 0.021 * sine(v.bow.drift[0]) - 0.038 * v.force
+    let gain = s.was.first
+    let rise = (s.now.first - gain) * s.share
+    for i in 0..n {
+        v.noise = (v.noise.to_u64() * 1664525 + 1013904223 & 0xffff_ffff).to_u32()
+        let hiss = bipolar(v.noise)
+        v.bow.friction += 0.18 * (hiss - v.bow.friction)
+        let t = v.phase[0]
+        let reflected = step_phase(t, contact)
+        let pulse = oscillate(0, t, step, 0.5) - 0.52 * oscillate(0, reflected, step, 0.5)
+        v.phase[0] = step_phase(t, step)
+        let drive = pulse + grain * (hiss - v.bow.friction)
+        // Air cavity, two plate resonances and the broad bridge hill.
+        let air = violin_body(mut v.bow.modes[0], drive, 0.0188, 0.22)
+        let back = violin_body(mut v.bow.modes[1], drive, 0.0301, 0.20)
+        let top = violin_body(mut v.bow.modes[2], drive, 0.0366, 0.17)
+        let bridge = violin_body(mut v.bow.modes[3], drive, 0.181, 0.54)
+        gain += rise
+        let z = gain * (0.42 * drive + 0.53 * air + 0.61 * back + 0.52 * top + (0.48 + 0.55 * v.force) * bridge)
+        x[i & 15] = z
+        y[i & 15] = z
+    }
+    v.bow.advance(s.frames)
+}

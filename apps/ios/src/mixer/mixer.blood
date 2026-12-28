@@ -1,0 +1,276 @@
+/// Mixing the open project on this iPhone. The strips are those of `Player.session`, so a change is heard at once. Once
+/// the finger is lifted it is written into the project's text, where `packages/session` leaves everything else as it was.
+namespace companion
+
+/// What can be undone.
+priv const MOST_STEPS: u64 = 100
+/// A finger has to move so far before it counts, in points.
+priv const GRIP_SLACK: f32 = 6.0
+
+/// A finger on a control. Whether it turns it or scrolls, nobody knows until it has moved a little.
+@derive(Copy)
+priv struct Grip { bus: u64, target: daw.Target, turns: Option<bool> = .None, from: f32 = 0.0, from_dx: f32 = 0.0, dy: f32 = 0.0 }
+
+/// A strip's mix, and the limiter, which belongs to the master. Of `strip` only what a mixer sets counts.
+priv struct Setting { bus: u64, strip: daw.Track, limiter: daw.LimiterParams }
+
+priv struct MixStep { was: Setting, now: Setting }
+
+pub struct Mixer {
+    /// The strip that is shown alone.
+    open: Option<u64> = .None
+    grip: Option<Grip> = .None
+    /// How the strip was before the finger came.
+    before: Option<Setting> = .None
+    undo: Vec<MixStep> = []
+    redo: Vec<MixStep> = []
+    nudge: Nudge = Nudge {}
+}
+
+priv fn App.setting(a: App, bus: u64) -> Setting {
+    let t = a.player.session.strip(bus)
+    // Without the plugins' saved states, which may be large and which nothing here changes.
+    let strip = daw.Track { name: "", kind: t.kind, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends: t.sends.clone(), fx: t.fx, synth: t.synth }
+    Setting { bus, strip, limiter: a.player.session.limiter }
+}
+
+/// Not while another project is about to take this one's place, and would take the change with it.
+pub fn App.can_mix(a: App) -> bool { !(a.files.step is .Opening | .Copying { .. }) && !a.player.session.tracks.is_empty() && a.player.bouncing is .None }
+
+/// Whether a lane moves this control, so that a finger could not.
+pub fn driven(t: daw.Track, target: daw.Target) -> bool {
+    let .Some(i) = t.lane_of(target) else { return false }
+    t.auto_mode != .Off && !t.autos[i].points.is_empty()
+}
+
+/// Where a control stands, from 0 to 1.
+pub fn mix_height(s: daw.Session, bus: u64, target: daw.Target) -> f32 {
+    if target.kind == daw.LIMITER { return daw.limiter_range(target.param).ratio(if target.param == daw.DRIVE_IX { s.limiter.drive_db } else { s.limiter.ceiling_db }) }
+    s.strip(bus).height(target)
+}
+
+/// Sets one, in steps one can see and with a middle that is easy to hit.
+priv fn turn(mut now: Setting, target: daw.Target, height: f32) {
+    let h = std.f32.clamp(height, 0.0, 1.0)
+    if target.kind == daw.LIMITER {
+        let x = tenth(daw.limiter_range(target.param).at(h))
+        if target.param == daw.DRIVE_IX { now.limiter.drive_db = x } else { now.limiter.ceiling_db = x }
+        return
+    }
+    if target.kind == daw.PAN && (h - 0.5).abs() < 0.02 { h = 0.5 }
+    now.strip.set_height(target, h)
+    if target.kind == daw.VOLUME { now.strip.db = tenth(now.strip.db) }
+    if target.kind == daw.PAN { now.strip.pan = std.f32.round(now.strip.pan * 100.0) / 100.0 }
+    if target.kind == daw.SEND && target.param.to_u64() < now.strip.sends.len() { now.strip.sends[target.param.to_u64()].db = tenth(now.strip.sends[target.param.to_u64()].db) }
+}
+
+priv fn tenth(x: f32) -> f32 { std.f32.round(x * 10.0) / 10.0 }
+
+/// To the ear and on screen, not into the text yet.
+priv fn App.put(mut a: App, x: Setting) {
+    a.player.set_mix(x.bus, x.strip, x.limiter)
+    if x.bus < daw.AUX_BUS {
+        a.with_timeline { mut t =>
+            t.project.tracks[x.bus].mute = x.strip.mute
+            t.project.tracks[x.bus].solo = x.strip.solo
+        }
+    }
+}
+
+/// Writes how a strip is now into the project's text. If that cannot be done safely, it goes back to how it `was`.
+priv fn App.write_mix(mut a: App, bus: u64, was: Setting) -> bool {
+    let now = a.setting(bus)
+    let text = try { daw.with_strip(a.files.text, bus, now.strip, now.limiter)? } catch { _ => {
+        a.put(was)
+        a.files.tell("The mix was not changed", "This project.json is written in a way this app cannot change safely.")
+        return false
+    } }
+    if text == a.files.text { return false }
+    a.files.text = move text
+    a.files.note_edits()
+    true
+}
+
+priv fn App.commit(mut a: App, move was: Setting) {
+    let bus = was.bus
+    if !a.write_mix(bus, was) { return }
+    let now = a.setting(bus)
+    a.mixer.redo.clear()
+    a.mixer.undo.push(MixStep { was, now })
+    if a.mixer.undo.len() > MOST_STEPS { let _ = try { a.mixer.undo.remove(0)? } catch { std.NotFound {} => return } }
+}
+
+/// Changes a strip in one go.
+priv fn App.change(mut a: App, bus: u64, how: |mut Setting| -> ()) {
+    if !a.can_mix() || !a.player.session.buses().contains(bus) { return }
+    let was = a.setting(bus)
+    let now = was.clone()
+    how(mut now)
+    a.put(now)
+    a.commit(move was)
+}
+
+pub fn App.switch_unit(mut a: App, bus: u64, unit: Unit) { a.change(bus) { mut x => flip(mut x, unit) } }
+
+priv fn flip(mut x: Setting, unit: Unit) {
+    let fx = x.strip.fx
+    match unit {
+        .Mute => x.strip.mute = !x.strip.mute
+        .Solo => x.strip.solo = !x.strip.solo
+        .Eq => fx.eq.on = !fx.eq.on
+        // It belongs to the EQ and does nothing without it.
+        .LowCut => { fx.cut.slope = if fx.cut.slope == 0 { 1 } else { 0 }; if fx.cut.slope != 0 { fx.eq.on = true } }
+        .Comp => fx.comp.on = !fx.comp.on
+        .Delay => fx.delay.on = !fx.delay.on
+        .Reverb => fx.reverb.on = !fx.reverb.on
+        .Tune => fx.tune.on = !fx.tune.on
+        .Amp => fx.amp.on = !fx.amp.on
+        .Limiter => x.limiter.on = !x.limiter.on
+    }
+    x.strip.fx = fx
+}
+
+pub fn unit_on(s: daw.Session, bus: u64, unit: Unit) -> bool {
+    let t = s.strip(bus)
+    match unit {
+        .Mute => t.mute, .Solo => t.solo, .Eq => t.fx.eq.on, .LowCut => t.fx.eq.on && t.fx.cut.slope != 0, .Comp => t.fx.comp.on
+        .Delay => t.fx.delay.on, .Reverb => t.fx.reverb.on, .Tune => t.fx.tune.on, .Amp => t.fx.amp.on, .Limiter => s.limiter.on
+    }
+}
+
+/// One further in a list of `n`, around its ends. Whatever is not in the list comes before its first.
+priv fn around(at: Option<u64>, by: i32, n: u64) -> u64 {
+    let .Some(i) = at else { return if by < 0 { n - 1 } else { 0 } }
+    if by < 0 { (i + n - 1) % n } else { (i + 1) % n }
+}
+
+/// The factory sounds in the order they are offered, family by family.
+priv fn sounds() -> Vec<u64> {
+    let all: Vec<u64> = []
+    for f in daw.FAMILIES { for i in f.presets() { all.push(i) } }
+    all
+}
+
+priv fn choose(mut x: Setting, choice: Choice, by: i32) {
+    let fx = x.strip.fx
+    match choice {
+        .Instrument => {
+            let all = sounds()
+            let at: Option<u64> = if x.strip.synth.preset() is .Some(p) { all.find_index { i => i == p } } else { .None }
+            x.strip.synth = daw.preset(all[around(at, by, all.len())])
+        }
+        .EqPreset => fx = fx.with_eq_preset(around(fx.eq_preset(), by, daw.EQ_PRESETS))
+        .ReverbKind => fx = fx.with_reverb(around(.Some(fx.room.kind.to_u64()), by, daw.REVERBS.to_u64()).to_u32())
+        .DelayNote => {
+            // Both sides, as one control has to do here. 0 is a time in milliseconds.
+            let note = around(.Some(fx.echo.sync_l.to_u64()), by, daw.NOTES.to_u64() + 1).to_u32()
+            fx.echo.sync_l = note
+            fx.echo.sync_r = note
+        }
+        .TuneKey => fx.tune.key = around(.Some(fx.tune.key.to_u64()), by, 12).to_u32()
+        .TuneScale => fx.tune.scale = around(.Some(fx.tune.scale.to_u64()), by, daw.MINOR.to_u64() + 1).to_u32()
+        .AmpVoice => fx.amp.voice = around(.Some(fx.amp.voice.to_u64()), by, daw.AMP_BASS.to_u64() + 1).to_u32()
+    }
+    x.strip.fx = fx
+}
+
+pub fn choice_text(t: daw.Track, choice: Choice) -> str {
+    match choice {
+        .Instrument => if t.synth.preset() is .Some(p) { daw.preset_name(p) } else { "Own sound" }
+        .EqPreset => if t.fx.eq_preset() is .Some(p) { daw.eq_preset_name(p) } else { "Own curve" }
+        .ReverbKind => daw.reverb_name(t.fx.room.kind)
+        .DelayNote => daw.note_name(t.fx.echo.sync_l)
+        .TuneKey => daw.key_name(t.fx.tune.key)
+        .TuneScale => daw.tune_scale_name(t.fx.tune.scale)
+        .AmpVoice => daw.amp_voice_name(t.fx.amp.voice)
+    }
+}
+
+pub fn update_mixer(mut a: App, move msg: MixerMsg) {
+    match move msg {
+        .Open { bus } => if a.player.session.buses().contains(bus) { a.mixer.open = .Some(bus); a.let_go() }
+        .Close => { a.mixer.open = .None; a.let_go() }
+        .Drag { bus, target, ev, w } => a.drag(bus, target, ev, w)
+        .Set { bus, target, height } => if a.can_mix() && a.player.session.buses().contains(bus) && !driven(a.player.session.strip(bus), target) { a.change(bus) { mut x => turn(mut x, target, height) } }
+        .Switch { bus, unit } => a.switch_unit(bus, unit)
+        .Step { bus, choice, by } => a.change(bus) { mut x => choose(mut x, choice, by) }
+        .Undo => a.back(true)
+        .Redo => a.back(false)
+        .Export => if a.can_mix() { a.player.bounce_name = a.files.title(); update_player(mut a.player, .Export) }
+    }
+}
+
+priv fn last_step(mut steps: Vec<MixStep>) -> Option<MixStep> { try { .Some(steps.pop()?) } catch { std.NotFound {} => .None } }
+
+/// Undoes a step, or does it again.
+priv fn App.back(mut a: App, undo: bool) {
+    if !a.can_mix() || a.mixer.grip is .Some(_) { return }
+    let taken = if undo { last_step(mut a.mixer.undo) } else { last_step(mut a.mixer.redo) }
+    let .Some(step) = taken else { return }
+    let to = if undo { step.was.clone() } else { step.now.clone() }
+    let from = a.setting(to.bus)
+    a.put(to)
+    let _ = a.write_mix(to.bus, from)
+    if undo { a.mixer.redo.push(step) } else { a.mixer.undo.push(step) }
+}
+
+/// The finger is gone without having been lifted. What it did so far stays, and can be undone.
+priv fn App.let_go(mut a: App) {
+    a.mixer.grip = .None
+    if std.mem.take(mut a.mixer.before) is .Some(was) { a.commit(was.clone()) }
+}
+
+/// The finger is relative to where the control is, so touching a fader never makes it jump.
+priv fn App.drag(mut a: App, bus: u64, target: daw.Target, ev: ui.DragEvent, w: f32) {
+    if ev.kind is .Start {
+        a.let_go()
+        if a.can_mix() && a.player.session.buses().contains(bus) { a.mixer.grip = .Some(Grip { bus, target }) }
+        return
+    }
+    let .Some(g) = a.mixer.grip else { return }
+    if g.bus != bus || g.target != target { return }
+    if g.turns is .None && std.f32.max(ev.dx.abs(), ev.dy.abs()) >= GRIP_SLACK {
+        g.turns = .Some(ev.dx.abs() >= ev.dy.abs())
+        g.from = mix_height(a.player.session, bus, target)
+        g.from_dx = ev.dx
+        g.dy = ev.dy
+        if g.turns == .Some(true) && !driven(a.player.session.strip(bus), target) { a.mixer.before = .Some(a.setting(bus)) }
+    }
+    if g.turns == .Some(false) {
+        a.mixer.nudge = Nudge { by: a.mixer.nudge.by + ev.dy - g.dy, x: ev.start_x, y: ev.start_y }
+        g.dy = ev.dy
+    }
+    a.mixer.grip = .Some(g)
+    if a.mixer.before is .Some(_) {
+        let now = a.setting(bus)
+        turn(mut now, target, g.from + (ev.dx - g.from_dx) / std.f32.max(w, 1.0))
+        a.put(now)
+    }
+    if ev.kind is .End | .Cancel { a.let_go() }
+}
+
+/// The strips in the order they are shown: each group before its tracks, then the returns. The master stands by itself.
+pub fn strip_order(s: daw.Session) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..s.tracks.len() {
+        if s.group_at(i) is .Some(g) { all.push(daw.GROUP_BUS + g) }
+        all.push(i)
+    }
+    for x in 0..s.auxes.len() { all.push(daw.AUX_BUS + x) }
+    all
+}
+
+/// The strip before or after another, around the ends. The master is the last.
+pub fn next_strip(s: daw.Session, bus: u64, by: i32) -> u64 {
+    let all = strip_order(s)
+    all.push(daw.MASTER_BUS)
+    all[around(all.find_index { x => x == bus }, by, all.len())]
+}
+
+/// What the master is doing to the sound, or a strip: in the order it goes through them.
+pub fn units_text(s: daw.Session, bus: u64) -> str {
+    let on: Vec<str> = []
+    for (unit, name) in [(Unit.Tune, "Tune"), (.Amp, "Amp"), (.Eq, "EQ"), (.Comp, "Comp"), (.Delay, "Delay"), (.Reverb, "Reverb")] { if unit_on(s, bus, unit) { on.push("$name") } }
+    if bus == daw.MASTER_BUS && s.limiter.on { on.push("Limiter") }
+    std.text.join(on, " · ")
+}

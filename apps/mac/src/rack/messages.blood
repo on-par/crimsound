@@ -7,6 +7,10 @@ pub enum RackMsg {
     ShowTune { on: bool }
     /// Shows the amp, or what was there before.
     ShowAmp { on: bool }
+    /// Shows the gate, de-esser, saturation and modulation, or what was there before.
+    ShowUnits { on: bool }
+    /// Shows the multiband compressor and the width, or the effects.
+    ShowMaster { on: bool }
     /// Forgets what was sung, to find another key.
     ForgetKey { bus: u64 }
     Fx { bus: u64, fx: FxParams }
@@ -22,12 +26,16 @@ pub enum RackMsg {
     EqPreset { bus: u64, ix: u64 }
     /// Another kind of reverb, with the settings that belong to it.
     ReverbKind { bus: u64, kind: u32 }
+    /// Settings to begin from for one of the units that `ShowUnits` shows.
+    UnitStart { bus: u64, unit: Unit, ix: u64 }
+    /// What the strip's compressor, or its gate, listens to.
+    Sidechain { bus: u64, gate: bool, key: SideKey }
     /// Turns a Q by a share of its range.
     CurveWidth { bus: u64, param: u32, by: f32 }
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
-pub fn RackMsg.aside(m: RackMsg) -> bool { m is .ShowTune { .. } | .ShowAmp { .. } | .ForgetKey { .. } | .ShowBand { .. } }
+pub fn RackMsg.aside(m: RackMsg) -> bool { m is .ShowTune { .. } | .ShowAmp { .. } | .ShowUnits { .. } | .ShowMaster { .. } | .ForgetKey { .. } | .ShowBand { .. } }
 
 /// The gesture a message is part of, if it comes in streams.
 pub fn RackMsg.gesture(m: RackMsg, _s: State) -> Option<Gesture> {
@@ -48,15 +56,19 @@ pub fn RackMsg.step_name(m: RackMsg, s: State) -> Option<str> {
         .ResetBand { .. } => "EQ Band Reset"
         .EqPreset { .. } => "EQ Preset"
         .ReverbKind { .. } => "Reverb Type"
+        .UnitStart { unit, .. } => "${unit_name(unit)} Preset"
+        .Sidechain { gate, .. } => if gate { "Gate Sidechain" } else { "Comp Sidechain" }
         _ => return .None
     })
 }
 
 pub fn update_rack(mut s: State, move m: RackMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     match m {
-        .ShowFx { on } => { s.show_fx = on; s.show_amp = false }
-        .ShowTune { on } => { s.show_tune = on; s.show_amp = false }
-        .ShowAmp { on } => s.show_amp = on
+        .ShowFx { on } => { s.show_fx = on; s.show_amp = false; s.show_units = false; s.show_master = false }
+        .ShowTune { on } => { s.show_tune = on; s.show_amp = false; s.show_units = false; s.show_master = false }
+        .ShowAmp { on } => { s.show_amp = on; s.show_units = false; s.show_master = false }
+        .ShowUnits { on } => { s.show_units = on; s.show_amp = false; s.show_master = false }
+        .ShowMaster { on } => { s.show_master = on; s.show_amp = false; s.show_units = false }
         .ForgetKey { bus } => s.meters[bus].tally = NoteTally {}
         .Fx { bus, fx } | .Rack { bus, fx, .. } => set_fx(mut s, bus, fx)
         .Curve { bus, p, w, h } => curve_pointer(mut s, bus, p, w, h)
@@ -64,6 +76,12 @@ pub fn update_rack(mut s: State, move m: RackMsg) needs { Audio, std.sys.Fs, std
         .ResetBand { bus, node } => set_fx(mut s, bus, with_new_band(s.strip(bus).fx, node))
         .EqPreset { bus, ix } => set_fx(mut s, bus, s.strip(bus).fx.with_eq_preset(ix))
         .ReverbKind { bus, kind } => set_fx(mut s, bus, s.strip(bus).fx.with_reverb(kind))
+        .UnitStart { bus, unit, ix } => set_fx(mut s, bus, s.strip(bus).fx.with_unit(unit, unit_starts(unit)[ix].1))
+        .Sidechain { bus, gate, key } => {
+            if s.session.bus_of(key.source) is .Some(source) { if s.session.key_refused(bus, source) is .Some(why) { s.message = why; return } }
+            put_key(mut s.session, bus, gate, key)
+            sync_keys(s)
+        }
         .CurveWidth { bus, param, by } => curve_width(mut s, bus, param, by)
     }
 }

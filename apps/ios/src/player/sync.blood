@@ -11,6 +11,15 @@ pub fn sync_bus(t: daw.Track, bus: u64, bpm: f32) needs { Engine } {
     Engine.set_fx(bus.to_u32(), t.fx.at_tempo(bpm))
 }
 
+/// All that a mixer sets of a strip.
+pub fn sync_mix(s: daw.Session, bus: u64) needs { Engine } {
+    let t = s.strip(bus)
+    sync_bus(t, bus, s.bpm)
+    if bus == daw.MASTER_BUS { Engine.set_limiter(s.limiter); return }
+    if bus < daw.AUX_BUS || daw.is_group(bus) { sync_sends(t, bus) }
+    if bus < daw.AUX_BUS { Engine.set_synth(bus.to_u32(), t.synth) }
+}
+
 /// What a track's audio clips play of the sources that have been read.
 pub fn sync_regions(s: daw.Session, ids: Vec<i32>, i: u64) needs { Engine } {
     let (regions, ramps) = daw.engine_regions(s, ids, i)
@@ -50,13 +59,13 @@ priv fn clear_bus(bus: u64) needs { Engine } {
     let _ = Engine.set_notes(bus.to_u32(), [], [])
 }
 
-pub fn bar_frame(s: daw.Session, bar: u64) -> u64 { s.frames_of(bar * daw.BAR_TICKS) }
+pub fn bar_frame(s: daw.Session, bar: u64) -> u64 { s.frames_of(s.bar_tick(bar)) }
 
 pub fn sync_loop(s: daw.Session) needs { Engine } { Engine.set_loop(flag(s.loop_on), bar_frame(s, s.loop_from), bar_frame(s, s.loop_to)) }
 
 /// `ids` has the engine's number for each of the session's sources.
 pub fn sync_engine(s: daw.Session, ids: Vec<i32>) needs { Engine } {
-    let _ = Engine.set_tempos(daw.engine_tempos(s).view_of())
+    let _ = Engine.set_tempos(daw.engine_tempos(s).view_of(), daw.engine_signatures(s).view_of())
     for i in 0..daw.MAX_TRACKS { if i < s.tracks.len() { sync_track(s, ids, i) } else { clear_bus(i) } }
     for a in 0..daw.MAX_AUXES { if a < s.auxes.len() { sync_bus(s.auxes[a], daw.AUX_BUS + a, s.bpm) } else { clear_bus(daw.AUX_BUS + a) } }
     for g in 0..daw.MAX_GROUPS {
@@ -66,6 +75,9 @@ pub fn sync_engine(s: daw.Session, ids: Vec<i32>) needs { Engine } {
         } else { clear_bus(daw.GROUP_BUS + g) }
     }
     sync_bus(s.master, daw.MASTER_BUS, s.bpm)
+    for bus in 0..daw.MASTER_BUS + 1 {
+        for which in [daw.KEY_COMP, daw.KEY_GATE] { let (source, pre) = daw.engine_key(s, bus, which); Engine.set_key(bus.to_u32(), which, source, pre) }
+    }
     Engine.set_limiter(s.limiter)
     sync_loop(s)
     for bus in s.buses() {

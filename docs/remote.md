@@ -36,7 +36,7 @@ Each is its length in four bytes, the highest first, and then one JSON object in
 |---|---|---|
 | `play`, `stop`, `undo` | | |
 | `record` | | Starts a take, or ends the one that runs |
-| `locate` | `frame` | At 48 kHz |
+| `locate` | `frame`, or `bar` | `frame` at 48 kHz, `bar` from 0. Never both. The Mac knows where its bars begin |
 | `loop` | `on`, and `from` and `to` or neither | Whole bars from 0, `to` exclusive |
 | `tempo` | `bpm` | 40 to 240 |
 | `arm`, `mute`, `solo` | `track`, `on` | |
@@ -62,10 +62,10 @@ There is nothing else: no files, no projects, no plugins. The Mac's own rules ho
 
 **From the Mac**, told apart by `news`:
 
-- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`, `color` (0xRRGGBB as a number). Also `compose`: `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty), `listen` (for how many minutes it may be listened to, 0 for no limit) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200.
+- `state`: everything, whenever anything in it changes: `project`, `playing`, `recording`, `bpm`, `signature` (such as `6/8`), `loop_on`, `loop_from`, `loop_to`, `undo` (what the button would say, or empty), `master_db`, and `tracks` with `id`, `name`, `kind`, `db`, `pan`, `mute`, `solo`, `arm`, `color` (0xRRGGBB as a number). Also `compose`: `ready` (a model is set up), `who` (the program's or service's name), `busy` (the `req` being worked on, or empty), `listen` (for how many minutes it may be listened to, 0 for no limit) and `log`, the last 12 requests with `req`, `said`, `stage` (`asking`, `again`, `done`, `question`, `failed` or `cancelled`), `reply`, `changed`, `versions`, `picked` and `fresh` (a new conversation begins). `said` and `reply` are cut to 300 characters, `changed` to 200.
 
   A device gets the words of the conversation, also what was said at the Mac itself, and never how it was done: no plan, no notes, no model's name, no key, nothing of an account, no path. What a provider says when it fails may hold any of these, so a device gets `reply` in general words then, and the Mac's bar has the rest. `apps/mac/src/remote/remote_compose.blood` sees to that, and its tests prove it.
-- `meters`: `position`, and `meters` with `id` (0 for the master), `l` and `r`, about 15 times a second while they move. A device that is slow gets fewer, never old ones.
+- `meters`: `position`, `bar` and `beat` there, both from 1, and `meters` with `id` (0 for the master), `l` and `r`, about 15 times a second while they move. A device that is slow gets fewer, never old ones.
 - `answer`: `id`, and `why`, which is empty if the command was carried out, or `malformed`, `too long`, `version`, `unknown command`, `value`, `track`, `recording` (not during one), `busy` (the Mac asks something, or exports) or `failed`. For requests in words also `no model` (its program is missing, or nobody is signed in) or `working` (on the last one). There an empty `why` means taken, not done: what comes of it is in the state.
 
 ## The iPhone's side

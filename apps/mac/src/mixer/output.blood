@@ -4,12 +4,19 @@ namespace daw
 /// A connected device with outputs.
 pub struct OutputDevice { name: str, channels: u32 }
 
+/// The buffer sizes to choose from, as far as the device has them.
+pub const BUFFERS: [u32; 7] = [32, 64, 128, 256, 512, 1024, 2048]
+
 /// The connected output devices, the shim's count of changes they belong to, and the name of the one in use, "" if
 /// none is.
 pub struct Output {
     devices: Vec<OutputDevice> = []
     setup: u32 = 0
     used: str = ""
+    timing: OutputTiming = OutputTiming {}
+    /// How many cores work out the mix by themselves, and how many could. 0 until they were asked for.
+    own_cores: u32 = 0
+    most_cores: u32 = 0
 }
 
 /// The chosen device is connected, or it is the system's default.
@@ -36,6 +43,19 @@ pub fn State.output_choice(s: State) -> str {
     "$own (not connected)"
 }
 
+/// A buffer size and how long it lasts: "256 samples, 5.3 ms".
+pub fn OutputTiming.said(t: OutputTiming, frames: u32) -> str { if t.rate <= 0.0 { "$frames samples" } else { "$frames samples, ${std.text.fmt_f32_fixed(frames.to_f32() * 1000.0 / t.rate, 1)} ms" } }
+pub fn OutputTiming.offers(t: OutputTiming, frames: u32) -> bool { t.frames == 0 || (frames >= t.least && frames <= t.most) }
+
+/// What the page says under the buffer size.
+pub fn State.latency_text(s: State) -> str {
+    let t = s.output.timing
+    if t.frames == 0 { return "No output device is running." }
+    let other = if s.settings.output_frames != 0 && t.frames != s.settings.output_frames { "The device runs with ${t.frames} samples. " } else { "" }
+    let turned = if t.rate == SAMPLE_RATE.to_f32() { "" } else { " It runs at ${rate_text(t.rate.to_u32())}, and the 48 kHz of the project are converted." }
+    "${other}What you play is heard ${std.text.fmt_f32_fixed(t.latency_ms, 1)} ms later, plugins and input not counted.$turned"
+}
+
 /// The button that shows the output and opens the list. It turns amber while something else is played to, or nothing.
 pub fn output_dropdown(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
     dropdown(s, mut v, "output", "Output device", s.output_choice(), !s.output_there() || s.engine.output_status != 0, w, h, .Output)
@@ -58,6 +78,7 @@ priv fn output_name(ix: u32, mut room: Vec<u8>) -> Option<str> needs { Audio } {
 pub fn read_outputs(mut s: State) needs { Audio } {
     let setup = Audio.output_setup()
     if setup == s.output.setup { return }
+    Audio.output_timing(mut s.output.timing)
     let first = s.output.setup == 0
     let was = s.output_there()
     s.output.setup = setup
@@ -77,7 +98,34 @@ pub fn read_outputs(mut s: State) needs { Audio } {
 }
 
 /// Tells the engine which device the user has chosen.
-pub fn sync_output(s: State) -> i32 needs { Audio } { Audio.output_choose(std.bytes.of_str(s.settings.output_device), s.settings.output_left) }
+pub fn sync_output(s: State) -> i32 needs { Audio } {
+    let _ = Audio.output_frames(s.settings.output_frames)
+    Audio.output_choose(std.bytes.of_str(s.settings.output_device), s.settings.output_left)
+}
+
+/// Tells the engine how many cores the user lets it have.
+pub fn sync_cores(mut s: State) needs { Audio } {
+    s.output.own_cores = Audio.own_cores()
+    s.output.most_cores = Audio.most_cores()
+    Audio.set_cores(s.settings.cores)
+}
+
+/// Playing on goes silent for a block at most.
+pub fn choose_cores(mut s: State, cores: u32) needs { Audio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the cores"; return }
+    s.settings.cores = cores
+    sync_cores(mut s)
+}
+
+pub fn State.cores_text(s: State, cores: u32) -> str { if cores == 1 { "1 core" } else if cores != 0 { "$cores cores" } else if s.output.own_cores == 0 { "Automatic" } else { "Automatic: ${s.output.own_cores}" } }
+
+pub fn choose_frames(mut s: State, frames: u32) needs { Audio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the buffer size"; return }
+    s.settings.output_frames = frames
+    let status = Audio.output_frames(frames)
+    read_outputs(mut s)
+    if status != 0 { s.message = "The output could not be opened (status $status)" }
+}
 
 pub fn choose_output(mut s: State, name: str, left: u32) needs { Audio } {
     if s.engine.recording != 0 { s.message = "Stop recording before changing the output"; return }

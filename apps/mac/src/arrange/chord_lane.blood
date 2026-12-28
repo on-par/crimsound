@@ -1,0 +1,177 @@
+/// The chord track under the ruler, with the song's key at its left: typing, selecting, dragging and copying chords. The
+/// chords themselves are in `packages/session/chord_track.blood`, and what follows them in `packages/compose/follow.blood`.
+namespace daw
+
+/// A chord being typed, for this tick.
+pub struct ChordTyped { at: u64, text: str }
+
+/// How far into a chord it is taken hold of. Behind that a click strikes a new one.
+priv const CHORD_GRAB: f32 = 44.0
+
+/// The place in the list of the chord that is struck at a tick.
+priv fn State.chord_struck(s: State, at: u64) -> Option<u64> {
+    for i in 0..s.session.chords.len() { if s.session.chords[i].at == at && s.session.chords[i].name != "" { return .Some(i) } }
+    .None
+}
+
+/// The chord whose name is under `x`, by its tick.
+priv fn State.chord_under(s: State, x: f32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.session.chords.len() {
+        let m = s.session.chords[i]
+        let left = s.x_of(s.frames_of(m.at))
+        if m.name != "" && x >= left && x < left + CHORD_GRAB { found = .Some(m.at) }
+        if m.name == "" && x >= left { found = .None }
+    }
+    found
+}
+
+/// Where a chord may be struck: beats, or bars where those are too narrow.
+priv fn State.chord_grid(s: State, bar: BarPlace) -> u64 { std.num.max(s.grid_at(bar.start), bar.signature.beat_ticks()) }
+
+/// A click on a chord's name selects it, a double click types it anew, and a click elsewhere types a new one. Dragging
+/// takes a chord to another beat, with Option a copy of it.
+pub fn chord_pointer(mut s: State, p: Pointer) {
+    match p.kind {
+        .Down => {
+            s.drag = .Nothing
+            let under = s.chord_under(p.x)
+            s.arrange.chord = under
+            if under is .Some(at) {
+                if p.clicks == 2 { type_chord(mut s, at) } else { s.drag = .Chord { from: at, to: at, from_x: p.x, moved: false, copy: p.opt } }
+            } else {
+                let at = s.ticks_at(s.frame_at(p.x))
+                let bar = s.session.bar_place(at)
+                let grid = s.chord_grid(bar)
+                type_chord(mut s, bar.start + (at - bar.start) / grid * grid)
+            }
+        }
+        .Move => {
+            let .Chord { from, from_x, moved, copy, .. } = s.drag else { return }
+            if !moved && (p.x - from_x).abs() <= DRAG_START { return }
+            let by = s.session.ticks_exact(s.frame_at(p.x)) - s.session.ticks_exact(s.frame_at(from_x))
+            let goal = std.f64.max(from.to_f64() + by, 0.0)
+            let to = nearest_line(s.session.signature, s.session.signatures.view_of(), goal, s.chord_grid(s.session.bar_place(goal.to_u64())))
+            s.drag = .Chord { from, to, from_x, moved: true, copy }
+        }
+        .Up => if std.mem.replace(mut s.drag, .Nothing) is .Chord { from, to, moved, copy, .. } {
+            if !moved || from == to { return }
+            if s.chord_struck(from) is .Some(ix) { s.session.move_chord(ix, to, copy); s.arrange.chord = .Some(to) }
+        }
+    }
+}
+
+priv fn type_chord(mut s: State, at: u64) {
+    s.drag = .Nothing
+    let text = if s.chord_struck(at) is .Some(i) { s.session.chords[i].name.clone() } else { "" }
+    s.arrange.chord_typed = .Some(ChordTyped { at, text })
+}
+
+/// Strikes what was typed: a chord, or bars of them such as `Am | F G`. Nothing typed takes the chord there away. What is
+/// no chord stays to be put right, unless the field has to go because something `else` was done.
+pub fn end_chord(mut s: State, keep: bool, leaves: bool) {
+    let .Some(c) = std.mem.take(mut s.arrange.chord_typed) else { return }
+    let text = c.text.trim()
+    if !keep { return }
+    if text == "" || text == "NC" {
+        if text == "" { s.session.set_chord(c.at, "") } else { let _ = s.session.put_chords(c.at, s.session.chord_end(c.at) ?? s.session.bar_place(c.at).end(), [ChordMark { at: c.at, name: "" }]) }
+        return
+    }
+    if !text.contains("|") && !text.contains(" ") && text.len() <= MAX_CHORD_NAME && harmony_of(text).is_some() {
+        s.session.set_chord(c.at, text)
+        s.arrange.chord = .Some(c.at)
+        return
+    }
+    let read: Option<(Vec<ChordAt>, u64)> = try { Option<(Vec<ChordAt>, u64)>.Some(PlanChords { chords: text }.laid(s.session, c.at)?) } catch { BadPlan { why } => { s.message = why.clone(); Option<(Vec<ChordAt>, u64)>.None } }
+    if read is .Some((chords, len)) { let _ = s.session.put_chords(c.at, c.at + len, marks_of(chords, c.at, len)) }
+    else if !leaves { s.arrange.chord_typed = .Some(c) }
+}
+
+/// Takes the selected chord away. False if none is.
+pub fn delete_chord(mut s: State) -> bool {
+    let .Some(at) = s.arrange.chord else { return false }
+    s.arrange.chord = .None
+    if s.chord_struck(at).is_none() { return false }
+    s.session.set_chord(at, "")
+    s.history.label = "Delete Chord"
+    true
+}
+
+/// Has the parts that follow play the chords there are now, wherever these or their clips have changed.
+pub fn settle_chords(mut s: State) needs { Audio, std.sys.Stdio } { for track in refollow(mut s.session) { sync_notes(s, track) } }
+
+/// Whether a message leaves the selected chord selected.
+pub fn msg_on_chords(msg: Msg) -> bool { match msg { .Arrange(.Chords { .. } | .EndChord { .. }) => true, _ => false } }
+
+/// The list behind the button for the key.
+pub fn State.key_rows(s: State) -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = []
+    let own = s.session.key
+    if key_of_notes(s.session) is .Some(k) && own != .Some(k) { rows.push(MenuRow { text: "Use ${k.said()}", picked: false, msg: .Arrange(.SongKey { key: .Some(k) }), note: "from the notes" }) }
+    rows.push(MenuRow { text: "No key", picked: own.is_none(), msg: .Arrange(.SongKey { key: .None }) })
+    let root = if own is .Some(k) { k.root } else { 0 }
+    // The other scales go on the root there is.
+    for scale in 1..SCALES {
+        if scale > 2 { let k = SongKey { root, scale }; rows.push(MenuRow { text: k.said(), picked: own == .Some(k), msg: .Arrange(.SongKey { key: .Some(k) }), rule: scale == 3 }); continue }
+        for r in 0..12u32 { let k = SongKey { root: r, scale }; rows.push(MenuRow { text: k.said(), picked: own == .Some(k), msg: .Arrange(.SongKey { key: .Some(k) }), rule: r == 0 }) }
+    }
+    rows
+}
+
+/// Where the chord being typed is, for the keyboard to go there.
+pub fn chord_field_id() -> ui.Id { ui.key("root").child("panels").child("body").child("work").child("arrange").child("chords").child("lane").child("place").child("chord") }
+
+pub fn draw_chords(s: State, mut v: ui.View<Msg>) {
+    v.row("chords", ui.Box { h: .Fixed { pt: CHORDS_H } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 0.0) })
+        v.row("key", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 6.0, align: .Center, style: st }) { mut v =>
+            v.text_box("label", "Chords", .Fill, .Fixed { pt: 13.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left)))
+            dropdown(s, mut v, "song", "Key of the song", if s.session.key is .Some(k) { "Key ${k.said()}" } else { "No key" }, false, 130.0, 16.0, .SongKey)
+            tip(mut v, "The key of the song: for Compose, Fit to chords and Scale Lock")
+        }
+        draw_chord_lane(s, mut v)
+    }
+}
+
+priv fn draw_chord_lane(s: State, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true, ..filled(WELL) })
+    v.stack("lane", ui.Box { h: .Fill, style: clip }) { mut v =>
+        fill(mut v, 0.0, CHORDS_H - 1.0, s.arrange.lane_w, 1.0, rgb(LINE))
+        if s.session.chords.is_empty() && s.arrange.chord_typed.is_none() { write_at(mut v, "Click to type a chord, such as Dm9 or F/A, or bars of them: Am | F G", 8.0, 4.0, 420.0, 10.0, rgb(FAINT)) }
+        let shown = s.session.chords.clone()
+        let taken: Option<u64> = .None
+        if s.drag is .Chord { from, to, moved, copy, .. } && moved && s.chord_struck(from) is .Some(ix) {
+            let next = Session { tracks: [], auxes: [], master: Track { name: "" }, chords: shown.clone() }
+            next.move_chord(ix, to, copy)
+            shown = next.chords.clone()
+            taken = .Some(to)
+        }
+        for i in 0..shown.len() {
+            let m = shown[i]
+            if m.name == "" { continue }
+            let left = s.x_of(s.frames_of(m.at))
+            if left > s.arrange.lane_w { break }
+            let end = if i + 1 < shown.len() { s.x_of(s.frames_of(shown[i + 1].at)) } else { s.arrange.lane_w + 8.0 }
+            if end < 0.0 { continue }
+            // Bounded to just outside the view, as clips are.
+            let from = std.f32.max(left, -8.0)
+            let lit = s.arrange.chord == .Some(m.at) || taken == .Some(m.at)
+            // Red where the name says nothing, amber for one that is chosen.
+            let known = harmony_of(m.name).is_some()
+            fill(mut v, from, 2.0, std.f32.max(std.f32.min(end, s.arrange.lane_w + 8.0) - from - 1.0, 2.0), CHORDS_H - 5.0, rgb(if !known { CRIMSON } else if lit { LIT } else { 0x2b3440 }), 3.0)
+            if end - left > 12.0 && left > -120.0 { write_at(mut v, m.name, left + 5.0, 4.0, std.f32.max(end - left - 7.0, 1.0), 10.0, rgb(TEXT)) }
+        }
+        fill(mut v, s.x_of(s.playhead), 0.0, 1.5, CHORDS_H, rgb(CRIMSON))
+        v.col("hit", ui.Box { h: .Fill }) { mut v =>
+            v.rect("surface", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) })
+            v.on_input { move ev => if pointer_of(s, ev) is .Some(p) { .Send(.Arrange(.Chords { p })) } else { .Pass } }
+        }
+        if s.arrange.chord_typed is .Some(c) {
+            let x = std.f32.clamp(s.x_of(s.frames_of(c.at)), 0.0, std.f32.max(s.arrange.lane_w - 140.0, 0.0))
+            v.col("place", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: x, top: 1.0 } }) }) { mut v =>
+                let look = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left), color: .Some(rgb(TEXT)), bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(CRIMSON)), radius: 3.0, pad: ui.Insets.xy(4.0, 0.0) })
+                v.field("chord", "Chord", c.text, ui.FieldSpec { w: .Fixed { pt: 140.0 }, h: .Fixed { pt: CHORDS_H - 2.0 }, style: look }) { move text => Msg.Arrange(.TypeChord { text }) }
+            }
+        }
+    }
+}

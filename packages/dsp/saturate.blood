@@ -1,0 +1,134 @@
+/// The rack's saturation: tape, tube or a hard clip, as loud as what goes in.
+///
+/// As in the amp, what distorts runs at four times the sample rate, and a curve gives its mean between two samples instead of its
+/// height at each, which keeps what does not fit below the sample rate from folding back. The untouched sound is mixed in at that
+/// rate too, so that both are late by the same and the mix has no holes. With no drive or no mix it is bypassed, to the bit.
+namespace daw
+
+pub const SAT_TAPE: u32 = 0
+pub const SAT_TUBE: u32 = 1
+pub const SAT_CLIP: u32 = 2
+pub const SATS: u32 = 3
+
+/// What full drive puts into the curve, in dB.
+priv const SAT_DB: f32 = 36.0
+/// Where a tube idles on its curve. That is what gives it even harmonics.
+priv const SAT_BIAS: f32 = 0.45
+/// So little that no level is made of it: -100 dB.
+priv const SAT_HUSH: f32 = 0.0000000001
+/// Settings move by this share of the way per frame.
+priv const SAT_EASE: f32 = 0.002
+/// How slowly the levels are followed that keep it as loud as it was: about 100 ms.
+priv const SAT_FOLLOW: f32 = 0.0002
+/// Where the tone tilts, and how far in dB either way.
+priv const SAT_TILT_HZ: f32 = 1000.0
+priv const SAT_TILT_DB: f32 = 9.0
+/// Where tape begins to lose the highs, without drive and at its most.
+priv const SAT_TAPE_HZ: f32 = 22000.0
+priv const SAT_TAPE_LEAST_HZ: f32 = 9000.0
+
+/// One side: the way up and down, the last sample at the high rate, and the filters of what is bent.
+@repr(C) @derive(Copy)
+priv struct SatSide { up: Halver = Halver {}, up2: Halver = Halver {}, down: Halver = Halver {}, down2: Halver = Halver {}, x: f32 = 0.0, tape: f32 = 0.0, still: f32 = 0.0, low: f32 = 0.0 }
+
+/// What holds for a few frames: the curve's gain, the share of tape's low-pass, and the tone's gains for lows and highs.
+@repr(C) @derive(Copy)
+priv struct SatSet { gain: f32 = 0.0, tape: f32 = 0.0, low: f32 = 0.0, high: f32 = 0.0, split: f32 = 0.0, still: f32 = 0.0 }
+
+/// All zero is one that has not been heard. `before` and `after` are the mean squares that `level` makes equal, and `share` how
+/// much of it is heard at all.
+@repr(C) @derive(Copy)
+pub struct SatState { share: f32 = 0.0, kind: u32 = 0, warm: bool = false, drive: f32 = 0.0, tone: f32 = 0.0, mix: f32 = 0.0, before: f32 = 0.0, after: f32 = 0.0, level: f32 = 0.0, l: SatSide = SatSide {}, r: SatSide = SatSide {} }
+
+priv fn sat_gain(drive: f32) -> f32 { std.f32.exp(SAT_DB * drive * LN_PER_DB) }
+
+/// The area under a hard clip.
+@inline
+priv fn clip_area(x: f32) -> f32 { if x.abs() <= 1.0 { x * x * 0.5 } else { x.abs() - 0.5 } }
+
+/// The mean height of a curve from `a` to `b`. Every curve has a slope of 1 at 0.
+@inline
+priv fn sat_bend(kind: u32, a: f32, b: f32) -> f32 {
+    if kind == SAT_CLIP {
+        // Where the way is short the middle is as good, and the difference of two areas would be all rounding.
+        if (b - a).abs() < 0.01 { return std.f32.clamp((a + b) * 0.5, -1.0, 1.0) }
+        return (clip_area(b) - clip_area(a)) / (b - a)
+    }
+    let bias = if kind == SAT_TUBE { SAT_BIAS } else { 0.0 }
+    let (x, y) = (a + bias, b + bias)
+    let rest = std.f32.sqrt(1.0 + bias * bias)
+    ((x + y) / (std.f32.sqrt(1.0 + x * x) + std.f32.sqrt(1.0 + y * y)) - bias / rest) * rest * rest * rest
+}
+
+/// The curve at this drive for a sound from -1 to 1, from -1 to 1 as well. For the UI, which draws it.
+pub fn SatParams.curve(p: SatParams, x: f32) -> f32 {
+    let g = sat_gain(p.drive)
+    sat_bend(p.kind, x * g, x * g) / std.f32.max(sat_bend(p.kind, g, g), sat_bend(p.kind, -g, -g).abs())
+}
+
+/// One frame of one side, and the squares of the untouched and of the bent sound.
+@inline
+priv fn SatSide.run(mut s: SatSide, kind: u32, set: SatSet, level: f32, mix: f32, input: f32) -> (f32, f32, f32) {
+    let (a, b) = halves_wide(mut s.up, input, input)
+    let (a0, a1) = halves_short(mut s.up2, a, a)
+    let (b0, b1) = halves_short(mut s.up2, b, b)
+    let way: [f32; 4] = [a0, a1, b0, b1]
+    let (before, after): (f32, f32) = (0.0, 0.0)
+    for k in 0..4u64 {
+        let dry = way[k]
+        let x = dry * set.gain
+        let y = sat_bend(kind, s.x, x) / set.gain
+        s.x = x
+        s.tape += (y - s.tape) * set.tape
+        if kind == SAT_TAPE { y = s.tape }
+        // A tube's curve is not the same on both sides, so it moves the middle.
+        s.still += (y - s.still) * set.still
+        if kind == SAT_TUBE { y -= s.still }
+        s.low += (y - s.low) * set.split
+        y += s.low * (set.low - 1.0) + (y - s.low) * (set.high - 1.0)
+        before += dry * dry
+        after += y * y
+        way[k] = std.f32.lerp(dry, y * level, mix)
+    }
+    let (c1, c0) = halves_short(mut s.down2, way[1], way[0])
+    let (d1, d0) = halves_short(mut s.down2, way[3], way[2])
+    let (e1, e0) = halves_wide(mut s.down, (d0 + d1) * 0.5, (c0 + c1) * 0.5)
+    ((e0 + e1) * 0.5, before, after)
+}
+
+priv fn SatState.settings(s: SatState) -> SatSet {
+    let tilt = std.f32.exp((s.tone * 2.0 - 1.0) * SAT_TILT_DB * LN_PER_DB)
+    SatSet { gain: sat_gain(s.drive), tape: pole(SAT_TAPE_HZ * std.f32.pow(SAT_TAPE_LEAST_HZ / SAT_TAPE_HZ, s.drive)), low: 1.0 / tilt, high: tilt, split: pole(SAT_TILT_HZ), still: pole(5.0) }
+}
+
+priv fn run_sat(mut s: SatState, p: SatParams, mut l: [f32], mut r: [f32]) {
+    let on = p.on && p.drive > 0.0 && p.mix > 0.0
+    if !on && s.share == 0.0 {
+        if s.warm { s = SatState {} }
+        return
+    }
+    // Another curve waits until the one before has faded out.
+    if s.warm && s.kind != p.kind && s.share == 0.0 { s = SatState {} }
+    if !s.warm { s = SatState { warm: true, kind: p.kind, drive: p.drive, tone: p.tone, mix: p.mix, level: 1.0, ..SatState {} } }
+    let share = if on && s.kind == p.kind { 1.0f32 } else { 0.0 }
+    let set = s.settings()
+    for i in 0..l.len() {
+        if i % EQ_STEP == 0 {
+            if s.drive != p.drive || s.tone != p.tone {
+                s.drive = toward(s.drive, p.drive, 0.0005)
+                s.tone = toward(s.tone, p.tone, 0.0005)
+                set = s.settings()
+            }
+        }
+        s.mix = approach(s.mix, p.mix, SAT_EASE, 0.0001)
+        s.share = approach(s.share, share, SAT_EASE, 0.001)
+        let (x, before, after) = s.l.run(s.kind, set, s.level, s.mix, amp_input(l[i]))
+        let (y, before_r, after_r) = s.r.run(s.kind, set, s.level, s.mix, amp_input(r[i]))
+        s.before += (before + before_r - s.before) * SAT_FOLLOW
+        s.after += (after + after_r - s.after) * SAT_FOLLOW
+        // As long as nothing was heard both are 0, and it is as loud as it is.
+        s.level += (std.f32.sqrt((s.before + SAT_HUSH) / (s.after + SAT_HUSH)) - s.level) * 0.05
+        l[i] = std.f32.lerp(l[i], x, s.share)
+        r[i] = std.f32.lerp(r[i], y, s.share)
+    }
+}

@@ -1,0 +1,156 @@
+/// Recording with the real engine and recorder, from a microphone that `host/no_host.c` makes up.
+namespace companion
+
+priv extern service Booth {
+    fn started() -> u32 = "crimsound_test_started"
+    fn render(blocks: u32) -> f32 = "crimsound_test_render"
+    fn tone(path: [u8], level: f32, frames: u32) -> i32 = "crimsound_test_tone"
+    fn mic(why: i32, folder: [u8]) = "crimsound_test_mic"
+    fn take(blocks: u32, from: u64, lost: u32) = "crimsound_test_take"
+}
+
+priv fn step_app(mut a: App) needs { Engine } { run_player(mut a.player, true); run_record(mut a) }
+
+/// A new project in `dir`, whose takes are made there too.
+priv fn studio(dir: str) -> App needs { Engine, Booth } {
+    let a = open_project(text_of("Example"))
+    hear(mut a, STARTED, 0)
+    a.player.started = Booth.started() != 0
+    hear(mut a, OPENED, 0, "Song\0${new_project_text()}")
+    hear(mut a, FOLDER, 0, dir)
+    Booth.mic(0, std.bytes.of_str("$dir/audio"))
+    a.record.click = false
+    for _ in 0..3 { step_app(mut a) }
+    a
+}
+
+priv fn press(mut a: App) needs { Engine } { update_record(mut a, .Press); step_app(mut a) }
+
+test "a take lands where it was played, is heard again, and can be undone or recorded over" {
+    provide { std.sys.Host, Engine, Booth } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}"
+        std.sys.Fs.create_dir("$dir/audio")?
+        let a = studio(dir)
+        assert a.player.phase == .Ready && a.player.session.clips.is_empty()
+        update_player(mut a.player, .Locate { at: 1.0 })
+        step_app(mut a)
+        press(mut a)
+        assert a.record.live is .Some(_) && a.player.recording() && a.record.armed == .Some(0) && a.player.moves()
+        assert a.player.note.contains("headphones") == false && a.player.note == "Recording Audio 1."
+        // The project cannot be left, and the transport cannot be moved.
+        update_files(mut a, .Open)
+        assert a.files.step is .Idle
+        Booth.take(40, 9600, 0)
+        step_app(mut a)
+        assert a.player.status.rec_start == 48000 && a.player.status.rec_frames == 40 * 512
+        press(mut a)
+        assert a.record.live is .None && !a.player.recording() && a.record.undo is .Some(_) && a.files.edited
+        let c = a.player.session.clips[0].clone()
+        assert a.player.session.clips.len() == 1 && c.track == 0 && c.start == 48000 && c.frames == 40 * 512
+        assert a.player.note == "Recorded Audio 1, 0:00." && a.files.audio.len() == 1
+
+        // The tone came to the microphone when frame 9600 of the take was heard. So that is where it is.
+        update_player(mut a.player, .Locate { at: 1.0 })
+        update_player(mut a.player, .PlayOrStop)
+        step_app(mut a)
+        assert Booth.render(18) == 0.0
+        assert Booth.render(2) > 0.05
+        update_player(mut a.player, .PlayOrStop)
+        step_app(mut a)
+
+        // A second one over it is a take of the same clip.
+        update_player(mut a.player, .Locate { at: 1.1 })
+        step_app(mut a)
+        press(mut a)
+        Booth.take(40, 0, 0)
+        press(mut a)
+        assert a.player.session.clips.len() == 1 && a.player.session.clips[0].takes.len() == 2
+        assert daw.read_project(a.files.text)?.clips[0].takes.len() == 2
+        update_record(mut a, .Undo)
+        step_app(mut a)
+        assert a.player.session.clips[0].takes.len() == 1 && a.record.undo is .None && a.player.note.contains("taken out")
+    }
+}
+
+test "a microphone that is refused or lost leaves the project whole" {
+    provide { std.sys.Host, Engine, Booth } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}"
+        std.sys.Fs.create_dir("$dir/audio")?
+        let a = studio(dir)
+        let was = a.files.text.clone()
+        for why in [daw.ERR_MIC_DENIED, daw.ERR_MIC_PENDING, daw.ERR_NO_INPUT] {
+            Booth.mic(why, std.bytes.of_str("$dir/audio"))
+            press(mut a)
+            assert a.record.live is .None && a.player.trouble == record_problem(why) && a.files.text == was && !a.player.recording()
+        }
+        // Nothing is left of the files that were made for them.
+        assert std.sys.Fs.list("$dir/audio")?.len() == 0
+        Booth.mic(0, std.bytes.of_str("$dir/audio"))
+        press(mut a)
+        Booth.take(20, 0, 1)
+        // Nobody pressed anything: the take ends by itself, with what it has.
+        step_app(mut a)
+        assert a.record.live is .None && a.player.session.clips.len() == 1 && a.player.session.clips[0].frames == 20 * 512
+        assert a.player.note.starts_with("The microphone was taken away") && a.player.note.contains("Recorded Audio 1")
+    }
+}
+
+test "a count-in comes first, and stopping in it records nothing" {
+    provide { std.sys.Host, Engine, Booth } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}"
+        std.sys.Fs.create_dir("$dir/audio")?
+        let a = studio(dir)
+        a.record.click = true
+        press(mut a)
+        Booth.take(20, 0, 0)
+        step_app(mut a)
+        assert a.player.status.count_in > 0 && a.player.note.starts_with("Recording begins in") && a.player.moves()
+        press(mut a)
+        assert a.record.live is .None && a.player.session.clips.is_empty() && !a.files.edited && !a.player.recording()
+        // The bar of two seconds is over after 188 blocks.
+        press(mut a)
+        Booth.take(200, 0, 0)
+        press(mut a)
+        assert a.player.session.clips.len() == 1 && a.player.session.clips[0].start == 0 && a.player.session.clips[0].frames == 200 * 512 - 96000
+    }
+}
+
+test "the first empty audio track is recorded onto, or the chosen one, or a new one" {
+    let a = open_project(new_project_text())
+    a.player.open(daw.read_project(a.files.text)?, "/nowhere")
+    a.files.name = "Song"
+    a.player.phase = .Ready
+    assert a.track_to_record() == .Some(0)
+    update_record(mut a, .Arm { track: 1 })
+    assert a.track_to_record() == .Some(1)
+    update_record(mut a, .Arm { track: 1 })
+    assert a.record.armed is .None
+    // Not onto MIDI.
+    a.record.armed = .Some(2)
+    assert a.track_to_record() == .Some(0)
+    update_record(mut a, .AddTrack)
+    assert a.player.session.tracks.len() == 4 && a.record.armed == .Some(3) && a.files.edited
+    if a.timeline is .Some(t) { assert t.project.tracks.len() == 4 }
+}
+
+test "the demo asks for a project first, and a take the folder cannot take is not lost sight of" {
+    provide { Engine, Booth } {
+        let a = open_project(text_of("Example"))
+        hear(mut a, STARTED, 0)
+        a.player.started = Booth.started() != 0
+        a.player.open(daw.read_project(a.files.text)?, "/nowhere")
+        for _ in 0..12 { step_app(mut a) }
+        press(mut a)
+        assert a.files.step is .Asking { what: .Homeless } && a.record.live is .None
+        hear(mut a, ANSWERED, 0)
+        assert a.files.step is .Naming
+    }
+    let f = Files { name: "Song", audio: [AudioFile { file: "t.wav", state: .Kept }] }
+    assert f.status() == "1 not in the project's folder yet" && !f.lacks("t.wav")
+}

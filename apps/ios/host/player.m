@@ -4,6 +4,7 @@
 // The audio session is active only while RemoteIO runs. Opening a project therefore does not stop another app's music;
 // pressing play does. All of this is on the main thread, but for the two that render, of which only one runs at a time.
 #import "player.h"
+#import "microphone.h"
 #include "../../../packages/engine/ffi/internal.h"
 #include "../../../packages/engine/ffi/host_time.h"
 #import <AVFAudio/AVFAudio.h>
@@ -19,7 +20,8 @@ static pthread_t idler;
 static _Atomic bool idling, greeted;
 static _Atomic uint64_t calls;
 static uint64_t seen_calls, seen_ms, quiet_ms, polled_ms, last_frame;
-static bool resumes, started; // `resumes`: an interruption stopped what was playing
+static _Atomic uint64_t delay; // host ticks from a block's time stamp until it is heard
+static bool resumes, started, listens; // `resumes`: an interruption stopped what was playing. `listens`: the unit brings the microphone too
 static dispatch_source_t watch;
 static void (^on_news)(void);
 
@@ -29,7 +31,8 @@ static OSStatus on_render(void *ctx, AudioUnitRenderActionFlags *flags, const Au
     (void)ctx, (void)flags, (void)bus;
     atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed);
     if (!atomic_exchange(&greeted, true)) buses_greet();
-    engine_render(io->mBuffers[0].mData, frames, ts->mFlags & kAudioTimeStampHostTimeValid ? ts->mHostTime : AudioGetCurrentHostTime());
+    uint64_t host = ts->mFlags & kAudioTimeStampHostTimeValid ? ts->mHostTime : AudioGetCurrentHostTime();
+    engine_render(io->mBuffers[0].mData, frames, host + atomic_load_explicit(&delay, memory_order_relaxed));
     return noErr;
 }
 
@@ -64,6 +67,8 @@ static void close_device(bool give_back) {
     st = AudioComponentInstanceDispose(unit);
     if (st != noErr) daw_log("warn", "output.dispose", st, "");
     unit = NULL;
+    listens = false;
+    mic_detach();
     // Blocks of no length do not reach the clips. What was playing when a call closed this would stay in use, and be
     // faded out at the next play, when another project may have taken its place. Nothing renders at this moment.
     clips_reset();
@@ -78,7 +83,7 @@ static void close_device(bool give_back) {
         daw_log("warn", "session.release", (int32_t)error.code, "");
 }
 
-static OSStatus set_up(void) {
+static OSStatus set_up(bool listen) {
     AudioComponentDescription want = {kAudioUnitType_Output, kAudioUnitSubType_RemoteIO, kAudioUnitManufacturer_Apple, 0, 0};
     AudioComponent comp = AudioComponentFindNext(NULL, &want);
     if (!comp) return kAudioUnitErr_FailedInitialization;
@@ -94,8 +99,21 @@ static OSStatus set_up(void) {
     st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &most, sizeof most);
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
+    if (st == noErr && listen) {
+        st = mic_attach(unit);
+        listens = st == noErr;
+    }
     if (st == noErr) st = AudioUnitInitialize(unit);
     return st;
+}
+
+// The pool's helpers work beside the thread that serves the device.
+static void share_group(double block_seconds) {
+    os_workgroup_t group = NULL;
+    UInt32 size = sizeof group;
+    OSStatus st = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_OSWorkgroup, kAudioUnitScope_Global, 0, &group, &size);
+    if (st != noErr) daw_log("info", "output.group", st, "the device has no workgroup to share");
+    pool_set_group(st == noErr ? (__bridge void *)group : NULL, block_seconds);
 }
 
 static void poll_in_background(void) {
@@ -104,18 +122,36 @@ static void poll_in_background(void) {
     crimsound_player_poll(&unseen);
 }
 
-static int32_t open_device(void) {
-    if (unit) return 0;
+static void note_latency(void) { atomic_store(&delay, AudioConvertNanosToHostTime((uint64_t)(fmax(AVAudioSession.sharedInstance.outputLatency, 0) * 1e9))); }
+
+// To play alone any other app may keep the microphone. With `listen` it is taken as well, and the speaker is asked for:
+// iOS would else play to the ear, as in a call. Bluetooth headphones only play, as their own microphone would take the
+// quality of a call to both.
+static bool take_session(AVAudioSession *session, bool listen, NSError **error) {
+    AVAudioSessionCategoryOptions options = listen ? AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetoothA2DP : 0;
+    return [session setCategory:listen ? AVAudioSessionCategoryPlayAndRecord : AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault options:options error:error] && [session setActive:YES error:error];
+}
+
+static int32_t open_device(bool listen) {
+    if (unit && listens == listen) return 0;
+    close_device(false);
     AVAudioSession *session = AVAudioSession.sharedInstance;
     NSError *error = nil;
-    if (![session setCategory:AVAudioSessionCategoryPlayback error:&error] || ![session setActive:YES error:&error]) {
+    if (!take_session(session, listen, &error)) {
         daw_log("warn", "session.activate", (int32_t)error.code, "");
         return (int32_t)error.code;
     }
     // Only a wish.
     [session setPreferredSampleRate:DAW_SAMPLE_RATE error:NULL];
-    OSStatus st = set_up();
+    if (listen && !session.inputAvailable) {
+        [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:NULL];
+        return DAW_ERR_NO_INPUT;
+    }
+    OSStatus st = set_up(listen);
     if (st == noErr) {
+        note_latency();
+        if (listen) mic_time(session.inputLatency);
+        share_group(session.IOBufferDuration);
         stop_idler();
         atomic_store(&greeted, false);
         st = AudioOutputUnitStart(unit);
@@ -146,7 +182,7 @@ static void listen(NSNotificationName name, void (^then)(NSDictionary *info)) {
 static void hear_from_system(void) {
     listen(AVAudioSessionInterruptionNotification, ^(NSDictionary *info) {
         if ([info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan) {
-            resumes = engine_rolling();
+            resumes = engine_rolling() && !listens; // a take that was cut off is over
             daw_log("info", "session.interrupted", resumes, "");
             daw_audio_stop();
             close_device(false); // the system has already taken the session
@@ -158,6 +194,7 @@ static void hear_from_system(void) {
         resumes = false;
     });
     listen(AVAudioSessionRouteChangeNotification, ^(NSDictionary *info) {
+        note_latency();
         // Headphones were unplugged or went out of reach: it must not go on aloud. Any other change plays on.
         if ([info[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue] != AVAudioSessionRouteChangeReasonOldDeviceUnavailable) return;
         daw_log("info", "session.route_gone", engine_rolling(), "");
@@ -206,9 +243,29 @@ void output_watch(void) {
 }
 
 int32_t crimsound_player_play(void) {
-    int32_t st = open_device();
+    int32_t st = open_device(false);
     if (st == 0) daw_audio_play();
     return st;
+}
+
+int32_t crimsound_player_record(void) {
+    int32_t st = mic_permission();
+    if (st != 0) return st;
+    daw_audio_stop();
+    st = open_device(true);
+    if (st != 0) return st;
+    st = daw_audio_record_start(false);
+    if (st != 0) close_device(true);
+    return st;
+}
+
+// The orange light goes out at once.
+void crimsound_player_record_end(void) { if (listens) close_device(true); }
+
+uint32_t crimsound_player_aloud(void) {
+    for (AVAudioSessionPortDescription *port in AVAudioSession.sharedInstance.currentRoute.outputs)
+        if ([port.portType isEqual:AVAudioSessionPortBuiltInSpeaker]) return 1;
+    return 0;
 }
 
 // It stops there and goes back to the beginning, also in the background.
@@ -252,3 +309,11 @@ static int64_t copy_path(NSString *path, uint8_t *out, size_t cap) {
 
 int64_t crimsound_player_folder(uint8_t *out, size_t cap) { return copy_path(folder(), out, cap); }
 int64_t crimsound_player_export(uint8_t *out, size_t cap) { return copy_path(setting(@"CRIMSOUND_EXPORT"), out, cap); }
+
+int64_t crimsound_player_mix_path(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) {
+    NSString *title = [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding];
+    title = [title stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
+    NSURL *file = [[NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:title.length ? title : @"Mix"] URLByAppendingPathExtension:@"wav"];
+    [NSFileManager.defaultManager removeItemAtURL:file error:NULL];
+    return copy_path(file.path, out, cap);
+}

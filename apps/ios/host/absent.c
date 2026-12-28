@@ -1,4 +1,4 @@
-// What the engine asks a program for and the iPhone app does not have: plugins, inputs, MIDI devices, and windows.
+// What the engine asks a program for and the iPhone app does not have: plugins, inputs to listen to, MIDI devices, and windows.
 // A plugin in a project keeps its slot and its saved state in the session. Here it passes audio on untouched, and an
 // instrument is silent.
 #include "../../../packages/engine/ffi/internal.h"
@@ -16,16 +16,9 @@ const void *plugins_instrument(uint32_t track) { (void)track; return NULL; }
 void plugins_poll(void) {}
 void plugins_free(void) {}
 
-void input_start(void) {}
-void input_stop(void) {}
-void input_poll(void) {}
-bool input_is_open(void) { return false; }
-int32_t input_status(void) { return 0; }
 void midi_input_start(void) {}
 void midi_input_stop(void) {}
 uint32_t midi_input_sources(void) { return 0; }
-int32_t record_status(void) { return 0; }
-void record_quit(void) {}
 void monitor_begin_block(uint32_t frames, uint64_t host_time) { (void)frames, (void)host_time; }
 void monitor_begin(const Clock *c, uint32_t n) { (void)c, (void)n; }
 void monitor_mix(uint32_t track, const Clock *c, float *l, float *r, uint32_t n) { (void)track, (void)c, (void)l, (void)r, (void)n; }

@@ -3,6 +3,7 @@
 #include "player.h"
 #include "speech.h"
 #include "../../../packages/engine/ffi/internal.h"
+#include "../../../packages/engine/ffi/input.h"
 #include "../../../packages/engine/ffi/host_time.h"
 #include <math.h>
 #include <pthread.h>
@@ -34,7 +35,8 @@ static void *idle(void *ctx) {
     for (;;) {
         pthread_mutex_lock(&turn);
         float out[1024];
-        engine_render(out, engine_rolling() ? 0 : 512, AudioGetCurrentHostTime());
+        // A take in crimsound_test_take has a time of its own.
+        if (!engine_take_open() || !engine_rolling()) engine_render(out, engine_rolling() ? 0 : 512, AudioGetCurrentHostTime());
         pthread_mutex_unlock(&turn);
         usleep(1000);
     }
@@ -52,9 +54,84 @@ void output_stop(void) {}
 void output_watch(void) {}
 int32_t output_status(void) { return 0; }
 int32_t crimsound_player_play(void) { daw_audio_play(); return 0; }
+uint32_t crimsound_player_aloud(void) { return 1; }
+float crimsound_player_mic_peak(void) { return 0; }
+
+// A microphone, for ../src/record/record_tests.blood: `refusal` is why it cannot be used.
+static Input *mic;
+static int32_t refusal;
+static uint64_t mic_frames, mic_since;
+static char takes[1024];
+
+static uint64_t host_after(uint64_t since, uint64_t frames) { return since + AudioConvertNanosToHostTime(frames * 1000000000 / DAW_SAMPLE_RATE); }
+
+// It hears 0.25 from its frame `from` on, and silence before.
+static void mic_hear(uint64_t from) {
+    float block[512];
+    for (int i = 0; i < 512; i++) block[i] = mic_frames + i >= from ? 0.25f : 0;
+    AudioBufferList list = {1, {{1, sizeof block, block}}};
+    AudioTimeStamp ts = {.mSampleTime = (double)mic_frames, .mHostTime = host_after(mic_since, mic_frames), .mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid};
+    input_deliver(mic, &list, &ts);
+    mic_frames += 512;
+}
+
+Input *input_now(void) { return mic; }
+int32_t input_ready(void) { return refusal; }
+bool input_shares_clock(const Input *in) { (void)in; return true; }
+void input_start(void) {}
+void input_stop(void) {}
+void input_poll(void) {}
+bool input_is_open(void) { return mic != NULL; }
+int32_t input_status(void) { return 0; }
+
+void crimsound_test_mic(int32_t why, const uint8_t *folder, size_t len) {
+    refusal = why;
+    snprintf(takes, sizeof takes, "%.*s", (int)len, (const char *)folder);
+}
+
+int32_t crimsound_player_record(void) {
+    if (refusal) return refusal;
+    daw_audio_stop();
+    mic = input_new(DAW_SAMPLE_RATE, 1, 512, 0);
+    mic_since = AudioGetCurrentHostTime();
+    mic_frames = 0;
+    mic_hear(UINT64_MAX);
+    return daw_audio_record_start(false);
+}
+
+void crimsound_player_record_end(void) { input_free(mic); mic = NULL; }
+
+// Renders `blocks` while the microphone listens. It hears its tone from `from` frames after the first of them on, by
+// the clock. `lost` takes the microphone away at the end.
+void crimsound_test_take(uint32_t blocks, uint64_t from, uint32_t lost) {
+    const uint32_t ahead = 8;
+    float out[1024];
+    uint64_t first = mic_frames;
+    // The renderer is behind by as much, so the end of the take is in the ring when it stops.
+    for (uint32_t i = 0; i < ahead; i++) mic_hear(first + from);
+    for (uint32_t i = 0; i < blocks; i++) {
+        pthread_mutex_lock(&turn);
+        engine_render(out, 512, host_after(mic_since, first + i * 512));
+        pthread_mutex_unlock(&turn);
+        mic_hear(first + from);
+        usleep(2000); // for the recorder to keep up
+    }
+    if (lost) {
+        record_fail(DAW_ERR_INPUT_LOST);
+        daw_audio_stop();
+    }
+}
+
+int64_t crimsound_files_take_path(const uint8_t *track, size_t track_len, uint8_t *out, size_t cap) {
+    static int number;
+    int n = snprintf((char *)out, cap, "%s/%.*s %d.wav", takes, (int)track_len, (const char *)track, ++number);
+    return n < (int)cap ? n : -1;
+}
+void crimsound_files_take_kept(void) {}
 void crimsound_player_set_end(uint64_t frame) { (void)frame; }
 void crimsound_player_poll(DawStatus *out) { daw_audio_poll(out); }
 int64_t crimsound_player_folder(uint8_t *out, size_t cap) { (void)out, (void)cap; return 0; }
+int64_t crimsound_player_mix_path(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) { (void)name, (void)name_len, (void)out, (void)cap; return 0; }
 int64_t crimsound_player_export(uint8_t *out, size_t cap) { (void)out, (void)cap; return 0; }
 
 // For the tests, in ../src/player/joins_tests.blood and groups_tests.blood.
@@ -117,7 +194,7 @@ int32_t crimsound_test_bounced(void) {
     return -1;
 }
 
-// The left side of a stereo file of 24 bits that a bounce wrote. Gives the number of frames read.
+// The left side of a stereo file of 16 or 24 bits that a bounce wrote. Gives the number of frames read.
 int64_t crimsound_test_read(const uint8_t *path, size_t path_len, float *out, size_t cap) {
     char name[1024];
     snprintf(name, sizeof name, "%.*s", (int)path_len, (const char *)path);
@@ -125,14 +202,20 @@ int64_t crimsound_test_read(const uint8_t *path, size_t path_len, float *out, si
     if (!f) return -1;
     struct { char id[4]; uint32_t size; } chunk;
     int64_t n = -1;
+    uint16_t fmt[8] = {0};
     if (fseek(f, 12, SEEK_SET) == 0)
         while (fread(&chunk, sizeof chunk, 1, f) == 1) {
+            if (memcmp(chunk.id, "fmt ", 4) == 0 && chunk.size >= sizeof fmt) {
+                if (fread(fmt, sizeof fmt, 1, f) != 1) break;
+                chunk.size -= sizeof fmt;
+            }
             if (memcmp(chunk.id, "data", 4) != 0) {
                 if (fseek(f, chunk.size + (chunk.size & 1), SEEK_CUR) != 0) break;
                 continue;
             }
             uint8_t frame[6];
-            for (n = 0; (size_t)n < cap && fread(frame, sizeof frame, 1, f) == 1; n++)
+            for (n = 0; fmt[7] == 16 && (size_t)n < cap && fread(frame, 4, 1, f) == 1; n++) out[n] = (float)(int16_t)(frame[0] | frame[1] << 8) / 32768;
+            for (; fmt[7] == 24 && (size_t)n < cap && fread(frame, sizeof frame, 1, f) == 1; n++)
                 out[n] = (float)((int32_t)((uint32_t)frame[0] << 8 | (uint32_t)frame[1] << 16 | (uint32_t)frame[2] << 24) >> 8) / 8388608;
             break;
         }
@@ -160,6 +243,17 @@ static int16_t level_next(void *ctx) { return (int16_t)lrintf(*(float *)ctx * 32
 // A mono WAV file at 48 kHz whose every sample is `level`.
 int32_t crimsound_test_tone(const uint8_t *path, size_t path_len, float level, uint32_t frames) { return write_wav(path, path_len, frames, level_next, &level); }
 
+static int16_t sine_next(void *ctx) {
+    double *turn = ctx; // where it is, and how far a frame takes it
+    turn[0] += turn[1];
+    return (int16_t)lrint(sin(2 * M_PI * turn[0]) * 0.5 * 32767);
+}
+
+int32_t crimsound_test_sine(const uint8_t *path, size_t path_len, float hz, uint32_t frames) {
+    double turn[2] = {0, (double)hz / DAW_SAMPLE_RATE};
+    return write_wav(path, path_len, frames, sine_next, turn);
+}
+
 static int16_t noise_next(void *ctx) {
     uint32_t *seed = ctx;
     *seed = *seed * 1664525u + 1013904223u;
@@ -168,3 +262,12 @@ static int16_t noise_next(void *ctx) {
 
 // The same, of noise that is an eighth of full scale at most.
 int32_t crimsound_test_noise(const uint8_t *path, size_t path_len, uint32_t seed, uint32_t frames) { return write_wav(path, path_len, frames, noise_next, &seed); }
+
+// What the metronome adds from `from` on, on the left.
+void crimsound_test_clicks(uint64_t from, float *out, size_t cap) {
+    float r[512];
+    for (size_t i = 0; i < cap; i += 512) engine_add_click(from + i, 1, out + i, (memset(r, 0, sizeof r), r), (uint32_t)(cap - i < 512 ? cap - i : 512));
+}
+
+// Those on the audio thread and its helpers so far.
+uint32_t crimsound_test_allocations(void) { return diag_total(DIAG_ALLOCATIONS); }

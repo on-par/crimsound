@@ -22,6 +22,14 @@ pub struct Target { kind: u32 = 0, slot: u32 = 0, param: u32 = 0 }
 pub fn Target.fx(param: u32) -> Target { Target { kind: FX, param } }
 /// Whether it is a setting of the tuning.
 pub fn Target.tunes(t: Target) -> bool { t.kind == FX && (t.param == TUNE_AMOUNT_IX || t.param == TUNE_SPEED_IX) }
+/// Which of the units that came later it is a setting of, or none.
+pub fn Target.unit(t: Target) -> Option<Unit> {
+    if t.kind != FX || t.param < GATE_IX || t.param == COMP_SIDE_IX { return .None }
+    if t.param == GATE_SIDE_IX { return .Some(.Gate) }
+    if t.param >= STEREO_WIDTH_IX { return .Some(.Stereo) }
+    if t.param >= CROSS_IX { return .Some(.Multiband) }
+    .Some(if t.param < ESS_IX { .Gate } else if t.param < SAT_IX { .DeEsser } else if t.param < MOD_RATE_IX { .Saturation } else { .Modulation })
+}
 /// Whether it is a setting of the amp.
 pub fn Target.amps(t: Target) -> bool { t.kind == FX && t.param >= AMP_DRIVE_IX && t.param <= AMP_LEVEL_IX }
 pub fn Target.synth(param: u32) -> Target { Target { kind: SYNTH, param } }
@@ -41,6 +49,7 @@ pub const FEEDBACK_IX: u32 = 18
 pub const FILTER_IX: u32 = 19
 pub const DELAY_MIX_IX: u32 = 20
 pub const SIZE_IX: u32 = 22
+pub const REVERB_MIX_IX: u32 = 24
 pub const CUT_IX: u32 = 26
 pub const RIGHT_IX: u32 = 28
 pub const DECAY_IX: u32 = 32
@@ -62,7 +71,28 @@ pub const LOW_MID_IX: u32 = 51
 pub const HIGH_MID_IX: u32 = 54
 pub const PRESENCE_IX: u32 = 57
 pub const TOP_IX: u32 = 61
-pub const FX_WORDS: u32 = 62
+/// The gate's, from its threshold to its release.
+pub const GATE_IX: u32 = 63
+/// The de-esser's: frequency, threshold and amount.
+pub const ESS_IX: u32 = 69
+/// The saturation's: drive, tone and mix. Its kind comes before.
+pub const SAT_IX: u32 = 75
+/// The modulation's rate, depth, feedback and mix. Its sync lies between the first two.
+pub const MOD_RATE_IX: u32 = 80
+pub const MOD_DEPTH_IX: u32 = 82
+pub const MOD_FEEDBACK_IX: u32 = 83
+pub const MOD_MIX_IX: u32 = 84
+/// Below what the compressor and the gate hear nothing.
+pub const COMP_SIDE_IX: u32 = 85
+pub const GATE_SIDE_IX: u32 = 86
+/// The multiband compressor's three crossovers, then a threshold, a ratio and a gain for each band, its attack and its release.
+pub const CROSS_IX: u32 = 88
+pub const BANDS_IX: u32 = 91
+pub const BANDS_ATTACK_IX: u32 = 103
+pub const BANDS_RELEASE_IX: u32 = 104
+pub const STEREO_WIDTH_IX: u32 = 106
+pub const MONO_IX: u32 = 107
+pub const FX_WORDS: u32 = 108
 /// Words of `SynthParams`. The first two, wave and unison, are whole numbers and not automated.
 pub const DETUNE_IX: u32 = 2
 pub const LEVEL_IX: u32 = 5
@@ -103,6 +133,10 @@ pub fn fx_range(param: u32) -> Range {
         11 => THRESHOLD_DB, 12 => RATIO, 13 => ATTACK_MS, 14 => RELEASE_MS, 15 => MAKEUP_DB
         17 | 28 => TIME_MS, 18 => FEEDBACK, 19 => FILTER_HZ
         26 => CUT_HZ, 32 => DECAY_S, 33 => PRE_MS, 38 => TUNE_MS, 50 => AMP_DB
+        63 => GATE_DB, 64 => GATE_RANGE_DB, 65 => ATTACK_MS, 66 => GATE_HOLD_MS, 67 => RELEASE_MS
+        69 => ESS_HZ, 70 => THRESHOLD_DB, 71 => ESS_DB, 80 => MOD_HZ, 83 => MOD_FEEDBACK, 85 | 86 => SIDE_HZ
+        88 => CROSS_LOW_HZ, 89 => CROSS_MID_HZ, 90 => CROSS_HIGH_HZ, 91 | 94 | 97 | 100 => THRESHOLD_DB, 92 | 95 | 98 | 101 => RATIO, 93 | 96 | 99 | 102 => EQ_DB
+        103 => ATTACK_MS, 104 => RELEASE_MS, 106 => WIDTH, 107 => MONO_HZ
         _ => UNIT
     }
 }
@@ -146,6 +180,14 @@ pub fn FxParams.get(p: FxParams, param: u32) -> f32 {
         54 => p.bells.high_mid_hz, 55 => p.bells.high_mid_db, 56 => p.bells.high_mid_q
         57 => p.bells.presence_hz, 58 => p.bells.presence_db, 59 => p.bells.presence_q
         61 => p.top.hz
+        63 => p.gate.threshold_db, 64 => p.gate.range_db, 65 => p.gate.attack_ms, 66 => p.gate.hold_ms, 67 => p.gate.release_ms
+        69 => p.ess.hz, 70 => p.ess.threshold_db, 71 => p.ess.amount_db
+        75 => p.sat.drive, 76 => p.sat.tone, 77 => p.sat.mix
+        80 => p.mod.rate_hz, 82 => p.mod.depth, 83 => p.mod.feedback, 84 => p.mod.mix
+        85 => p.side.comp_hz, 86 => p.side.gate_hz
+        88 => p.multi.low_hz, 89 => p.multi.mid_hz, 90 => p.multi.high_hz, 91 => p.multi.low.threshold_db, 92 => p.multi.low.ratio, 93 => p.multi.low.gain_db, 94 => p.multi.low_mid.threshold_db, 95 => p.multi.low_mid.ratio, 96 => p.multi.low_mid.gain_db
+        97 => p.multi.high_mid.threshold_db, 98 => p.multi.high_mid.ratio, 99 => p.multi.high_mid.gain_db, 100 => p.multi.high.threshold_db, 101 => p.multi.high.ratio, 102 => p.multi.high.gain_db, 103 => p.multi.attack_ms, 104 => p.multi.release_ms
+        106 => p.stereo.width, 107 => p.stereo.mono_hz
         _ => 0.0
     }
 }
@@ -165,6 +207,14 @@ pub fn FxParams.set(mut p: FxParams, param: u32, x: f32) {
         54 => p.bells.high_mid_hz = x, 55 => p.bells.high_mid_db = x, 56 => p.bells.high_mid_q = x
         57 => p.bells.presence_hz = x, 58 => p.bells.presence_db = x, 59 => p.bells.presence_q = x
         61 => p.top.hz = x
+        63 => p.gate.threshold_db = x, 64 => p.gate.range_db = x, 65 => p.gate.attack_ms = x, 66 => p.gate.hold_ms = x, 67 => p.gate.release_ms = x
+        69 => p.ess.hz = x, 70 => p.ess.threshold_db = x, 71 => p.ess.amount_db = x
+        75 => p.sat.drive = x, 76 => p.sat.tone = x, 77 => p.sat.mix = x
+        80 => p.mod.rate_hz = x, 82 => p.mod.depth = x, 83 => p.mod.feedback = x, 84 => p.mod.mix = x
+        85 => p.side.comp_hz = x, 86 => p.side.gate_hz = x
+        88 => p.multi.low_hz = x, 89 => p.multi.mid_hz = x, 90 => p.multi.high_hz = x, 91 => p.multi.low.threshold_db = x, 92 => p.multi.low.ratio = x, 93 => p.multi.low.gain_db = x, 94 => p.multi.low_mid.threshold_db = x, 95 => p.multi.low_mid.ratio = x, 96 => p.multi.low_mid.gain_db = x
+        97 => p.multi.high_mid.threshold_db = x, 98 => p.multi.high_mid.ratio = x, 99 => p.multi.high_mid.gain_db = x, 100 => p.multi.high.threshold_db = x, 101 => p.multi.high.ratio = x, 102 => p.multi.high.gain_db = x, 103 => p.multi.attack_ms = x, 104 => p.multi.release_ms = x
+        106 => p.stereo.width = x, 107 => p.stereo.mono_hz = x
         _ => {}
     }
 }

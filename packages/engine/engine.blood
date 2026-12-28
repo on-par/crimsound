@@ -22,6 +22,12 @@ pub const ERR_LIMIT: i32 = -20005
 pub const ERR_NO_PLUGIN: i32 = -20007
 pub const ERR_NO_ENCODER: i32 = -20013
 pub const ERR_TOO_LONG: i32 = -20014
+pub const ERR_MIC_DENIED: i32 = -20001
+pub const ERR_MIC_PENDING: i32 = -20002
+pub const ERR_EMPTY_TAKE: i32 = -20006
+pub const ERR_NO_INPUT: i32 = -20030
+pub const ERR_NO_CHANNEL: i32 = -20031
+pub const ERR_INPUT_LOST: i32 = -20032
 
 @repr(C) @derive(Copy)
 pub struct EngineStatus {
@@ -74,7 +80,7 @@ pub struct EngineDiag {
 
 /// How the C side learns the sizes of the engine's internal state.
 @repr(C) @derive(Copy)
-pub struct EngineSizes { strip: u64, strip_params: u64, space_floats: u64, synth: u64, synth_params: u64, limiter: u64, limiter_params: u64, loudness_tap: u64, loudness_stats: u64, tracks: u64, returns: u64, groups: u64 }
+pub struct EngineSizes { strip: u64, strip_params: u64, space_floats: u64, synth: u64, synth_params: u64, limiter: u64, limiter_params: u64, loudness_tap: u64, loudness_stats: u64, sound_ear: u64, sound_block: u64, tracks: u64, returns: u64, groups: u64 }
 
 pub fn engine_sizes() -> EngineSizes {
     return EngineSizes {
@@ -87,6 +93,8 @@ pub fn engine_sizes() -> EngineSizes {
         limiter_params: std.mem.size_of<LimiterParams>()
         loudness_tap: std.mem.size_of<LoudnessTap>()
         loudness_stats: std.mem.size_of<LoudnessStats>()
+        sound_ear: std.mem.size_of<SoundEar>()
+        sound_block: std.mem.size_of<SoundBlock>()
         tracks: MAX_TRACKS
         returns: MAX_AUXES
         groups: MAX_GROUPS
@@ -99,7 +107,10 @@ pub struct MasterReadout { loudness: Loudness = Loudness {}, limiter_db: f32 = 0
 
 /// Timeline frames, and the format and options as `ExportSettings` has them.
 @repr(C) @derive(Copy)
-pub struct BounceSpec { from: u64 = 0, to: u64 = 0, format: u32 = WAV, bits: u32 = 24, kbps: u32 = 320, dither: u32 = 0, tail: u32 = TAIL_AUTO, tail_seconds: f32 = 0.0, normalize: u32 = KEEP_LEVEL, target_db: f32 = -1.0, gap_seconds: f32 = 0.0, live_plugins: u32 = 0 }
+pub struct BounceSpec { from: u64 = 0, to: u64 = 0, format: u32 = WAV, bits: u32 = 24, kbps: u32 = 320, dither: u32 = 0, tail: u32 = TAIL_AUTO, tail_seconds: f32 = 0.0, normalize: u32 = KEEP_LEVEL, target_db: f32 = -1.0, gap_seconds: f32 = 0.0, live_plugins: u32 = 0, target_lufs: f32 = -14.0, rate: u32 = 48000 }
+
+/// A bounce of this format writes no files. It measures them, see `SoundBlock`.
+pub const MEASURE: u32 = 3
 
 pub const BOUNCE_IDLE: u32 = 0
 pub const BOUNCE_RUNNING: u32 = 1
@@ -112,7 +123,10 @@ pub const BOUNCE_FAILED: u32 = 4
 pub struct BounceStatus { state: u32 = BOUNCE_IDLE, status: i32 = 0, progress: f32 = 0.0, files: u32 = 0, frames: u64 = 0, speed: f32 = 0.0, gain_db: f32 = 0.0, loudness: Loudness = Loudness {} }
 
 @repr(C) @derive(Copy)
-pub struct Levels { peak_l: f32 = 0.0, peak_r: f32 = 0.0, rms_l: f32 = 0.0, rms_r: f32 = 0.0, reduction_db: f32 = 0.0, pitch: f32 = 0.0, note: f32 = 0.0 }
+pub struct Levels { peak_l: f32 = 0.0, peak_r: f32 = 0.0, rms_l: f32 = 0.0, rms_r: f32 = 0.0, reduction_db: f32 = 0.0, pitch: f32 = 0.0, note: f32 = 0.0, gate_db: f32 = 0.0, ess_db: f32 = 0.0, bands_db: [f32; 4] = [0.0f32; 4] }
+
+/// Where the reference's regions go, instead of a track.
+pub const REFERENCE: u64 = MAX_TRACKS
 
 /// A take, or a file's audio. `id` names the engine's source, and stays negative if there is none.
 @repr(C) @derive(Copy)
@@ -142,6 +156,22 @@ pub struct EngineControl { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0,
 /// From `frame` on, which is `beat` beats into the music, it goes at `bpm`.
 @repr(C) @derive(Copy)
 pub struct EngineTempo { frame: u64 = 0, beat: f64 = 0.0, bpm: f64 = 120.0 }
+
+/// From `beat` on, in quarter notes, bars have `beats` beats of a `unit`th note.
+@repr(C) @derive(Copy, Eq)
+pub struct EngineSignature { beat: f64 = 0.0, beats: u32 = 4, unit: u32 = 4 }
+
+/// Instead of a bus that is listened to, for `set_key`, whose second number says who listens.
+pub const NO_KEY: u32 = std.u32.MAX
+pub const KEY_COMP: u32 = 0
+pub const KEY_GATE: u32 = 1
+
+/// What the compressor of a bus listens to, or its gate, for `set_key`. Also of a bus the session does not have.
+pub fn engine_key(s: Session, bus: u64, which: u32) -> (u32, u32) {
+    if !s.buses().contains(bus) { return (NO_KEY, 0) }
+    let key = s.strip(bus).key(which == KEY_GATE)
+    (if s.bus_of(key.source) is .Some(b) { b.to_u32() } else { NO_KEY }, if key.pre { 1 } else { 0 })
+}
 
 /// The group of a track for `set_route`.
 pub fn engine_group(t: Track) -> u32 { if t.group is .Some(g) { g.to_u32() } else { NO_GROUP } }

@@ -9,12 +9,16 @@ namespace companion
 priv const TAIL: u64 = 96_000
 /// A meter below this shows nothing.
 priv const REST: f32 = 0.001
+/// As `Player.metered`, while no strip is on screen.
+pub const NO_METERS: u64 = 1_000_000
 
 @derive(Copy)
 pub enum PlayerMsg {
     PlayOrStop
     ToStart
     Loop
+    /// Writes the mix to a file. `Player.take_bounced` gives it once it is there.
+    Export
     /// To a time on the timeline, in seconds.
     Locate { at: f64 }
 }
@@ -53,9 +57,24 @@ pub struct Player {
     absent: Vec<str> = []
     /// Why there is no sound, or an empty text.
     trouble: str = ""
+    /// What else there is to say, less urgent than `trouble`. `App.record` writes it.
+    note: str = ""
+    /// The engine has yet to be told of what `renew` changed.
+    renewed: bool = false
     wishes: Vec<PlayerMsg> = []
-    /// Tracks whose mute the engine has not been told of.
-    muted: Vec<u64> = []
+    /// Strips that were mixed since the engine was told of them.
+    mixed: Vec<u64> = []
+    /// The peaks of every strip but the master, falling like its own, and how far the compressor of `metered` holds back.
+    /// They are read only while they are shown.
+    levels: Vec<(f32, f32)> = []
+    reduction: f32 = 0.0
+    metered: u64 = NO_METERS
+    master_held: f32 = 0.0
+    /// How far the mix is written, from 0 to 1, what its file is called, and where it is once it is done.
+    bouncing: Option<f32> = .None
+    bounce_name: str = ""
+    bounce_path: str = ""
+    bounced: Option<str> = .None
     started: bool = false
     /// Whether the engine has let go of the project before.
     cleared: bool = false
@@ -92,14 +111,49 @@ pub fn Player.hear(mut p: Player, folder: str, file: str, here: bool) {
     p.reading[i] = if here { .Here } else { .Away }
 }
 
+/// Takes over the project after clips or tracks of it were added or removed here. What the engine has read stays.
+pub fn Player.renew(mut p: Player, project: daw.ProjectFile) {
+    let s = daw.session_of(project)
+    s.loop_on = p.session.loop_on
+    let ids: Vec<i32> = []
+    let reading: Vec<Reading> = []
+    for x in mut s.sources {
+        let was = p.session.source_named(x.file)
+        if was is .Some(i) { x.frames = p.session.sources[i].frames }
+        ids.push(if was is .Some(i) { p.ids[i] } else { -1 })
+        reading.push(if was is .Some(i) { p.reading[i] } else { .Awaited })
+    }
+    p.session = move s
+    p.ids = move ids
+    p.reading = move reading
+    p.clips = [copy_clip(c) for c in project.clips]
+    p.version = project.version
+    p.fit_clips()
+    p.renewed = true
+}
+
+/// The engine has read a file that is not in the project yet: `renew` with one that has it follows.
+pub fn Player.add_source(mut p: Player, file: str, got: daw.EngineClip) {
+    p.session.sources.push(daw.Source { file: file.clone(), frames: got.frames })
+    p.ids.push(got.id)
+    p.reading.push(.Read)
+}
+
 /// Files that could not be read are tried once more.
 pub fn Player.retry(mut p: Player) { for x in mut p.reading { if x == .Unreadable { x = .Here } } }
 
-pub fn Player.set_mute(mut p: Player, track: u64, on: bool) {
-    if track >= p.session.tracks.len() { return }
-    p.session.tracks[track].mute = on
-    p.muted.push(track)
+/// A strip as the mixer has it now. It is heard after this event.
+pub fn Player.set_mix(mut p: Player, bus: u64, now: daw.Track, limiter: daw.LimiterParams) {
+    p.session.set_mix(bus, now, limiter)
+    if !p.mixed.contains(bus) { p.mixed.push(bus) }
 }
+
+pub fn Player.levels_of(p: Player, bus: u64) -> (f32, f32) {
+    if bus == daw.MASTER_BUS { (p.left, p.right) } else if bus < p.levels.len() { p.levels[bus] } else { (0.0, 0.0) }
+}
+
+/// The file of the mix that was asked for, once.
+pub fn Player.take_bounced(mut p: Player) -> Option<str> { std.mem.replace(mut p.bounced, .None) }
 
 pub fn Player.count(p: Player, state: Reading) -> u64 {
     let n: u64 = 0
@@ -139,8 +193,11 @@ pub fn end_frame(s: daw.Session) -> u64 {
 
 pub fn Player.playing(p: Player) -> bool { p.status.playing != 0 }
 
+/// Whether a take is on, also while it is being counted in.
+pub fn Player.recording(p: Player) -> bool { p.status.recording != 0 }
+
 /// Whether the next frame may look different from this one.
-pub fn Player.moves(p: Player) -> bool { p.phase == .Loading || (p.phase == .Ready && p.count(.Here) > 0) || p.playing() || p.left > 0.0 || p.right > 0.0 }
+pub fn Player.moves(p: Player) -> bool { p.phase == .Loading || (p.phase == .Ready && p.count(.Here) > 0) || p.playing() || p.recording() || p.bouncing is .Some(_) || p.left > 0.0 || p.right > 0.0 }
 
 /// Where the playhead is, in seconds.
 pub fn Player.at(p: Player) -> f64 { frames_s(p.status.position) }
@@ -159,15 +216,51 @@ pub fn run_player(mut p: Player, frame: bool) needs { Engine } {
     if p.phase == .Nothing { return }
     if frame { p.load_late() }
     p.export_if_asked()
-    for i in std.mem.take(mut p.muted) { sync_bus(p.session.tracks[i], i, p.session.bpm) }
+    if p.renewed && p.bouncing is .None {
+        p.renewed = false
+        sync_engine(p.session, p.ids)
+        Engine.set_end(end_frame(p.session))
+    }
+    for bus in std.mem.take(mut p.mixed) { sync_mix(p.session, bus) }
     for w in std.mem.take(mut p.wishes) { p.carry_out(w) }
     let was = p.status.now_ms
     Engine.poll(mut p.status)
     let peaks = daw.Levels {}
     Engine.take_levels(daw.MASTER_BUS.to_u32(), mut peaks)
+    p.master_held = peaks.reduction_db.abs()
     let keep = std.f32.pow(0.86, std.num.min(p.status.now_ms.saturating_sub(was), 10_000).to_f32() / 33.0)
     p.left = falling(p.left * keep, peaks.peak_l)
     p.right = falling(p.right * keep, peaks.peak_r)
+    p.read_levels(keep)
+    p.follow_bounce()
+}
+
+priv fn Player.read_levels(mut p: Player, keep: f32) needs { Engine } {
+    // The master is the last to fall silent, and nothing is drawn anew after that.
+    if p.metered == NO_METERS || (!p.playing() && p.left == 0.0 && p.right == 0.0) { p.levels.clear(); p.reduction = 0.0; return }
+    if p.levels.is_empty() { p.levels = Vec.filled<(f32, f32)>(daw.MASTER_BUS, (0.0, 0.0)) }
+    let held: f32 = 0.0
+    for bus in p.session.buses() {
+        let now = daw.Levels {}
+        // The master's peaks were taken already, and its reduction with them.
+        if bus == daw.MASTER_BUS { continue }
+        Engine.take_levels(bus.to_u32(), mut now)
+        let (l, r) = p.levels[bus]
+        p.levels[bus] = (falling(l * keep, now.peak_l), falling(r * keep, now.peak_r))
+        if bus == p.metered { held = now.reduction_db.abs() }
+    }
+    if p.metered == daw.MASTER_BUS { held = p.master_held }
+    p.reduction = std.f32.max(p.reduction * keep, held)
+}
+
+/// Asks how far the mix is written.
+priv fn Player.follow_bounce(mut p: Player) needs { Engine } {
+    if p.bouncing is .None { return }
+    let now = daw.BounceStatus {}
+    Engine.bounce_status(mut now)
+    if now.state == daw.BOUNCE_RUNNING { p.bouncing = .Some(now.progress); return }
+    p.bouncing = .None
+    if now.state == daw.BOUNCE_DONE { p.bounced = .Some(p.bounce_path.clone()) } else { p.trouble = "The mix was not written (status ${now.status})." }
 }
 
 priv fn falling(old: f32, now: f32) -> f32 {
@@ -176,10 +269,16 @@ priv fn falling(old: f32, now: f32) -> f32 {
 }
 
 priv fn Player.carry_out(mut p: Player, wish: PlayerMsg) needs { Engine } {
+    // The engine is lent to the bounce until that is done.
+    if p.bouncing is .Some(_) { return }
     match wish {
+        .Export => p.export_mix()
         .PlayOrStop => {
             p.trouble = ""
-            if p.playing() { Engine.stop() } else if Engine.play() != 0 { p.trouble = "There is no sound now. Another app or a call may be using it." }
+            p.note = ""
+            if p.playing() { Engine.stop() }
+            else if daw.last_frame(p.session) == 0 { p.trouble = "There is nothing in this project to play yet." }
+            else if Engine.play() != 0 { p.trouble = "There is no sound now. Another app or a call may be using it." }
         }
         .ToStart => Engine.seek(0)
         .Locate { at } => Engine.seek((std.f64.max(at, 0.0) * daw.SAMPLE_RATE).to_u64())
@@ -228,7 +327,7 @@ priv fn Player.load_more(mut p: Player) needs { Engine } {
     if p.next() is .Some(i) { p.read(i); return }
     p.fit_clips()
     p.trouble = unreadable_files(p.count(.Unreadable))
-    p.muted.clear()
+    p.mixed.clear()
     sync_engine(p.session, p.ids)
     Engine.set_end(end_frame(p.session))
     p.phase = .Ready
@@ -269,20 +368,36 @@ priv fn Player.export_if_asked(mut p: Player) needs { Engine } {
     if p.exported || p.count(.Awaited) + p.count(.Here) > 0 { return }
     p.exported = true
     let path = host_text { mut out => Engine.export_path(mut out) }
+    if path != "" { let _ = p.bounce_to(path) }
+}
+
+/// Writes the mix as a WAV file to be shared.
+priv fn Player.export_mix(mut p: Player) needs { Engine } {
+    if p.count(.Awaited) + p.count(.Here) > 0 { p.trouble = "Some audio is still on its way. Export the mix once all of it is here."; return }
+    if daw.last_frame(p.session) == 0 { p.trouble = "There is nothing in this project to export yet."; return }
+    let name = p.bounce_name.clone()
+    let path = host_text { mut out => Engine.mix_path(std.bytes.of_str(name), mut out) }
     if path == "" { return }
+    p.trouble = ""
+    p.bounce_path = path.clone()
+    if p.bounce_to(path) { p.bouncing = .Some(0.0) } else { p.trouble = "The mix could not be written." }
+}
+
+/// With the project's own bit depth, tail and level. The engine stops playing for it.
+priv fn Player.bounce_to(p: Player, path: str) -> bool needs { Engine } {
     let x = p.export
     Engine.bounce_clear()
-    if Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str(path)) != 0 { return }
-    let _ = Engine.bounce_start(daw.BounceSpec {
-        from: 0, to: daw.last_frame(p.session), format: daw.WAV, bits: x.bits, dither: if x.dither && x.bits == 16 { 1 } else { 0 }
-        tail: x.tail, tail_seconds: x.tail_seconds, normalize: x.normalize, target_db: x.target_db, gap_seconds: daw.echo_gap(p.session)
-    })
+    if Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str(path)) != 0 { return false }
+    Engine.bounce_start(daw.BounceSpec {
+        from: 0, to: daw.last_frame(p.session), format: daw.WAV, bits: x.bits, dither: x.dithering()
+        tail: x.tail, tail_seconds: x.tail_seconds, normalize: x.normalize, target_db: x.target_db, gap_seconds: daw.echo_gap(p.session), target_lufs: x.target_lufs
+    }) == 0
 }
 
 /// The folder of the project the app opens with.
 pub fn first_folder() -> str needs { Engine } { host_text { mut out => Engine.project_folder(mut out) } }
 
-priv fn host_text(read: |mut [u8]| -> i64) -> str {
+pub fn host_text(read: |mut [u8]| -> i64) -> str {
     let bytes = Vec.filled<u8>(1024, 0)
     let n = read(mut bytes.items.slice_mut(0, 1024))
     if n > 0 { std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "" } else { "" }

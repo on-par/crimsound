@@ -9,6 +9,9 @@ pub struct LyricSheet {
     first: u64 = 0
     stop: u64 = 0
     ppq: u64 = PPQ
+    /// Beats in quarter notes, and how many quarters of one a beat and a bar have, for the grid.
+    beat: u64 = 4
+    bar: u64 = 16
 }
 
 /// Freeze the destination while the editor or the provider has the score.
@@ -38,6 +41,9 @@ priv fn song_sheet(s: State) -> LyricSheet {
     let sheet = LyricSheet {}
     if s.compose.song_target is .Some(i) {
         let c = s.session.midi_clips[i]
+        let bar = s.session.bar_place(c.start).signature
+        sheet.beat = bar.beat_ticks() * 4 / PPQ
+        sheet.bar = bar.bar_ticks() * 4 / PPQ
         sheet.lyrics = c.lyrics.clone()
         for n in c.notes { sheet.notes.push(NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel }) }
     }
@@ -58,17 +64,20 @@ priv fn vocal_name(s: State) -> str {
 
 pub fn checked_reply(s: State, answer: str) -> Plan fails { BadPlan } {
     let p = read_plan(answer, s.compose.writing_song)?
+    let why = follow_trouble(s.session, p, s.compose.bar)
+    if why != "" { fail BadPlan { why } }
     if !s.compose.writing_song || p.is_question() { return p }
-    check_song(p)?
+    check_song(p, s.session.signature_at(s.compose.bar))?
     let part = p.parts[0]
     let name = vocal_name(s)
     let bar = s.compose.bar
     if s.compose.song_target is .Some(i) {
         let c = s.session.midi_clips[i]
         name = s.session.tracks[c.track].name.clone()
-        bar = c.start / BAR_TICKS
-        let span = part.render()?.len
-        if c.start % BAR_TICKS != 0 || span < c.len { fail BadPlan { why: "Revise from a bar boundary and include all original bars." } }
+        let place = s.session.bar_place(c.start)
+        bar = place.bar
+        let span = part.render(place.signature)?.len
+        if c.start != place.start || span < c.len { fail BadPlan { why: "Revise from a bar boundary and include all original bars." } }
         for t in 0..s.session.tracks.len() { if t != c.track && same_name(s.session.tracks[t].name, name) { fail BadPlan { why: "Give the melody track a unique name." } } }
         for j in 0..s.session.midi_clips.len() {
             let other = s.session.midi_clips[j]
@@ -77,7 +86,7 @@ pub fn checked_reply(s: State, answer: str) -> Plan fails { BadPlan } {
     }
     p.parts[0] = PlanPart { track: name, bar: bar.to_f64() + 1.0, bars: part.bars, notes: part.notes.clone(), lyrics: part.lyrics.clone(), velocity: part.velocity }
     p.check()?
-    check_song(p)?
+    check_song(p, s.session.signature_at(bar))?
     p
 }
 
@@ -98,8 +107,9 @@ priv fn show_sheet(mut s: State, draft: str) needs { Audio } {
 pub fn draft_sheet(s: State, draft: str) -> LyricSheet {
     if draft == "" || s.compose.song_target.is_some() { return LyricSheet { draft: draft.clone(), ..song_sheet(s) } }
     let (root, scale) = song_key(s.session)
-    let notes = [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity } for n in sketch_melody(draft, root, scale)]
-    LyricSheet { lyrics: draft.clone(), notes }
+    let notes = [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity } for n in sketch_melody(draft, root, scale, s.session.signature_at(s.compose.bar))]
+    let bar = s.session.signature_at(s.compose.bar)
+    LyricSheet { lyrics: draft.clone(), notes, beat: bar.beat_ticks() * 4 / PPQ, bar: bar.bar_ticks() * 4 / PPQ }
 }
 
 /// Where a draft goes: over the words of the selected clip, or else to a track of its own. A clip without words, such
@@ -156,14 +166,14 @@ pub fn save_lyrics(mut s: State, sheet: LyricSheet) needs { Audio, std.sys.Stdio
     if ix == s.session.midi_clips.len() {
         let t = new_track(.Midi, s.session.next_number(.Midi), s.session.auxes.len())
         t.name = vocal_name(s)
-        s.session.midi_clips.push(MidiClip { track: s.session.tracks.len(), start: s.compose.bar * BAR_TICKS, len: 0 })
+        s.session.midi_clips.push(MidiClip { track: s.session.tracks.len(), start: s.session.bar_tick(s.compose.bar), len: 0 })
         s.session.tracks.push(t)
         number_tracks(mut s.session)
     }
     let c = s.session.midi_clips[ix].clone()
     c.notes = notes
     c.lyrics = sheet.lyrics.clone()
-    if end > c.len { c.len = (end + BAR_TICKS - 1) / BAR_TICKS * BAR_TICKS }
+    if end > c.len { c.len = up_to(end, s.session.bar_place(c.start).signature.bar_ticks()) }
     c.tidy()
     s.session.midi_clips[ix] = c.clone()
     sync_changes(s, was)

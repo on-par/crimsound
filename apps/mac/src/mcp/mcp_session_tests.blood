@@ -50,10 +50,13 @@ test "a track goes by its name or its place, and one that is not there is refuse
 test "no tool can record" {
     let s = mcp_state()
     let calls: Vec<(str, str)> = [
-        ("get_project", "{}"), ("get_notes", r#"{"track":"Keys"}"#), ("write_music", r#"{"tempo":90}"#), ("set_mixer", r#"{"track":"Keys","volume":0,"pan":0,"mute":true,"solo":true}"#)
+        ("get_project", "{}"), ("get_notes", r#"{"track":"Keys"}"#), ("write_music", r#"{"tempo":90}"#), ("set_chords", r#"{"key":"A minor"}"#), ("set_mixer", r#"{"track":"Keys","volume":0,"pan":0,"mute":true,"solo":true}"#)
         ("list_settings", r#"{"track":"Keys"}"#), ("set_setting", r#"{"track":"Keys","setting":"Reverb","value":true}"#), ("write_automation", r#"{"track":"Keys","setting":"volume","points":[{"bar":1,"value":0}]}"#)
         ("play", "{}"), ("stop", "{}"), ("locate", r#"{"bar":2}"#), ("loop", r#"{"on":true,"from_bar":1,"to_bar":4}"#), ("undo", "{}"), ("begin_step", "{}")
+        ("describe", r#"{"track":"Keys"}"#), ("get_clips", "{}"), ("get_automation", r#"{"track":"Keys"}"#), ("analyze", r#"{"from_bar":1,"to_bar":8,"tracks":["Keys"]}"#), ("get_changes", "{}")
+        ("edit_notes", r#"{"track":"Keys","add":"C4 0 1"}"#), ("edit_clips", r#"{"track":"Bass","clips":[1],"action":"delete"}"#), ("edit_bars", r#"{"action":"insert","at_bar":1,"bars":1}"#), ("edit_tracks", r#"{"action":"add","name":"Pad"}"#)
     ]
+    s.session.midi_clips.push(MidiClip { track: 1, start: 0, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 36, velocity: 90 }] })
     // Every tool there is, so that a new one has to come here too.
     assert [c.0.clone() for c in calls] == mcp_tool_names()
     for (name, args) in calls {
@@ -101,6 +104,8 @@ test "a setting is taken in its own unit, and refused out of range or by a wrong
     assert hall[0] is .Effects { bus: 0, fx } && fx.room.kind == HALL
     let (on, _) = asked_for(s, "set_setting", r#"{"track":"Master","setting":"Limiter","value":true}"#)
     assert on[0] is .Limiter { params } && params.on && params.ceiling_db == s.session.limiter.ceiling_db
+    let (bands, _) = asked_for(s, "set_setting", r#"{"track":"Master","setting":"Multiband","value":true}"#)
+    assert bands[0] is .Effects { bus, fx } && bus == MASTER_BUS && fx.multi.on
     assert asked_for(s, "set_setting", r#"{"track":"Keys","setting":"Comp Ratio","value":40}"#).1.contains("from 1 to 20")
     assert asked_for(s, "set_setting", r#"{"track":"Keys","setting":"Comp Ratio","value":"much"}"#).1.contains("takes a number")
     assert asked_for(s, "set_setting", r#"{"track":"Keys","setting":"Reverb Kind","value":"Cave"}"#).1.contains("Room, Hall, Plate, Chamber, Cathedral, Spring")
@@ -117,7 +122,7 @@ test "every setting that is listed has a name of its own and can be set to what 
             let low = std.text.lower(k.name)
             assert !names.contains(low)
             names.push(low)
-            let value = match k.knob { .At { target, range } => McpValue.Number { x: s.knob_stands(bus, target, range).to_f64() }, .Choice { pick } => McpValue.Name { text: choices(pick)[s.chosen(bus, pick)].clone() } }
+            let value = match k.knob { .At { target, range } => McpValue.Number { x: s.knob_stands(bus, target, range).to_f64() }, .Choice { pick } => McpValue.Name { text: s.choices_of(bus, pick)[s.chosen(bus, pick)].clone() } }
             let _ = s.setting_wish(bus, k.name, value)?
         }
         assert names.contains("kick tuning") == (bus == 1)
@@ -169,6 +174,11 @@ test "bars and beats from 1 become ticks, frames and the loop's bars" {
     let (goes, _) = asked_for(s, "locate", r#"{"bar":2}"#)
     assert commands_in(goes) == [.Locate { frame: s.bar_start(1) }]
     assert asked_for(s, "locate", r#"{"bar":100000}"#).1.contains("beyond")
+    // As many beats as the bar has.
+    assert asked_for(s, "locate", r#"{"bar":2,"beat":5}"#).1.contains("4/4")
+    let _ = s.session.set_signature(1, Signature { beats: 6, unit: 8 })
+    assert commands_in(asked_for(s, "locate", r#"{"bar":2,"beat":5}"#).0) == [.Locate { frame: s.frames_of(BAR_TICKS + 2 * PPQ) }]
+    assert asked_for(s, "locate", r#"{"bar":1,"beat":5}"#).1 != "" && asked_for(s, "locate", r#"{"bar":2,"beat":7}"#).1.contains("6/8")
 }
 
 test "a group goes by its name, and is mixed like a track" {
@@ -188,4 +198,70 @@ test "a group goes by its name, and is mixed like a track" {
     // Only a track can be armed, whatever number is sent.
     let refused = try { let _ = s.messages_for(.Arm { track: uid, on: true })?; false } catch { _ => true }
     assert refused
+}
+
+/// The session that a tool would put in the place of this one, and what it says.
+priv fn edited(s: State, name: str, args: str) -> (Session, str) {
+    let (wishes, why) = asked_for(s, name, args)
+    if wishes.len() == 1 { if wishes[0] is .Session { next, said, .. } { return (next.clone(), said.clone()) } }
+    (s.session.clone(), why)
+}
+
+test "one note is moved, and the answer says where it is now" {
+    let s = mcp_state()
+    let _ = plan_session(mut s.session, read_plan(r#"{"parts":[{"track":"Keys","bar":1,"bars":2,"notes":"A3 0 4; E4 0 4; F3 4 4; C4 4 4"}]}"#)?, 0)
+    let (next, said) = edited(s, "edit_notes", r#"{"track":"Keys","from_bar":2,"to_bar":2,"at":[0],"pitches":["C4"],"shift":1,"length":2}"#)
+    assert said.contains("1 note changed") && said.contains("C4 1 2")
+    let text = describe_notes(next, 0, 1, 2)
+    for part in ["A3 0 4", "E4 0 4", "F3 4 4", "C4 5 2"] { assert text.contains(part) }
+    assert edited(s, "edit_notes", r#"{"track":"Keys","pitches":["B1"],"transpose":1}"#).1.contains("nothing was changed")
+}
+
+test "tracks are added and named, but not twice by one name, and never armed" {
+    let s = mcp_state()
+    let (next, _) = edited(s, "edit_tracks", r#"{"action":"add","name":"Pad","kind":"audio"}"#)
+    assert next.tracks.len() == 5 && next.tracks[4].name == "Pad"
+    for t in next.tracks { assert !t.arm }
+    assert edited(s, "edit_tracks", r#"{"action":"rename","tracks":["Keys"],"name":"voice"}"#).1.contains("already")
+    assert edited(s, "edit_tracks", r#"{"action":"rename","tracks":["Keys"],"name":"Piano"}"#).0.tracks[0].name == "Piano"
+    let (sent, said) = edited(s, "edit_tracks", r#"{"action":"add_return","name":"Hall","effect":"reverb"}"#)
+    assert sent.auxes.len() == s.session.auxes.len() + 1 && said.contains("Send Hall")
+    assert asked_for(s, "edit_tracks", "{\"action\":\"remove\",\"tracks\":[\"#1\",\"#2\",\"#3\",\"#4\"]}").1.contains("last track")
+}
+
+test "a track lands at its place, and in the group it lands inside of" {
+    let s = mcp_state()
+    let g = s.session.add_group() ?? 9
+    for i in 0..2u64 { s.session.tracks[i].enter(.Some(g)) }
+    assert s.drop_to([3], 0) == .Some((Drop { place: 0 }, false))
+    assert s.drop_to([3], 1) == .Some((Drop { place: 1, group: .Some(g) }, false))
+    assert s.drop_to([0], 3) == .Some((Drop { place: 4 }, false))
+    assert s.drop_to([0, 1], 2) == .Some((Drop { place: 4 }, true))
+}
+
+test "any setting with a number can be automated, in its own unit" {
+    let s = mcp_state()
+    let (lane, why) = asked_for(s, "write_automation", r#"{"track":"Keys","setting":"comp ratio","points":[{"bar":1,"value":4}]}"#)
+    assert why == "" && lane[0] is .Lane { target, points, .. } && target == Target.fx(RATIO_IX) && (RATIO.at(points[0].value) - 4.0).abs() < 0.001
+    assert asked_for(s, "write_automation", r#"{"track":"Keys","setting":"comp ratio","points":[{"bar":1,"value":90}]}"#).1.contains("from 1 to 20")
+    assert asked_for(s, "write_automation", r#"{"track":"Keys","setting":"Reverb Kind","points":[{"bar":1,"value":1}]}"#).1.contains("cannot be automated")
+    s.session.tracks[0].autos.push(AutoLane { target: Target { kind: VOLUME }, name: "Volume", points: [AutoPoint { at: BAR_TICKS, value: db_ratio(-6.0) }] })
+    assert (s.mcp_look(tool_of("get_automation", r#"{"track":"Keys"}"#)?)? ?? "").contains("volume: 2 1 -6")
+}
+
+test "what the person changed is told once, and only after a look" {
+    let s = mcp_state()
+    assert news_for(mut s, 7).contains("not looked")
+    assert news_for(mut s, 7).contains("nothing")
+    s.session.tracks[0].db = -12.0
+    assert news_for(mut s, 7).contains("\"Keys\": another level")
+    assert news_for(mut s, 7).contains("nothing")
+    s.mcp.drop_link(7)
+    assert s.mcp.seen.is_empty()
+}
+
+test "analyze takes the master and what is named, each once, and refuses a name nobody has" {
+    let s = mcp_state()
+    assert [x.bus for x in s.strips_asked(["Bass", "#2", "Master"])?] == [MASTER_BUS, 1]
+    assert (try { s.strips_asked(["Tuba"])?; "" } catch { BadCall { why } => why }).contains("Tuba")
 }

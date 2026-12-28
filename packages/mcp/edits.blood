@@ -1,0 +1,326 @@
+/// The tools that change what is there, and those that look closer: what they take, and reading their calls. Beats in a
+/// range of notes count from 0 at its first bar, as get_notes tells them; everywhere else bars and beats count from 1.
+namespace daw
+
+/// What is asked of notes: which, what becomes of them, and new ones, whose `start` is a tick of the timeline.
+pub struct NotesAsk { pick: NotePick, change: NoteChange, add: Vec<Note> }
+
+/// The other track is by name here.
+pub struct ClipsAsk { clips: Vec<u64>, change: ClipChange, to_track: str = "" }
+
+/// Bars from 0, a range without its end. `tracks` by name, none for all.
+pub enum BarsAsk { Insert { at: u64, count: u64 }, Delete { from: u64, to: u64 }, Copy { from: u64, to: u64, at: u64, insert: bool, leave: bool } }
+
+/// `place` counts from 1. An `instrument` is a preset's number.
+pub enum TracksAsk {
+    Add { name: str, midi: bool, instrument: Option<u64> }
+    AddReturn { name: str, effect: str }
+    Rename { name: str }
+    Move { place: u64 }
+    Remove
+    Color { rgb: u32 }
+    /// Into the group of this name, which is made if there is none.
+    Group { name: str }
+    Ungroup
+}
+
+priv const BAR_RANGE: str = r#""from_bar":{"type":"integer","minimum":1,"description":"The first bar. 1 if left out."},"to_bar":{"type":"integer","minimum":1,"description":"The last bar. The end of the track if left out."}"#
+priv const BEAT_RANGE: str = r#""from_beat":{"type":"number","minimum":0,"description":"Begin here instead, in quarter notes from 0 at from_bar"},"to_beat":{"type":"number","minimum":0,"description":"End before here instead, in quarter notes from 0 at from_bar"},"lowest":{"type":"string","description":"Leave out lower notes, such as C3"},"highest":{"type":"string","description":"Leave out higher notes, such as C5"}"#
+
+/// The rows of `mcp_rows` for these tools.
+priv fn edit_rows() -> Vec<McpToolRow> {
+    let colors: Vec<str> = [c.name.clone() for c in STRIP_COLORS]
+    [
+        McpToolRow { name: "describe", title: "Describe a part", reads: true, needed: "\"track\""
+            about: "A short text on what a MIDI track plays between two bars: how much, how high, how loud, its rhythm, key, chords or drums, and which bars repeat. Shorter than get_notes, which has every note."
+            fields: "$TRACK_FIELD,$BAR_RANGE" }
+        McpToolRow { name: "get_clips", title: "Look at clips", reads: true
+            about: "The clips of a track, or of all: number, place, length, and for audio its name, gain, fades and whether it follows the tempo. edit_clips takes these numbers."
+            fields: TRACK_FIELD.clone() }
+        McpToolRow { name: "get_automation", title: "Look at automation", reads: true, needed: "\"track\""
+            about: "The automation of a track: each lane with its points, in the units write_automation takes."
+            fields: "$TRACK_FIELD,\"setting\":{\"type\":\"string\",\"description\":\"Only this one, such as volume or Reverb Mix\"},$BAR_RANGE" }
+        McpToolRow { name: "analyze", title: "Listen to the mix", reads: true
+            about: "What some bars sound like, in numbers and words, since you cannot hear them: for the master and each track its loudness, peaks, level in ten bands, stereo and pitch range, the loudness of each bar, which tracks are loud in the same band at once, and what stands out, such as clipping. Takes a few seconds, in which the project cannot be used, so ask for the bars you need, and once more after you have changed the mix. Not while it plays: stop first."
+            fields: "$BAR_RANGE,\"tracks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Only these tracks, groups or returns, and the master. All that can be heard if left out.\"}" }
+        McpToolRow { name: "get_changes", title: "What the person changed", reads: true
+            about: "What the person has changed since you last asked, or since get_project if you have not: tracks, bars, levels, effects, tempo. Your own changes are left out. Call it before you go on with something you looked at a while ago." }
+        McpToolRow { name: "edit_notes", title: "Change notes", destroys: true, needed: "\"track\""
+            about: "Changes some notes of a MIDI track and leaves all others as they are. Choose them by bars, beats, pitch, voice or drum; without any of these it means every note of the bars. Then say what becomes of them. To move one note, give its bar, its beat in \"at\" and its pitch. Answers with how many notes were changed. Use it, not write_music, for changes to what is there."
+            fields: "$TRACK_FIELD,$BAR_RANGE,$BEAT_RANGE,\"at\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"Only notes that begin at these beats, from 0 at from_bar, as get_notes gives them\"},\"pitches\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Only these pitches, such as E4\"},\"voice\":{\"type\":\"string\",\"enum\":[\"top\",\"bottom\",\"inner\"],\"description\":\"Of notes that begin together, only the highest, the lowest, or those between\"},\"drum\":{\"type\":\"string\",\"description\":\"Only this drum, such as snare or closed hat\"},\"transpose\":{\"type\":\"integer\",\"minimum\":-127,\"maximum\":127,\"description\":\"Semitones\"},\"shift\":{\"type\":\"number\",\"description\":\"Beats later, or earlier if negative\"},\"quantize\":{\"type\":\"string\",\"enum\":[\"1/4\",\"1/8\",\"1/16\",\"1/32\",\"1/4t\",\"1/8t\",\"1/16t\"],\"description\":\"Moves beginnings to this grid. t is for triplets\"},\"strength\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"How far quantize goes. 1 if left out\"},\"swing\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"How late quantize puts every second line\"},\"humanize\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Small differences in time and velocity\"},\"velocity\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":127},\"velocity_by\":{\"type\":\"number\",\"minimum\":0,\"maximum\":10,\"description\":\"Times this, such as 0.8 for softer\"},\"length\":{\"type\":\"number\",\"description\":\"In beats\"},\"length_by\":{\"type\":\"number\",\"minimum\":0,\"maximum\":100,\"description\":\"Times this, such as 0.5 for half\"},\"mute\":{\"type\":\"boolean\"},\"delete\":{\"type\":\"boolean\"},\"add\":{\"type\":\"string\",\"description\":\"New notes beside those there are, as pitch beat length velocity with ; between, beats from 0 at from_bar\"}" }
+        McpToolRow { name: "edit_clips", title: "Change clips", destroys: true, needed: "\"track\",\"clips\",\"action\""
+            about: "Moves, copies, splits, trims, repeats, deletes or mutes clips, audio clips too, and sets an audio clip's gain and fades. Answers with the track's clips as they are then, since their numbers may have changed."
+            fields: "$TRACK_FIELD,\"clips\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"integer\",\"minimum\":1},\"description\":\"Numbers that get_clips gives, in order of time\"},\"action\":{\"type\":\"string\",\"enum\":[\"move\",\"copy\",\"split\",\"trim\",\"loop\",\"delete\",\"mute\",\"unmute\",\"gain\",\"fade\"]},\"bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Where move and copy put the first clip, and where split cuts\"},\"beat\":{\"type\":\"number\",\"minimum\":1,\"description\":\"As the time signature counts them: 1 to 6 in 6/8. 1 if left out\"},\"to_track\":{\"type\":\"string\",\"description\":\"For move and copy: another track of the same kind\"},\"start_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"For trim: where the clip begins then\"},\"start_beat\":{\"type\":\"number\",\"minimum\":1},\"end_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"For trim: the clip ends where this bar and end_beat begin\"},\"end_beat\":{\"type\":\"number\",\"minimum\":1},\"times\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":$MOST_LOOPS,\"description\":\"For loop: how often it plays in all\"},\"gain\":{\"type\":\"number\",\"minimum\":-60,\"maximum\":24,\"description\":\"dB\"},\"fade_in\":{\"type\":\"number\",\"minimum\":0,\"description\":\"Milliseconds\"},\"fade_out\":{\"type\":\"number\",\"minimum\":0,\"description\":\"Milliseconds\"}" }
+        McpToolRow { name: "edit_bars", title: "Change the arrangement", destroys: true, needed: "\"action\""
+            about: "Moves whole bars of the song, on all tracks or some: copy or move bars to another place, insert empty bars, or delete bars and close the gap. Clips are cut at the edges, automation goes along, and on all tracks tempo changes and time signatures do too. On some tracks bars cannot go where bars are longer or shorter."
+            fields: "\"action\":{\"type\":\"string\",\"enum\":[\"copy\",\"move\",\"insert\",\"delete\"]},\"from_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"For copy, move and delete: the first bar\"},\"to_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"The last bar, which belongs to it\"},\"at_bar\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"For copy, move and insert: the bar where they go\"},\"bars\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"For insert: how many\"},\"make_room\":{\"type\":\"boolean\",\"description\":\"For copy and move: push what is there later. Without it, it is written over, and a move leaves its old bars empty.\"},\"tracks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Only these. All tracks if left out.\"}" }
+        McpToolRow { name: "edit_tracks", title: "Change tracks", destroys: true, needed: "\"action\""
+            about: "Adds, renames, moves, removes, colours and groups tracks, and adds a return that tracks can send to. Remove only what the person asked to be removed."
+            fields: "\"action\":{\"type\":\"string\",\"enum\":[\"add\",\"rename\",\"move\",\"remove\",\"color\",\"group\",\"ungroup\",\"add_return\"]},\"tracks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Which, by name or place as #2. rename and color take a group or a return too.\"},\"name\":{\"type\":\"string\",\"description\":\"For add, rename, add_return, and for group the group's name\"},\"kind\":{\"type\":\"string\",\"enum\":[\"midi\",\"audio\"],\"description\":\"For add. midi if left out\"},\"instrument\":{\"type\":\"string\",\"description\":\"For add: a name that write_music knows\"},\"place\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"For move: the place the first of them gets\"},\"color\":{\"type\":\"string\",\"description\":\"${std.text.join(colors, ", ")}, or #rrggbb\"},\"effect\":{\"type\":\"string\",\"enum\":[\"reverb\",\"delay\",\"none\"],\"description\":\"For add_return: what is on it\"}" }
+    ]
+}
+
+priv fn edit_fields(name: str) -> Vec<str> {
+    match name {
+        "describe" => ["track", "from_bar", "to_bar"]
+        "get_clips" => ["track"]
+        "get_automation" => ["track", "setting", "from_bar", "to_bar"]
+        "edit_notes" => ["track", "from_bar", "to_bar", "from_beat", "to_beat", "lowest", "highest", "at", "pitches", "voice", "drum", "transpose", "shift", "quantize", "strength", "swing", "humanize", "velocity", "velocity_by", "length", "length_by", "mute", "delete", "add"]
+        "edit_clips" => ["track", "clips", "action", "bar", "beat", "to_track", "start_bar", "start_beat", "end_bar", "end_beat", "times", "gain", "fade_in", "fade_out"]
+        "analyze" => ["from_bar", "to_bar", "tracks"]
+        "edit_bars" => ["action", "from_bar", "to_bar", "at_bar", "bars", "make_room", "tracks"]
+        "edit_tracks" => ["action", "tracks", "name", "kind", "instrument", "place", "color", "effect"]
+        _ => []
+    }
+}
+
+@derive(std.Json)
+priv struct EditNotesArgs {
+    track: str
+    from_bar: f64 = 1.0
+    to_bar: Option<f64> = .None
+    from_beat: Option<f64> = .None
+    to_beat: Option<f64> = .None
+    lowest: str = ""
+    highest: str = ""
+    at: Vec<f64> = []
+    pitches: Vec<str> = []
+    voice: str = ""
+    drum: str = ""
+    transpose: f64 = 0.0
+    shift: f64 = 0.0
+    quantize: str = ""
+    strength: Option<f64> = .None
+    swing: Option<f64> = .None
+    humanize: f64 = 0.0
+    velocity: Option<f64> = .None
+    velocity_by: f64 = 1.0
+    length: Option<f64> = .None
+    length_by: f64 = 1.0
+    mute: Option<bool> = .None
+    delete: bool = false
+    add: str = ""
+}
+@derive(std.Json)
+priv struct EditClipsArgs {
+    track: str
+    clips: Vec<f64>
+    action: str
+    bar: Option<f64> = .None
+    beat: f64 = 1.0
+    to_track: str = ""
+    start_bar: Option<f64> = .None
+    start_beat: f64 = 1.0
+    end_bar: Option<f64> = .None
+    end_beat: f64 = 1.0
+    times: Option<f64> = .None
+    gain: Option<f64> = .None
+    fade_in: Option<f64> = .None
+    fade_out: Option<f64> = .None
+}
+@derive(std.Json)
+priv struct AnalyzeArgs { from_bar: f64 = 1.0, to_bar: Option<f64> = .None, tracks: Vec<str> = [] }
+@derive(std.Json)
+priv struct EditBarsArgs { action: str, from_bar: Option<f64> = .None, to_bar: Option<f64> = .None, at_bar: Option<f64> = .None, bars: Option<f64> = .None, make_room: bool = false, tracks: Vec<str> = [] }
+@derive(std.Json)
+priv struct EditTracksArgs { action: str, tracks: Vec<str> = [], name: str = "", kind: str = "midi", instrument: str = "", place: Option<f64> = .None, color: str = "", effect: str = "none" }
+@derive(std.Json)
+priv struct AutomationArgs { track: str, setting: str = "", from_bar: f64 = 1.0, to_bar: Option<f64> = .None }
+@derive(std.Json)
+priv struct ClipsOfArgs { track: str = "" }
+
+/// The bars that a call names, from 1.
+priv fn bars_named(from: f64, to: Option<f64>) -> (u64, Option<u64>) fails { BadCall } {
+    let first = mcp_bar("from_bar", from)?
+    let last: Option<u64> = if to is .Some(x) { .Some(mcp_bar("to_bar", x)?) } else { .None }
+    if last is .Some(x) && x < first { fail BadCall { why: "to_bar is before from_bar." } }
+    (first, last)
+}
+
+/// A pitch by name, or the one that is meant if none was given.
+priv fn pitch_named(field: str, name: str, none: u32) -> u32 fails { BadCall } {
+    if name == "" { return none }
+    pitch_of(name) ?? fail BadCall { why: "$field: ${mcp_quote(name)} is not a pitch such as C#4." }
+}
+
+priv fn beat_ticks(name: str, x: f64) -> u64 fails { BadCall } { std.f64.round(mcp_within(name, x, 0.0, (MAX_BARS * BEATS_PER_BAR).to_f64())? * PPQ.to_f64()).to_u64() }
+
+/// Where notes are looked for, in ticks: whole bars, or beats counted from the first of them.
+pub fn ticks_named(m: Meter, from: u64, to: Option<u64>, from_beat: Option<f64>, to_beat: Option<f64>) -> (u64, u64) fails { BadCall } {
+    let base = m.bar_tick(from - 1)
+    let first = if from_beat is .Some(x) { base + beat_ticks("from_beat", x)? } else { base }
+    let last = if to_beat is .Some(x) { base + beat_ticks("to_beat", x)? } else if to is .Some(bar) { m.bar_tick(bar) } else { MAX_BARS * BAR_TICKS }
+    if last <= first { fail BadCall { why: "to_beat must be after the beginning. Beats count from 0 at from_bar." } }
+    (first, last)
+}
+
+priv fn grid_named(name: str) -> u64 fails { BadCall } {
+    match name { "" => 0, "1/4" => PPQ, "1/8" => PPQ / 2, "1/16" => PPQ / 4, "1/32" => PPQ / 8, "1/4t" => PPQ * 2 / 3, "1/8t" => PPQ / 3, "1/16t" => PPQ / 6, _ => fail BadCall { why: "quantize must be 1/4, 1/8, 1/16, 1/32, 1/4t, 1/8t or 1/16t." } }
+}
+
+priv fn read_edit_notes(args: str, m: Meter) -> McpTool fails { BadCall } {
+    let a = read_args<EditNotesArgs>(args)?
+    let (from, to) = bars_named(a.from_bar, a.to_bar)?
+    let (first, last) = ticks_named(m, from, to, a.from_beat, a.to_beat)?
+    let base = m.bar_tick(from - 1)
+    let pick = NotePick { from: first, to: last, low: pitch_named("lowest", a.lowest, 0)?, high: pitch_named("highest", a.highest, 127)? }
+    if pick.low > pick.high { fail BadCall { why: "lowest is above highest." } }
+    for x in a.at { pick.starts.push(base + beat_ticks("at", x)?) }
+    for p in a.pitches { pick.pitches.push(pitch_named("pitches", p, 0)?) }
+    if a.drum != "" { pick.pitches.push(drum_of(a.drum) ?? fail BadCall { why: "${mcp_quote(a.drum)} is not a drum. Say kick, snare, closed hat and so on." }) }
+    pick.voice = match a.voice { "" => .None, "top" => .Some(.Top), "bottom" => .Some(.Bottom), "inner" => .Some(.Inner), _ => fail BadCall { why: "voice must be top, bottom or inner." } }
+    let transpose = mcp_within("transpose", a.transpose, -127.0, 127.0)?
+    if std.f64.round(transpose) != transpose { fail BadCall { why: "transpose must be a whole number of semitones." } }
+    let most = (MAX_BARS * BEATS_PER_BAR).to_f64()
+    let change = NoteChange {
+        delete: a.delete
+        transpose: transpose.to_i32()
+        shift: std.f64.round(mcp_within("shift", a.shift, -most, most)? * PPQ.to_f64()).to_i64()
+        grid: grid_named(a.quantize)?
+        strength: mcp_within("strength", a.strength ?? 1.0, 0.0, 1.0)?
+        swing: mcp_within("swing", a.swing ?? 0.0, 0.0, 1.0)?
+        humanize: mcp_within("humanize", a.humanize, 0.0, 1.0)?
+        velocity: if a.velocity is .Some(v) { .Some(std.f64.round(mcp_within("velocity", v, 1.0, 127.0)?).to_u32()) } else { .None }
+        velocity_by: mcp_within("velocity_by", a.velocity_by, 0.0, 10.0)?
+        len: if a.length is .Some(x) { .Some(std.num.max(beat_ticks("length", x)?, MIN_TICKS)) } else { .None }
+        len_by: mcp_within("length_by", a.length_by, 0.0, 100.0)?
+        mute: a.mute
+    }
+    if (a.strength.is_some() || a.swing.is_some()) && change.grid == 0 { fail BadCall { why: "strength and swing belong to quantize: give the grid too, such as 1/16." } }
+    if a.delete && !(NoteChange { delete: false, ..change }).nothing() { fail BadCall { why: "delete stands alone, or with add: notes that are gone cannot be changed." } }
+    let add: Vec<Note> = []
+    if a.add.trim() != "" {
+        let part = PlanPart { track: "add", bars: 256.0, notes: a.add.clone() }
+        let r = try { part.render(m.bar_place(base).signature)? } catch { BadPlan { why } => fail BadCall { why } }
+        for n in r.notes { add.push(Note { start: base + n.start, ..n }) }
+    }
+    if change.nothing() && add.is_empty() { fail BadCall { why: "There is nothing to change: give transpose, shift, quantize, humanize, velocity, velocity_by, length, length_by, mute, delete or add." } }
+    .EditNotes { track: a.track.clone(), ask: NotesAsk { pick, change, add } }
+}
+
+/// The tick of a bar and a beat, both from 1. A beat is what the bar's signature counts.
+pub fn place_ticks(m: Meter, bar: u64, beat: f64) -> u64 fails { BadCall } {
+    let at = m.bar_place(m.bar_tick(bar - 1))
+    if !(beat >= 1.0 && beat < at.signature.beats.to_f64() + 1.0) { fail BadCall { why: "Bar $bar is in ${at.signature.format()}: beat must be from 1 to less than ${at.signature.beats + 1}." } }
+    at.start + std.f64.round((beat - 1.0) * at.signature.beat_ticks().to_f64()).to_u64()
+}
+
+priv fn place_named(m: Meter, name: str, bar: Option<f64>, beat: f64) -> Option<u64> fails { BadCall } {
+    let .Some(x) = bar else { return .None }
+    .Some(place_ticks(m, mcp_bar(name, x)?, mcp_beat(beat)?)?)
+}
+
+priv fn read_edit_clips(args: str, m: Meter) -> McpTool fails { BadCall } {
+    let a = read_args<EditClipsArgs>(args)?
+    let clips: Vec<u64> = []
+    for x in a.clips { clips.push(mcp_bar("clips", x)?) }
+    if clips.is_empty() { fail BadCall { why: "clips must have at least one number, as get_clips gives them." } }
+    let at = place_named(m, "bar", a.bar, a.beat)?
+    let change: ClipChange = match a.action {
+        "move" | "copy" => {
+            if at.is_none() && a.to_track == "" { fail BadCall { why: "Say where to: bar, to_track, or both." } }
+            if a.action == "move" { ClipChange.Move { to: at, track: .None } } else { ClipChange.Copy { to: at, track: .None } }
+        }
+        "split" => .Split { at: at ?? fail BadCall { why: "Say where to split: bar, and beat if it is not the first." } }
+        "trim" => {
+            let (from, to) = (place_named(m, "start_bar", a.start_bar, a.start_beat)?, place_named(m, "end_bar", a.end_bar, a.end_beat)?)
+            if from.is_none() && to.is_none() { fail BadCall { why: "Say where the clip begins or ends then: start_bar, end_bar, or both." } }
+            .Trim { from, to }
+        }
+        "loop" => .Loop { times: mcp_within("times", a.times ?? 0.0, 1.0, MOST_LOOPS.to_f64())?.to_u64() }
+        "delete" => .Delete
+        "mute" => .Mute { on: true }
+        "unmute" => .Mute { on: false }
+        "gain" => .Gain { db: mcp_within("gain", a.gain ?? fail BadCall { why: "Give the gain in dB." }, CLIP_DB_MIN.to_f64(), CLIP_DB_MAX.to_f64())?.to_f32() }
+        "fade" => {
+            if a.fade_in.is_none() && a.fade_out.is_none() { fail BadCall { why: "Give fade_in, fade_out, or both, in milliseconds." } }
+            .Fade { first: fade_named("fade_in", a.fade_in)?, last: fade_named("fade_out", a.fade_out)? }
+        }
+        _ => fail BadCall { why: "action must be move, copy, split, trim, loop, delete, mute, unmute, gain or fade." }
+    }
+    .EditClips { track: a.track.clone(), ask: ClipsAsk { clips, change, to_track: a.to_track.clone() } }
+}
+
+priv fn fade_named(name: str, ms: Option<f64>) -> Option<u64> fails { BadCall } { if ms is .Some(x) { .Some(std.f64.round(mcp_within(name, x, 0.0, 600_000.0)? * SAMPLE_RATE / 1000.0).to_u64()) } else { .None } }
+
+priv fn read_edit_bars(args: str) -> McpTool fails { BadCall } {
+    let a = read_args<EditBarsArgs>(args)?
+    let ask: BarsAsk = match a.action {
+        "insert" => {
+            let (.Some(at), .Some(count)) = (a.at_bar, a.bars) else { fail BadCall { why: "insert needs at_bar and bars." } }
+            .Insert { at: mcp_bar("at_bar", at)? - 1, count: mcp_within("bars", count, 1.0, MOST_BARS_ADDED.to_f64())?.to_u64() }
+        }
+        "delete" | "copy" | "move" => {
+            let (.Some(x), .Some(y)) = (a.from_bar, a.to_bar) else { fail BadCall { why: "${a.action} needs from_bar and to_bar." } }
+            let (from, last) = bars_named(x, .Some(y))?
+            let to = last ?? from
+            if a.action == "delete" { BarsAsk.Delete { from: from - 1, to } } else {
+                let at = mcp_bar("at_bar", a.at_bar ?? fail BadCall { why: "${a.action} needs at_bar: where the bars go." })?
+                BarsAsk.Copy { from: from - 1, to, at: at - 1, insert: a.make_room, leave: a.action == "move" }
+            }
+        }
+        _ => fail BadCall { why: "action must be copy, move, insert or delete." }
+    }
+    .EditBars { tracks: a.tracks.clone(), ask }
+}
+
+priv fn color_named(name: str) -> u32 fails { BadCall } {
+    for c in STRIP_COLORS { if same_name(c.name, name) { return c.rgb } }
+    let said = name.trim()
+    if said.len() == 7 && said.starts_with("#") {
+        let rgb: u32 = 0
+        for i in 1..7u64 {
+            let b = std.text.lower(said).byte(i)
+            let digit: u32 = if b >= 48 && b <= 57 { b.to_u32() - 48 } else if b >= 97 && b <= 102 { b.to_u32() - 87 } else { fail BadCall { why: "${mcp_quote(name)} is not a colour such as #38bdf8." } }
+            rgb = rgb * 16 + digit
+        }
+        // 0 stands for none.
+        return std.num.max(rgb, 1)
+    }
+    fail BadCall { why: "color must be one of ${std.text.join([c.name.clone() for c in STRIP_COLORS], ", ")}, or #rrggbb." }
+}
+
+priv fn read_edit_tracks(args: str) -> McpTool fails { BadCall } {
+    let a = read_args<EditTracksArgs>(args)?
+    let name = a.name.trim()
+    if name.len() > 64 { fail BadCall { why: "A name has at most 64 bytes." } }
+    let adds = a.action == "add" || a.action == "add_return"
+    if adds && !a.tracks.is_empty() { fail BadCall { why: "${a.action} takes no tracks: give the new one's name." } }
+    if !adds && a.tracks.is_empty() { fail BadCall { why: "Say which tracks." } }
+    if (adds || a.action == "rename" || a.action == "group") && name == "" { fail BadCall { why: "${a.action} needs a name." } }
+    // These would be taken for something else.
+    if name.starts_with("#") || same_name(name, "Master") { fail BadCall { why: "A name cannot be Master or begin with #." } }
+    let ask: TracksAsk = match a.action {
+        "add" => {
+            if a.kind != "midi" && a.kind != "audio" { fail BadCall { why: "kind must be midi or audio." } }
+            let instrument: Option<u64> = if a.instrument == "" { .None } else { .Some(instrument_said(a.instrument) ?? fail BadCall { why: "There is no instrument ${mcp_quote(a.instrument)}. write_music lists them." }) }
+            if instrument.is_some() && a.kind == "audio" { fail BadCall { why: "An audio track has no instrument." } }
+            .Add { name, midi: a.kind == "midi", instrument }
+        }
+        "add_return" => { if a.effect != "reverb" && a.effect != "delay" && a.effect != "none" { fail BadCall { why: "effect must be reverb, delay or none." } }; .AddReturn { name, effect: a.effect.clone() } }
+        "rename" => { if a.tracks.len() != 1 { fail BadCall { why: "Rename one at a time." } }; .Rename { name } }
+        "move" => .Move { place: mcp_within("place", a.place ?? 0.0, 1.0, MAX_TRACKS.to_f64())?.to_u64() }
+        "remove" => .Remove
+        "color" => .Color { rgb: color_named(a.color)? }
+        "group" => .Group { name }
+        "ungroup" => .Ungroup
+        _ => fail BadCall { why: "action must be add, rename, move, remove, color, group, ungroup or add_return." }
+    }
+    .EditTracks { tracks: a.tracks.clone(), ask }
+}
+
+/// Reads a call of one of these tools, or nothing if it is another.
+priv fn read_edit_tool(name: str, args: str, m: Meter) -> Option<McpTool> fails { BadCall } {
+    .Some(match name {
+        "describe" => { let a = read_args<NotesArgs>(args)?; let (from, to) = bars_named(a.from_bar, a.to_bar)?; McpTool.Describe { track: a.track.clone(), from, to } }
+        "get_clips" => McpTool.GetClips { track: read_args<ClipsOfArgs>(args)?.track.clone() }
+        "get_automation" => { let a = read_args<AutomationArgs>(args)?; let (from, to) = bars_named(a.from_bar, a.to_bar)?; McpTool.GetAutomation { track: a.track.clone(), setting: a.setting.clone(), from, to } }
+        "get_changes" => McpTool.GetChanges
+        "edit_notes" => read_edit_notes(args, m)?
+        "edit_clips" => read_edit_clips(args, m)?
+        "edit_bars" => read_edit_bars(args)?
+        "analyze" => { let a = read_args<AnalyzeArgs>(args)?; let (from, to) = bars_named(a.from_bar, a.to_bar)?; .Analyze { tracks: a.tracks.clone(), from, to } }
+        "edit_tracks" => read_edit_tracks(args)?
+        _ => return .None
+    })
+}

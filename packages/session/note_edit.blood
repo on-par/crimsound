@@ -1,0 +1,261 @@
+/// Changing notes that are there: some of a track's, chosen by where they begin, their pitch and their voice, for whoever
+/// has no hands to select them with. What is not chosen stays as it is.
+namespace daw
+
+/// Why an edit cannot be made, in words that say what to do instead.
+pub struct BadEdit { why: str }
+
+/// Of the notes that begin together, the highest, the lowest, or those between.
+@derive(Copy, Eq)
+pub enum NoteVoice { Top, Bottom, Inner }
+
+/// Which of a track's notes: those that begin from tick `from` of the timeline to `to`, exclusive, and are all that the
+/// rest asks for. An empty list asks for nothing. Notes begin at one of `starts` if they are heard as beginning there.
+pub struct NotePick {
+    from: u64
+    to: u64
+    pitches: Vec<u32> = []
+    starts: Vec<u64> = []
+    low: u32 = 0
+    high: u32 = 127
+    voice: Option<NoteVoice> = .None
+}
+
+/// What becomes of them, in this order.
+@derive(Copy)
+pub struct NoteChange {
+    delete: bool = false
+    transpose: i32 = 0
+    /// In ticks.
+    shift: i64 = 0
+    /// Of quantizing: the grid in ticks or 0, how much of the way notes go there, and how late every second line is, up
+    /// to a third of the grid.
+    grid: u64 = 0
+    strength: f64 = 1.0
+    swing: f64 = 0.0
+    velocity: Option<u32> = .None
+    velocity_by: f64 = 1.0
+    len: Option<u64> = .None
+    len_by: f64 = 1.0
+    /// From 0 to 1. The same notes always go the same way.
+    humanize: f64 = 0.0
+    /// Muted notes are chosen only if this is false.
+    mute: Option<bool> = .None
+}
+
+/// How many notes were changed and added, those as they are now, unless they are gone, and whether a clip that repeated
+/// is written out now, because only some of its rounds were meant.
+pub struct NotesEdited { changed: u64 = 0, added: u64 = 0, now: Vec<Sound> = [], unrolled: bool = false }
+
+/// Notes this near each other begin together: a 1/64.
+priv const TOGETHER: u64 = PPQ / 16
+/// The most a note moves when it is humanized, and the most its velocity does.
+priv const LOOSE_TICKS: f64 = 40.0
+priv const LOOSE_VELOCITY: f64 = 18.0
+
+pub fn NoteChange.moves(c: NoteChange) -> bool { c.shift != 0 || c.grid != 0 || c.humanize > 0.0 }
+
+pub fn NoteChange.nothing(c: NoteChange) -> bool {
+    !c.delete && !c.moves() && c.transpose == 0 && c.velocity.is_none() && c.velocity_by == 1.0 && c.len.is_none() && c.len_by == 1.0 && c.mute.is_none()
+}
+
+/// Changes notes of a MIDI track and puts new ones in, whose `start` is a tick of the timeline. Nothing is changed if it
+/// fails. Clips grow for notes that leave them, but never over another one.
+pub fn edit_notes(mut s: Session, track: u64, pick: NotePick, change: NoteChange, add: Vec<Note>) -> NotesEdited fails { BadEdit } {
+    let done = NotesEdited {}
+    let clips = s.midi_clips.clone()
+    if !change.nothing() {
+        for i in 0..clips.len() { if clips[i].track == track && clips[i].start < pick.to && clips[i].end() > pick.from { edit_clip_notes(s, mut clips, i, pick, change, mut done)? } }
+    }
+    let fresh = clips.len()
+    for n in add { put_note(s, mut clips, fresh, track, n, mut done)? }
+    s.midi_clips = clips
+    done
+}
+
+/// Whether a content tick shows in the clip's window.
+priv fn MidiClip.shows(c: MidiClip, tick: u64) -> bool { let (from, to) = c.region(); tick >= from && tick < to }
+
+/// The places in the clip's content of the notes that are chosen, by their order.
+priv fn MidiClip.pick(c: MidiClip, pick: NotePick, whole: bool, muted: bool) -> Vec<u64> {
+    let own = [i for i in 0..c.notes.len() if c.shows(c.notes[i].start) && c.notes[i].mute == muted]
+    let out: Vec<u64> = []
+    for k in 0..own.len() {
+        let n = c.notes[own[k]]
+        if n.pitch < pick.low || n.pitch > pick.high || (!pick.pitches.is_empty() && !pick.pitches.contains(n.pitch)) { continue }
+        if !whole {
+            let at = c.start + n.start - c.offset
+            if at < pick.from || at >= pick.to { continue }
+            if !pick.starts.is_empty() {
+                let near = false
+                for x in pick.starts { near = near || std.num.max(x, at) - std.num.min(x, at) <= 2 }
+                if !near { continue }
+            }
+        }
+        if pick.voice is .Some(v) { if c.voice_of(own, k) != v && !(v != .Inner && c.stands_alone(own, k)) { continue } }
+        out.push(own[k])
+    }
+    out
+}
+
+/// The least and the greatest pitch that begins together with note `k` of `own`.
+priv fn MidiClip.beside(c: MidiClip, own: Vec<u64>, k: u64) -> (u32, u32) {
+    let n = c.notes[own[k]]
+    let (low, high) = (n.pitch, n.pitch)
+    let i = k
+    while i > 0 && c.notes[own[i - 1]].start + TOGETHER >= n.start { i -= 1 }
+    while i < own.len() && c.notes[own[i]].start <= n.start + TOGETHER {
+        low = std.num.min(low, c.notes[own[i]].pitch)
+        high = std.num.max(high, c.notes[own[i]].pitch)
+        i += 1
+    }
+    (low, high)
+}
+
+priv fn MidiClip.stands_alone(c: MidiClip, own: Vec<u64>, k: u64) -> bool { let (low, high) = c.beside(own, k); low == high }
+
+priv fn MidiClip.voice_of(c: MidiClip, own: Vec<u64>, k: u64) -> NoteVoice {
+    let (low, high) = c.beside(own, k)
+    let pitch = c.notes[own[k]].pitch
+    if pitch == high { .Top } else if pitch == low { .Bottom } else { .Inner }
+}
+
+/// A clip that repeats as the plain notes it plays.
+priv fn MidiClip.written_out(c: MidiClip) -> MidiClip {
+    let out = c.clone()
+    out.unroll(c, c.start)
+    out
+}
+
+/// A number from -1 to 1 that a note has for itself.
+priv fn loose(at: u64, pitch: u32, turn: u64) -> f64 {
+    let x = (at * 31 + pitch.to_u64() * 7919 + turn * 104729) % 1_000_003
+    for _ in 0..3 { x = (x * x + 12_345 * x + 6_789) % 1_000_003 }
+    x.to_f64() / 500_001.0 - 1.0
+}
+
+/// The line of a grid nearest to a tick, where every second one is late by the swing.
+pub fn swung_line(at: u64, step: u64, swing: f64) -> u64 {
+    let late = std.f64.round(step.to_f64() * swing / 3.0).to_u64()
+    let pair = at / (2 * step) * 2 * step
+    let best = pair
+    for line in [pair + step + late, pair + 2 * step] { if std.num.max(line, at) - std.num.min(line, at) < std.num.max(best, at) - std.num.min(best, at) { best = line } }
+    best
+}
+
+/// The same for a grid that begins anew with every bar, whose end is a line too.
+priv fn Session.grid_line(s: Session, at: u64, step: u64, swing: f64) -> u64 {
+    let bar = s.bar_place(at)
+    let line = bar.start + swung_line(at - bar.start, step, swing)
+    if line >= bar.end() || bar.end() - at < std.num.max(line, at) - std.num.min(line, at) { bar.end() } else { line }
+}
+
+priv fn edit_clip_notes(s: Session, mut clips: Vec<MidiClip>, ix: u64, pick: NotePick, change: NoteChange, mut done: NotesEdited) fails { BadEdit } {
+    let c = clips[ix].clone()
+    // All rounds of a clip that repeats are changed together only if all of them are meant alike.
+    let whole = c.loop_len > 0 && c.start >= pick.from && c.end() <= pick.to && pick.starts.is_empty() && !change.moves()
+    let writes_out = c.loop_len > 0 && !whole
+    if writes_out { c = c.written_out() }
+    let chosen = c.pick(pick, whole, change.mute == .Some(false))
+    if chosen.is_empty() { return }
+    done.changed += chosen.len()
+    done.unrolled = done.unrolled || writes_out
+    if change.delete {
+        c.notes = [c.notes[i] for i in 0..c.notes.len() if !chosen.contains(i)]
+        c.tidy()
+        clips[ix] = c
+        return
+    }
+    // Where they begin on the timeline. In a loop that is changed as a whole, in its first round.
+    let base = if whole { c.start.to_i64() } else { c.start.to_i64() - c.offset.to_i64() }
+    let places: Vec<u64> = []
+    for i in chosen {
+        let n = c.notes[i]
+        let pitch = n.pitch.to_i32() + change.transpose
+        if pitch < 0 || pitch > 127 { fail BadEdit { why: "A note would leave the range from C-1 to G9. Transpose by less." } }
+        let at = base + n.start.to_i64() + change.shift
+        if at < 0 { fail BadEdit { why: "A note would begin before bar 1. Shift by less." } }
+        let to = at.to_u64()
+        let force = if change.velocity is .Some(v) { v.to_f64() } else { n.velocity.to_f64() }
+        force *= change.velocity_by
+        let len = std.num.max(std.f64.round((change.len ?? n.len).to_f64() * change.len_by).to_u64(), MIN_TICKS)
+        if change.grid > 0 { to = std.f64.round(to.to_f64() + (s.grid_line(to, change.grid, change.swing).to_f64() - to.to_f64()) * change.strength).to_u64() }
+        if change.humanize > 0.0 {
+            force += loose(to, n.pitch, 1) * LOOSE_VELOCITY * change.humanize
+            to = std.f64.round(std.f64.max(to.to_f64() + loose(to, n.pitch, 2) * LOOSE_TICKS * change.humanize, 0.0)).to_u64()
+        }
+        places.push(to)
+        c.notes[i] = Note { pitch: pitch.to_u32(), velocity: std.f64.round(std.f64.clamp(force, 1.0, 127.0)).to_u32(), len, mute: change.mute ?? n.mute, ..n }
+    }
+    let hidden: Vec<u64> = if whole { [] } else { make_way(s, clips, ix, mut c, chosen, places)? }
+    for k in 0..chosen.len() {
+        let i = chosen[k]
+        if !whole { c.notes[i].start = places[k] - c.start + c.offset }
+        let n = c.notes[i]
+        let at = if whole { c.start + n.start } else { places[k] }
+        done.now.push(Sound { start: at, end: at + n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute })
+    }
+    if !hidden.is_empty() { c.notes = [c.notes[i] for i in 0..c.notes.len() if !hidden.contains(i)] }
+    c.tidy()
+    clips[ix] = c
+}
+
+/// Lengthens a clip, by whole bars, so that the `chosen` notes can begin at `places`, but never over another clip that it
+/// did not overlap before. Returns the notes that lay hidden there and would be heard now.
+priv fn make_way(s: Session, clips: Vec<MidiClip>, ix: u64, mut c: MidiClip, chosen: Vec<u64>, places: Vec<u64>) -> Vec<u64> fails { BadEdit } {
+    let first = c.start
+    let (last, reach) = (0u64, 0u64)
+    for k in 0..places.len() {
+        first = std.num.min(first, places[k])
+        last = std.num.max(last, places[k])
+        reach = std.num.max(reach, places[k] + c.notes[chosen[k]].len)
+    }
+    let from = if first < c.start { s.bar_place(first).start } else { c.start }
+    let to = if reach > c.end() { s.bar_tick(s.bar_after(reach)) } else { c.end() }
+    for k in 0..clips.len() {
+        let o = clips[k]
+        if k == ix || o.track != c.track { continue }
+        if o.end() <= c.start { from = std.num.max(from, o.end()) }
+        if o.start >= c.end() { to = std.num.min(to, o.start) }
+    }
+    if first < from || last >= to { fail BadEdit { why: "A note would leave its clip, and another clip is in the way. Move that one first, or shift by less." } }
+    let (low, high) = c.region()
+    let (before, after) = (low.saturating_sub(c.start - from), high + to - c.end())
+    let hidden = [i for i in 0..c.notes.len() if !chosen.contains(i) && ((c.notes[i].start >= before && c.notes[i].start < low) || (c.notes[i].start >= high && c.notes[i].start < after))]
+    if from < c.start { c.trim_start(from) }
+    if to > c.end() { c.len = to - c.start }
+    hidden
+}
+
+/// Puts a note into the clip that is there, or into a new one of whole bars. Clips from place `fresh` on are such.
+priv fn put_note(s: Session, mut clips: Vec<MidiClip>, fresh: u64, track: u64, n: Note, mut done: NotesEdited) fails { BadEdit } {
+    if n.start + n.len > MAX_BARS / 2 * BAR_TICKS { fail BadEdit { why: "That is beyond the end of what a project can hold." } }
+    done.added += 1
+    done.now.push(Sound { start: n.start, end: n.start + n.len, pitch: n.pitch, velocity: n.velocity })
+    let ix = clips.len()
+    for i in 0..clips.len() { if clips[i].track == track && n.start >= clips[i].start && n.start < clips[i].end() { ix = i } }
+    if ix == clips.len() {
+        let from = s.bar_place(n.start).start
+        let to = s.bar_tick(s.bar_after(n.start + n.len))
+        // The clip before this place, which grows if it is new too.
+        let before: Option<u64> = .None
+        for i in 0..clips.len() {
+            let o = clips[i]
+            if o.track != track { continue }
+            if o.end() <= n.start {
+                from = std.num.max(from, o.end())
+                let nearer = if before is .Some(b) { clips[b].end() < o.end() } else { true }
+                if nearer { before = .Some(i) }
+            }
+            if o.start > n.start { to = std.num.min(to, o.start) }
+        }
+        let grows = if before is .Some(b) { b >= fresh } else { false }
+        if grows { ix = before ?? 0; clips[ix].len = to - clips[ix].start } else { clips.push(MidiClip { track, start: from, len: to - from }) }
+    } else if clips[ix].loop_len > 0 {
+        clips[ix] = clips[ix].written_out()
+        done.unrolled = true
+    }
+    let at = n.start - clips[ix].start + clips[ix].offset
+    clips[ix].notes.push(Note { start: at, ..n })
+    clips[ix].tidy()
+}

@@ -39,6 +39,11 @@ pub const TAIL_FIXED: u32 = 2
 pub const KEEP_LEVEL: u32 = 0
 pub const NORMALIZE_PEAK: u32 = 1
 pub const NORMALIZE_TRUE_PEAK: u32 = 2
+/// To `target_lufs`, with a limiter that keeps the true peaks under `target_db`.
+pub const NORMALIZE_LOUDNESS: u32 = 3
+pub const NO_DITHER: u32 = 0
+pub const DITHER: u32 = 1
+pub const DITHER_SHAPED: u32 = 2
 
 /// `folder` is empty for the project's own. The numbers are those of `BounceSpec`.
 @derive(std.Json)
@@ -49,21 +54,33 @@ pub struct ExportSettings {
     bits: u32 = 24
     /// Of an MP3. Below 10 it is the quality of a variable bit rate: 0 the best, 2 a smaller file.
     kbps: u32 = 320
-    /// For 16 bits only.
+    /// Of the files. The project itself is always at `SAMPLE_RATE`.
+    rate: u32 = 48000
+    /// For 16 and 24 bits. What it adds may be shaped, away from where the ear hears best.
     dither: bool = true
+    shaped: bool = false
     /// The loop region instead of the whole project.
     loop_only: bool = false
+    /// From the first selected clip to the last.
+    clips_only: bool = false
     tail: u32 = TAIL_AUTO
     tail_seconds: f32 = 2.0
     normalize: u32 = KEEP_LEVEL
     target_db: f32 = -1.0
+    target_lufs: f32 = -14.0
     folder: str = ""
     name: str = "CrimSound Mix"
     /// Plugins are told that it is no real time. Some misbehave then.
     offline_plugins: bool = true
 }
 
+/// The sample rates of an export. MP3 has only the first two.
+pub const EXPORT_RATES: [u32; 4] = [44100, 48000, 88200, 96000]
+
+pub fn rate_text(rate: u32) -> str { if rate % 1000 == 0 { "${rate / 1000} kHz" } else { "${rate / 1000}.${rate % 1000 / 100} kHz" } }
+
 pub const TAIL_SECONDS: Range = Range { min: 0.5, max: 30.0, log: true }
+pub const TARGET_LUFS: Range = Range { min: -30.0, max: -6.0 }
 pub const TARGET_DB: Range = Range { min: -12.0, max: 0.0 }
 
 pub fn ExportSettings.clamped(p: ExportSettings) -> ExportSettings {
@@ -72,12 +89,20 @@ pub fn ExportSettings.clamped(p: ExportSettings) -> ExportSettings {
     if q.bits != 16 && !(q.bits == 32 && q.format == WAV) { q.bits = 24 }
     if q.kbps > 320 { q.kbps = 320 }
     if q.kbps != 0 && q.kbps != 2 && q.kbps < 128 { q.kbps = 128 }
+    if q.rate != 44100 && q.rate != 88200 && q.rate != 96000 { q.rate = 48000 }
+    // The half of a rate that MP3 does not have.
+    if q.format == MP3 && q.rate > 48000 { q.rate /= 2 }
     if q.tail > TAIL_FIXED { q.tail = TAIL_AUTO }
     q.tail_seconds = TAIL_SECONDS.clamp(q.tail_seconds)
-    if q.normalize > NORMALIZE_TRUE_PEAK { q.normalize = KEEP_LEVEL }
+    if q.normalize > NORMALIZE_LOUDNESS { q.normalize = KEEP_LEVEL }
     q.target_db = TARGET_DB.clamp(q.target_db)
+    q.target_lufs = TARGET_LUFS.clamp(q.target_lufs)
+    if q.loop_only { q.clips_only = false }
     q
 }
+
+/// How whole numbers are dithered, as `BounceSpec` wants it.
+pub fn ExportSettings.dithering(p: ExportSettings) -> u32 { if !p.dither || p.bits == 32 || p.format == MP3 { NO_DITHER } else if p.shaped { DITHER_SHAPED } else { DITHER } }
 
 /// The grids: seven from 1/1 to 1/64, then the same as triplets, and dotted.
 pub const GRIDS: u64 = 21

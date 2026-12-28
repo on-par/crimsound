@@ -64,13 +64,19 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
             chip(mut v, "b16", "16-bit", p.bits == 16, CRIMSON, 58.0, with(p) { mut x => x.bits = 16 })
             chip(mut v, "b24", "24-bit", p.bits == 24, CRIMSON, 58.0, with(p) { mut x => x.bits = 24 })
             if p.format == WAV { chip(mut v, "b32", "32 float", p.bits == 32, CRIMSON, 62.0, with(p) { mut x => x.bits = 32 }) }
-            if p.bits == 16 { chip(mut v, "dither", "TPDF dither", p.dither, GREEN, 82.0, with(p) { mut x => x.dither = !x.dither }) }
+            if p.bits != 32 { chip(mut v, "dither", "Dither", p.dither, GREEN, 52.0, with(p) { mut x => x.dither = !x.dither }) }
+            if p.bits != 32 && p.dither { chip(mut v, "shaped", "Shaped", p.shaped, GREEN, 56.0, with(p) { mut x => x.shaped = !x.shaped }) }
         }
     }
+    setting(mut v, "hz", "Sample rate") { mut v =>
+        for hz in EXPORT_RATES { if p.format != MP3 || hz <= 48000 { chip(mut v, "hz$hz", rate_text(hz), p.clamped().rate == hz, CRIMSON, 62.0, with(p) { mut x => x.rate = hz }) } }
+    }
     setting(mut v, "range", "Range") { mut v =>
-        chip(mut v, "all", "Project", !p.loop_only, CRIMSON, 74.0, with(p) { mut x => x.loop_only = false })
-        chip(mut v, "loop", "Loop", p.loop_only, CRIMSON, 74.0, with(p) { mut x => x.loop_only = true })
-        hint(mut v, "bars", if p.loop_only { "Bars ${s.session.loop_from + 1} to ${s.session.loop_to}" } else { "" })
+        chip(mut v, "all", "Project", !p.loop_only && !p.clips_only, CRIMSON, 60.0, with(p) { mut x => { x.loop_only = false; x.clips_only = false } })
+        chip(mut v, "loop", "Loop", p.loop_only, CRIMSON, 50.0, with(p) { mut x => { x.loop_only = true; x.clips_only = false } })
+        chip(mut v, "clips", "Selected clips", p.clips_only, CRIMSON, 92.0, with(p) { mut x => { x.clips_only = true; x.loop_only = false } })
+        let (from, to) = s.export_range(p)
+        hint(mut v, "bars", if p.loop_only { "Bars ${s.session.loop_from + 1} to ${s.session.loop_to}" } else if !p.clips_only { "" } else if to == 0 { "None is selected" } else { "${time_text(from)} to ${time_text(to)}" })
     }
     setting(mut v, "tail", "Tail") { mut v =>
         chip(mut v, "none", "None", p.tail == TAIL_NONE, CRIMSON, 48.0, with(p) { mut x => x.tail = TAIL_NONE })
@@ -85,10 +91,16 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
         chip(mut v, "off", "Off", p.normalize == KEEP_LEVEL, CRIMSON, 40.0, with(p) { mut x => x.normalize = KEEP_LEVEL })
         chip(mut v, "peak", "Peak", p.normalize == NORMALIZE_PEAK, CRIMSON, 46.0, with(p) { mut x => x.normalize = NORMALIZE_PEAK })
         chip(mut v, "true", "True peak", p.normalize == NORMALIZE_TRUE_PEAK, CRIMSON, 70.0, with(p) { mut x => x.normalize = NORMALIZE_TRUE_PEAK })
-        if p.normalize != KEEP_LEVEL {
-            let unit = if p.normalize == NORMALIZE_PEAK { "dBFS" } else { "dBTP" }
-            value_bar(mut v, "target", "Normalize to", "", "${std.text.fmt_f32_fixed(p.target_db, 1)} $unit", Bar { ratio: TARGET_DB.ratio(p.target_db), home: TARGET_DB.ratio(-1.0), w: 96.0, h: 20.0 }) { r => with(p) { mut x => x.target_db = std.f32.round(TARGET_DB.at(r) * 10.0) / 10.0 } }
+        chip(mut v, "loud", "Loudness", p.normalize == NORMALIZE_LOUDNESS, CRIMSON, 70.0, with(p) { mut x => x.normalize = NORMALIZE_LOUDNESS })
+        if p.normalize == NORMALIZE_PEAK || p.normalize == NORMALIZE_TRUE_PEAK { draw_ceiling(p, if p.normalize == NORMALIZE_PEAK { "dBFS" } else { "dBTP" }, mut v) }
+    }
+    if p.normalize == NORMALIZE_LOUDNESS {
+        setting(mut v, "loudness", "Loudness") { mut v =>
+            for lufs in [-14.0f32, -16.0, -23.0] { chip(mut v, "l${(-lufs).to_u32()}", std.text.fmt_f32_fixed(lufs, 0), p.target_lufs == lufs, CRIMSON, 36.0, with(p) { mut x => x.target_lufs = lufs }) }
+            value_bar(mut v, "lufs", "Loudness to export at", "", "${std.text.fmt_f32_fixed(p.target_lufs, 1)} LUFS", Bar { ratio: TARGET_LUFS.ratio(p.target_lufs), home: TARGET_LUFS.ratio(-14.0), w: 88.0, h: 20.0 }) { r => with(p) { mut x => x.target_lufs = std.f32.round(TARGET_LUFS.at(r) * 10.0) / 10.0 } }
+            draw_ceiling(p, "dBTP", mut v)
         }
+        if p.stems { hint(mut v, "loud_stems", "A limiter keeps the mix under that peak. Stems only get its gain, all the same") }
     }
     setting(mut v, "plugins", "Plugins") { mut v =>
         chip(mut v, "offline", "Offline plugin mode", p.offline_plugins, GREEN, 126.0, with(p) { mut x => x.offline_plugins = !x.offline_plugins })
@@ -110,6 +122,11 @@ priv fn draw_settings(s: State, mut v: ui.View<Msg>) {
         if s.export.waits_ms > 0 { chip(mut v, "wait", "Stop waiting", false, LIT, 84.0, .Export(.CancelExport)) }
         else { chip(mut v, "start", "Export", true, CRIMSON, 74.0, .Export(.StartExport)) }
     }
+}
+
+/// The highest peak that is allowed.
+priv fn draw_ceiling(p: ExportSettings, unit: str, mut v: ui.View<Msg>) {
+    value_bar(mut v, "target", "Highest peak", "", "${std.text.fmt_f32_fixed(p.target_db, 1)} $unit", Bar { ratio: TARGET_DB.ratio(p.target_db), home: TARGET_DB.ratio(-1.0), w: 88.0, h: 20.0 }) { r => with(p) { mut x => x.target_db = std.f32.round(TARGET_DB.at(r) * 10.0) / 10.0 } }
 }
 
 /// How the last export went.

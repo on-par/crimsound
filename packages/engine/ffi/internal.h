@@ -12,7 +12,9 @@ void daw_log(const char *level, const char *op, int32_t status, const char *deta
 
 // The same line from a thread that may not: it is queued, and written by the next daw_audio_poll.
 // Each thread has a queue of its own. The texts must be literals.
-typedef enum { NOTE_RENDER, NOTE_INPUT, NOTE_THREADS } NoteThread;
+// NOTE_RENDER is for whichever thread works on a block: its helpers get one each.
+#define POOL_MOST 12 // threads for one block, the one that renders included
+typedef enum { NOTE_RENDER, NOTE_INPUT, NOTE_HELPERS, NOTE_THREADS = NOTE_HELPERS + POOL_MOST - 1 } NoteThread;
 void daw_note(NoteThread thread, const char *level, const char *op, int32_t status, const char *detail);
 
 // diag.c: the counters behind the diagnostics panel. Any thread may add to one.
@@ -24,16 +26,21 @@ void diag_free(void);
 // Around each of the device's blocks: until its end, allocations on this thread are counted.
 void diag_begin_render(void);
 void diag_end_render(uint64_t ns, float load);
+void diag_helper(uint32_t ix, bool on); // on a thread that helps with them, which must not allocate either
 
 // Zeroed memory whose pages are all there already, for state the audio thread will write.
 void *alloc_touched(size_t bytes);
 
 // packages/dsp/dsp.blood, called on the audio thread. `space` may be NULL with `space_len` 0.
-// So may `scope`, which else takes 2 * `l_len` floats: the audio before the EQ, then after it, in mono.
+// So may `scope`, which else takes 2 * `l_len` floats: the audio before the EQ, then after it, in mono. And so may the keys, else as many
+// interleaved floats: what the compressor and the gate listen to instead of the audio itself.
 float daw_dsp_strip(void *state, const void *params, float tempo, float *space, size_t space_len,
-                    float *l, size_t l_len, float *r, size_t r_len, float *scope, size_t scope_len);
+                    float *l, size_t l_len, float *r, size_t r_len, float *scope, size_t scope_len,
+                    const float *comp_key, size_t comp_len, const float *gate_key, size_t gate_len);
 // What the tuning in a rack hears and the note it moves that to, as MIDI notes, or 0. On the audio thread.
 void daw_dsp_pitch(const void *state, float *pitch, float *note);
+// The most that the gate, the de-esser and the four bands' compressor took away in the last call of daw_dsp_strip, in dB. On the audio thread.
+void daw_dsp_dynamics(const void *state, float *gate, float *ess, float *bands, size_t count);
 // packages/dsp/tune.blood: the delay a rack's settings cause, if it has its `space`.
 uint32_t daw_dsp_latency(const void *params);
 
@@ -55,19 +62,26 @@ float daw_auto_value(uint32_t kind, uint32_t param, float height);
 // packages/dsp/limiter.blood, called on the audio thread, and the delay its settings cause.
 float daw_limiter(void *state, const void *params, float *l, size_t l_len, float *r, size_t r_len);
 uint32_t daw_limiter_latency(const void *params);
+// The same with settings of its own, to bring a mix to a loudness, never on the audio thread. The state begins as zeros.
+void daw_limiter_to(void *state, float drive_db, float ceiling_db, float *l, size_t l_len, float *r, size_t r_len);
+uint32_t daw_limiter_to_latency(void);
 
 // packages/dsp/loudness.blood. The tap runs on the audio thread; it is true when a block of 100 ms is in `out`.
 typedef struct {
     double left, right;
-    float true_peak, sample_peak;
+    float true_peak, sample_peak, correlation;
 } LoudnessBlock;
 typedef struct {
-    float momentary, short_term, integrated, true_peak, sample_peak;
+    float momentary, short_term, integrated, true_peak, sample_peak, correlation;
 } Loudness;
 bool daw_loudness_tap(void *tap, const float *l, size_t l_len, const float *r, size_t r_len, LoudnessBlock *out);
 void daw_loudness_add(void *stats, const LoudnessBlock *block);
 void daw_loudness_end(void *tap, void *stats); // the peaks of what never filled a block
 void daw_loudness_read(const void *stats, Loudness *out);
+
+// packages/dsp/analysis.blood, never on the audio thread. A block begins and ends with one of the loudness.
+void daw_sound_tap(void *ear, const float *l, size_t l_len, const float *r, size_t r_len);
+void daw_sound_take(void *ear, const LoudnessBlock *loud, void *out);
 
 // Where the playhead is, and since when. Kept by whoever renders. A jump is any start, stop or seek.
 typedef struct {
@@ -107,20 +121,37 @@ void autos_poll(void);
 void autos_free(void);
 
 double tempo_at(uint64_t frame, double *beat); // below
+DawSignature signature_at(double beat);        // below
 
 // A place on the timeline as plugins and automation see it.
 typedef struct {
     uint64_t pos;
     bool rolling, offline;
-    double tempo, beat; // beats per minute there, and how many beats into the music it is
+    double tempo, beat; // quarter notes per minute there, and how many of them into the music it is
+    DawSignature bar;   // the bar it is in, from its own beginning
     const Autos *autos; // of the plugin's bus, or NULL
 } PluginTime;
 // The time of audio that is `lag` frames late.
 static inline PluginTime time_behind(const Clock *c, uint32_t lag, const Autos *autos) {
     Clock then = clock_behind(c, lag);
     double beat, tempo = tempo_at(then.pos, &beat);
-    return (PluginTime){then.pos, then.rolling, c->offline, tempo, beat, autos};
+    return (PluginTime){then.pos, then.rolling, c->offline, tempo, beat, signature_at(beat), autos};
 }
+
+// pool.m: several threads for the work of a block
+typedef struct Pool Pool;
+typedef void PoolJob(void *ctx, uint32_t i);
+// Audio thread: does jobs 0 to `count`, which must not depend on each other, and returns once all are done. With NULL it
+// does them itself, one after the other.
+void pool_run(Pool *p, PoolJob *job, void *ctx, uint32_t count);
+Pool *pool_now(bool offline);                    // the one for this block, or NULL if it is not worth it
+void pool_end_block(uint64_t ns, double block_ns); // how long the block took, and how long it lasts
+uint32_t pool_here(void);                        // which of its threads this is, 0 for the one that renders
+void pool_begin_offline(void);                   // around a bounce, on its thread
+void pool_end_offline(void);
+void pool_stop(void);                            // once nothing renders any more
+// Main thread, when a device was opened: its workgroup (an os_workgroup_t), or NULL, and how long its blocks last.
+void pool_set_group(void *workgroup, double block_seconds);
 
 // buses.c: strips, sends and meters
 int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
@@ -137,24 +168,48 @@ typedef struct {
 void buses_render(const Clock *c, bool click, const Taps *taps, float *l, float *r, uint32_t n);
 float buses_master_gain(void);
 uint32_t buses_latency(uint32_t bus); // what its rack delays, in frames
+uint32_t buses_through(uint32_t track); // the group it is heard through, from 1, or 0
 void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames);
 
-// delays.c: delay compensation. Whatever a rack, a plugin or the limiter delays, the paths beside it are
-// delayed as well, so that everything meets in time: tracks before their faders, groups before theirs beside the tracks
-// that go past them, and the direct sound and the returns before the master.
+// delays.c: delay compensation, and the order the buses are rendered in. Whatever a rack, a plugin or the limiter delays,
+// the paths beside it are delayed as well, so that everything meets in time: tracks before their faders, groups before
+// theirs beside the tracks that go past them, and the direct sound and the returns before the master.
+//
+// Tracks and groups are rendered in stages: some tracks, then the groups that have all of theirs. Without sidechains there
+// is one. A track whose compressor listens to a group is in a stage after that of the group, and all that the stages before
+// have mixed waits for it.
 #define SLOTS (DAW_INSTRUMENT_SLOT + 1)
 #define MAX_DELAY 65024 // a line's 65536 frames less a chunk
+#define STRIPS (DAW_MAX_TRACKS + DAW_MAX_GROUPS)
+#define STAGES (DAW_MAX_GROUPS + 1)
+#define TAP_PRE 1u
+#define TAP_POST 2u
+typedef struct {
+    uint32_t tracks, groups;       // how many of each, as they follow in `order`
+    uint32_t hop, gather;          // what the mix so far waits before its tracks, and before its groups
+    uint32_t at_tracks, at_groups; // how late the signal is at the faders of each
+} Stage;
+typedef struct {
+    uint32_t from, pre, wait; // the bus listened to, from 1, or 0 for none, and what it waits for its listener
+} Key;
 typedef struct Plan {
     struct Plan *next_retired;
     uint64_t retired_at;
     uint32_t racks[DAW_BUSES];        // what each rack delays
     uint32_t slots[DAW_BUSES][SLOTS]; // what each plugin delays
+    uint32_t waits[DAW_BUSES];        // what a track or group waits before its rack for what it listens to
+    uint32_t arrive[DAW_BUSES];       // how late the signal is as it comes into a rack
+    uint32_t faders[DAW_BUSES];       // how late it leaves a bus. For tracks and groups that is at their faders
+    uint32_t leave[DAW_BUSES];        // how late it is behind the plugins, before it waits for the others
     uint32_t pads[DAW_BUS_MASTER];    // what a track, return or group waits after its rack and plugins
-    uint32_t gather;                  // what goes past the groups, to the master or a return, waits for them
+    Key keys[DAW_BUSES][DAW_KEYS];
+    uint32_t taps[DAW_BUSES];         // TAP_PRE and TAP_POST: how a bus is listened to
+    uint32_t order[STRIPS];           // tracks and groups as they are rendered
+    uint32_t stage_count;
+    Stage stages[STAGES];
     uint32_t direct;                  // what the direct sound of tracks and groups waits for the returns
-    // How late the signal is at the faders of tracks and groups, as the returns come in, at the master's fader, and at
-    // the output.
-    uint32_t tracks, groups, returns, master, total;
+    // How late the signal is as the returns come in, at the master's fader, and at the output.
+    uint32_t groups, returns, master, total;
 } Plan;
 const Plan *plan_now(void);  // valid until the end of the block
 // Main thread: works out a new plan if a latency has changed, and puts it in place.
@@ -167,7 +222,10 @@ typedef struct {
     _Atomic(float *) frames; // interleaved; published once, freed at shutdown
     uint32_t at, delay;      // audio thread only
 } Line;
-extern Line pad_lines[DAW_BUS_MASTER], past_line, feed_lines[DAW_MAX_AUX], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
+// `past_lines` and `feed_lines` hold what goes to the master and the returns while it waits for a stage's tracks, and then for its
+// groups; `hold_lines` what goes into a group that a later stage renders.
+extern Line pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_MASTER], key_lines[DAW_BUSES][DAW_KEYS], past_lines[STAGES][2],
+    feed_lines[STAGES][2][DAW_MAX_AUX], hold_lines[STAGES][DAW_MAX_GROUPS], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
 bool line_prepare(Line *line);
 // Delays `n` <= CHUNK frames in place, crossfading if the delay has changed. A line that was never
 // prepared passes them on.
@@ -175,14 +233,24 @@ void line_run(Line *line, uint32_t delay, float *l, float *r, uint32_t n);
 
 // master.c: the limiter and the loudness meter behind the master's fader
 int32_t master_init(const DawSizes *sizes);
+uint64_t master_ear_bytes(void); // of what daw_sound_tap takes, and of a block of daw_sound_take
+uint64_t master_block_bytes(void);
 void master_free(void);
 void master_reset(void);     // to silence, while nothing renders
 void master_limit(const PluginTime *now, float *l, float *r, uint32_t n); // follows the master's automation
 void master_listen(const float *l, const float *r, uint32_t n);
 uint32_t master_latency(void);
 void master_poll(void);
+// Audio thread: fades between the mix and the reference, whose place in time is `c`'s.
+void master_compare(const Clock *c, float *l, float *r, uint32_t n);
+void master_wait_measured(void); // only for shutdown
+uint64_t master_limiter_bytes(void);
 uint64_t master_tap_bytes(void);
 uint64_t master_stats_bytes(void);
+
+// record.c: takes. What it reads the input from is in input.h
+int32_t record_status(void); // why the take cannot go on, or 0
+void record_quit(void);
 
 // bounce.c
 void bounce_poll(void);
@@ -198,7 +266,10 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time);
 void midi_begin_offline(uint32_t n); // instead of the two above: live events are ignored
 void midi_reset(void);         // to silence, while nothing renders
 void midi_begin_chunk(uint32_t from);
-void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, float *r, uint32_t n);
+// In two steps: what the track's instrument is to be sent, one track after the other, since live players share a list, and
+// then its sound, which may be worked out beside that of other tracks.
+void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n);
+void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint32_t n);
 // Between these two a take collects what is played live.
 void midi_begin_take(void);
 void midi_end_take(void);
@@ -213,8 +284,11 @@ void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool releas
 
 // engine.c
 #define CHUNK 512
+void engine_flush_denormals(void); // on a thread that only ever renders
 // tempo.c: the tempo at a frame, and the beat it is on. Real-time safe.
 double tempo_at(uint64_t frame, double *beat);
+// The bar that a beat is in: where it begins, and its signature. Real-time safe.
+DawSignature signature_at(double beat);
 void tempo_poll(void); // frees maps the renderer has let go of
 void tempo_free(void); // once nothing renders any more
 void engine_add_click(uint64_t pos, float gain, float *l, float *r, uint32_t frames);
@@ -330,7 +404,7 @@ const void *plugins_instrument(uint32_t track);
 void plugins_poll(void); // destroys plugins the renderer has let go of, and logs render failures
 void plugins_free(void); // once nothing renders any more
 
-// Inputs, and what MIDI devices and the computer's keyboard play
+// Inputs, to which input.h adds what recording needs of them, and what MIDI devices and the computer's keyboard play
 void input_start(void);
 void input_stop(void);
 void input_poll(void); // main thread, often
@@ -339,8 +413,6 @@ int32_t input_status(void);
 void midi_input_start(void);
 void midi_input_stop(void); // also lets go of the keys of the computer's keyboard
 uint32_t midi_input_sources(void);
-int32_t record_status(void);
-void record_quit(void);
 // On the audio thread: reads the input for a chunk, then adds it to a track that wants it.
 void monitor_begin_block(uint32_t frames, uint64_t host_time); // before the chunks of a block that is heard then
 void monitor_begin(const Clock *c, uint32_t n);

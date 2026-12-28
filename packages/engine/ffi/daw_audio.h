@@ -80,13 +80,17 @@ typedef struct {
 // Loudness of the master in LUFS, its highest true peak in dBTP and sample peak in dBFS since the
 // last reset, and the limiter's most gain reduction since the previous call.
 typedef struct {
-    float momentary, short_term, integrated, true_peak, sample_peak, limiter_db;
+    float momentary, short_term, integrated, true_peak, sample_peak;
+    float correlation; // of both sides over the last 400 ms: 1 for the same, 0 for unrelated, -1 for opposite
+    float limiter_db;
 } DawMaster;
 
 typedef struct {
     float peak_l, peak_r, rms_l, rms_r;
     float reduction_db; // most compressor gain reduction since the previous call
     float pitch, note;  // what the tuning heard last since then and moves it to, as MIDI notes, or 0
+    float gate_db, ess_db; // most that the gate and the de-esser took away since then
+    float bands_db[4];  // and the multiband compressor in each band
 } DawLevels;
 
 // A take as captured, or audio that was loaded. `id` names the source that holds its samples.
@@ -158,6 +162,7 @@ typedef struct {
     uint64_t synth, synth_params;
     uint64_t limiter, limiter_params;
     uint64_t loudness_tap, loudness_stats;
+    uint64_t sound_ear, sound_block; // what a measuring bounce listens with, and what it makes of 100 ms
     uint64_t tracks, returns, groups; // what it takes bus numbers to mean, checked against the defines above
 } DawSizes;
 
@@ -167,6 +172,13 @@ int32_t daw_audio_prepare(const DawSizes *sizes);
 void daw_audio_shutdown(void);
 void daw_audio_poll(DawStatus *out);
 void daw_audio_diag(DawDiag *out);
+// How many threads the tracks of a block are spread over, the audio thread included: as many as asked for, or with 0 as many
+// as there are fast cores. An export then takes all cores.
+void daw_audio_set_cores(uint32_t cores);
+uint32_t daw_audio_own_cores(void);  // what 0 comes to
+uint32_t daw_audio_most_cores(void);
+// How many threads there are, and the largest share of a block's time each has worked since the last call.
+uint32_t daw_audio_take_loads(float *out, size_t cap);
 void daw_audio_diag_reset(void);
 
 void daw_audio_play(void);
@@ -177,7 +189,13 @@ typedef struct {
     uint64_t frame;
     double beat, bpm;
 } DawTempo;
-int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count);
+// The time signatures, in order, the first at beat 0: from `beat` on, bars have `beats` beats of a `unit`th note. `beat`
+// counts quarter notes, as in `DawTempo`, and is where a bar begins.
+typedef struct {
+    double beat;
+    uint32_t beats, unit;
+} DawSignature;
+int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count, const DawSignature *signatures, size_t signature_count);
 void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
@@ -189,6 +207,13 @@ void daw_audio_set_send(uint32_t bus, uint32_t aux, float gain, uint32_t pre);
 // master. Either way it is heard when the group is soloed. While it plays, a change of route crossfades.
 void daw_audio_set_route(uint32_t track, uint32_t group, uint32_t through);
 void daw_audio_set_fx(uint32_t bus, const void *params);
+// What a bus's compressor or gate listens to instead of its own sound: a track or a group, before or after its fader, or
+// DAW_NO_KEY. Sources are rendered first. One that waits for its own listener cannot be: it is logged and left out.
+#define DAW_KEY_COMP 0
+#define DAW_KEY_GATE 1
+#define DAW_KEYS 2
+#define DAW_NO_KEY UINT32_MAX
+void daw_audio_set_key(uint32_t bus, uint32_t key, uint32_t source, uint32_t pre);
 // Gives a bus the memory its delay and reverb need. Call it before switching either on.
 int32_t daw_audio_prepare_space(uint32_t bus);
 // Peaks are the maximum since the previous call for the same meter.
@@ -204,11 +229,39 @@ void daw_audio_set_limiter(const void *params);
 void daw_audio_take_master(DawMaster *out);
 void daw_audio_reset_loudness(void);
 
+// A take: add an audio file for every track that records the input, then start, with `midi` if notes are
+// recorded as well. It follows the loop, if that is on: one long take, whose first pass ends at the
+// loop's end. If it does not start, its files are gone again.
+int32_t daw_audio_record_add(uint32_t channel, uint32_t stereo, const uint8_t *path, size_t path_len);
+int32_t daw_audio_record_start(uint32_t midi);
+// Stops the transport and waits for the sound of the last frame. `out` gets the take's span; its events
+// and files are still to be collected, and then it is to be cleared.
+void daw_audio_record_stop(DawClip *out);
+// Keeps the file added as number `ix` as a source. `id` is negative if there is nothing in it. The
+// result says what went wrong with it, which may be only its end.
+int32_t daw_audio_record_take(uint32_t ix, DawClip *out);
+void daw_audio_record_clear(void);
+// Ends a take and forgets it.
+void daw_audio_record_cancel(void);
+// The waveform of a file of the take, as daw_audio_source_peaks gives one, from a bin on.
+uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_t cap);
+
+// A finished song to compare the mix with. It plays beside the timeline to the output in place of the master, past the
+// master's rack and limiter, and is in no bounce. Its regions are set with daw_audio_set_regions, as those of this track.
+#define DAW_REFERENCE DAW_MAX_TRACKS
+void daw_audio_set_reference(uint32_t on, float gain);
+// Measures the loudness of an audio file on a thread of its own. One at a time: a new one waits until the last is done.
+// The state is 0 while it runs, 1 once `out` has the result, and negative if there is none.
+int32_t daw_audio_measure_file(const uint8_t *path, size_t path_len);
+int32_t daw_audio_file_measured(DawMaster *out);
+
 // Bouncing: add the files to write, then start. The graph is taken from the device while a worker
 // thread renders it as fast as it can, so nothing else may change the engine until it has ended.
-enum { DAW_WAV, DAW_FLAC, DAW_MP3 };
+// DAW_MEASURE writes no file: it measures what a file would have in it, for daw_bounce_blocks.
+enum { DAW_WAV, DAW_FLAC, DAW_MP3, DAW_MEASURE };
 enum { DAW_TAIL_NONE, DAW_TAIL_AUTO, DAW_TAIL_FIXED };
-enum { DAW_KEEP_LEVEL, DAW_NORMALIZE_PEAK, DAW_NORMALIZE_TRUE_PEAK };
+enum { DAW_KEEP_LEVEL, DAW_NORMALIZE_PEAK, DAW_NORMALIZE_TRUE_PEAK, DAW_NORMALIZE_LOUDNESS };
+enum { DAW_NO_DITHER, DAW_DITHER, DAW_DITHER_SHAPED };
 enum { DAW_BOUNCE_IDLE, DAW_BOUNCE_RUNNING, DAW_BOUNCE_DONE, DAW_BOUNCE_CANCELLED, DAW_BOUNCE_FAILED };
 
 typedef struct {
@@ -216,13 +269,15 @@ typedef struct {
     uint32_t format;
     uint32_t bits;     // 16, 24, or 32 for float
     uint32_t kbps;     // MP3 only; 0 and 2 for the variable bit rates V0 and V2
-    uint32_t dither;
+    uint32_t dither;   // for whole numbers: TPDF noise, or the same with its spectrum moved to where it is heard least
     uint32_t tail;
     float tail_seconds;
     uint32_t normalize;
     float target_db;   // the highest peak of all files together
     float gap_seconds; // the longest silence the racks' delays may leave between two echoes
     uint32_t live_plugins; // for plugins that misbehave offline: they are told it is real time
+    float target_lufs; // for DAW_NORMALIZE_LOUDNESS, which needs the full mix first: a limiter keeps it under target_db
+    uint32_t rate;     // of the files: 44100, 48000, 88200 or 96000, for MP3 one of the first two
 } DawBounceSpec;
 
 typedef struct {
@@ -230,10 +285,10 @@ typedef struct {
     int32_t status;
     float progress;    // 0 to 1
     uint32_t files;
-    uint64_t frames;   // the length of each file
+    uint64_t frames;   // the length of each file, at DAW_SAMPLE_RATE
     float speed;       // seconds of audio per second of work
     float gain_db;     // what normalizing added
-    float momentary, short_term, integrated, true_peak, sample_peak; // of the first file, as written
+    float momentary, short_term, integrated, true_peak, sample_peak, correlation; // of the first file, as written
 } DawBounce;
 
 // Also forgets files added earlier but never started. `bus` DAW_BUS_MASTER is the full mix; a track, a group or
@@ -243,6 +298,9 @@ int32_t daw_bounce_add(uint32_t bus, const uint8_t *path, size_t path_len);
 int32_t daw_bounce_start(const DawBounceSpec *spec);
 void daw_bounce_cancel(void);
 void daw_bounce_status(DawBounce *out);
+// Once a DAW_MEASURE has ended well: the blocks of 100 ms of what was added as number `index`, the size of each as in
+// DawSizes. Returns how many there are, also if there is not room for all. They are kept until the next start.
+uint64_t daw_bounce_blocks(uint32_t index, void *out, size_t cap);
 uint32_t daw_bounce_has_mp3(void);
 
 // Replaces a bus's automation. Each lane's points must be sorted.

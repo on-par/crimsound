@@ -12,6 +12,7 @@
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/HostTime.h>
 #include <dispatch/dispatch.h>
+#include <os/workgroup.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,8 @@ static AudioDeviceID device; // the one `unit` plays to, and how it was set up w
 static int32_t first; // its channel for the left side, or -1 if that is left to the system
 static Float64 rate;
 static UInt32 buffer;
+static UInt32 wanted, was_buffer; // frames at a time as chosen, 0 to leave them, and what the device had before
+static float latency_ms;
 static OSStatus status;
 static pthread_t timer;
 static _Atomic bool timer_on, timer_renders, device_here; // only one of the two may render
@@ -171,6 +174,37 @@ static uint32_t latency_of(AudioDeviceID of) {
     return read_property(streams[0], kAudioStreamPropertyLatency, &more, sizeof more) == noErr ? own + more : own;
 }
 
+// How many frames at a time the device can be asked for.
+static void frames_of(AudioDeviceID of, uint32_t *least, uint32_t *most) {
+    AudioValueRange range = {0, 0};
+    if (read_property(of, kAudioDevicePropertyBufferFrameSizeRange, &range, sizeof range) != noErr) range = (AudioValueRange){0, 0};
+    *least = (uint32_t)range.mMinimum;
+    *most = (uint32_t)range.mMaximum;
+}
+
+static OSStatus set_frames(AudioDeviceID of, UInt32 frames) {
+    AudioObjectPropertyAddress at = address(kAudioDevicePropertyBufferFrameSize);
+    return AudioObjectSetPropertyData(of, &at, 0, NULL, sizeof frames, &frames);
+}
+
+// Asks the device for the chosen buffer. One that refuses keeps its own, which still plays.
+static OSStatus take_frames(void) {
+    OSStatus st = read_property(device, kAudioDevicePropertyBufferFrameSize, &buffer, sizeof buffer);
+    if (st != noErr || !wanted) return st;
+    uint32_t least, most, want = wanted;
+    frames_of(device, &least, &most);
+    if (want < least) want = least;
+    if (most && want > most) want = most;
+    if (want == buffer) return noErr;
+    UInt32 had = buffer;
+    if ((st = set_frames(device, want)) != noErr) {
+        daw_log("warn", "output.frames", st, "the device keeps its own buffer size");
+        return noErr;
+    }
+    was_buffer = had;
+    return read_property(device, kAudioDevicePropertyBufferFrameSize, &buffer, sizeof buffer);
+}
+
 AudioDeviceID output_device(void) { return device; }
 
 bool output_shares_clock(AudioDeviceID other) {
@@ -242,6 +276,8 @@ static void close_device(void) {
     if (st != noErr) daw_log("warn", "output.stop", st, "");
     st = AudioComponentInstanceDispose(unit);
     if (st != noErr) daw_log("warn", "output.dispose", st, "");
+    if (was_buffer) set_frames(device, was_buffer); // fails if it is gone, which is fine
+    was_buffer = 0;
     unit = NULL;
     device = kAudioObjectUnknown;
     atomic_store(&clock_of, kAudioObjectUnknown);
@@ -261,8 +297,12 @@ static OSStatus set_up(AudioDeviceID to, int32_t left) {
     first = left;
     listen(device, of_device, true);
     if ((st = read_property(device, kAudioDevicePropertyNominalSampleRate, &rate, sizeof rate)) != noErr) return st;
-    if ((st = read_property(device, kAudioDevicePropertyBufferFrameSize, &buffer, sizeof buffer)) != noErr) return st;
+    if ((st = take_frames()) != noErr) return st;
     atomic_store(&delay, rate > 0 ? AudioConvertNanosToHostTime((uint64_t)(latency_of(device) * 1e9 / rate)) : 0);
+    AudioObjectPropertyAddress guard = {kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+    UInt32 ahead = 0, size = sizeof ahead;
+    if (AudioObjectGetPropertyData(device, &guard, 0, NULL, &size, &ahead) != noErr) ahead = 0;
+    latency_ms = rate > 0 ? (float)((buffer + ahead + latency_of(device)) * 1000 / rate) : 0;
     atomic_store(&clock_of, device);
     AudioStreamBasicDescription fmt = {DAW_SAMPLE_RATE, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked,
                                        8, 1, 8, 2, 32, 0};
@@ -282,6 +322,16 @@ static OSStatus set_up(AudioDeviceID to, int32_t left) {
     }
     if (st == noErr) st = AudioUnitInitialize(unit);
     return st;
+}
+
+// The pool's helpers work beside the thread that serves the device.
+static void share_group(double block_seconds) {
+    os_workgroup_t group = NULL;
+    UInt32 size = sizeof group;
+    OSStatus st = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_OSWorkgroup, kAudioUnitScope_Global, 0, &group, &size);
+    if (st != noErr) daw_log("info", "output.group", st, "the device has no workgroup to share");
+    pool_set_group(st == noErr ? group : NULL, block_seconds);
+    if (st == noErr && group) os_release(group);
 }
 
 static uint32_t index_of(AudioDeviceID of) {
@@ -308,6 +358,7 @@ static void open_device(const char *why) {
     OSStatus st = pick_device(&to, &left);
     if (st == noErr) st = set_up(to, left);
     if (st == noErr) {
+        share_group(rate > 0 ? buffer / rate : 0);
         start_timer();
         opened_calls = atomic_load(&device_calls);
         st = AudioOutputUnitStart(unit);
@@ -433,6 +484,23 @@ int32_t daw_audio_output_choose(const uint8_t *name, size_t len, uint32_t left) 
     close_device();
     wait_ms = 0;
     open_device("chosen");
+    return status;
+}
+
+void daw_audio_output_timing(DawOutputTiming *out) {
+    *out = (DawOutputTiming){0};
+    if (!unit) return;
+    *out = (DawOutputTiming){.rate = (float)rate, .frames = buffer, .latency_ms = latency_ms};
+    frames_of(device, &out->least, &out->most);
+}
+
+int32_t daw_audio_output_frames(uint32_t frames) {
+    if (frames == wanted) return status;
+    wanted = frames;
+    if (!started || asleep) return 0;
+    close_device();
+    wait_ms = 0;
+    open_device("another buffer size");
     return status;
 }
 

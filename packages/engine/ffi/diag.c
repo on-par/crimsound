@@ -20,10 +20,12 @@ uint32_t diag_total(Diag what) { return atomic_load_explicit(&counts[what], memo
 typedef void MallocLogger(uint32_t type, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t result, uint32_t skip);
 extern MallocLogger *malloc_logger __attribute__((weak_import));
 static MallocLogger *next_logger;
-static _Atomic(pthread_t) renderer;
+static _Atomic(pthread_t) renderers[POOL_MOST]; // and its helpers
 
 static void on_malloc(uint32_t type, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t result, uint32_t skip) {
-    if (atomic_load_explicit(&renderer, memory_order_relaxed) == pthread_self()) diag_add(DIAG_ALLOCATIONS, 1);
+    pthread_t me = pthread_self();
+    for (int i = 0; i < POOL_MOST; i++)
+        if (atomic_load_explicit(&renderers[i], memory_order_relaxed) == me) diag_add(DIAG_ALLOCATIONS, 1);
     if (next_logger) next_logger(type, a, b, c, result, skip);
 }
 
@@ -45,10 +47,11 @@ void diag_free(void) {
     if (&malloc_logger != NULL && malloc_logger == on_malloc) malloc_logger = next_logger;
 }
 
-void diag_begin_render(void) { atomic_store_explicit(&renderer, pthread_self(), memory_order_relaxed); }
+void diag_begin_render(void) { atomic_store_explicit(&renderers[0], pthread_self(), memory_order_relaxed); }
+void diag_helper(uint32_t ix, bool on) { atomic_store_explicit(&renderers[ix], on ? pthread_self() : NULL, memory_order_relaxed); }
 
 void diag_end_render(uint64_t ns, float load) {
-    atomic_store_explicit(&renderer, NULL, memory_order_relaxed);
+    atomic_store_explicit(&renderers[0], NULL, memory_order_relaxed);
     atomic_fetch_add_explicit(&callbacks, 1, memory_order_relaxed);
     // Only a reset writes these besides the one thread that renders; losing one to it does no harm.
     if (ns > atomic_load_explicit(&longest_ns, memory_order_relaxed)) atomic_store_explicit(&longest_ns, ns, memory_order_relaxed);

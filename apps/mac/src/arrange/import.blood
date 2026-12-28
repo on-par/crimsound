@@ -16,10 +16,14 @@ pub fn poll_window(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let bytes = Vec.filled<u8>(MAX_PATH, 0)
     let n = Audio.app_next_file(mut place, mut bytes.items.slice_mut(0, MAX_PATH))
     if n <= 0 { return }
+    if s.compare.choosing && place.dropped == 0 {
+        take_reference(mut s, std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "")
+        return
+    }
     commit(mut s)
     let (track, at) = landing(s, place)
     let done: u64 = 0
-    let song_at = if place.dropped == 0 { s.ticks_at(at) / BAR_TICKS * BAR_TICKS } else { s.ticks_at(at) }
+    let song_at = if place.dropped == 0 { s.session.bar_place(s.ticks_at(at)).start } else { s.ticks_at(at) }
     while n > 0 {
         let path = std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? ""
         if is_midi_file(path) { take_midi_file(mut s, path, song_at) }
@@ -92,6 +96,19 @@ pub fn take_file(mut s: State, path: str, title: str) -> Option<(u64, u64)> need
     log("info", "import", "status=$kept frames=${got.frames} $title as $file")
     s.message = if kept == 0 { "Imported $title" } else { "$title is on the track, but its copy was not written (status $kept)" }
     .Some((source, got.frames))
+}
+
+/// Copies a file into the project as its reference and has its loudness measured.
+pub fn take_reference(mut s: State, path: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.compare.choosing = false
+    let title = path.clone()
+    for i in 0..path.len() { if path.byte(i) == 47 { title = path[i + 1..path.len()].clone() } }
+    let .Some((source, _)) = take_file(mut s, path, title) else { return }
+    let file = s.session.sources[source].file.clone()
+    s.compare.measuring = Audio.measure_file(std.bytes.of_str(s.audio_path(file))) == 0
+    s.session.reference = .Some(Reference { file })
+    s.message = "$title is the reference"
+    sync_reference(s)
 }
 
 /// A name in the project's audio folder that no file and no source has.

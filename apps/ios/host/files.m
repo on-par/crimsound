@@ -4,8 +4,8 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 // As in src/files/files.blood, where they are explained.
-enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version, Folder };
-enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved };
+enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version, Folder, Named };
+enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved, Share, Leave, AskName };
 
 static NSString *const Bookmark = @"project.bookmark", *const Name = @"project.name";
 
@@ -33,6 +33,27 @@ static NSString *const Bookmark = @"project.bookmark", *const Name = @"project.n
 @end
 
 static __weak ProjectFiles *current;
+/// The names of takes that no project has: those that were cut off, and last the one being recorded.
+static NSString *const Taking = @"takes.recording";
+
+static NSArray<NSString *> *cut_off(void) { return [NSUserDefaults.standardUserDefaults stringArrayForKey:Taking] ?: @[]; }
+
+static void forget_take(NSString *name) {
+    NSMutableArray *names = [cut_off() mutableCopy];
+    [names removeObject:name];
+    [NSUserDefaults.standardUserDefaults setObject:names forKey:Taking];
+}
+
+/// Where recordings are until their project's folder has them.
+static NSURL *takes_folder(void) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *support = [files URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:NULL];
+    NSURL *takes = [support URLByAppendingPathComponent:@"Takes" isDirectory:YES];
+    [files createDirectoryAtURL:takes withIntermediateDirectories:YES attributes:nil error:NULL];
+    return takes;
+}
+
+static BOOL is_there(NSURL *url) { return url && [NSFileManager.defaultManager fileExistsAtPath:url.path]; }
 
 @implementation ProjectFiles {
     __weak UIViewController *_controller;
@@ -67,7 +88,27 @@ static __weak ProjectFiles *current;
     // A project named for a test comes before the last one.
     BOOL named = player_project_is_named(), known = !named && [NSUserDefaults.standardUserDefaults dataForKey:Bookmark] != nil;
     [self tell:Started a:known text:named ? nil : [NSData dataWithContentsOfURL:self.draft]];
+    [self offerLostTake];
     return self;
+}
+
+/// A take that was being recorded when the app was ended is a file that can be played, but in no project. One is asked
+/// about at a time.
+- (void)offerLostTake {
+    NSString *name = cut_off().firstObject;
+    if (!name) return;
+    NSURL *take = [takes_folder() URLByAppendingPathComponent:name isDirectory:NO];
+    if (!is_there(take)) { forget_take(name); [self offerLostTake]; return; }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"A recording was cut off" message:[NSString stringWithFormat:@"CrimSound was ended while it recorded “%@”. What it had until then can still be saved.", name.stringByDeletingPathExtension] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Save or Share..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { (void)action; [self share:take.path]; }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        (void)action;
+        [NSFileManager.defaultManager removeItemAtURL:take error:NULL];
+        forget_take(name);
+        [self offerLostTake];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Not Now" style:UIAlertActionStyleCancel handler:nil]];
+    [self show:alert];
 }
 
 // News for Blood
@@ -129,6 +170,9 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
         case Copy: [self copy:b name:parts[0] files:[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]]; break;
         case Draft: [self keep:b]; break;
         case Resolved: [self resolve]; break;
+        case Share: [self share:text]; break;
+        case Leave: [self leave]; break;
+        case AskName: [self askName:parts]; break;
     }
 }
 
@@ -154,6 +198,32 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
             [self tell:Answered a:(int32_t)i - 2 text:nil];
         }]];
     }
+    [self show:alert];
+}
+
+- (void)askName:(NSArray<NSString *> *)parts {
+    if (parts.count < 4) return;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:parts[0] message:parts[1] preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = parts[2];
+        field.autocapitalizationType = UITextAutocapitalizationTypeWords;
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.accessibilityLabel = @"Name";
+    }];
+    __weak UIAlertController *asked = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        (void)action;
+        [self tell:Cancelled a:0 text:nil];
+    }]];
+    UIAlertAction *go = [UIAlertAction actionWithTitle:parts[3] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        (void)action;
+        NSString *name = asked.textFields.firstObject.text;
+        // Folder names end at 255 bytes, and a provider may add to them.
+        while ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 200) name = [name substringToIndex:[name rangeOfComposedCharacterSequenceAtIndex:name.length - 1].location];
+        [self tell:Named a:0 text:utf8(name.length ? name : parts[2])];
+    }];
+    [alert addAction:go];
+    alert.preferredAction = go;
     [self show:alert];
 }
 
@@ -242,6 +312,20 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
     [self work:^{ [self findVersion:url]; }];
 }
 
+/// The example is open now, and changes to it must not end up in the folder before.
+- (void)leave {
+    [self stopOpening];
+    [_fetching cancel];
+    _fetching = nil;
+    [_before removeAllObjects];
+    _place = _looking = nil;
+}
+
+- (void)share:(NSString *)path {
+    UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    [self show:sheet];
+}
+
 - (void)tellFolder { [self tell:Folder a:0 text:utf8(_place.url.path)]; }
 
 /// Two devices that save while offline each keep their own: iCloud shows one, and holds on to the other.
@@ -315,7 +399,7 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
         NSURL *folder = [[manager.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES] URLByAppendingPathComponent:name isDirectory:YES];
         BOOL reachable = [place.url checkResourceIsReachableAndReturnError:NULL];
         NSError *error = nil;
-        if (!folder_copy(reachable ? place.url : nil, text, files, folder, &error)) { [self tell:Failed a:0 text:reason(error)]; return; }
+        if (!folder_copy(place ? (reachable ? place.url : nil) : player_project().URLByDeletingLastPathComponent, takes_folder(), text, files, folder, &error)) { [self tell:Failed a:0 text:reason(error)]; return; }
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_copy = folder;
             UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[folder] asCopy:NO];
@@ -347,10 +431,17 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
     NSFileCoordinator *coordinator = _fetching = [NSFileCoordinator new];
     dispatch_async(_fetch, ^{
         for (NSString *name in names) {
-            FolderResult result = folder_fetch(place.url, name, coordinator, NULL);
+            NSURL *take = name.length ? [takes_folder() URLByAppendingPathComponent:name isDirectory:NO] : nil;
+            NSError *stuck = nil;
+            int32_t state = 3;
+            if (is_there(take) && !folder_keep(place.url, take, &stuck)) NSLog(@"CrimSound: a recording is not in the project's folder yet: %@", stuck);
+            else {
+                FolderResult result = folder_fetch(place.url, name, coordinator, NULL);
+                state = result == FolderDone ? 0 : result == FolderMissing ? 1 : 2;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 // Not of a project that was closed since, nor of a round that a newer one has replaced.
-                if (self->_fetching == coordinator) [self tell:Audio a:result == FolderDone ? 0 : result == FolderMissing ? 1 : 2 text:joined(place.url.path, utf8(name))];
+                if (self->_fetching == coordinator) [self tell:Audio a:state text:joined(place.url.path, utf8(name))];
             });
         }
     });
@@ -361,4 +452,25 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
 void crimsound_files_wish(uint32_t what, const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
     NSData *first = [NSData dataWithBytes:a length:a_len], *second = [NSData dataWithBytes:b length:b_len];
     dispatch_async(dispatch_get_main_queue(), ^{ [current wish:what a:first b:second]; });
+}
+
+int64_t crimsound_files_take_path(const uint8_t *track, size_t track_len, uint8_t *out, size_t cap) {
+    NSString *name = [[NSString alloc] initWithBytes:track length:track_len encoding:NSUTF8StringEncoding];
+    while ([name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 150) name = [name substringToIndex:[name rangeOfComposedCharacterSequenceAtIndex:name.length - 1].location];
+    NSDateFormatter *stamp = [NSDateFormatter new];
+    stamp.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    stamp.dateFormat = @"yyyy-MM-dd HH.mm.ss";
+    NSString *file = [NSString stringWithFormat:@"%@ %@", name.length ? name : @"Take", [stamp stringFromDate:NSDate.date]];
+    NSURL *url = [[takes_folder() URLByAppendingPathComponent:file isDirectory:NO] URLByAppendingPathExtension:@"wav"];
+    const char *path = url.fileSystemRepresentation;
+    size_t n = strlen(path);
+    if (n > cap) return -1;
+    memcpy(out, path, n);
+    [NSUserDefaults.standardUserDefaults setObject:[cut_off() arrayByAddingObject:url.lastPathComponent] forKey:Taking];
+    return (int64_t)n;
+}
+
+void crimsound_files_take_kept(void) {
+    NSString *last = cut_off().lastObject;
+    if (last) forget_take(last);
 }

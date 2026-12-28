@@ -38,6 +38,16 @@ priv fn tempos_from(s: Session, from: u64, to: u64) -> Vec<TempoMark> {
     out
 }
 
+/// The time signature at `from`, and its changes after it as far as `to`.
+priv fn meters_from(s: Session, from: u64, to: u64) -> Vec<MidiMeter> {
+    let out = [MidiMeter { at: 0, signature: s.bar_place(from).signature }]
+    for m in s.signatures {
+        let at = s.bar_tick(m.bar)
+        if at > from && at < to { out.push(MidiMeter { at: at - from, signature: m.signature() }) }
+    }
+    out
+}
+
 /// Some MIDI clips, by their places, from the start of the first of them. Those of one track share a part.
 pub fn midi_of_clips(s: Session, chosen: Vec<u64>) -> MidiSong {
     let song = MidiSong {}
@@ -53,6 +63,7 @@ pub fn midi_of_clips(s: Session, chosen: Vec<u64>) -> MidiSong {
         song.parts.push(p)
     }
     song.tempos = tempos_from(s, from, to)
+    song.meters = meters_from(s, from, to)
     apart(mut song)
     song
 }
@@ -68,6 +79,7 @@ pub fn midi_of_tracks(s: Session, chosen: Vec<u64>) -> MidiSong {
         song.parts.push(p)
     }
     song.tempos = tempos_from(s, 0, std.u64.MAX)
+    song.meters = meters_from(s, 0, std.u64.MAX)
     apart(mut song)
     song
 }
@@ -91,13 +103,28 @@ priv fn apart(mut song: MidiSong) {
     }
 }
 
-/// How a file is put into a session: whether its tempos take the place of the song's from there on, and whether its
+/// How a file is put into a session: whether its tempos and time signatures take the place of the song's from there on, and whether its
 /// tracks get the sounds that they ask for.
 @derive(Copy, Eq)
 pub struct MidiTaking { tempos: bool = true, sounds: bool = true }
 
 /// The tempo a file begins with. Without a word it is 120, as the standard has it.
 pub fn MidiSong.first_bpm(song: MidiSong) -> f32 { if !song.tempos.is_empty() && song.tempos[0].at == 0 { song.tempos[0].bpm } else { 120.0 } }
+
+/// The time signature a file begins with, 4/4 without a word.
+pub fn MidiSong.first_meter(song: MidiSong) -> Signature { if !song.meters.is_empty() && song.meters[0].at == 0 { song.meters[0].signature } else { Signature {} } }
+
+/// Counts bars as a file does from the first bar at `at` on. A change that would fall into a bar comes with the next one.
+priv fn take_meters(mut s: Session, song: MidiSong, at: u64, most: u64) {
+    let from = s.bar_after(at)
+    s.signatures = [m for m in s.signatures if m.bar < from]
+    if s.signature_at(from) != song.first_meter() { let _ = s.set_signature(from, song.first_meter()) }
+    for m in song.meters {
+        if m.at == 0 || at + m.at >= most { continue }
+        let bar = s.bar_after(at + m.at)
+        if bar <= MAX_BARS && s.signature_at(bar) != m.signature { let _ = s.set_signature(bar, m.signature) }
+    }
+}
 
 /// Adds the parts of a file from tick `at` on, each as a track of its own with one clip, and returns the places of the
 /// tracks and how many parts found no room. A clip begins at the first bar in which something sounds. What a project
@@ -106,6 +133,8 @@ pub fn add_midi(mut s: Session, song: MidiSong, at: u64, taking: MidiTaking) -> 
     let new: Vec<u64> = []
     let left: u64 = 0
     let most = MAX_BARS * BAR_TICKS / 2
+    // Before the clips, which are as long as bars are.
+    if taking.tempos { take_meters(mut s, song, at, most) }
     for p in song.parts {
         if s.tracks.len() >= MAX_TRACKS { left += 1; continue }
         let track = s.tracks.len()
@@ -118,17 +147,17 @@ pub fn add_midi(mut s: Session, song: MidiSong, at: u64, taking: MidiTaking) -> 
         new.push(track)
         // One channel in the file is a way to tell its tracks apart, which here they are by themselves.
         let one = p.channel().is_some()
-        let c = MidiClip { track, start: at, len: BAR_TICKS }
+        let c = MidiClip { track, start: at, len: PPQ }
         for n in p.notes { if at + n.start < most { c.notes.push(Note { len: std.num.min(n.len, most), channel: if one { 0 } else { n.channel }, ..n }) } }
         for e in p.controls { if at + e.at < most { c.controls.push(Control { channel: if one { 0 } else { e.channel }, ..e }) } }
         sort_controls(mut c.controls)
         c.tidy()
         let first = if !c.notes.is_empty() { c.notes[0].start } else if !c.controls.is_empty() { c.controls[0].at } else { 0 }
-        c.offset = first / BAR_TICKS * BAR_TICKS
-        c.start = at + c.offset
+        c.start = std.num.max(s.bar_place(at + first).start, at)
+        c.offset = c.start - at
         let end = std.num.min(p.end, most)
         for n in c.notes { end = std.num.max(end, std.num.min(n.start + n.len, most)) }
-        c.len = std.num.max(up_to(end, BAR_TICKS), c.offset + BAR_TICKS) - c.offset
+        c.len = std.num.max(s.bar_tick(s.bar_after(at + end)), s.bar_place(c.start).end()) - c.start
         s.midi_clips.push(c)
     }
     number_tracks(mut s)

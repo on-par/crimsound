@@ -1,0 +1,66 @@
+/// The chord track by itself: putting chords, moving them, bars, and the file.
+namespace daw
+
+priv fn with_chords() -> Session {
+    let s = Session.new()
+    s.key = .Some(SongKey { root: 9, scale: 2 })
+    for (i, name) in [(0u64, "Am"), (1, "F"), (2, "C"), (3, "G"), (4, "")] { s.chords.push(ChordMark { at: i * BAR_TICKS, name: name.clone() }) }
+    s
+}
+
+priv fn marks_said(s: Session) -> str { std.text.join(["${m.at / BAR_TICKS}${if m.name == "" { "-" } else { m.name }}" for m in s.chords], " ") }
+
+test "chords put in place of others leave what is behind them" {
+    let s = with_chords()
+    assert s.put_chords(BAR_TICKS, 2 * BAR_TICKS, [ChordMark { at: BAR_TICKS, name: "Dm" }])
+    assert marks_said(s) == "0Am 1Dm 2C 3G 4-"
+    assert s.put_chords(6 * BAR_TICKS, 7 * BAR_TICKS, [ChordMark { at: 6 * BAR_TICKS, name: "E" }])
+    assert marks_said(s) == "0Am 1Dm 2C 3G 4- 6E 7-"
+    assert s.chord_at(5 * BAR_TICKS) == "" && s.chord_at(6 * BAR_TICKS + 5) == "E" && s.chord_end(6 * BAR_TICKS) == .Some(7 * BAR_TICKS)
+    // Into the middle of one that lasts.
+    let long = Session.new()
+    long.set_chord(0, "Am")
+    assert long.put_chords(BAR_TICKS, 2 * BAR_TICKS, [ChordMark { at: BAR_TICKS, name: "F" }])
+    assert marks_said(long) == "0Am 1F 2Am"
+}
+
+test "a chord is moved, copied and taken away" {
+    let s = with_chords()
+    s.move_chord(1, 5 * BAR_TICKS, false)
+    assert marks_said(s) == "0Am 2C 3G 4- 5F"
+    s.move_chord(0, 2 * BAR_TICKS, true)
+    assert marks_said(s) == "0Am 2Am 3G 4- 5F"
+    s.set_chord(3 * BAR_TICKS, "")
+    assert marks_said(s) == "0Am 2Am 4- 5F"
+}
+
+test "chords go along with the bars of the whole song, and stay when only some tracks do" {
+    let s = with_chords()
+    insert_bars(mut s, 1, 2, [])?
+    assert marks_said(s) == "0Am 1- 3F 4C 5G 6-"
+    delete_bars(mut s, 1, 3, [])?
+    assert marks_said(s) == "0Am 1F 2C 3G 4-"
+    copy_bars(mut s, 0, 2, 4, false, false, [])?
+    assert marks_said(s) == "0Am 1F 2C 3G 4Am 5F 6-"
+    copy_bars(mut s, 0, 1, 2, true, false, [])?
+    assert marks_said(s) == "0Am 1F 2Am 3C 4G 5Am 6F 7-"
+    copy_bars(mut s, 0, 1, 8, false, true, [])?
+    assert marks_said(s) == "1F 2Am 3C 4G 5Am 6F 7- 8Am 9-"
+    let was = marks_said(s)
+    insert_bars(mut s, 1, 2, [0])?
+    assert marks_said(s) == was
+}
+
+test "a key, chords and what follows them are saved, and a project without them stays as it was" {
+    let s = with_chords()
+    let c = MidiClip { track: 2, start: 0, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }] }
+    c.follow = .Some(Follow { style: "strum", octave: .Some(3.0), chords: [ClipChord { at: 0, len: BAR_TICKS, name: "Am", keys: [57, 60, 64] }] })
+    c.tidy()
+    s.midi_clips.push(c)
+    let p = read_project(write_project(project_of(s)))?
+    let back = session_of(p)
+    assert p.version == CHORD_VERSION && back.key == s.key && back.chords == s.chords && back.midi_clips[0].follow == s.midi_clips[0].follow
+    assert project_of(Session.new()).version == PLAIN_VERSION
+    p.chords[1].at = 0
+    assert !p.valid()
+}

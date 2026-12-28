@@ -1,5 +1,5 @@
 /// The effects rack between the arrange view and the panel below it: the EQ, compressor, delay and
-/// reverb of the strip in focus, its tuning or its amp, or a MIDI track's instrument.
+/// reverb of the strip in focus, its other units, its tuning or its amp, or a MIDI track's instrument.
 namespace daw
 
 pub const NAME_W: f32 = 84.0
@@ -8,7 +8,7 @@ pub const GAP: f32 = 6.0
 pub const PAD: f32 = 8.0
 /// The EQ and the reverb take three columns of bars, the other modules two each. The kinds of reverb
 /// have a wider one, for their names.
-priv const COLUMNS: f32 = 9.0 + KINDS_COLUMN
+priv const COLUMNS: f32 = 10.0 + KINDS_COLUMN
 priv const KINDS_COLUMN: f32 = 1.4
 /// A MIDI track's instrument has seven, and its first panel a wider one.
 priv const LAST_COLUMN: f32 = 1.6
@@ -45,6 +45,14 @@ pub fn draw_rack(s: State, mut v: ui.View<Msg>) {
             draw_amp(s, bus, bars, mut v)
             return
         }
+        if s.masters() {
+            draw_master_units(s, bus, bars, mut v)
+            return
+        }
+        if s.show_units {
+            draw_units(s, bus, bars, mut v)
+            return
+        }
         if t.is_midi() && !s.show_fx {
             let w = std.f32.floor(std.f32.min((bars - 4.0 * GAP) / (7.0 + LAST_COLUMN), 190.0))
             draw_instrument(s, bus, w, std.f32.floor(w * LAST_COLUMN), mut v)
@@ -54,7 +62,7 @@ pub fn draw_rack(s: State, mut v: ui.View<Msg>) {
             draw_tune(s, bus, bars, mut v)
             return
         }
-        let w = std.f32.floor(std.f32.min((bars - 6.0 * GAP) / COLUMNS, 190.0))
+        let w = std.f32.floor(std.f32.min((bars - 7.0 * GAP) / COLUMNS, 190.0))
         let shown = s.shown_fx(bus)
         draw_eq(s, t.fx, shown, bus, w, mut v)
         draw_comp(s, t.fx, shown.comp, s.meters[bus].levels.reduction_db, bus, w, mut v)
@@ -71,12 +79,20 @@ priv fn draw_name(s: State, t: Track, bus: u64, mut v: ui.View<Msg>) {
         v.text_box("strip", t.name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
         v.space()
         let wide = NAME_W - 2.0 * PAD
-        if t.is_midi() { small_chip(mut v, "instrument", "Instrument", !s.show_fx && !s.show_amp, LIT, wide, 18.0, .Rack(.ShowFx { on: false })) }
+        if t.is_midi() { small_chip(mut v, "instrument", "Instrument", !s.show_fx && !s.show_amp && !s.show_units && !s.masters(), LIT, wide, 18.0, .Rack(.ShowFx { on: false })) }
         let tuning = !t.is_midi() && s.tunes(bus)
-        if tuning { small_chip(mut v, "tune", if t.fx.tune.on { "Tune: On" } else { "Tune" }, s.show_tune && !s.show_amp, LIT, wide, 18.0, .Rack(.ShowTune { on: true })) }
+        if tuning { small_chip(mut v, "tune", if t.fx.tune.on { "Tune: On" } else { "Tune" }, s.show_tune && !s.show_amp && !s.show_units && !s.masters(), LIT, wide, 18.0, .Rack(.ShowTune { on: true })) }
         small_chip(mut v, "amp", if t.fx.amp.on { "Amp: On" } else { "Amp" }, s.show_amp, LIT, wide, 18.0, .Rack(.ShowAmp { on: true }))
-        let plain = !s.show_amp && if t.is_midi() { s.show_fx } else { !(tuning && s.show_tune) }
+        let plain = !s.show_amp && !s.show_units && !s.masters() && if t.is_midi() { s.show_fx } else { !(tuning && s.show_tune) }
         small_chip(mut v, "effects", "Effects", plain, LIT, wide, 18.0, if t.is_midi() { .Rack(.ShowFx { on: true }) } else { .Rack(.ShowTune { on: false }) })
+        let more: u64 = 0
+        for ix in 0..MASTER_UNITS { if t.fx.has_unit(UNITS[ix]) { more += 1 } }
+        small_chip(mut v, "units", if more > 0 { "More: $more on" } else { "More" }, s.show_units, LIT, wide, 18.0, .Rack(.ShowUnits { on: true }))
+        tip(mut v, "Gate, de-esser, saturation, and chorus, flanger or phaser")
+        if s.has_master_units(bus) {
+            small_chip(mut v, "bands", if t.fx.multi.on || t.fx.stereo.on { "Bands: On" } else { "Bands" }, s.masters(), LIT, wide, 18.0, .Rack(.ShowMaster { on: true }))
+            tip(mut v, "Multiband compressor and stereo width")
+        }
     }
 }
 
@@ -286,7 +302,7 @@ priv fn draw_comp(s: State, fx: FxParams, shown: CompParams, reduction: f32, bus
     let p = fx.comp
     let d = CompParams {}
     let m = s.metrics()
-    panel(mut v, "comp", "CrimSound Comp", p.on, 2.0, w, m, .Rack(.Fx { bus, fx: FxParams { comp: CompParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => plot(mut c, wide, m.picture, AMBER) { x => (shown.level_after(x * 60.0 - 60.0) + 60.0) / 72.0 } } }) { mut v =>
+    panel(mut v, "comp", "CrimSound Comp", p.on, 3.0, w, m, .Rack(.Fx { bus, fx: FxParams { comp: CompParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => plot(mut c, wide, m.picture, AMBER) { x => (shown.level_after(x * 60.0 - 60.0) + 60.0) / 72.0 } } }) { mut v =>
         column(mut v, "level", w) { mut v =>
             fx_knob(s, bus, 11, w, d.threshold_db, 0.0, mut v)
             fx_knob(s, bus, 12, w, d.ratio, 1.0, mut v)
@@ -297,6 +313,7 @@ priv fn draw_comp(s: State, fx: FxParams, shown: CompParams, reduction: f32, bus
             fx_knob(s, bus, 14, w, d.release_ms, RELEASE_MS.min, mut v)
             draw_reduction_bar(mut v, "reduction", reduction, 20.0, w, m.row)
         }
+        draw_side(s, bus, false, w, mut v)
     }
 }
 

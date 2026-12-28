@@ -39,7 +39,7 @@ priv fn bars_said(touched: Vec<(u64, u64)>) -> str {
 }
 
 /// The bars from 1 that a stretch of ticks touches.
-priv fn bars_of(start: u64, end: u64) -> (u64, u64) { (start / BAR_TICKS + 1, std.num.max((end + BAR_TICKS - 1) / BAR_TICKS, start / BAR_TICKS + 1)) }
+priv fn bars_of(s: Session, start: u64, end: u64) -> (u64, u64) { let first = s.bar_of(start) + 1; (first, std.num.max(s.bar_after(end), first)) }
 
 /// What plays a MIDI track.
 pub fn sound_said(t: Track) -> str {
@@ -52,10 +52,16 @@ priv fn effects_said(t: Track) -> str {
     let on: Vec<str> = []
     if t.fx.tune.on { on.push("Tune") }
     if t.fx.amp.on { on.push("Amp") }
+    if t.fx.gate.on { on.push("Gate") }
     if t.fx.eq.on { on.push("EQ") }
+    if t.fx.ess.on { on.push("De-Esser") }
     if t.fx.comp.on { on.push("Comp") }
+    if t.fx.multi.on { on.push("Multiband") }
+    if t.fx.sat.on { on.push("Saturation") }
+    if t.fx.mod.on { on.push("Modulation") }
     if t.fx.delay.on { on.push("Delay") }
     if t.fx.reverb.on { on.push("Reverb") }
+    if t.fx.stereo.on { on.push("Width") }
     for x in t.inserts { if x.slot != INSTRUMENT_SLOT && !x.bypass { on.push("plugin ${name_quoted(x.name)}") } }
     if on.is_empty() { "" } else { ", effects: ${std.text.join(on, ", ")}" }
 }
@@ -65,20 +71,30 @@ priv fn strip_said(t: Track) -> str {
     "${db_said(t.db)}, pan ${std.text.fmt_f32_fixed(t.pan, 2)}${if t.mute { ", muted" } else { "" }}${if t.solo { ", solo" } else { "" }}${effects_said(t)}${if lanes.is_empty() { "" } else { ", automated: ${std.text.join(lanes, ", ")}" }}"
 }
 
+/// The time signature, and from which bars it is another one.
+pub fn signatures_said(s: Session) -> str {
+    let out = s.signature.format()
+    for m in s.signatures { out.push(", ${m.signature().format()} from bar ${m.bar + 1}") }
+    out
+}
+
 /// The project as a whole. No notes: those can be many.
 pub fn describe_project(s: Session, now: Now) -> str {
     let out = "Tempo ${bpm_said(s.bpm)} at bar 1"
-    for m in s.tempos { out.push(", ${bpm_said(m.bpm)} from bar ${m.at / BAR_TICKS + 1}") }
-    out.push(". 4/4.\n")
+    for m in s.tempos { out.push(", ${bpm_said(m.bpm)} from bar ${s.bar_of(m.at) + 1}") }
+    out.push(". Signature ${signatures_said(s)}.\n")
+    out.push(harmony_told(s))
+    out.push(song_told(s))
     out.push(if now.recording { "Recording" } else if now.playing { "Playing" } else { "Stopped" })
-    out.push(", playhead at bar ${now.at / BAR_TICKS + 1} beat ${now.at % BAR_TICKS / PPQ + 1}. ")
+    let at = s.bar_place(now.at)
+    out.push(", playhead at bar ${at.bar + 1} beat ${(now.at - at.start) / at.signature.beat_ticks() + 1}. ")
     out.push(if s.loop_on { "The loop is on: bars ${s.loop_from + 1}-${s.loop_to}.\n" } else { "The loop is off.\n" })
     out.push("Tracks:\n")
     for i in 0..s.tracks.len() {
         let t = s.tracks[i]
         let spans: Vec<(u64, u64)> = []
-        if t.is_midi() { for c in s.midi_clips { if c.track == i { spans.push(bars_of(c.start, c.end())) } } }
-        else { for c in s.clips { if c.track == i { spans.push(bars_of(s.ticks_at(c.start), s.ticks_at(c.end()))) } } }
+        if t.is_midi() { for c in s.midi_clips { if c.track == i { spans.push(bars_of(s, c.start, c.end())) } } }
+        else { for c in s.clips { if c.track == i { spans.push(bars_of(s, s.ticks_at(c.start), s.ticks_at(c.end()))) } } }
         let sound = if t.is_midi() { "MIDI, ${sound_said(t)}" } else { "audio" }
         let home = if t.group is .Some(g) { ", in group ${name_quoted(s.groups[g].name)}${if t.direct { " but heard past it" } else { "" }}" } else { "" }
         out.push("#${i + 1} ${name_quoted(t.name)}: $sound, ${strip_said(t)}$home. ${if spans.is_empty() { "Empty" } else { "Clips in bars ${bars_said(spans)}" }}.\n")
@@ -86,6 +102,14 @@ pub fn describe_project(s: Session, now: Now) -> str {
     for g in s.groups { if g.uid != 0 { out.push("Group ${name_quoted(g.name)}, through which its tracks are heard: ${strip_said(g)}.\n") } }
     for a in s.auxes { out.push("Return ${name_quoted(a.name)}: ${strip_said(a)}.\n") }
     out.push("Master: ${strip_said(s.master)}${if s.limiter.on { ", limiter on" } else { "" }}.\n")
+    out
+}
+
+/// The key and the chord track in a line each, for whoever writes music for the project. Nothing for what is not set.
+pub fn harmony_told(s: Session) -> str {
+    let out = if s.key is .Some(k) { "Key: ${k.said()}.\n" } else { "" }
+    let chords = chords_told(s)
+    if chords != "" { out.push("Chord track $chords\n") }
     out
 }
 
@@ -103,20 +127,24 @@ pub fn sounds_in(s: Session, track: u64, from: u64, to: u64) -> Vec<Sound> {
 /// The last bar in which a MIDI track has a clip, from 1, or 0.
 pub fn last_bar(s: Session, track: u64) -> u64 {
     let last: u64 = 0
-    for c in s.midi_clips { if c.track == track { last = std.num.max(last, bars_of(c.start, c.end()).1) } }
+    for c in s.midi_clips { if c.track == track { last = std.num.max(last, bars_of(s, c.start, c.end()).1) } }
     last
 }
 
+/// Which notes of the bars are told: those of these pitches that begin from tick `first` to `end`, exclusive.
+@derive(Copy)
+pub struct Closer { low: u32 = 0, high: u32 = 127, first: u64 = 0, end: u64 = std.u64.MAX }
+
 /// A MIDI track's notes from bar `from` to bar `to`, both from 1 and `to` included, and their chords.
-pub fn describe_notes(s: Session, track: u64, from: u64, to: u64) -> str {
-    let base = (from - 1) * BAR_TICKS
+pub fn describe_notes(s: Session, track: u64, from: u64, to: u64, only: Closer = Closer {}) -> str {
+    let base = s.bar_tick(from - 1)
     let t = s.tracks[track]
-    let all = sounds_in(s, track, base, to * BAR_TICKS)
+    let all = [x for x in sounds_in(s, track, base, s.bar_tick(to)) if x.pitch >= only.low && x.pitch <= only.high && x.end > only.first && x.start < only.end]
     let out = "Track #${track + 1} ${name_quoted(t.name)}, ${sound_said(t)}, bars $from-$to.\n"
     if all.is_empty() { out.push("No notes there.\n"); return out }
     // One that began before is not written again by whoever writes these.
-    let notes = [x for x in all if x.start >= base]
-    out.push("Notes, as pitch beat length velocity, with beats from 0 at bar $from: ")
+    let notes = [x for x in all if x.start >= std.num.max(base, only.first)]
+    out.push("Notes, as pitch beat length velocity, with beats, which are quarter notes, from 0 at bar $from: ")
     if notes.is_empty() { out.push("none begins there") }
     for i in 0..std.num.min(notes.len(), MOST_NOTES_TOLD) {
         let x = notes[i]
@@ -125,7 +153,7 @@ pub fn describe_notes(s: Session, track: u64, from: u64, to: u64) -> str {
     }
     out.push("\n")
     if notes.len() > MOST_NOTES_TOLD { out.push("${notes.len() - MOST_NOTES_TOLD} more notes are not shown. Ask for fewer bars.\n") }
-    if notes.len() < all.len() { out.push("${all.len() - notes.len()} more began before bar $from and still sound.\n") }
+    if notes.len() < all.len() { out.push("${all.len() - notes.len()} more began before that and still sound.\n") }
     if t.synth.kit != 0 && t.insert_in(INSTRUMENT_SLOT).is_none() {
         let keys: Vec<u32> = []
         for x in notes { if !keys.contains(x.pitch) { keys.push(x.pitch) } }
@@ -134,16 +162,17 @@ pub fn describe_notes(s: Session, track: u64, from: u64, to: u64) -> str {
         return out
     }
     let last = std.num.min(to, from + MOST_CHORD_BARS - 1)
-    out.push("Chords, bar by bar from $from (NC is silence, ? is no chord with a name): ${chords_in(all, from - 1, last)}\n")
+    out.push("Chords, bar by bar from $from (NC is silence, ? is no chord with a name): ${chords_in(s, all, from - 1, last)}\n")
     out
 }
 
-/// Chords of bars from `from`, from 0, to `to`, exclusive: one to a bar, or two or four if it takes them.
-priv fn chords_in(sounds: Vec<Sound>, from: u64, to: u64) -> str {
+/// Chords of bars from `from`, from 0, to `to`, exclusive: one to a bar, or two, four or one a beat if it takes them.
+priv fn chords_in(s: Session, sounds: Vec<Sound>, from: u64, to: u64) -> str {
     let out: Vec<str> = []
     let first: u64 = 0
     for bar in from..to {
-        let (start, end) = (bar * BAR_TICKS, (bar + 1) * BAR_TICKS)
+        let place = s.bar_place(s.bar_tick(bar))
+        let (start, end) = (place.start, place.end())
         // The sounds are in order, so what lies before this bar and is over need not be looked at again.
         while first < sounds.len() && sounds[first].end <= start { first += 1 }
         let here: Vec<Sound> = []
@@ -151,15 +180,17 @@ priv fn chords_in(sounds: Vec<Sound>, from: u64, to: u64) -> str {
             if sounds[i].start >= end { break }
             if sounds[i].end > start { here.push(sounds[i]) }
         }
-        out.push(bar_chords(here, start))
+        out.push(bar_chords(here, place))
     }
     std.text.join(out, " | ")
 }
 
-priv fn bar_chords(sounds: Vec<Sound>, start: u64) -> str {
+priv fn bar_chords(sounds: Vec<Sound>, bar: BarPlace) -> str {
     if sounds.is_empty() { return "NC" }
-    for parts in [1u64, 2, 4] {
-        let each = BAR_TICKS / parts
+    let (start, beats) = (bar.start, bar.signature.beats.to_u64())
+    for parts in [1u64, 2, 4, beats] {
+        if beats % parts != 0 { continue }
+        let each = bar.signature.bar_ticks() / parts
         let names: Vec<str> = []
         for i in 0..parts { names.push(chord_between(sounds, start + i * each, start + (i + 1) * each)) }
         if !names.contains("?") {

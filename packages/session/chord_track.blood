@@ -1,0 +1,163 @@
+/// The key of a song and its chord track: which chord counts from which tick on, and how a clip remembers the chords it
+/// was written from. Chords are names here, such as `Dm9` or `F/A`: `packages/compose` knows what is in them and works
+/// notes out again when they change.
+namespace daw
+
+/// A root from 0 for C, and a scale by its number, from 1. See `scale_name`.
+@derive(Copy, Eq, std.Json)
+pub struct SongKey { root: u32, scale: u32 }
+
+/// From tick `at` on this chord counts, until the next one. Without a name there is none from there on.
+@derive(Eq, std.Json)
+pub struct ChordMark { at: u64, name: str }
+
+/// A chord that a clip was written from: where in the clip's content, and what was made of it, which says all that is
+/// needed to write its notes again. `keys` are held by the hand, and `next` is the pitch class the bass goes on to.
+@derive(Eq, std.Json)
+pub struct ClipChord { at: u64, len: u64, name: str, keys: Vec<u32> = [], next: i32 = 0 }
+
+/// How a part is played rather than what: see `packages/compose/touch.blood`. `whole` is how long the part is, in ticks,
+/// and `velocity` what its notes have that say nothing else, for `dynamics`. `seed` chooses what is left to chance.
+/// `bar` and `beat` are the lengths of a bar and of what is counted in it, in ticks: a beat of 6/8 has three eighths.
+@derive(Eq, std.Json)
+pub struct Playing { player: str = "", feel: str = "", amount: f64 = 0.5, dynamics: str = "", accents: str = "", articulation: str = "", vary: f64 = 0.0, seed: u64 = 0, whole: u64 = 0, velocity: f64 = 92.0, bar: u64 = BAR_TICKS, beat: u64 = PPQ }
+
+/// What makes a clip follow the chord track: how its chords are played, as a part of a plan says it, and the chords its
+/// notes stand for now.
+@derive(Eq, std.Json)
+pub struct Follow { style: str, octave: Option<f64> = .None, velocity: f64 = 92.0, swing: f64 = 0.0, chords: Vec<ClipChord> = [], touch: Option<Playing> = .None }
+
+pub const MAX_CHORDS: u64 = 4096
+pub const MAX_CHORD_NAME: u64 = 24
+
+pub fn scale_name(ix: u32) -> str {
+    match ix { 0 => "Chromatic", 1 => "Major", 2 => "Minor", 3 => "Harm Minor", 4 => "Dorian", 5 => "Mixolydian", 6 => "Major Penta", _ => "Minor Penta" }
+}
+
+/// One bit per semitone above the root.
+pub fn scale_steps(ix: u32) -> u32 {
+    match ix { 1 => 0xab5, 2 => 0x5ad, 3 => 0x9ad, 4 => 0x6ad, 5 => 0x6b5, 6 => 0x295, 7 => 0x4a9, _ => 0xfff }
+}
+
+pub fn SongKey.has(k: SongKey, pitch: u32) -> bool { (scale_steps(k.scale) >> ((pitch + 12 - k.root) % 12)) & 1 == 1 }
+
+pub fn SongKey.said(k: SongKey) -> str { "${key_name(k.root)} ${std.text.lower(scale_name(k.scale))}" }
+
+/// In order, no two in one place, with names that fit on the track.
+pub fn chords_valid(marks: Vec<ChordMark>) -> bool {
+    if marks.len() > MAX_CHORDS { return false }
+    for i in 0..marks.len() {
+        if marks[i].at > MAX_BARS * BAR_TICKS || marks[i].name.len() > MAX_CHORD_NAME || (i > 0 && marks[i].at <= marks[i - 1].at) { return false }
+    }
+    true
+}
+
+pub fn Follow.valid(f: Follow) -> bool {
+    if f.style.len() > 64 || f.chords.len() > MAX_CHORDS || !(f.velocity >= 1.0 && f.velocity <= 127.0) || !(f.swing >= 0.0 && f.swing <= 1.0) { return false }
+    if f.octave is .Some(o) && !(o >= -100.0 && o <= 100.0) { return false }
+    if f.touch is .Some(t) {
+        if t.player.len() + t.feel.len() + t.dynamics.len() + t.accents.len() + t.articulation.len() > 1024 { return false }
+        if !(t.amount >= 0.0 && t.amount <= 1.0) || !(t.vary >= 0.0 && t.vary <= 1.0) || !(t.velocity >= 1.0 && t.velocity <= 127.0) || t.whole > MAX_BARS * BAR_TICKS || t.bar < PPQ / 4 || t.bar > MAX_BEATS.to_u64() * PPQ * 2 || t.beat < PPQ / 4 || t.beat > std.num.max(t.bar, PPQ * 2) { return false }
+    }
+    let end: u64 = 0
+    for c in f.chords {
+        if c.at < end || c.len == 0 || c.at > MAX_BARS * BAR_TICKS || c.len > MAX_BARS * BAR_TICKS || c.name.len() > MAX_CHORD_NAME || c.keys.len() > 12 || c.next < 0 || c.next > 11 { return false }
+        for k in c.keys { if k > 127 { return false } }
+        end = c.at + c.len
+    }
+    true
+}
+
+/// The chord that counts at a tick, by its place, or nothing.
+pub fn Session.chord_mark(s: Session, tick: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.chords.len() { if s.chords[i].at <= tick { found = .Some(i) } else { break } }
+    found
+}
+
+/// Its name, or "" where there is none.
+pub fn Session.chord_at(s: Session, tick: u64) -> str { if s.chord_mark(tick) is .Some(i) { s.chords[i].name.clone() } else { "" } }
+
+/// Where the chord that counts at a tick ends: at the next one, or nowhere.
+pub fn Session.chord_end(s: Session, tick: u64) -> Option<u64> {
+    for m in s.chords { if m.at > tick { return .Some(m.at) } }
+    .None
+}
+
+/// Puts chords into the ticks from `from` to `to`, in place of what was there. What counted at `to` still does, so that
+/// nothing behind it changes. False if that would be more than a project may have.
+pub fn Session.put_chords(mut s: Session, from: u64, to: u64, marks: Vec<ChordMark>) -> bool {
+    if to <= from { return false }
+    let behind = s.chord_at(to)
+    let out: Vec<ChordMark> = [m.clone() for m in s.chords if m.at < from]
+    for m in marks { if m.at >= from && m.at < to { out.push(m.clone()) } }
+    let struck = if s.chord_mark(to) is .Some(i) { s.chords[i].at == to } else { false }
+    if struck || out.is_empty() || out[out.len() - 1].name != behind { out.push(ChordMark { at: to, name: behind }) }
+    for m in s.chords { if m.at > to { out.push(m.clone()) } }
+    let tidy = tidy_chords(out)
+    if !chords_valid(tidy) { return false }
+    s.chords = tidy
+    true
+}
+
+/// Without marks that say again what counts already, and without silence at the beginning. A mark whose chord comes again
+/// is kept: it is a chord that is struck anew.
+pub fn tidy_chords(marks: Vec<ChordMark>) -> Vec<ChordMark> {
+    let out: Vec<ChordMark> = []
+    for m in marks {
+        if m.name == "" && (out.is_empty() || out[out.len() - 1].name == "") { continue }
+        out.push(m.clone())
+    }
+    out
+}
+
+/// The chords with `by` ticks of silence made at `at`.
+pub fn chords_roomed(marks: Vec<ChordMark>, at: u64, by: u64) -> Vec<ChordMark> {
+    let out: Vec<ChordMark> = [m.clone() for m in marks if m.at < at]
+    if !out.is_empty() {
+        let held = out[out.len() - 1].name.clone()
+        out.push(ChordMark { at, name: "" })
+        let struck = false
+        for m in marks { struck = struck || m.at == at }
+        if !struck { out.push(ChordMark { at: at + by, name: held }) }
+    }
+    for m in marks { if m.at >= at { out.push(ChordMark { at: m.at + by, name: m.name.clone() }) } }
+    tidy_chords(out)
+}
+
+/// The chords without those between two ticks, with what follows moved up.
+pub fn chords_closed(marks: Vec<ChordMark>, from: u64, to: u64) -> Vec<ChordMark> {
+    let out: Vec<ChordMark> = [m.clone() for m in marks if m.at < from]
+    let behind = ""
+    let struck = false
+    for m in marks { if m.at <= to { behind = m.name.clone(); struck = m.at == to } }
+    if struck || behind != (if out.is_empty() { "" } else { out[out.len() - 1].name.clone() }) { out.push(ChordMark { at: from, name: behind }) }
+    for m in marks { if m.at > to { out.push(ChordMark { at: m.at - (to - from), name: m.name.clone() }) } }
+    tidy_chords(out)
+}
+
+/// The chords between two ticks as marks from 0 on, the one that counts at the first included.
+pub fn Session.chords_in_ticks(s: Session, from: u64, to: u64) -> Vec<ChordMark> {
+    let out: Vec<ChordMark> = [ChordMark { at: 0, name: s.chord_at(from) }]
+    for m in s.chords { if m.at > from && m.at < to { out.push(ChordMark { at: m.at - from, name: m.name.clone() }) } }
+    out
+}
+
+/// Takes a chord of the track to another tick, or with `copy` puts it there too. What was struck there gives way.
+pub fn Session.move_chord(mut s: Session, ix: u64, to: u64, copy: bool) {
+    let name = s.chords[ix].name.clone()
+    let out: Vec<ChordMark> = []
+    for i in 0..s.chords.len() { if (i != ix || copy) && s.chords[i].at != to { out.push(s.chords[i].clone()) } }
+    out.push(ChordMark { at: to, name })
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    s.chords = tidy_chords(out)
+}
+
+/// Strikes a chord at a tick, or with no name takes the one there away, so that the one before it goes on.
+pub fn Session.set_chord(mut s: Session, at: u64, name: str) {
+    let out: Vec<ChordMark> = [m.clone() for m in s.chords if m.at != at]
+    if name != "" { out.push(ChordMark { at, name: name.clone() }) }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    let tidy = tidy_chords(out)
+    if chords_valid(tidy) { s.chords = tidy }
+}

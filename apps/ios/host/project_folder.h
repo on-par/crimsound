@@ -16,6 +16,11 @@ FolderResult folder_write(NSURL *folder, NSData *expected, NSData *text, NSStrin
 /// Waits until an audio file is on the device: `FolderDone`, `FolderMissing` or `FolderFailed`.
 FolderResult folder_fetch(NSURL *folder, NSString *file, NSFileCoordinator *coordinator, NSError **error);
 
-/// Builds a project in `to`, which must not exist, from `text` and the audio files that `folder` has. Files that are
-/// nowhere are left out. One that cannot be downloaded now fails, and nothing is left at `to`. `folder` may be nil.
-BOOL folder_copy(NSURL *folder, NSData *text, NSArray<NSString *> *files, NSURL *to, NSError **error);
+/// Moves a recording into the folder's audio under its own name, so that it is whole there or not there at all. Until
+/// it is, `take` stays where it is. Never replaces another file.
+BOOL folder_keep(NSURL *folder, NSURL *take, NSError **error);
+
+/// Builds a project in `to`, which must not exist, from `text` and the audio files that `folder` has, or else `takes`,
+/// where recordings are that no folder has yet. Files that are nowhere are left out. One that cannot be downloaded now fails, and nothing is left at `to`. `folder` and `takes` may
+/// be nil.
+BOOL folder_copy(NSURL *folder, NSURL *takes, NSData *text, NSArray<NSString *> *files, NSURL *to, NSError **error);

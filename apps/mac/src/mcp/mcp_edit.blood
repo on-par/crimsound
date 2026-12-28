@@ -43,10 +43,10 @@ priv fn State.notes_wish(s: State, track: u64, ask: NotesAsk) -> Wish fails { Ba
     if done.added > 0 { said.push("${if done.changed > 0 { ", " } else { "" }}${notes_word(done.added)} added") }
     said.push(".")
     if !done.now.is_empty() {
-        let bar = done.now[0].start / BAR_TICKS
-        for x in done.now { bar = std.num.min(bar, x.start / BAR_TICKS) }
-        let told = [note_told(done.now[i], bar) for i in 0..std.num.min(done.now.len(), MOST_CHANGED_TOLD)]
-        said.push(" They are now, as pitch beat length velocity, with beats from 0 at bar ${bar + 1}: ${std.text.join(told, "; ")}${if done.now.len() > MOST_CHANGED_TOLD { " and so on" } else { "" }}.")
+        let bar = next.bar_of(done.now[0].start)
+        for x in done.now { bar = std.num.min(bar, next.bar_of(x.start)) }
+        let told = [note_told(done.now[i], next.bar_tick(bar)) for i in 0..std.num.min(done.now.len(), MOST_CHANGED_TOLD)]
+        said.push(" They are now, as pitch beat length velocity, with beats, which are quarter notes, from 0 at bar ${bar + 1}: ${std.text.join(told, "; ")}${if done.now.len() > MOST_CHANGED_TOLD { " and so on" } else { "" }}.")
     }
     if done.unrolled { said.push(" A clip that repeated is written out now, as not all its rounds are the same any more.") }
     .Session { next, name: "Edit Notes", said }
@@ -73,7 +73,7 @@ priv fn State.bars_wish(s: State, these: Vec<u64>, ask: BarsAsk) -> Wish fails {
     } catch { BadEdit { why } => fail BadCall { why: "$why Nothing was changed." } }
     let last: f64 = 0.0
     for i in 0..next.tracks.len() { for c in next.clips_on(i) { last = std.f64.max(last, next.span_of(c).1) } }
-    .Session { next, name: "Edit Bars", said: "Done: ${bars_told(ask)}. The song ends with bar ${(std.f64.round(last).to_u64() + BAR_TICKS - 1) / BAR_TICKS} now." }
+    .Session { next, name: "Edit Bars", said: "Done: ${bars_told(ask)}. The song ends with bar ${next.bar_after(std.f64.round(last).to_u64())} now." }
 }
 
 priv fn bars_told(ask: BarsAsk) -> str {
@@ -156,8 +156,8 @@ pub fn State.order_said(s: State) -> str {
 pub fn State.edit_told(s: State, tool: McpTool) -> str {
     match tool {
         .EditNotes { track, ask } => {
-            let last = if ask.pick.to >= MAX_BARS * BAR_TICKS { "on" } else { "to bar ${(ask.pick.to + BAR_TICKS - 1) / BAR_TICKS}" }
-            "${s.track_called(track)} notes from bar ${(if ask.change.nothing() && !ask.add.is_empty() { ask.add[0].start } else { ask.pick.from }) / BAR_TICKS + 1} $last"
+            let last = if ask.pick.to >= MAX_BARS * BAR_TICKS { "on" } else { "to bar ${s.session.bar_after(ask.pick.to)}" }
+            "${s.track_called(track)} notes from bar ${s.session.bar_of(if ask.change.nothing() && !ask.add.is_empty() { ask.add[0].start } else { ask.pick.from }) + 1} $last"
         }
         .EditClips { track, .. } => "${s.track_called(track)} clips"
         .EditBars { ask, tracks } => "${bars_told(ask)}${if tracks.is_empty() { "" } else { " on ${std.text.join(tracks, ", ")}" }}"
@@ -206,7 +206,7 @@ pub fn State.lanes_said(s: State, bus: u64, setting: str, from: u64, to: u64) ->
         for i in 0..std.num.min(points.len(), MAX_LANE_POINTS) {
             let p = points[i]
             let value = if known is .Some(k) { k.1.at(p.value) } else { p.value }
-            shown.push("${p.at / BAR_TICKS + 1} ${mcp_number((p.at % BAR_TICKS).to_f64() / PPQ.to_f64() + 1.0)} ${mcp_number(value.to_f64())}")
+            shown.push("${s.session.bar_of(p.at) + 1} ${beat_said(s.session, p.at)} ${mcp_number(value.to_f64())}")
         }
         out.push("${if known is .Some(_) { name } else { "${if l.name == "" { name } else { l.name.clone() }}, a plugin's, as heights from 0 to 1, which write_automation cannot write" }}: ${if shown.is_empty() { "no points there" } else { std.text.join(shown, "; ") }}${if points.len() > shown.len() { " and ${points.len() - shown.len()} more" } else { "" }}\n")
     }

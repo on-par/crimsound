@@ -373,11 +373,12 @@ static void tell_time(Vst3 *p, const PluginTime *now) {
     c->project_samples = (int64_t)now->pos;
     c->system_time = p->base.offline ? 0 : (int64_t)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
     c->project_beats = beats;
-    c->bar_beats = floor(beats / 4) * 4;
+    c->bar_beats = now->bar.beat;
     c->cycle_start_beats = from_beat;
     c->cycle_end_beats = to_beat;
     c->tempo = now->tempo;
-    c->time_sig_num = c->time_sig_den = 4;
+    c->time_sig_num = (int32_t)now->bar.beats;
+    c->time_sig_den = (int32_t)now->bar.unit;
 }
 
 static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n) {

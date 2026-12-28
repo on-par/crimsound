@@ -196,22 +196,39 @@ priv fn draw_no_clip(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// Every multiple of `least`, or of the first power of two times it whose lines stay `gap` apart.
+/// Every bar line of the clip.
+priv fn draw_bars(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let (first, marks) = s.roll_signatures()
+    let bar = bar_over(first, marks.view_of(), s.roll.view.to_u64())
+    while s.roll_x(bar.start) < w {
+        fill(mut v, s.roll_x(bar.start), 0.0, 1.0, h, rgb(0x3a404a))
+        let next = bar
+        while s.roll_x(next.start) - s.roll_x(bar.start) < 7.0 { next = bar_over(first, marks.view_of(), next.end()) }
+        bar = next
+    }
+}
+
+/// Every multiple of `least` from each bar line on, or of the first power of two times it whose lines stay `gap` apart.
 priv fn draw_multiples(s: State, least: u64, gap: f32, color: u32, w: f32, h: f32, mut v: ui.View<Msg>) {
     let step = least
     while (step.to_f32() / PPQ.to_f32()) * s.roll.per_beat < gap { step *= 2 }
-    let tick = s.roll.view.to_u64() / step * step
-    while s.roll_x(tick) < w {
-        fill(mut v, s.roll_x(tick), 0.0, 1.0, h, rgb(color))
-        tick += step
+    let (first, marks) = s.roll_signatures()
+    let bar = bar_over(first, marks.view_of(), s.roll.view.to_u64())
+    while s.roll_x(bar.start) < w {
+        let tick = bar.start + step
+        while tick < bar.end() && s.roll_x(tick) < w {
+            fill(mut v, s.roll_x(tick), 0.0, 1.0, h, rgb(color))
+            tick += step
+        }
+        bar = bar_over(first, marks.view_of(), bar.end())
     }
 }
 
 /// Vertical lines for the grid, beats and bars, as long as they stay apart.
 priv fn draw_lines(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     draw_multiples(s, s.grid(), 7.0, 0x20242b, w, h, mut v)
-    if s.roll.per_beat >= 10.0 { draw_multiples(s, PPQ, 7.0, 0x2a2e36, w, h, mut v) }
-    draw_multiples(s, BAR_TICKS, 7.0, 0x3a404a, w, h, mut v)
+    if s.roll.per_beat >= 10.0 { draw_multiples(s, s.roll_signatures().0.beat_ticks(), 7.0, 0x2a2e36, w, h, mut v) }
+    draw_bars(s, w, h, mut v)
 }
 
 /// Darkens what the clip does not play, before and after its region.
@@ -233,15 +250,26 @@ priv fn draw_playhead(s: State, c: MidiClip, h: f32, mut v: ui.View<Msg>) {
 priv fn draw_scale(s: State, c: MidiClip, w: f32, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { clip_children: true, ..filled(PANEL) })
     v.stack("ruler", ui.Box { h: .Fill, style: st }) { mut v =>
-        let step = if s.roll.per_beat >= 40.0 { PPQ } else { BAR_TICKS }
-        while (step.to_f32() / PPQ.to_f32()) * s.roll.per_beat < 34.0 { step *= 2 }
-        let tick = s.roll.view.to_u64() / step * step
-        while s.roll_x(tick) < w {
-            let x = s.roll_x(tick)
-            let beat = tick / PPQ % BEATS_PER_BAR
-            fill(mut v, x, if beat == 0 { 0.0 } else { 10.0 }, 1.0, ROLL_SCALE_H, rgb(0x4b515c))
-            write_at(mut v, if beat == 0 { "${tick / BAR_TICKS + 1}" } else { "${tick / BAR_TICKS + 1}.${beat + 1}" }, x + 4.0, 3.0, 40.0, 10.0, rgb(if beat == 0 { TEXT } else { MUTED }))
-            tick += step
+        let (first, marks) = s.roll_signatures()
+        let bar = bar_over(first, marks.view_of(), s.roll.view.to_u64())
+        // Counted from the first bar, so that the numbers stay the same while it scrolls.
+        let every: u64 = 1
+        while (every * bar.signature.bar_ticks()).to_f32() / PPQ.to_f32() * s.roll.per_beat < 34.0 { every *= 2 }
+        let n = bar.bar / every * every
+        while s.roll_x(bar_tick_over(first, marks.view_of(), n)) < w {
+            let at = bar_over(first, marks.view_of(), bar_tick_over(first, marks.view_of(), n))
+            let x = s.roll_x(at.start)
+            fill(mut v, x, 0.0, 1.0, ROLL_SCALE_H, rgb(0x4b515c))
+            write_at(mut v, "${n + 1}", x + 4.0, 3.0, 40.0, 10.0, rgb(TEXT))
+            let step = at.signature.beat_ticks()
+            while step.to_f32() / PPQ.to_f32() * s.roll.per_beat < 34.0 { step *= 2 }
+            let tick = at.start + step
+            while every == 1 && s.roll.per_beat >= 40.0 && tick < at.end() && s.roll_x(tick) < w {
+                fill(mut v, s.roll_x(tick), 10.0, 1.0, ROLL_SCALE_H, rgb(0x4b515c))
+                write_at(mut v, "${n + 1}.${(tick - at.start) / at.signature.beat_ticks() + 1}", s.roll_x(tick) + 4.0, 3.0, 40.0, 10.0, rgb(MUTED))
+                tick += step
+            }
+            n += every
         }
         draw_outside(s, c, w, ROLL_SCALE_H, mut v)
         draw_playhead(s, c, ROLL_SCALE_H, mut v)

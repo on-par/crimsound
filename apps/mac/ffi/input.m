@@ -3,7 +3,7 @@
 // The callback only copies what comes in into a ring and notes when it sounded. The recorder's thread
 // (record.c) and the audio thread (monitor.c) read it from there. Like output.c this only takes notes
 // when the system says that something has changed; `input_poll`, on the main thread, does the rest.
-#include "input.h"
+#include "mac_input.h"
 #import <AVFoundation/AVFoundation.h>
 #include <CoreAudio/HostTime.h>
 #include <stdlib.h>
@@ -11,7 +11,6 @@
 #include <unistd.h>
 
 #define MOST_DEVICES 64
-#define RING_SECONDS 2
 // Asked of a device that is not also the output, whose block size it would change. With it what is
 // monitored arrives 5 ms late instead of 11.
 #define SHORT_BLOCK 256u
@@ -82,52 +81,10 @@ static void add_levels(const Input *in, uint64_t at, uint32_t frames) {
     }
 }
 
-// A device has a buffer per stream, with that stream's channels interleaved.
-static void copy_in(Input *in, const AudioBufferList *list, uint64_t at, uint32_t frames) {
-    uint32_t first = 0;
-    for (UInt32 b = 0; b < list->mNumberBuffers && first < in->channels; b++) {
-        const AudioBuffer *from = &list->mBuffers[b];
-        uint32_t there = from->mNumberChannels, use = there < in->channels - first ? there : in->channels - first;
-        uint32_t have = from->mData ? from->mDataByteSize / (4 * there) : 0;
-        for (uint32_t i = 0; i < frames; i++) {
-            float *to = in->ring + ((at + i) & (in->size - 1)) * in->channels + first;
-            if (i < have) memcpy(to, (const float *)from->mData + (size_t)i * there, use * sizeof *to);
-            else memset(to, 0, use * sizeof *to);
-        }
-        first += use;
-    }
-    for (uint32_t i = 0; first < in->channels && i < frames; i++)
-        memset(in->ring + ((at + i) & (in->size - 1)) * in->channels + first, 0, (in->channels - first) * sizeof *in->ring);
-}
-
 static void deliver(Input *in, const AudioBufferList *list, const AudioTimeStamp *ts) {
-    uint32_t frames = 0;
-    for (UInt32 b = 0; b < list->mNumberBuffers; b++) {
-        uint32_t n = list->mBuffers[b].mNumberChannels ? list->mBuffers[b].mDataByteSize / (4 * list->mBuffers[b].mNumberChannels) : 0;
-        if (n > frames) frames = n;
-    }
-    if (frames == 0 || frames > in->size / 4) return;
-    uint64_t at = atomic_load_explicit(&in->head, memory_order_relaxed), kept = atomic_load_explicit(&in->kept, memory_order_acquire);
-    uint32_t block = atomic_load_explicit(&in->block_head, memory_order_relaxed);
-    bool timed = ts->mFlags & kAudioTimeStampSampleTimeValid;
-    double skipped = timed && in->next_sample >= 0 ? ts->mSampleTime - in->next_sample : 0;
-    in->next_sample = timed ? ts->mSampleTime + frames : -1;
-    // Beyond ten seconds it is another count, not a gap.
-    uint32_t lost = in->dropped + (skipped >= 1 && skipped < 10 * in->rate ? (uint32_t)lround(skipped) : 0);
-    if (lost > in->dropped) diag_add(DIAG_INPUT, 1);
-    if (kept != NOTHING_KEPT && (at + frames - kept > in->size || block - atomic_load_explicit(&in->block_kept, memory_order_relaxed) >= INPUT_BLOCKS)) {
-        in->dropped = lost + frames;
-        diag_add(DIAG_INPUT, 1);
-        return;
-    }
-    in->dropped = 0;
-    uint64_t host = ts->mHostTime;
-    if (!(ts->mFlags & kAudioTimeStampHostTimeValid)) host = AudioGetCurrentHostTime() - AudioConvertNanosToHostTime((uint64_t)(frames * 1e9 / in->rate));
-    copy_in(in, list, at, frames);
-    add_levels(in, at, frames);
-    in->blocks[block % INPUT_BLOCKS] = (InputBlock){.at = at, .host = host - in->late, .frames = frames, .lost = lost};
-    atomic_store_explicit(&in->head, at + frames, memory_order_release);
-    atomic_store_explicit(&in->block_head, block + 1, memory_order_release);
+    uint64_t at = atomic_load_explicit(&in->head, memory_order_relaxed);
+    uint32_t frames = input_deliver(in, list, ts);
+    if (frames) add_levels(in, at, frames);
 }
 
 static OSStatus on_input(AudioObjectID device, const AudioTimeStamp *now, const AudioBufferList *list, const AudioTimeStamp *ts,
@@ -340,8 +297,7 @@ static void close_input(void) {
     }
     stale = false;
     if (!engine_wait_quiescent()) return daw_log("warn", "input.close", DAW_ERR_BUSY, "the renderer may still monitor it: its memory is kept");
-    free(in->kernel);
-    free(in);
+    input_free(in);
 }
 
 static int32_t start(AudioDeviceID device) {
@@ -354,23 +310,10 @@ static int32_t start(AudioDeviceID device) {
     if (!channels || !(rate >= 8000)) return DAW_ERR_NO_INPUT;
     if (!delivers_floats(device)) return kAudioDeviceUnsupportedFormatError;
     shorten_blocks(device, &block);
-    uint32_t size = 1;
-    while (size < RING_SECONDS * rate || size < 8 * block) size *= 2;
-    Input *in = alloc_touched(sizeof *in + (size_t)size * channels * sizeof(float));
-    if (in) in->kernel = kernel_new(rate);
-    if (!in || !in->kernel) {
-        free(in);
-        return DAW_ERR_NO_MEMORY;
-    }
     uint32_t late = latency_of(device);
+    Input *in = input_new(rate, channels, block, AudioConvertNanosToHostTime((uint64_t)(late * 1e9 / rate)));
+    if (!in) return DAW_ERR_NO_MEMORY;
     in->device = device;
-    in->rate = rate;
-    in->channels = channels;
-    in->block = block;
-    in->size = size;
-    in->late = AudioConvertNanosToHostTime((uint64_t)(late * 1e9 / rate));
-    in->next_sample = -1;
-    atomic_store(&in->kept, NOTHING_KEPT);
     atomic_store(&live, in);
     watch(device, of_device, sizeof of_device / sizeof *of_device, true);
     st = AudioDeviceCreateIOProcID(device, on_input, NULL, &proc);
@@ -457,6 +400,8 @@ void input_poll(void) {
 }
 
 Input *input_now(void) { return atomic_load(&live); }
+int32_t input_ready(void) { return daw_audio_input_open(); }
+bool input_shares_clock(const Input *in) { return output_shares_clock(in->device); }
 bool input_is_open(void) { return atomic_load(&live) != NULL; }
 int32_t input_status(void) { return wanted && !input_is_open() ? status : 0; }
 

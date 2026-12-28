@@ -1,8 +1,7 @@
-// The input, shared between the files that open it (input.m), record it (record.c) and let it be heard
-// (monitor.c).
+// The input, shared between record.c, which records it, and the files of the program that open it and may let it be
+// heard. What such a program has to bring is at the end.
 #pragma once
-#include "mac.h"
-#include <CoreAudio/CoreAudio.h>
+#include "internal.h"
 #include <math.h>
 
 #define INPUT_CHANNELS 64
@@ -31,7 +30,7 @@ typedef struct {
 // that would overwrite that is dropped. The monitor stays so close behind the callback that it never
 // has to.
 typedef struct {
-    AudioDeviceID device;
+    uint32_t device;          // whatever the program numbers its devices by
     double rate;
     uint32_t channels, block; // as many frames come at a time
     uint32_t size;            // of the ring in frames, a power of two
@@ -49,20 +48,17 @@ typedef struct {
 } Input;
 #define NOTHING_KEPT UINT64_MAX
 
-// input.m
-Input *input_now(void); // what is open, or NULL. It stays while a take is open.
-AudioDeviceID input_device_chosen(void); // or kAudioObjectUnknown
-uint32_t input_channels_there(void); // of the chosen device, whether it is open or not
-
-// What a track listens to.
-typedef enum { MONITOR_OFF, MONITOR_AUTO, MONITOR_ON } Monitor;
-typedef struct {
-    uint32_t channel; // the first
-    bool stereo, armed;
-    Monitor monitor;
-} TrackInput;
-TrackInput input_of(uint32_t track); // any thread
+// input.c
+Input *input_new(double rate, uint32_t channels, uint32_t block, uint64_t late); // NULL without the memory
+void input_free(Input *in); // once nobody writes or reads it any more
+// In the device's callback: puts what came into the ring, and says how many frames. 0 if they were dropped.
+uint32_t input_deliver(Input *in, const AudioBufferList *list, const AudioTimeStamp *ts);
 
 // record.c
 bool record_open(void);       // there is a take that holds the input
 void record_fail(int32_t status); // it cannot go on, so the UI ends it (see record_status)
+
+// What the program brings.
+Input *input_now(void);    // what is open, or NULL. It stays while a take is open.
+int32_t input_ready(void); // main thread: opens it unless it is open already. 0, or why it cannot be used.
+bool input_shares_clock(const Input *in); // the output is rendered by the same clock. Any thread that may block.

@@ -153,6 +153,31 @@ priv fn progression(key: str, minor: bool, steps: [u64]) -> str {
 
 priv fn beat(hit: str, steps: str) -> PlanDrum { PlanDrum { hit: hit.clone(), steps: steps.clone() } }
 
+/// A beat of one bar that fits a signature: its own for three quarters or for eighths in threes, else the one for 4/4, cut
+/// off or begun again.
+priv fn fitted(lines: Vec<PlanDrum>, x: Signature) -> Vec<PlanDrum> {
+    let bar = x.bar_ticks() / (PPQ / 4)
+    if x == (Signature {}) || bar == 0 { return lines.clone() }
+    let threes = x.unit == 8 && x.beats % 3 == 0
+    if x == (Signature { beats: 3, unit: 4 }) || threes {
+        let own = if threes { [("kick", "x....."), ("snare", if x.beats == 3 { "......" } else { "......X....." }), ("closed hat", "x.o.o.")] } else { [("kick", "x..........."), ("snare", "....o...o..."), ("closed hat", "x...x...x...")] }
+        return [beat(l.0, l.1) for l in own if l.1.contains("x") || l.1.contains("X") || l.1.contains("o")]
+    }
+    let out: Vec<PlanDrum> = []
+    for l in lines {
+        let steps = ""
+        for i in 0..bar { let k = i % l.steps.len(); steps.push(l.steps[k..k + 1]) }
+        out.push(beat(l.hit, steps))
+    }
+    out
+}
+
+/// The signature that is named, as "6/8" or as a waltz.
+priv fn Words.signature(w: Words) -> Option<Signature> {
+    for word in w.low { if signature_named(word) is .Some(x) { return .Some(x) } }
+    if w.has(["waltz"]) { .Some(Signature { beats: 3, unit: 4 }) } else { .None }
+}
+
 /// A beat of one or two bars by the name of its music.
 priv fn beat_of(w: Words) -> (str, Vec<PlanDrum>, f64) {
     if w.has(["house", "techno", "disco", "dance", "edm"]) { return ("Analog Kit", [beat("kick", "x...x...x...x..."), beat("clap", "....x.......x..."), beat("closed hat", "x...x...x...x..."), beat("open hat", "..x...x...x...x.")], 0.0) }
@@ -254,8 +279,8 @@ pub fn read_act(text: str) -> Option<PhraseAct> {
     .None
 }
 
-/// `before` is what the chords were last, so that a bass can follow them.
-pub fn read_phrase(text: str, before: str) -> Phrase {
+/// `before` is what the chords were last, so that a bass can follow them, and `there` the signature of the bars it is for.
+pub fn read_phrase(text: str, before: str, there: Signature = Signature {}) -> Phrase {
     if read_act(text) is .Some(act) { return .Act { act } }
     let w = Words.of(text)
     let span = w.span()
@@ -267,6 +292,11 @@ pub fn read_phrase(text: str, before: str) -> Phrase {
         plan.say = "${std.text.fmt_f64_fixed(bpm, 0)} beats a minute."
     }
     let bar = span.bar.to_f64()
+    let signature = w.signature() ?? there
+    if signature != there {
+        if span.bar > 1 { plan.signatures.push(PlanSignature { bar, signature: signature.format() }) } else { plan.signature = signature.format() }
+        plan.say = "${signature.format()}."
+    }
     let instrument: Option<u64> = if w.after(["on", "with", "using"]) is .Some(at) { instrument_said(w.name_from(at)) } else { .None }
     let chords = std.text.join(w.chords(), " | ")
     let in_key = w.after(["in"])
@@ -282,6 +312,7 @@ pub fn read_phrase(text: str, before: str) -> Phrase {
     let bass = w.has(["bass", "bassline"])
     if drums {
         let (style, lines, swing) = beat_of(w)
+        lines = fitted(lines, signature)
         let kit = if maple { "Maple Kit" } else if w.has(["studio"]) { "Studio Kit" } else if w.has(["analog"]) { "Analog Kit" } else if w.has(["hard"]) { "Hard Kit" } else { style }
         if w.has(["ride"]) {
             let voice = if w.has(["bell"]) { "ride bell" } else { "ride" }

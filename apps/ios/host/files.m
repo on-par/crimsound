@@ -5,7 +5,7 @@
 
 // As in src/files/files.blood, where they are explained.
 enum { Started = 1, Opened, NotOpened, There, Gone, Written, Changed, Failed, Answered, Audio, Copied, Cancelled, Returned, Version, Folder, Named };
-enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved, Share, Leave, AskName };
+enum { Pick = 1, Last, OpenCopy, Accept, Look, Write, Ask, GetAudio, Copy, Draft, Resolved, Share, Leave, AskName, Menu };
 
 static NSString *const Bookmark = @"project.bookmark", *const Name = @"project.name";
 
@@ -165,7 +165,8 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
         case Accept: [self accept]; break;
         case Look: [self look]; break;
         case Write: [self write:b keep:text]; break;
-        case Ask: [self ask:parts]; break;
+        case Ask: [self ask:parts menu:NO]; break;
+        case Menu: [self ask:parts menu:YES]; break;
         case GetAudio: [self getAudio:parts]; break;
         case Copy: [self copy:b name:parts[0] files:[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]]; break;
         case Draft: [self keep:b]; break;
@@ -187,9 +188,13 @@ static NSData *reason(NSError *error) { return utf8(error.localizedDescription ?
     [top presentViewController:shown animated:YES completion:nil];
 }
 
-- (void)ask:(NSArray<NSString *> *)parts {
+/// `menu` for a list that comes up from the bottom, with nothing to read first.
+- (void)ask:(NSArray<NSString *> *)parts menu:(BOOL)menu {
     if (parts.count < 3) return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:parts[0] message:parts[1] preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:parts[0] message:parts[1].length ? parts[1] : nil preferredStyle:menu ? UIAlertControllerStyleActionSheet : UIAlertControllerStyleAlert];
+    // Where it would hang from on a screen that is wide enough for that.
+    alert.popoverPresentationController.sourceView = _controller.view;
+    alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(_controller.view.bounds), CGRectGetMidY(_controller.view.bounds), 1, 1);
     for (NSUInteger i = 2; i < parts.count; i++) {
         BOOL loses = [parts[i] hasPrefix:@"!"];
         UIAlertActionStyle style = i + 1 == parts.count ? UIAlertActionStyleCancel : loses ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault;

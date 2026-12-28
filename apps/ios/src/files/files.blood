@@ -78,6 +78,8 @@ pub const LEAVE: u32 = 13
 /// Ask for a name: `a` has the title, the text, the name to begin with and what the button says, with zero bytes between
 /// them. `NAMED` or `CANCELLED` follows.
 pub const NAME: u32 = 14
+/// Offer a list to choose from, as `ASK` does, but as a menu from the bottom of the screen.
+pub const MENU: u32 = 15
 
 /// What the app comes with is called.
 pub const EXAMPLE: str = "Harbour"
@@ -106,8 +108,10 @@ pub enum Question {
     Replace { known: bool }
     Lost
     Version
-    /// The example cannot be recorded into.
+    /// Neither the example nor a new project has a folder that a recording could go into.
     Homeless
+    /// The project menu. `opening` if a folder was on its way in when it was asked for.
+    Menu { opening: bool }
 }
 
 /// What the app waits for.
@@ -124,7 +128,7 @@ pub enum Step {
     /// `go_on` there, or stay.
     Copying { go_on: bool }
     Asking { what: Question }
-    /// The user thinks of a name for a new project.
+    /// The user thinks of a name for the new project that is being saved.
     Naming
 }
 
@@ -137,8 +141,10 @@ pub struct Files {
     started: bool = false
     /// The path of the project's folder, empty while the host has not told it.
     folder: str = ""
-    /// The folder's name, empty for the example.
+    /// The folder's name, empty for the example and for a new project.
     name: str = ""
+    /// A new project, which has no folder until it is saved.
+    blank: bool = false
     /// `project.json` with the changes made here.
     text: str = ""
     /// The mark of the file that was read or written last.
@@ -164,8 +170,10 @@ pub struct Files {
 
 @derive(Copy)
 pub enum FilesMsg {
+    /// What there is to do with projects, to choose from.
+    Menu
     Open
-    /// Begins a project of its own.
+    /// Begins a new project at once. It gets its name and its folder when it is saved.
     New
     /// The example, or from there back to the project of the last time.
     Demo
@@ -180,18 +188,35 @@ pub enum FilesMsg {
 
 pub fn Files.wish(mut f: Files, what: u32, a: str = "", b: str = "") { f.wishes.push(Wish { what, a: a.clone(), b: b.clone() }) }
 
-priv fn Files.ask(mut f: Files, what: Question, title: str, text: str, answers: [str]) {
+priv fn Files.ask(mut f: Files, what: Question, title: str, text: str, answers: [str], how: u32 = ASK) {
     f.step = .Asking { what }
     let all = "$title\0$text"
     for x in answers {
         all.push("\0")
         all.push(x)
     }
-    f.wish(ASK, all)
+    f.wish(how, all)
 }
 
 /// The project's name on screen and in names of files.
-pub fn Files.title(f: Files) -> str { if f.name == "" { "$EXAMPLE" } else { f.name.clone() } }
+pub fn Files.title(f: Files) -> str { if f.name != "" { f.name.clone() } else if f.blank { "New Project" } else { "$EXAMPLE" } }
+
+pub fn Files.is_example(f: Files) -> bool { f.name == "" && !f.blank }
+
+/// A new project can be saved before anything was done to it.
+pub fn Files.can_save(f: Files) -> bool { f.edited || f.blank }
+
+/// What saving is called: without a folder, it first asks where.
+pub fn Files.save_text(f: Files) -> str { if f.name == "" { "Save to iCloud or Files..." } else { "Save" } }
+
+/// What the project menu offers now, and what each of these does.
+pub fn Files.menu(f: Files) -> Vec<(str, FilesMsg)> {
+    let all: Vec<(str, FilesMsg)> = [("New Project", FilesMsg.New), ("Open a Project...", FilesMsg.Open)]
+    if !f.is_example() { all.push(("Open the Demo", FilesMsg.Demo)) }
+    if f.name == "" && f.last != "" { all.push(("Back to ${f.last}", FilesMsg.Last)) }
+    if f.can_save() { all.push((f.save_text(), FilesMsg.Save)) }
+    all
+}
 
 /// Says something that needs no answer.
 pub fn Files.tell(mut f: Files, title: str, text: str) { f.wish(ASK, "$title\0$text\0OK") }
@@ -204,15 +229,20 @@ priv fn parts(text: [u8]) -> (str, [u8]) {
 
 pub fn update_files(mut a: App, msg: FilesMsg) {
     // A take belongs to the project that is open.
-    if a.record.live is .Some(_) && msg is .Open | .New | .Demo | .Last | .Save { a.record.told = "Stop the recording first."; return }
+    if a.record.live is .Some(_) && msg is .Menu | .Open | .New | .Demo | .Last | .Save { a.record.told = "Stop the recording first."; return }
     let idle = a.files.step is .Idle | .Refreshing
     match msg {
         // Also while a folder is still being downloaded, which the user may not want to wait for.
         .Open => if idle || a.files.step is .Opening { go_to(mut a, .Pick) }
         .New => if idle { go_to(mut a, .New) }
-        .Demo => if (idle || a.files.step is .Opening) && a.files.name != "" { go_to(mut a, .Demo) }
+        .Menu => if idle || a.files.step is .Opening {
+            let answers = [x.0.clone() for x in a.files.menu()]
+            answers.push("Cancel")
+            a.files.ask(.Menu { opening: a.files.step is .Opening }, a.files.title(), "", answers, MENU)
+        }
+        .Demo => if (idle || a.files.step is .Opening) && !a.files.is_example() { go_to(mut a, .Demo) }
         .Last => if idle && a.files.name == "" && a.files.last != "" { go_to(mut a, .Last) }
-        .Save => if a.files.edited && a.files.name == "" { if idle { save_example(mut a.files) } } else if a.files.edited {
+        .Save => if a.files.name == "" { if idle && a.files.can_save() { save_homeless(mut a.files) } } else if a.files.edited {
             // While refreshing, the answer that is on its way will do.
             if a.files.step is .Idle { check(mut a.files) } else if idle { a.files.step = .Checking }
         }
@@ -235,28 +265,38 @@ priv fn go_on(mut a: App) {
     match a.files.next {
         .Pick => { a.files.step = .Opening; a.files.wish(PICK) }
         .Last => { a.files.step = .Opening; a.files.wish(LAST) }
-        .Demo => show_example(mut a)
-        .New => {
-            a.files.step = .Naming
-            a.files.wish(NAME, "New Project\0It gets a folder of this name. Next you choose where.\0New Project\0Continue")
-        }
+        .Demo => { let text = a.example.clone(); show_homeless(mut a, text, false) }
+        .New => show_homeless(mut a, new_project_text(), true)
     }
 }
 
-/// The player loads it anew after this: see `App.example_stays`.
-priv fn show_example(mut a: App) {
-    let text = a.example.clone()
+/// Shows the example or a new project, which have no folder. The player loads it anew after this: see `App.example_stays`.
+priv fn show_homeless(mut a: App, text: str, blank: bool) {
     let p = try { daw.read_project(text)? } catch { _ => return }
     a.files.wish(DRAFT)
     a.files.wish(LEAVE)
     a.show(p, false)
     a.player.phase = .Nothing
     let wishes = std.mem.take(mut a.files.wishes)
-    a.files = Files { started: true, last: a.files.last.clone(), seen: daw.mark_of(std.bytes.of_str(text)), text, wishes }
+    a.files = Files { started: true, blank, last: a.files.last.clone(), seen: daw.mark_of(std.bytes.of_str(text)), text: text.clone(), wishes }
 }
 
-/// The example has no folder, so it becomes a project of its own, where the user wants it.
-priv fn save_example(mut f: Files) {
+/// What the app begins with, until the host says whether there is a project from the last time: a new project.
+/// `example` is the text of the project the app comes with.
+pub fn start_app(example: str) -> App {
+    let a = open_project(new_project_text())
+    a.example = example.clone()
+    a.files.blank = true
+    a
+}
+
+/// Without a folder, it becomes a project of its own, where the user wants it. A new one is given its name first.
+priv fn save_homeless(mut f: Files) {
+    if f.blank {
+        f.step = .Naming
+        f.wish(NAME, "Save Project\0It gets a folder of this name. Next you choose where: in iCloud Drive, your Mac has it too.\0New Project\0Continue")
+        return
+    }
     let text = f.text.clone()
     copy(mut f, EXAMPLE, text, true)
 }
@@ -276,6 +316,7 @@ pub fn folder_name(typed: str) -> str {
 
 /// Asks where to record, as the example has no folder.
 pub fn Files.ask_for_home(mut f: Files) {
+    if f.blank { f.ask(.Homeless, "Save this project first", "A recording goes into the project's folder, and a new project has none until it is saved.", ["Save the Project", "Cancel"]); return }
     f.ask(.Homeless, "Recording needs a project", "The demo has no folder that a recording could go into. Begin a project of your own, or save the demo as one.", ["New Project", "Save the Demo", "Cancel"])
 }
 
@@ -395,7 +436,10 @@ pub fn hear_files(mut a: App, what: u32, n: i32, text: [u8]) {
         }
         CANCELLED => { a.files.step = .Idle; a.files.next_after = false }
         // The open project stays until the new one is there.
-        NAMED => if step is .Naming { copy(mut a.files, folder_name(std.text.from_utf8_lossy(text)), new_project_text(), true) }
+        NAMED => if step is .Naming {
+            let mine = a.files.text.clone()
+            copy(mut a.files, folder_name(std.text.from_utf8_lossy(text)), mine, true)
+        }
         // A take goes on in the background, and what was read again would take its place.
         RETURNED => if step is .Idle && a.files.name != "" && a.record.live is .None {
             get_audio(mut a.files)
@@ -436,7 +480,7 @@ priv fn answered(mut a: App, what: Question, n: i32) {
     a.files.step = .Idle
     let (name, text) = (a.files.name.clone(), a.files.text.clone())
     match what {
-        .Unsaved => if n == 0 && name == "" { a.files.next_after = true; save_example(mut a.files) } else if n == 0 {
+        .Unsaved => if n == 0 && name == "" { a.files.next_after = true; save_homeless(mut a.files) } else if n == 0 {
             a.files.next_after = true
             check(mut a.files)
         } else if n == 1 { go_on(mut a) }
@@ -448,7 +492,16 @@ priv fn answered(mut a: App, what: Question, n: i32) {
             a.files.next_after = false
             if n == 0 { copy(mut a.files, "$name iPhone", text, true) }
         }
-        .Homeless => if n == 0 { go_to(mut a, .New) } else if n == 1 { save_example(mut a.files) }
+        .Homeless => if a.files.blank { if n == 0 { save_homeless(mut a.files) } } else if n == 1 { save_homeless(mut a.files) } else if n == 0 {
+            go_to(mut a, .New)
+            // It was asked for to record into: unless the demo's changes are asked about first, it is saved at once.
+            if a.files.blank && a.files.step is .Idle { save_homeless(mut a.files) }
+        }
+        .Menu { opening } => {
+            if opening { a.files.step = .Opening }
+            let all = a.files.menu()
+            if n >= 0 && n.to_u64() < all.len() { update_files(mut a, all[n.to_u64()].1) }
+        }
         .Version => if n == 0 {
             let other = a.files.other.clone()
             copy(mut a.files, "$name 2", other, false)
@@ -506,6 +559,7 @@ priv fn take(mut a: App, name: str, text: str, seen: u64) -> bool {
     a.files.audio = audio
     a.files.folder = ""
     a.files.name = name.clone()
+    a.files.blank = false
     a.files.last = name.clone()
     a.files.text = text.clone()
     a.files.seen = seen

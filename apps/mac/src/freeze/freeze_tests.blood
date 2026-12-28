@@ -8,7 +8,7 @@ priv extern service FreezeBench {
 /// What of a song is compared. All that is in it begins before that, and what is frozen of it ends later.
 const COMPARED: u64 = 120000
 
-/// Three seconds, as every test renders them many times: clicks on an audio track, tuned, echoed, automated and sent to the reverb, and notes on a MIDI track through a rack.
+/// Three seconds, as every test renders them many times: clicks on an audio track, tuned, echoed, automated and sent to the reverb, and notes on a MIDI track through an arpeggio in the song's key and a rack.
 priv fn song_to_freeze(name: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let s = with_file(name, loose_clicks())?
     s.session.clips[0].frames = 144000
@@ -18,6 +18,8 @@ priv fn song_to_freeze(name: str) -> State needs { Audio, std.sys.Fs, std.sys.St
     s.session.tracks[0].pan = 0.3
     s.session.tracks[0].sends[1] = Send { db: -6.0 }
     s.session.tracks[0].autos = [AutoLane { target: Target { kind: VOLUME }, name: "Volume", points: [AutoPoint { at: 0, value: 0.9 }, AutoPoint { at: 4 * PPQ, value: 0.4 }] }]
+    s.session.key = .Some(SongKey { root: 2, scale: 1 })
+    s.session.tracks[2].note_fx = NoteFx { scale: ScaleFx { on: true }, arp: ArpFx { on: true } }
     s.session.tracks[2].fx.comp.on = true
     s.session.tracks[2].fx.comp.threshold_db = -30.0
     s.session.tracks[2].fx.reverb.on = true
@@ -110,6 +112,9 @@ test "a frozen track asks before it is changed, and its file is made again when 
         update(mut s, .Delete)
         assert session_text(s) == was && s.session.midi_clips.len() == 1 && s.session.tracks[2].rests()
         assert s.ask is .Some(.Frozen { .. })
+        s.ask = .None
+        update(mut s, .Synth(.NoteFx { track: 2, fx: NoteFx {} }))
+        assert s.ask is .Some(.Frozen { .. }) && session_text(s) == was
         // Clips of the others can be changed, and so can its name and its fader.
         s.ask = .None
         s.arrange.selected = .Some(.Audio { ix: 0 })
@@ -143,6 +148,12 @@ test "a frozen track asks before it is changed, and its file is made again when 
         assert s.session.tracks[2].frozen != file
         work_off(mut s)
         assert s.session.tracks[2].rests() && s.session.sources[s.session.source_named(s.session.tracks[2].frozen) ?? 0].frames > short + 5 * 8000 - 4000
+
+        // Its MIDI effects keep to the song's key.
+        let slow = s.session.tracks[2].frozen.clone()
+        s.session.key = .Some(SongKey { root: 3, scale: 1 })
+        commit(mut s)
+        assert s.session.tracks[2].frozen != slow
     }
 }
 

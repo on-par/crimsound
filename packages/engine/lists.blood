@@ -4,8 +4,11 @@ namespace daw
 
 /// The tempo at the beginning and every change of it.
 pub fn engine_tempos(s: Session) -> Vec<EngineTempo> {
-    let marks: Vec<EngineTempo> = [EngineTempo { bpm: s.bpm.to_f64() }]
-    for m in s.tempos { marks.push(EngineTempo { frame: s.frames_of(m.at), beat: m.at.to_f64() / PPQ.to_f64(), bpm: m.bpm.to_f64() }) }
+    let marks: Vec<EngineTempo> = [EngineTempo { bpm: s.bpm.to_f64(), to: s.bpm.to_f64() }]
+    for m in s.tempos {
+        if m.ramp { marks[marks.len() - 1].to = m.bpm.to_f64() }
+        marks.push(EngineTempo { frame: s.frames_of(m.at), beat: m.at.to_f64() / PPQ.to_f64(), bpm: m.bpm.to_f64(), to: m.bpm.to_f64() })
+    }
     marks
 }
 
@@ -34,31 +37,25 @@ pub fn engine_notes(s: Session, track: u64) -> (Vec<EngineNote>, bool) {
     (notes, more)
 }
 
-/// The controllers of all of a track's clips, in order. Where one clip takes over from another, as after
-/// a split, what the first leaves behind and the second finds set stays as it is. Also whether there were more
-/// than the engine takes.
+/// The controllers of all of a track's clips, in order, and whether there were more than the engine takes.
 pub fn engine_controls(s: Session, track: u64) -> (Vec<EngineControl>, bool) {
     if s.tracks[track].rests() { return ([], false) }
     let all: Vec<Change> = []
     for c in s.midi_clips { if c.track == track && !c.mute { for e in c.changes() { all.push(e) } } }
-    let order: Vec<(u64, u64, u64)> = []
-    for i in 0..all.len() { order.push((all[i].c.at, if all[i].leave { 0 } else if all[i].entry { 1 } else { 2 }, i)) }
-    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
     let out: Vec<EngineControl> = []
-    for i in 0..order.len() {
-        let e = all[order[i].2]
-        let taken = false
-        let k = i + 1
-        while e.leave && !taken && k < order.len() && order[k].0 == order[i].0 && order[k].1 < 2 {
-            let o = all[order[k].2]
-            taken = o.entry && o.c.same(e.c)
-            k += 1
-        }
-        if taken { continue }
+    for c in settled(all) {
         if out.len() >= MAX_SOUNDS { return (out, true) }
-        out.push(EngineControl { frame: s.frames_of(e.c.at), status: (e.c.status | e.c.channel).to_u8(), a: e.c.a.to_u8(), b: e.c.b.to_u8() })
+        out.push(EngineControl { frame: s.frames_of(c.at), status: (c.status | c.channel).to_u8(), a: c.a.to_u8(), b: c.b.to_u8() })
     }
     (out, false)
+}
+
+/// The notes of the song's key, a bit for each from C on, or 0 if it has none.
+pub fn key_bits(s: Session) -> u32 {
+    let .Some(k) = s.key else { return 0 }
+    let bits: u32 = 0
+    for i in 0..12u32 { if k.has(60 + i) { bits |= 1u32 << i } }
+    bits
 }
 
 /// The track plays its plugin instrument if it has one, else the built-in synth.

@@ -1,0 +1,59 @@
+namespace daw
+
+priv fn four_four() -> Signature { Signature {} }
+
+priv fn eights() -> MidiClip {
+    let c = MidiClip { track: 0, start: 0, len: BAR_TICKS, notes: [Note { start: i * 240, len: 100, pitch: 42, velocity: 80 } for i in 0..16u64] }
+    c.tidy()
+    c
+}
+
+test "humanizing with one seed gives the same notes twice, and with another other ones" {
+    let (a, b, other) = (eights(), eights(), eights())
+    assert a.feel(.Humanize { amount: 1.0, seed: 5 }, four_four(), []) == 16
+    let _ = b.feel(.Humanize { amount: 1.0, seed: 5 }, four_four(), [])
+    let _ = other.feel(.Humanize { amount: 1.0, seed: 6 }, four_four(), [])
+    assert a.notes == b.notes && a.notes != other.notes && a.notes != eights().notes
+    for i in 0..16u64 { let x = a.notes[i]; assert (x.start.to_i64() - (i * 240).to_i64()).abs() <= 40 && (x.velocity.to_i64() - 80).abs() <= 18 && x.start < BAR_TICKS }
+}
+
+test "a groove is laid on another clip, and is what is taken from it again" {
+    for ix in 0..GROOVES {
+        let g = built_in_groove(ix)
+        let c = eights()
+        let _ = c.feel(.Groove { groove: g, amount: 1.0 }, four_four(), [])
+        let back = c.groove(four_four(), []) ?? Groove {}
+        // Forces are told against their mean.
+        let mean: f32 = 0.0
+        for x in g.force { mean += x / 16.0 }
+        for i in 0..GROOVE_STEPS { assert (back.late[i] - g.late[i]).abs() <= 0.51 && (back.force[i] - g.force[i] / mean).abs() < 0.02 }
+    }
+    // 66 % of a pair of sixteenths, and halfway there.
+    let c = eights()
+    let _ = c.feel(.Groove { groove: built_in_groove(3), amount: 1.0 }, four_four(), [])
+    assert c.notes[1].start == 317 && c.notes[2].start == 480
+    c = eights()
+    let _ = c.feel(.Groove { groove: built_in_groove(3), amount: 0.5 }, four_four(), [])
+    assert c.notes[1].start == 278
+}
+
+test "only the selected notes are changed, if any is" {
+    let c = eights()
+    c.notes[3].selected = true
+    assert c.feel(.Groove { groove: built_in_groove(3), amount: 1.0 }, four_four(), []) == 1
+    assert c.notes[1].start == 240 && c.notes[3].start == 797
+}
+
+test "legato joins notes and strumming takes a chord apart" {
+    let c = MidiClip { track: 0, start: 0, len: BAR_TICKS, notes: [
+        Note { start: 0, len: 100, pitch: 60, velocity: 80 }, Note { start: 0, len: 100, pitch: 67, velocity: 80 }, Note { start: 0, len: 100, pitch: 64, velocity: 80 }
+        Note { start: 1000, len: 9, pitch: 62, velocity: 80 }] }
+    c.tidy()
+    let _ = c.feel(.Legato, four_four(), [])
+    assert [n.len for n in c.notes] == [1000, 1000, 1000, BAR_TICKS - 1000]
+    let up = c.clone()
+    let _ = up.feel(.Strum { ticks: 20 }, four_four(), [])
+    assert [(n.pitch, n.start, n.start + n.len) for n in up.notes] == [(60, 0, 1000), (64, 20, 1000), (67, 40, 1000), (62, 1000, BAR_TICKS)]
+    let _ = c.feel(.Strum { ticks: -20 }, four_four(), [])
+    assert [(n.pitch, n.start) for n in c.notes] == [(67, 0), (64, 20), (60, 40), (62, 1000)]
+}

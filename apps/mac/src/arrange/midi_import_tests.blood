@@ -1,0 +1,95 @@
+namespace daw
+
+priv extern service MidiBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv fn one_note() -> State {
+    let s = State.new()
+    s.session.tracks = [new_track(.Midi, 1, 2)]
+    s.session.midi_clips = [MidiClip { track: 0, start: BAR_TICKS, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 60, velocity: 100 }] }]
+    s.session.midi_clips[0].tidy()
+    s
+}
+
+test "files are told by the end of their names" {
+    for name in ["a.mid", "/x/B.MID", "c.midi", "d.Kar"] { assert is_midi_file(name) }
+    for name in ["a.wav", ".mid", "mid", "a.mid.wav"] { assert !is_midi_file(name) }
+}
+
+test "a file is asked about, comes in as one step, and goes again with undo" {
+    provide { std.sys.Host, Audio, MidiBench } {
+        assert MidiBench.prepare(engine_sizes()) == 0
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}"
+        let s = one_note()
+        std.sys.Fs.write("$dir/tune.mid", write_midi(midi_of_tracks(s.session, [0])))?
+        std.sys.Fs.write("$dir/bad.mid", std.bytes.of_str("MThd, but nothing else"))?
+        forget_history(mut s)
+        take_midi_file(mut s, "$dir/bad.mid", 0)
+        assert s.arrange.midi_files.is_empty() && s.message.contains("bad.mid")
+        take_midi_file(mut s, "$dir/tune.mid", 4 * BAR_TICKS)
+        take_midi_file(mut s, "$dir/tune.mid", 4 * BAR_TICKS)
+        // The song has notes already, so its tempo is not touched unless one says so.
+        assert s.arrange.midi_files.len() == 2 && !s.arrange.midi_files[0].taking.tempos && s.in_dialog()
+        update(mut s, .Tracks(.EndMidiFile { keep: false }))
+        assert s.arrange.midi_files.len() == 1 && s.session.tracks.len() == 1
+        update(mut s, .Tracks(.EndMidiFile { keep: true }))
+        assert s.session.tracks.len() == 2 && s.session.midi_clips.len() == 2 && s.session.midi_clips[1].start == 5 * BAR_TICKS && !s.in_dialog()
+        assert s.undo_label() == "Undo Import MIDI"
+        update(mut s, .Undo)
+        assert s.session.tracks.len() == 1 && s.session.midi_clips.len() == 1
+    }
+}
+
+test "what is exported is written beside what is there, and can be read" {
+    provide { std.sys.Host, Audio } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}"
+        let s = one_note()
+        s.export.settings.folder = dir.clone()
+        s.export.settings.name = "Tune"
+        open_midi_export(mut s)
+        write_midi_export(mut s)
+        write_midi_export(mut s)
+        assert s.export.file == "$dir/Tune 2.mid" && std.sys.Fs.exists("$dir/Tune.mid")?
+        let song = read_midi(std.sys.Fs.read(s.export.file)?)?
+        assert song.parts.len() == 1 && song.parts[0].notes[0].start == BAR_TICKS
+        // One clip begins where it begins.
+        select_clip(mut s, .Some(.Midi { ix: 0 }))
+        open_midi_export(mut s)
+        assert s.export.midi is .Some(m) && m.what == .Clips
+        write_midi_export(mut s)
+        assert read_midi(std.sys.Fs.read(s.export.file)?)?.parts[0].notes[0].start == 0
+    }
+}
+
+test "a clip that is dragged off the window goes back to its place" {
+    provide { std.sys.Host, Audio } {
+        let s = one_note()
+        lane_pointer(mut s, 0, Pointer { kind: .Down, x: 150.0, y: 40.0 })
+        lane_pointer(mut s, 0, Pointer { kind: .Move, x: 300.0, y: 40.0 })
+        assert s.session.midi_clips[0].start != BAR_TICKS
+        lane_pointer(mut s, 0, Pointer { kind: .Move, x: 300.0, y: -400.0 })
+        assert s.drag is .Nothing && s.session.midi_clips.len() == 1 && s.session.midi_clips[0].start == BAR_TICKS
+        // A copy that was on its way is gone.
+        lane_pointer(mut s, 0, Pointer { kind: .Down, x: 150.0, y: 40.0, opt: true })
+        lane_pointer(mut s, 0, Pointer { kind: .Move, x: 300.0, y: 40.0, opt: true })
+        assert s.session.midi_clips.len() == 2
+        lane_pointer(mut s, 0, Pointer { kind: .Move, x: 300.0, y: 4000.0, opt: true })
+        assert s.session.midi_clips.len() == 1 && s.session.midi_clips[0].start == BAR_TICKS
+    }
+}
+
+test "a clip leaves the window at its edge, whether the tempo lane is open or not" {
+    let s = one_note()
+    for open in [false, true] {
+        s.arrange.tempo.open = open
+        // How far below the window's top the first track begins.
+        let top = TOP_H + EDIT_H + RULER_H + 2.0 + if open { TEMPO_H } else { 0.0 }
+        assert !s.off_window(0, Pointer { kind: .Move, x: 100.0, y: 1.0 - top }) && s.off_window(0, Pointer { kind: .Move, x: 100.0, y: -1.0 - top })
+        assert !s.off_window(0, Pointer { kind: .Move, x: 100.0, y: s.window_h - top - 1.0 }) && s.off_window(0, Pointer { kind: .Move, x: 100.0, y: s.window_h - top + 1.0 })
+    }
+}

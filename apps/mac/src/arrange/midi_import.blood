@@ -1,0 +1,101 @@
+/// MIDI files: coming in as tracks of their own, after a question about their tempo and sounds, and going out by
+/// dragging clips off the window.
+namespace daw
+
+/// A file that was read and waits for an answer. `at` is the tick it goes to.
+pub struct MidiArrival { title: str, song: MidiSong, at: u64, taking: MidiTaking }
+
+pub fn is_midi_file(path: str) -> bool {
+    for end in [".mid", ".midi", ".kar", ".rmi"] {
+        if path.len() <= end.len() { continue }
+        let same = true
+        for i in 0..end.len() { let b = path.byte(path.len() - end.len() + i); same = same && (b == end.byte(i) || (b >= 65 && b <= 90 && b + 32 == end.byte(i))) }
+        if same { return true }
+    }
+    false
+}
+
+/// Reads a file and has it asked about.
+pub fn take_midi_file(mut s: State, path: str, at: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let title = leaf(path)
+    let why = try {
+        if std.sys.Fs.stat(path)?.len > MAX_MIDI_FILE { fail BadMidi { why: "The MIDI file is too large" } }
+        let bytes = std.sys.Fs.read(path)?
+        let song = read_midi(bytes)?
+        if song.parts.is_empty() { fail BadMidi { why: "There are no notes in it" } }
+        // An empty project has no tempo of its own yet.
+        let empty = s.session.clips.is_empty() && s.session.midi_clips.is_empty()
+        s.arrange.midi_files.push(MidiArrival { title: title.clone(), song, at, taking: MidiTaking { tempos: empty } })
+        return
+    } catch {
+        std.sys.IoError { .. } => "The file cannot be read"
+        BadMidi { why } => why
+    }
+    log("warn", "import.midi", "status=2 $title: $why")
+    s.message = "$title: $why"
+}
+
+/// Puts the file that was asked about on tracks, or drops it.
+pub fn end_midi_file(mut s: State, keep: bool) needs { Audio, std.sys.Stdio } {
+    if s.arrange.midi_files.is_empty() { return }
+    let waiting = std.mem.take(mut s.arrange.midi_files)
+    let rest: Vec<MidiArrival> = []
+    let first: Option<MidiArrival> = .None
+    for f in move waiting { if first.is_none() { first = .Some(f) } else { rest.push(f) } }
+    s.arrange.midi_files = rest
+    let .Some(f) = first else { return }
+    if !keep { return }
+    if s.engine.recording != 0 { s.message = "Stop recording first"; return }
+    let (bpm, marks) = (s.session.bpm, s.session.tempos.clone())
+    let (tracks, left) = add_midi(mut s.session, f.song, f.at, f.taking)
+    if tracks.is_empty() { s.message = "$MAX_TRACKS tracks is the limit"; return }
+    if f.taking.tempos { warp_to_tempo(mut s, bpm, marks) }
+    sync_engine(s)
+    select_track(mut s, tracks[0])
+    select_clip(mut s, .Some(.Midi { ix: s.session.midi_clips.len() - tracks.len() }))
+    log("info", "import.midi", "tracks=${tracks.len()} left=$left ${f.title}")
+    s.message = if left > 0 { "Imported ${tracks.len()} tracks of ${f.title}. $left more found no room: $MAX_TRACKS tracks is the limit" } else { "Imported ${f.title}: ${tracks.len()} ${if tracks.len() == 1 { "track" } else { "tracks" }}" }
+}
+
+/// Whether the pointer has left the window: at the sides by more than the way on which it scrolls ever faster, so that
+/// both can be done. It is somewhere in a track's lane, or far beside it.
+pub fn State.off_window(s: State, track: u64, p: Pointer) -> bool {
+    let x = p.x + s.window_w - s.arrange.lane_w
+    let y = p.y + s.track_top(track) - s.arrange.lanes_top + TOP_H + EDIT_H + RULER_H + s.tempo_lane_h() + 2.0
+    x < -2.0 * PULL_W || y < 0.0 || x > s.window_w + 2.0 * PULL_W || y > s.window_h
+}
+
+/// The selected MIDI clips, by their places.
+pub fn State.picked_midi(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.picked() { if c is .Midi { ix } { out.push(ix) } }
+    out
+}
+
+/// Ends a drag of clips, which go back to where they were or, if they are copies, away, and drags them on as a file.
+pub fn drag_out(mut s: State, copy: bool) needs { Audio, std.sys.Stdio } {
+    let song = midi_of_clips(s.session, s.picked_midi())
+    let name = if song.parts.is_empty() { "CrimSound" } else { file_name(song.parts[0].name, "CrimSound") }
+    if copy { delete_clips(mut s) } else { put_back(mut s) }
+    s.drag = .Nothing
+    s.arrange.edge = .None
+    s.arrange.held.clear()
+    s.arrange.kept.clear()
+    let status = Audio.app_drag_file(std.bytes.of_str("$name.mid"), write_midi(song))
+    s.message = if status == 0 { "Drop the clip in the Finder or another app: it arrives as $name.mid" } else { "The clip could not be made into a file (status $status)" }
+}
+
+/// Undoes what a drag has moved.
+priv fn put_back(mut s: State) needs { Audio, std.sys.Stdio } {
+    let touched: Vec<u64> = []
+    for i in 0..s.arrange.held.len() {
+        let h = s.arrange.held[i]
+        touched.push(s.track_of(h.clip))
+        touched.push(h.track)
+        match h.clip {
+            .Audio { ix } => { s.session.clips[ix].track = h.track; s.session.clips[ix].start = h.start }
+            .Midi { ix } => { s.session.midi_clips[ix].track = h.track; s.session.midi_clips[ix].start = h.start }
+        }
+    }
+    sync_tracks(s, touched)
+}

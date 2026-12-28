@@ -372,7 +372,7 @@ int32_t daw_audio_prepare(const DawSizes *sizes) {
         return DAW_ERR_LIMIT;
     }
     diag_init();
-    int32_t st = midi_init(sizes->synth, sizes->synth_params);
+    int32_t st = midi_init(sizes);
     if (st == 0) st = buses_init(sizes->strip, sizes->strip_params, sizes->space_floats);
     if (st == 0) st = master_init(sizes);
     if (st == 0) plan_update();

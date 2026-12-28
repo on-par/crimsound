@@ -25,7 +25,8 @@ priv fn keys_struck(sounds: Vec<Sound>, folded: bool) -> Vec<Sound> {
 }
 
 /// What the effects make of notes on the timeline, in ticks and by their beginnings. `scale` is the song's key, as for `note_fx`.
-pub fn through_note_fx(sounds: Vec<Sound>, p: NoteFx, scale: u32, folded: bool) -> Vec<Sound> {
+/// What is latched goes on until the tick `until`.
+pub fn through_note_fx(sounds: Vec<Sound>, p: NoteFx, scale: u32, folded: bool, until: u64) -> Vec<Sound> {
     let struck = keys_struck(sounds, folded)
     let events: Vec<(u64, u32, u32, u32)> = []
     let last: u64 = 0
@@ -34,6 +35,7 @@ pub fn through_note_fx(sounds: Vec<Sound>, p: NoteFx, scale: u32, folded: bool) 
         events.push((x.end * 2, 0x80 | x.channel, x.pitch, 0))
         last = std.num.max(last, x.end)
     }
+    if p.arp.on && p.arp.hold { last = std.num.max(last, until) }
     events.sort_by { a, b => a.0.cmp(b.0) }
     let s = NoteFxState {}
     let out: Vec<Sound> = []
@@ -70,6 +72,15 @@ pub fn through_note_fx(sounds: Vec<Sound>, p: NoteFx, scale: u32, folded: bool) 
     out
 }
 
+pub fn Session.note_fx_on(s: Session, track: u64) -> bool { s.tracks[track].note_fx.any() }
+
+/// Whether automation moves a track's effects.
+pub fn Session.note_fx_moves(s: Session, track: u64) -> bool {
+    for a in s.tracks[track].autos { if a.target.kind == NOTE_FX && !a.points.is_empty() { return true } }
+    false
+}
+
+/// Whether a track has a clip to write into.
 pub fn Session.has_notes_on(s: Session, track: u64) -> bool {
     for c in s.midi_clips { if c.track == track { return true } }
     false
@@ -81,8 +92,9 @@ pub fn Session.has_notes_on(s: Session, track: u64) -> bool {
 pub fn Session.write_note_fx(mut s: Session, track: u64, scale: u32) -> Option<u64> {
     let p = s.tracks[track].note_fx
     let sounds: Vec<Sound> = []
-    for c in s.midi_clips { if c.track == track { for x in c.sounds() { sounds.push(x) } } }
-    let made = through_note_fx(sounds, p, scale, s.tracks[track].insert_in(INSTRUMENT_SLOT).is_none())
+    let until: u64 = 0
+    for c in s.midi_clips { if c.track == track { until = std.num.max(until, c.end()); for x in c.sounds() { sounds.push(x) } } }
+    let made = through_note_fx(sounds, p, scale, s.tracks[track].insert_in(INSTRUMENT_SLOT).is_none(), until)
     if made.len() > MAX_SOUNDS { return .None }
     for i in 0..s.midi_clips.len() {
         if s.midi_clips[i].track != track { continue }

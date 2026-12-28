@@ -319,7 +319,7 @@ The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSou
 - **Repeat** strikes all that is held at every step. It waits while the arpeggiator is on.
 - **Velocity** brings velocities nearer to **Centre** or further from it, at -100 % all are the same, and **Random** scatters them.
 
-The bars can be automated. **Apply** writes what is heard into the track's clips, loops written out, and switches the effects off. It takes the settings as they stand: automation of the effects is not written.
+The bars can be automated. **Apply** writes what is heard into the track's clips, loops written out, and switches the effects off. What **Hold** plays where the track has no clip is not written. It takes the settings as they stand: automation of the effects is not written.
 
 CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has 26 pitched sounds to start from, in families: **Guitars**, **Bass**, **Pianos & Keys**, **Orchestral** and **Synths**, and four kits under **Drums**; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 

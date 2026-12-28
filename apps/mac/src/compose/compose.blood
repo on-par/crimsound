@@ -55,6 +55,9 @@ pub struct Compose {
     /// What groups steps of undo: the last one given out, and that of the request in flight.
     last_work: u64 = 0
     work: u64 = 0
+    /// What the request in flight is for, and the whole song it may be about.
+    job: Job = .Plain
+    whole: WholeSong = WholeSong {}
     /// How the request in flight is going, if its program works with tools.
     tools: ToolRun = ToolRun {}
     /// The next exchange begins a new conversation.
@@ -81,7 +84,7 @@ pub fn State.asks(s: State) -> bool { s.compose.asked != "" }
 pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     keep_quiet(mut s, ticked)
     // Its tools would go on in a song that nobody asked about.
-    if drop_old_versions(mut s) && s.asks() && s.compose.tools.token != "" { drop_request(mut s) }
+    if drop_old_versions(mut s) && s.asks() && (s.compose.tools.token != "" || s.compose.job == .Song) { drop_request(mut s) }
     if s.compose.foot != s.foot() { s.compose.foot = s.foot(); lay_out(mut s) }
     if !ticked { return }
     if s.compose.editing_sheet { poll_lyrics(mut s) }
@@ -104,6 +107,7 @@ pub fn cancel_compose(mut s: State) needs { Audio } {
 
 /// Gives up the request in flight, and leaves the microphone alone.
 priv fn drop_request(mut s: State) needs { Audio } {
+    if s.compose.job == .Song { stop_song(mut s); return }
     Audio.ask_cancel(ASK_SLOT)
     // The words come back, to be changed and sent again.
     if s.asked_here() { s.compose.text = s.compose.asked.clone() }
@@ -130,6 +134,9 @@ priv fn State.clip_bars(s: State) -> Option<(u64, u64)> {
 /// Asks for something that `request_compose` has let through. Only the bar's own words leave its field.
 priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let here = from == .Bar
+    // Before the exchange opens, while a question about an outline is still the last thing said.
+    let words = if here && (s.compose.song || s.compose.lyrics) { SongWords.None } else { s.song_words(said) }
+    s.compose.whole.asks = false
     let spoken = std.mem.take(mut s.compose.spoken) && here
     if here { s.compose.typing = false; s.compose.goes_on = false }
     s.compose.bpm_was = s.session.bpm
@@ -143,6 +150,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     // What can be done at once needs no model.
     s.compose.writing_song = here && s.compose.song
     s.compose.writing_lyrics = here && s.compose.lyrics
+    if heeds_song(mut s, words) { if here { s.compose.text = "" }; return }
     let acts = read_acts(said)
     if !acts.is_empty() {
         if here { s.compose.text = "" }
@@ -162,6 +170,10 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
         if !prepare_song(mut s) { fail_request(mut s, "Select a single unlooped melody or deselect to start a new song."); return }
     }
     if s.compose.writing_lyrics && p.wire == .Offline { fail_request(mut s, "Choose a Compose provider to write lyrics."); return }
+    if words == .Outline {
+        if p.wire == .Offline { fail_request(mut s, "Choose a Compose provider for a whole song."); return }
+        s.compose.job = .Outline
+    }
     if p.wire == .Offline {
         match read_phrase(said, s.compose.chords, s.session.signature_at(s.bar_here())) {
             .Make { plan } => {
@@ -178,6 +190,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     s.compose.request = compose_request(s.session, at, s.compose.turns, said, !s.uses_tools(p) && !s.compose.writing_lyrics)
     if s.compose.writing_song { s.compose.request = "${s.compose.request}\n${song_context(s)}" }
     if s.compose.writing_lyrics { s.compose.request = "${s.compose.request}${lyric_context(s)}" }
+    if s.compose.job == .Outline { s.compose.request = compose_request(s.session, at, s.compose.turns, outline_ask(said, if s.compose.whole.changing { s.compose.whole.outline.clone() } else { .None }), false) }
     s.compose.again = false
     s.compose.asked = said.clone()
     let request = s.compose.request.clone()
@@ -197,12 +210,14 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let answer = try { answer_of(p, status == 0, out, errors)? } catch {
         NoAnswer { why } => {
             log("warn", "compose.answer", "status=$status provider=${p.id} seconds=$seconds no answer")
+            if s.compose.job == .Song { song_came(mut s, "", if status == ERR_ASK_TIME { ask_trouble(p, status) } else { why.clone() }); return }
             fail_request(mut s, if status == ERR_ASK_TIME { ask_trouble(p, status) } else { why.clone() })
             // It may be that nobody is signed in any more.
             if p.is_program() { check_sign_in(mut s) }
             return
         }
     }
+    if s.compose.job == .Song { song_came(mut s, answer, ""); return }
     if !s.plan_after_all(answer) {
         log("info", "compose.tools", "status=0 provider=${p.id} seconds=$seconds changed=${s.compose.tools.step != 0}")
         finish_tools(mut s, said, answer)
@@ -218,6 +233,15 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
                 return
             }
             Plan { ask: words.ask.clone() }
+        } else if s.compose.job == .Outline {
+            let r = read_outline(answer)?
+            if r.ask == "" {
+                log("info", "compose.outline", "status=0 provider=${p.id} seconds=$seconds sections=${r.outline.sections.len()}")
+                finish_outline(mut s, r, said)
+                return
+            }
+            s.compose.whole.asks = true
+            Plan { ask: r.ask.clone() }
         } else { checked_reply(s, answer)? }
     } catch {
         BadPlan { why } => {
@@ -229,7 +253,7 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
                 if !start_ask(mut s, p, request) { end_exchange(mut s, .Failed, s.history.now_id, "") }
                 return
             }
-            fail_request(mut s, "${p.name} answered, but not with ${if s.compose.writing_lyrics { "lyrics" } else { "music" }} I can read. $why")
+            fail_request(mut s, "${p.name} answered, but not with ${if s.compose.writing_lyrics { "lyrics" } else if s.compose.job == .Outline { "an outline" } else { "music" }} I can read. $why")
             return
         }
     }

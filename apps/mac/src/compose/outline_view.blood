@@ -1,0 +1,73 @@
+/// The page of a whole song, over the bar: the outline to read and change, and then what is written of it.
+namespace daw
+
+priv const SONG_LEAST: f32 = 150.0
+priv const SONG_MOST: f32 = 340.0
+priv const SONG_ROW_H: f32 = 22.0
+
+pub fn State.song_height(s: State) -> f32 { std.f32.floor(std.f32.clamp(s.window_h * 0.36, SONG_LEAST, SONG_MOST)) + 1.0 }
+
+/// What a step's mark is and how it looks: written, being written, skipped, or still to come.
+pub fn State.step_mark(s: State, w: SongWork, k: u64) -> (str, u32) {
+    if w.steps[k] == STEP_DONE { return ("checkmark.circle.fill", GREEN) }
+    if w.steps[k] != "" { return ("exclamationmark.triangle.fill", AMBER) }
+    if s.compose.job == .Song && w.next() == .Some(k) { return ("pencil.circle.fill", CRIMSON) }
+    ("circle", FAINT)
+}
+
+pub fn draw_song(s: State, mut v: ui.View<Msg>) {
+    let work: Option<SongWork> = if s.compose.whole.outline.is_some() { .None } else { s.session.song.clone() }
+    let o = if s.compose.whole.outline is .Some(o) { o.clone() } else if work is .Some(w) { w.outline.clone() } else { return }
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), pad: ui.Insets.xy(12.0, 6.0) })
+    v.col("song_page", ui.Box { h: .Fixed { pt: s.song_height() - 1.0 }, gap: 6.0, style: st }) { mut v =>
+        v.row("song_head", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("title", "${o.title}  ${o.key}, ${std.text.fmt_f64_fixed(o.tempo, 0)} BPM, ${o.signature}, ${clock_said(o.seconds())}", .Fill, .Fixed { pt: 18.0 }, v.style(ink(13.0, ui.FACE_BOLD, TEXT, .Left)))
+            if work is .Some(w) {
+                if s.compose.job == .Song { chip(mut v, "stop_song", "Stop", true, CRIMSON, 52.0, .Compose(.Cancel)); tip(mut v, "Stop writing. What is there stays") }
+                else if w.next().is_some() { chip(mut v, "go_on", "Go On", true, CRIMSON, 56.0, .Compose(.GoOnSong)); tip(mut v, "Write what is still missing") }
+            } else {
+                chip(mut v, "discard", "Discard", false, LIT, 60.0, .Compose(.DropOutline))
+                chip(mut v, "change", "Change...", s.compose.whole.changing, AMBER, 70.0, .Compose(.ChangeOutline))
+                tip(mut v, "Say or type what should be different")
+                chip(mut v, "agree", "Compose It", true, CRIMSON, 84.0, .Compose(.Agree))
+            }
+            chip(mut v, "hide_song", "x", false, LIT, 20.0, .Compose(.ShowSong { on: false }))
+            tip(mut v, "Hide the outline")
+        }
+        v.text_box("tracks", std.text.join(["${t.track} (${t.instrument}${if t.track == o.vocal { ", sung" } else { "" }})" for t in o.tracks], ", "), .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+        v.scroll("song_sections", ui.Box { h: .Fixed { pt: s.song_height() - 1.0 - 12.0 - 24.0 - 15.0 - 12.0 } }) { mut v =>
+            for i in 0..o.sections.len() { draw_section(s, o, work, i, mut v) }
+            if work is .Some(w) { for k in [0u64, o.sections.len() + 1, o.sections.len() + 2] { v.row_ix(100 + k, ui.Box { h: .Fixed { pt: SONG_ROW_H }, gap: 8.0, align: .Center }) { mut v =>
+                let (mark, color) = s.step_mark(w, k)
+                v.system_symbol("mark", mark, 13.0, 16.0, ui.FACE_REGULAR, ui.IconTint.Color { color: rgb(color) })
+                v.text_box("name", "${w.step_name(k)}${if w.steps[k] == "" || w.steps[k] == STEP_DONE { "" } else { ": skipped. ${w.steps[k]}" }}", .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, if w.steps[k] == "" { MUTED } else { TEXT }, .Left)))
+            } } }
+        }
+    }
+}
+
+priv fn draw_section(s: State, o: Outline, work: Option<SongWork>, i: u64, mut v: ui.View<Msg>) {
+    let x = o.sections[i]
+    let (from, to) = o.place(i)
+    let first = if work is .Some(w) { w.from } else { 0 }
+    let small = v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left))
+    v.row_ix(i, ui.Box { h: .Fixed { pt: SONG_ROW_H }, gap: 8.0, align: .Center }) { mut v =>
+        let came = ""
+        if work is .Some(w) {
+            let (mark, color) = s.step_mark(w, i + 1)
+            v.system_symbol("mark", mark, 13.0, 16.0, ui.FACE_REGULAR, ui.IconTint.Color { color: rgb(color) })
+            if w.steps[i + 1] != "" && w.steps[i + 1] != STEP_DONE { came = "Skipped. ${w.steps[i + 1]}" }
+        }
+        v.text_box("name", x.name, .Fixed { pt: 96.0 }, .Fixed { pt: 15.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+        if work.is_none() { chip(mut v, "shorter", "-", false, LIT, 18.0, .Compose(.SectionBars { ix: i, more: false })) }
+        v.text_box("bars", if work.is_none() { "${x.bars} bars" } else { "bars ${first + from + 1}-${first + to}" }, .Fixed { pt: if work.is_none() { 48.0 } else { 84.0 } }, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_TABULAR_MONO, TEXT, .Left)))
+        if work.is_none() { chip(mut v, "longer", "+", false, LIT, 18.0, .Compose(.SectionBars { ix: i, more: true })); chip(mut v, "calmer", "-", false, LIT, 18.0, .Compose(.SectionEnergy { ix: i, more: false })) }
+        v.stack("energy", fixed(50.0, 8.0)) { mut v => for k in 0..5u64 { fill(mut v, k.to_f32() * 10.0, 0.0, 8.0, 8.0, rgb(if k < x.energy { AMBER } else { WELL }), 2.0) } }
+        tip(mut v, "Energy ${x.energy} of 5")
+        if work.is_none() { chip(mut v, "livelier", "+", false, LIT, 18.0, .Compose(.SectionEnergy { ix: i, more: true })) }
+        v.text_box("plays", std.text.join(x.plays, ", "), .Fixed { pt: 190.0 }, .Fixed { pt: 15.0 }, small)
+        v.text_box("chords", x.chords, .Fixed { pt: 190.0 }, .Fixed { pt: 15.0 }, small)
+        v.text_box("purpose", if came == "" { x.purpose.clone() } else { came.clone() }, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, if came == "" { TEXT } else { AMBER }, .Left)))
+        if work.is_none() && o.sections.len() > 1 { chip(mut v, "drop", "x", false, LIT, 18.0, .Compose(.DropSection { ix: i })) }
+    }
+}

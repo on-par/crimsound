@@ -1,0 +1,74 @@
+/// How long the engine takes over a heavy session: `crimsound --bench` prints it and ends. It opens no window and no device, and
+/// neither reads nor writes any settings.
+namespace daw
+
+priv const BENCH_SECONDS: u64 = 10
+
+/// As many tracks as there can be. Each has the synth, playing chords all the time, and every effect on.
+priv fn heavy_session() -> State {
+    let s = State.new()
+    s.session.clips = []
+    s.session.midi_clips = []
+    s.session.tracks = [new_track(.Midi, i + 1, s.session.auxes.len()) for i in 0..MAX_TRACKS]
+    number_tracks(mut s.session)
+    for i in 0..s.session.tracks.len() {
+        let fx = FxParams {}
+        for u in UNITS { let k = (i % 3) + 1; fx = fx.with_unit(u, unit_starts(u)[k].1) }
+        fx.eq.on = true
+        fx.comp.on = true
+        fx.delay.on = true
+        fx.reverb.on = true
+        fx.amp.on = true
+        s.session.tracks[i].fx = fx
+        s.session.tracks[i].db = -24.0
+        let notes: Vec<Note> = []
+        for beat in 0..32u64 { for k in 0..4u64 { notes.push(Note { start: beat * PPQ, len: PPQ, pitch: (40 + (i % 12) + k * 4 + beat % 5).to_u32(), velocity: 90 }) } }
+        s.session.midi_clips.push(MidiClip { track: i, start: 0, len: 32 * PPQ, notes })
+    }
+    s
+}
+
+priv fn bench_says(text: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => () } }
+
+/// Seconds of music worked out in a second, or 0 if that failed.
+priv fn bench_speed(mut s: State) -> f32 needs { Audio, std.sys.Clock } {
+    Audio.bounce_clear()
+    if Audio.bounce_add(MASTER_BUS.to_u32(), std.bytes.of_str("-")) != 0 { return 0.0 }
+    if Audio.bounce_start(BounceSpec { from: 0, to: BENCH_SECONDS * SAMPLE_RATE.to_u64(), format: MEASURE, tail: TAIL_NONE }) != 0 { return 0.0 }
+    let now = BounceStatus {}
+    loop {
+        Audio.poll(mut s.engine)
+        Audio.bounce_status(mut now)
+        if now.state != BOUNCE_RUNNING { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    if now.state == BOUNCE_DONE { now.speed } else { 0.0 }
+}
+
+pub fn run_bench() -> u8 needs { Audio, std.sys.Clock, std.sys.Stdio } {
+    if Audio.prepare(engine_sizes()) != 0 { return 1 }
+    let s = State.new()
+    sync_engine(s)
+    for cores in [1u32, 0] {
+        Audio.set_cores(cores)
+        let speed = bench_speed(mut s)
+        if speed <= 0.0 { return 1 }
+        bench_says("An empty session on ${if cores == 1 { "one core" } else { "all" }}: ${std.text.fmt_f32_fixed(100.0 / speed, 1)}% of real time")
+    }
+    s = heavy_session()
+    sync_engine(s)
+    bench_says("${s.session.tracks.len()} tracks with the synth and every effect, $BENCH_SECONDS seconds of music")
+    let alone: f32 = 0.0
+    let cores: u32 = 1
+    let most = Audio.most_cores()
+    loop {
+        Audio.set_cores(cores)
+        let speed = bench_speed(mut s)
+        if speed <= 0.0 { return 1 }
+        if cores == 1 { alone = speed }
+        bench_says("${s.cores_text(cores)}: ${std.text.fmt_f32_fixed(100.0 / speed, 1)}% of real time, ${std.text.fmt_f32_fixed(speed / alone, 2)} times as fast")
+        if cores >= most { break }
+        cores = std.num.min(cores * 2, most)
+    }
+    0
+}

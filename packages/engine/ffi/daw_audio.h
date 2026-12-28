@@ -135,7 +135,8 @@ typedef struct {
 } DawPoint;
 
 // What sounds on a track besides its audio clips.
-enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT };
+// Hardware is played over MIDI, and the strip itself is silent.
+enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT, DAW_HARDWARE_INSTRUMENT };
 
 typedef struct {
     uint64_t start, end; // timeline frames, end exclusive
@@ -363,6 +364,8 @@ typedef struct {
 int32_t daw_midi_set_pads(uint32_t track, const DawOwnSound *own, const DawPadPart *parts, size_t count);
 // What happens to a track's notes before its instrument. `scale` has a bit per note of the octave from C in the song's key.
 void daw_midi_set_note_fx(uint32_t track, const void *params, uint32_t scale);
+// How many frames after its message the hardware that a track plays is heard. Everything else waits for it.
+void daw_midi_set_lateness(uint32_t track, uint32_t frames);
 // Replaces a track's notes and controllers, each sorted by time.
 int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count, const DawControl *controls, size_t control_count);
 // Chooses the track that hears CoreMIDI and musical typing.

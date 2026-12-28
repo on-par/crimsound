@@ -194,6 +194,38 @@ int32_t crimsound_test_bounced(void) {
     return -1;
 }
 
+// What hardware would be sent, for ../src/player/hardware_tests.blood. `frame` counts from where crimsound_test_render_on began.
+typedef struct { int64_t frame; uint32_t track; uint8_t status, a, b, spare; } Sent;
+static Sent sent[8192];
+static uint32_t sent_count;
+static uint64_t sent_since;
+static uint32_t sent_rendered;
+
+static void note_sent(uint32_t track, uint64_t host, uint8_t status, uint8_t a, uint8_t b) {
+    int64_t frame = host < sent_since ? -1 : (int64_t)((AudioConvertHostTimeToNanos(host - sent_since) * 48 + 500000) / 1000000);
+    if (sent_count < sizeof sent / sizeof *sent) sent[sent_count++] = (Sent){frame, track, status, a, b, 0};
+}
+void midi_out_send(uint32_t track, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b) { note_sent(track, host_time, status, a, b); }
+void midi_out_rest(uint32_t track) { note_sent(track, sent_since, 0, 0, 0); }
+
+// Renders `blocks` as a device would that never wavers.
+void crimsound_test_render_on(uint32_t blocks, uint32_t afresh) {
+    float out[1024];
+    pthread_mutex_lock(&turn);
+    if (afresh) sent_since = AudioGetCurrentHostTime(), sent_rendered = sent_count = 0;
+    for (; blocks--; sent_rendered += 512) engine_render(out, 512, host_after(sent_since, sent_rendered));
+    pthread_mutex_unlock(&turn);
+}
+
+uint64_t crimsound_test_sent(Sent *out, size_t cap) {
+    pthread_mutex_lock(&turn);
+    uint32_t n = sent_count < cap ? sent_count : (uint32_t)cap;
+    memcpy(out, sent, n * sizeof *out);
+    sent_count = 0;
+    pthread_mutex_unlock(&turn);
+    return n;
+}
+
 // The left side of a stereo file of 16 or 24 bits that a bounce wrote. Gives the number of frames read.
 int64_t crimsound_test_read(const uint8_t *path, size_t path_len, float *out, size_t cap) {
     char name[1024];

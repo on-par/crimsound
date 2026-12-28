@@ -66,7 +66,7 @@ static uint32_t most(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static uint32_t add_slots(Plan *p, uint32_t bus) {
     uint32_t sum = p->racks[bus] = buses_latency(bus);
     for (uint32_t s = 0; s < SLOTS; s++) {
-        uint32_t frames = plugins_latency(bus, s);
+        uint32_t frames = s == DAW_INSTRUMENT_SLOT && bus < DAW_MAX_TRACKS && midi_lateness(bus) ? midi_lateness(bus) : plugins_latency(bus, s);
         // Checked as a sum, since each line has to hold the difference between two paths.
         if (frames > MAX_DELAY - sum) {
             daw_log("warn", "delay.plan", (int32_t)frames, "a plugin delays more than can be compensated: the rest is ignored");

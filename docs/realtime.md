@@ -8,6 +8,8 @@ The mix is worked out by several threads, `packages/engine/ffi/pool.m`. The audi
 
 The audio of the one strip whose EQ is on the screen, before and after it, goes into a ring of atomic floats that the UI thread reads and analyses. Nothing waits for it: a picture that was overwritten while it was read is wrong for a frame.
 
+What MIDI hardware is to hear, `midi_out_send` puts into a ring with the time it is to leave, worked out from the time the block is heard, the delay of the whole mix and how late the hardware is. A thread of its own, in `apps/mac/ffi/midi_output.m`, gives it to CoreMIDI, which waits until then. Only that thread knows which keys are down on which device, and ends them if the track goes elsewhere, the ring overflows or no block was rendered for half a second. What is rendered to a file sends nothing.
+
 A plugin leaves its slot through one atomic pointer and is destroyed only after the audio thread has finished a block begun without it. A plugin that is missing or refuses its saved state keeps its slot and that state, so saving again loses nothing.
 
 The engine is in `packages/engine` and knows no device: `ffi/internal.h` declares at its end what the program around it brings, such as an output that calls `engine_render`, and the plugins, inputs and monitoring that a chunk goes through. The functions among them that run on the audio thread keep to the same rules.

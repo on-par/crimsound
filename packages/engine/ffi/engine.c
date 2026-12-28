@@ -226,6 +226,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         midi_begin_chunk(done);
         clock_set(&live, pos, rolling);
         n = engine_chunk(&live, n);
+        midi_clock(&live, n);
         render_chunk(stereo ? stereo + 2 * done : NULL, n);
         clock_advance(&live, n);
         done += n;

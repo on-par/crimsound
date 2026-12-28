@@ -1,0 +1,151 @@
+/// What the real engine has for MIDI hardware: when, and that every note ends. The iPhone plays none, but its tests render.
+namespace companion
+
+@repr(C) @derive(Copy)
+priv struct SentMidi { frame: i64 = 0, track: u32 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
+
+priv extern service Wire {
+    fn set_cores(cores: u32) = "daw_audio_set_cores"
+    fn bounced() -> i32 = "crimsound_test_bounced"
+    fn render(blocks: u32, afresh: u32) = "crimsound_test_render_on"
+    fn sent(mut out: [SentMidi]) -> u64 = "crimsound_test_sent"
+    fn late(track: u32, frames: u32) = "daw_midi_set_lateness"
+    fn panic() = "daw_midi_panic"
+}
+
+priv fn heard_out() -> Vec<SentMidi> needs { Wire } {
+    let room = Vec.filled<SentMidi>(8192, SentMidi {})
+    let n = Wire.sent(mut room.items.slice_mut(0, 8192))
+    [room[i] for i in 0..n]
+}
+
+/// One bar at 120 with a held chord and a note that begins a beat in, for hardware.
+priv fn outside() -> daw.Session {
+    let s = daw.Session.new()
+    s.tracks = [daw.new_track(.Midi, 1, s.auxes.len()), daw.new_track(.Midi, 2, s.auxes.len())]
+    for t in 0..2u64 {
+        s.tracks[t].out = daw.MidiOut { to: "Synth" }
+        let notes: Vec<daw.Note> = [daw.Note { start: 0, len: 3800, pitch: 60, velocity: 90 }, daw.Note { start: 0, len: 3800, pitch: 64, velocity: 90 }, daw.Note { start: 960, len: 400, pitch: 72, velocity: 90 }]
+        s.midi_clips.push(daw.MidiClip { track: t, start: 0, len: 3840, notes })
+    }
+    daw.number_tracks(mut s)
+    s
+}
+
+/// How many notes begin, and how many are down in the end. A message that ends all says so with nothing else.
+priv fn count(all: Vec<SentMidi>, track: u32) -> (u64, u64, u64) {
+    let down: Vec<u8> = []
+    let (on, rests) = (0u64, 0u64)
+    for m in all {
+        if m.status == 0 { rests += 1; down.clear() }
+        if m.track != track { continue }
+        if m.status == 0x90 { on += 1; assert !down.contains(m.a); down.push(m.a) }
+        if m.status == 0x80 { down = [p for p in down if p != m.a] }
+    }
+    (on, down.len(), rests)
+}
+
+test "every note sent to hardware ends on a stop, a loop, a mute and a panic, and with the track's destination" {
+    provide { Engine, Wire } {
+        let _ = Engine.init(daw.engine_sizes())
+        Wire.set_cores(1)
+        let s = outside()
+        s.loop_on = true
+        s.loop_from = 0
+        s.loop_to = 1
+        sync_engine(s, [])
+        for how in ["stop", "mute", "panic", "other"] {
+            sync_engine(s, [])
+            Engine.seek(0)
+            assert Engine.play() == 0
+            Wire.render(20, 1)
+            let (on, down, rests) = count(heard_out(), 0)
+            assert on == 2 && down == 2 && rests == 0
+            Wire.render(180, 0)
+            // Around the end of the bar the chord ended, and began again.
+            Wire.render(0, 0)
+            match how {
+                "mute" => Engine.set_bus(0, 1.0, 0.0, 1, 0)
+                "panic" => { Wire.panic(); Wire.render(1, 0); Engine.stop() }
+                "other" => { let _ = Engine.set_instrument(0, daw.NO_INSTRUMENT) }
+                _ => Engine.stop()
+            }
+            Wire.render(4, 0)
+            Engine.stop()
+            Wire.render(4, 0)
+            let all = heard_out()
+            let kept: Vec<SentMidi> = [SentMidi { status: 0x90, a: 60 }, SentMidi { status: 0x90, a: 64 }]
+            for m in all { kept.push(m) }
+            let (_, left, ends) = count(kept, 0)
+            assert left == 0 && (ends > 0) == (how == "other")
+            assert count(kept, 0).0 >= 4
+        }
+    }
+}
+
+test "hardware that is late is sent its notes that much earlier than the rest, and nothing for a file" {
+    provide { std.sys.Host, Engine, Wire } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let _ = Engine.init(daw.engine_sizes())
+        Wire.set_cores(1)
+        sync_engine(outside(), [])
+        Wire.late(0, 960)
+        Wire.render(8, 1)
+        Engine.seek(0)
+        assert Engine.play() == 0
+        Wire.render(60, 1)
+        let all = heard_out()
+        let first = [m for m in all if m.status == 0x90 && m.track == 0]
+        let second = [m for m in all if m.status == 0x90 && m.track == 1]
+        assert first.len() == 3 && second.len() == 3
+        for i in 0..3u64 { assert second[i].frame - first[i].frame == 960 }
+        assert first[0].frame >= 0 && first[2].frame - first[0].frame == 24000
+        Engine.stop()
+        Wire.render(4, 0)
+        let _ = heard_out()
+        Engine.bounce_clear()
+        assert Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str("${tmp.path()}/out.wav")) == 0
+        assert Engine.bounce_start(daw.BounceSpec { from: 0, to: 48000, tail: daw.TAIL_NONE }) == 0
+        assert Wire.bounced() == 0
+        assert [m for m in heard_out() if m.status == 0x90].is_empty()
+        Wire.late(0, 0)
+    }
+}
+
+test "the clock has 24 ticks to a beat, begins where the song does, and starts anew after a jump" {
+    provide { Engine, Wire } {
+        let _ = Engine.init(daw.engine_sizes())
+        Wire.set_cores(1)
+        let s = outside()
+        s.tracks[0].out.to = ""
+        s.tracks[1].out.to = ""
+        s.loop_on = true
+        s.loop_from = 0
+        s.loop_to = 1
+        sync_engine(s, [])
+        Engine.seek(0)
+        assert Engine.play() == 0
+        // A bar is 96000 frames, 187.5 blocks.
+        Wire.render(190, 1)
+        Engine.stop()
+        Wire.render(2, 0)
+        let all = [m for m in heard_out() if m.track == daw.LIVE_TRACK && m.status != 0]
+        let ticks = [m for m in all if m.status == 0xf8]
+        assert all[0].status == 0xfa && all[1].status == 0xf8 && all[0].frame == all[1].frame
+        for i in 1..96u64 { assert ticks[i].frame - ticks[i - 1].frame == 1000 }
+        // The end of the loop: it stops, and starts from the top in time.
+        assert all[97].status == 0xfc && all[98].status == 0xfa && ticks[96].frame - ticks[95].frame == 1000
+        assert all[all.len() - 1].status == 0xfc && ticks.len() == 98
+
+        // From the middle of a sixteenth it is told the next, and ticks from there.
+        Engine.seek(6500)
+        assert Engine.play() == 0
+        Wire.render(30, 1)
+        Engine.stop()
+        Wire.render(1, 0)
+        let more = [m for m in heard_out() if m.track == daw.LIVE_TRACK && m.status != 0]
+        assert more[0].status == 0xf2 && more[0].a == 2 && more[0].b == 0 && more[1].status == 0xfb && more[2].status == 0xf8
+        assert more[2].frame - more[1].frame == 12000 - 6500
+    }
+}

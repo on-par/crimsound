@@ -47,7 +47,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/places` | The lane above the ruler: markers, sections, selecting bars, and moving, copying, inserting and deleting them on all tracks. What that does to a session is in `packages/session` | |
 | `apps/mac/src/automation` | Lanes, recording them, what settings are called | |
 | `apps/mac/src/roll` | The piano roll | |
-| `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi_input.m` |
+| `apps/mac/src/midi` | Notes, controllers, takes, musical typing. `hardware` has tracks that play MIDI hardware, and its clock | `midi_input.m`, `midi_output.m`, `midi_output.h` |
 | `apps/mac/src/surface` | Hardware that works the controls: learning, picking up, the mappings in the settings and their page, MMC. A control on the screen learns by a call of `learns` after it is drawn | `surface.c` |
 | `apps/mac/src/record` | Inputs, arming, monitoring, takes. `punch` says where a take begins and ends and what is kept of it | `input.m`, `monitor.c`, `mac_input.h`; the recorder is the engine's |
 | `apps/mac/src/synth` | The instrument's page in the rack | |

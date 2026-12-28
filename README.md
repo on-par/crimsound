@@ -114,6 +114,7 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | M, S, A | Mute or solo the selected tracks or group, show the automation |
 | Shift+B | The mix as it was before the last rough mix, and back |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
+| L | Show or hide the [browser](#the-browser) of sounds and presets |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
 | Cmd+N, Cmd+O, Cmd+S, Shift+Cmd+S | New, Open, Save, Save As |
@@ -154,6 +155,18 @@ Rest the pointer on a button or a control for half a second to read what it does
 The empty parts of the top bar are the window's title bar: drag them to move the window, or double-click them to zoom it, or whatever the Mac's own setting says.
 
 Drag the bars between the inspector, the arrange view, the rack and the bottom panel to resize them; a double click, or **View > Automatic Panel Sizes** for all, goes back to the automatic size. Sizes, open panels, the window's place, shortcuts, export presets, the input device and its names, the output device, and recent projects belong to you, not to a project, and are kept in `~/Library/Application Support/CrimSound/settings.json`.
+
+## The browser
+
+**View > Browser** (L), or its button in the top bar, opens a panel at the left with two pages.
+
+**Files** has the audio and MIDI files of the folders you add, and the project's own recordings. CrimSound looks through the folders in the background, listens to each file, and lists its tempo, key and length. A tempo or key in the name, as in `Loop_120bpm_Am.wav`, counts most, then what the file itself says, then what is heard in it. A click plays a file through the master, and another click stops it. A loop plays at the song's tempo, and while the song plays it begins with the next bar. MIDI files are not played.
+
+**Sounds** has the built-in instruments and drum kits, your [track templates](#templates), your saved plugin presets, and the presets of the EQ and the amp.
+
+Search by name, or list only loops, single sounds, longer recordings or MIDI files, only what is near the song's tempo (or half or twice of it), only what is in its key or the relative one, or only what has a star. Drag a file to the timeline for a clip, or onto a MIDI track for its sampler. A loop is cut to its beats and follows the song's tempo. Drag a preset onto a track. **+** does the same for the selected track, at the playhead. Used files are copied into the project.
+
+**Settings > Sounds** has the folders and how loud files are tried out. The folders, what was found in them and your stars are yours, not a project's: they are in `sounds.json` in `~/Library/Application Support/CrimSound/`. The files stay where they are. While you record or export, nothing is looked through or played.
 
 ## Racks and plugins
 
@@ -466,7 +479,7 @@ Whoever composes is sent your words, the last few requests, and the track names,
 
 ## AI programs
 
-AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks, notes and clips, write music, change single notes, clips, bars and tracks, set the mixer, effects and automation, play and undo. They can have the mix measured, and are told numbers about it, never the sound. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
+AI programs that you run on this Mac, such as Claude Code or Codex, can read and change the open project: look at tracks, notes and clips, write music, change single notes, clips, bars and tracks, set the mixer, effects and automation, play and undo. They can search the names, tempos and keys in the [browser](#the-browser), and learn the names of your folders, not where those are. They can have the mix measured, and are told numbers about it, never the sound. They cannot record, export, open, save or touch files or plugins. **Settings > MCP Server** has the text that adds CrimSound to each program. Nothing listens on the network. [docs/mcp.md](docs/mcp.md) has the tools and who gets in.
 
 ## Remote control
 

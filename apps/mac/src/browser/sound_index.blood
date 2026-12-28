@@ -1,0 +1,166 @@
+/// The index of the person's sounds: the folders they have added, and of every audio and MIDI file in them how long it is, its
+/// tempo and its key. It lies in sounds.json in CrimSound's folder in Application Support. Nothing here touches a file.
+namespace daw
+
+/// `at` is the path within the folder. `size` and `stamp` tell whether it is still the file that was looked at.
+@derive(Eq, std.Json)
+pub struct SoundFile {
+    at: str
+    size: u64 = 0
+    stamp: i64 = 0
+    looked: bool = false
+    /// At the sample rate, 0 for what could not be read.
+    frames: u64 = 0
+    /// 0 if it is not known.
+    bpm: f32 = 0.0
+    /// How many a loop has, 0 for what is none.
+    beats: u32 = 0
+    key: Option<SongKey> = .None
+}
+
+/// `gone` while it cannot be read, as when its disk is not connected.
+@derive(std.Json)
+pub struct SoundFolder { path: str, files: Vec<SoundFile> = [], gone: bool = false }
+
+/// `favorites` are sounds of any kind, by `SoundItem.id`.
+@derive(std.Json)
+pub struct SoundIndex { folders: Vec<SoundFolder> = [], favorites: Vec<str> = [] }
+
+pub const MOST_FOLDERS: u64 = 32
+/// More files than these are left out.
+pub const MOST_SOUNDS: u64 = 50_000
+
+@derive(Copy, Eq)
+pub enum SoundKind { Loop, Shot, Long, Midi }
+
+/// What is played once and is longer is no longer a hit.
+priv const SHOT_FRAMES: u64 = 15 * 48_000
+
+pub fn SoundFile.kind(f: SoundFile) -> SoundKind { if is_midi_file(f.at) { .Midi } else if f.beats > 0 { .Loop } else if f.frames > SHOT_FRAMES { .Long } else { .Shot } }
+
+pub fn SoundKind.said(k: SoundKind) -> str { match k { .Loop => "loop", .Shot => "one-shot", .Long => "recording", .Midi => "midi" } }
+
+/// Audio that the system can read, or MIDI.
+pub fn is_sound_file(name: str) -> bool {
+    let low = std.text.lower(name)
+    for end in [".wav", ".aif", ".aiff", ".aifc", ".caf", ".mp3", ".m4a", ".aac", ".flac"] { if low.ends_with(end) && low.len() > end.len() { return true } }
+    is_midi_file(name)
+}
+
+/// Whether a path within a folder stays in it.
+pub fn stays_within(at: str) -> bool {
+    if at == "" || at.starts_with("/") { return false }
+    for part in at.split("/") { if part == "" || part == "." || part == ".." { return false } }
+    true
+}
+
+/// Reads the index. Entries that would lead out of their folder are left out.
+pub fn read_sound_index(text: str) -> SoundIndex fails { std.json.Bad } {
+    let x = std.json.decode<SoundIndex>(text)?
+    for f in mut x.folders { f.files.retain { s => stays_within(s.at) } }
+    x.folders.retain { f => f.path.starts_with("/") }
+    x
+}
+
+/// Takes the files that were found in a folder. What was known of those that are the same stays.
+pub fn SoundFolder.take(mut f: SoundFolder, move found: Vec<SoundFile>) {
+    found.sort_by { a, b => a.at.cmp(b.at) }
+    f.files.sort_by { a, b => a.at.cmp(b.at) }
+    let k: u64 = 0
+    for i in 0..found.len() {
+        while k < f.files.len() && f.files[k].at < found[i].at { k += 1 }
+        if k < f.files.len() && f.files[k].at == found[i].at && f.files[k].size == found[i].size && f.files[k].stamp == found[i].stamp { found[i] = f.files[k].clone() }
+    }
+    f.files = found
+}
+
+/// The folder and the file that is to be looked at next.
+pub fn SoundIndex.unlooked(x: SoundIndex) -> Option<(u64, u64)> {
+    for i in 0..x.folders.len() {
+        if x.folders[i].gone { continue }
+        for k in 0..x.folders[i].files.len() { if !x.folders[i].files[k].looked { return .Some((i, k)) } }
+    }
+    .None
+}
+
+/// How many are still to be looked at.
+pub fn SoundIndex.left(x: SoundIndex) -> u64 { let n: u64 = 0; for f in x.folders { if !f.gone { for a in f.files { if !a.looked { n += 1 } } } }; n }
+
+pub fn SoundIndex.count(x: SoundIndex) -> u64 { let n: u64 = 0; for f in x.folders { n += f.files.len() }; n }
+
+/// How far from a whole number of beats a loop may be cut.
+priv const CUT: f64 = 0.12
+
+/// How many beats a sound of this length has if it is a loop, or 0.
+priv fn whole_beats(seconds: f64, bpm: f64, by: f64) -> u32 {
+    let beats = seconds * bpm / 60.0
+    let whole = std.f64.round(beats / by) * by
+    if whole >= 2.0 && whole <= 512.0 && (beats - whole).abs() < CUT { whole.to_u32() } else { 0 }
+}
+
+/// Puts together what an audio file's name, the file and listening to it say. The name counts most: the person or the maker wrote it.
+pub fn SoundFile.settle(mut f: SoundFile, said: SoundFacts, heard: Option<Beat>) {
+    f.looked = true
+    f.frames = said.frames
+    f.bpm = 0.0
+    f.beats = 0
+    let (bpm, key) = named_facts(leaf(f.at))
+    f.key = key
+    if said.status != 0 || said.frames == 0 { f.bpm = bpm ?? 0.0; return }
+    let seconds = said.frames.to_f64() / SAMPLE_RATE
+    if f.key.is_none() {
+        let n: u64 = 0
+        while n < 32 && said.key[n] != 0 { n += 1 }
+        f.key = song_key_named(std.text.from_utf8_slice(said.key[0..n]) ?? "")
+    }
+    if f.key.is_none() && said.root >= 0 { f.key = .Some(SongKey { root: said.root.to_u32() % 12, scale: said.scale }) }
+    if said.once != 0 { f.bpm = bpm ?? 0.0; return }
+    if bpm is .Some(x) { f.bpm = x; f.beats = whole_beats(seconds, x.to_f64(), 1.0) }
+    else if said.bpm > 0.0 { f.bpm = said.bpm; f.beats = if said.beats > 0 { said.beats } else { whole_beats(seconds, said.bpm.to_f64(), 1.0) } }
+    else if said.beats > 0 { f.bpm = (said.beats.to_f64() * 60.0 / seconds).to_f32(); f.beats = said.beats }
+    else if heard is .Some(b) {
+        // What was only heard has to be cut to whole bars of four too.
+        f.beats = if seconds < 60.0 { whole_beats(seconds, b.bpm, 4.0) } else { 0 }
+        f.bpm = (if f.beats > 0 { f.beats.to_f64() * 60.0 / seconds } else { b.bpm }).to_f32()
+    }
+    if !(f.bpm >= 20.0 && f.bpm <= 400.0) { f.bpm = 0.0; f.beats = 0 }
+    // A named tempo is that of a loop, though it may ring on past its last beat, which is then cut off.
+    if f.beats == 0 && bpm.is_some() && seconds < 60.0 {
+        let beats = std.f64.floor(seconds * f.bpm.to_f64() / 60.0 / 4.0) * 4.0
+        if beats >= 4.0 { f.beats = beats.to_u32() }
+    }
+}
+
+/// What a MIDI file's name says, and its first tempo.
+pub fn SoundFile.settle_midi(mut f: SoundFile, bpm: Option<f32>) {
+    let (named, key) = named_facts(leaf(f.at))
+    f.looked = true
+    f.key = key
+    f.bpm = bpm ?? named ?? 0.0
+}
+
+/// What to look for. Without a tempo or a key either is right.
+pub struct SoundAsk { words: str = "", kind: Option<SoundKind> = .None, bpm: f32 = 0.0, key: Option<SongKey> = .None }
+
+pub fn SoundFile.fits(f: SoundFile, folder: str, ask: SoundAsk) -> bool {
+    if ask.kind is .Some(k) { if f.kind() != k { return false } }
+    if ask.bpm > 0.0 && !tempos_agree(f.bpm, ask.bpm) { return false }
+    if ask.key is .Some(k) { if f.key is .Some(own) { if !keys_agree(own, k) { return false } } else { return false } }
+    has_words("$folder/${f.at}", ask.words)
+}
+
+/// The files that fit, as places of folders and of files in them.
+pub fn SoundIndex.search(x: SoundIndex, ask: SoundAsk) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..x.folders.len() { for k in 0..x.folders[i].files.len() { if x.folders[i].files[k].fits(leaf(x.folders[i].path), ask) { out.push((i, k)) } } }
+    out
+}
+
+/// Tempo, key and length, as far as they are known: "120 BPM, A minor, 4.0 s".
+pub fn SoundFile.said(f: SoundFile) -> str {
+    let parts: Vec<str> = []
+    if f.bpm > 0.0 { parts.push("${bpm_text(f.bpm)} BPM") }
+    if f.key is .Some(k) { parts.push(k.said()) }
+    if f.frames > 0 { let seconds = f.frames.to_f64() / SAMPLE_RATE; parts.push(if seconds >= 60.0 { "${(seconds / 60.0).to_u64()} min ${seconds.to_u64() % 60} s" } else { "${std.text.fmt_f64_fixed(seconds, 1)} s" }) }
+    std.text.join(parts, ", ")
+}

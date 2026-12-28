@@ -256,6 +256,12 @@ uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_
 // master's rack and limiter, and is in no bounce. Its regions are set with daw_audio_set_regions, as those of this track.
 #define DAW_REFERENCE DAW_MAX_TRACKS
 void daw_audio_set_reference(uint32_t on, float gain);
+// What the browser plays to try a sound out, through the master and into no bounce. While the transport rolls it begins with the
+// next bar, and a loop goes on until it is stopped. What the program brings gives it its sound, with preview_give.
+enum { DAW_PREVIEW_NONE, DAW_PREVIEW_WAITS, DAW_PREVIEW_PLAYS };
+void daw_audio_preview_stop(void);
+void daw_audio_preview_level(float gain);
+uint32_t daw_audio_preview_state(float *at); // `at` is how far through the sound it is, from 0 to 1
 // Measures the loudness of an audio file on a thread of its own. One at a time: a new one waits until the last is done.
 // The state is 0 while it runs, 1 once `out` has the result, and negative if there is none.
 int32_t daw_audio_measure_file(const uint8_t *path, size_t path_len);

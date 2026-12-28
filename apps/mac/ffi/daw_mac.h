@@ -28,8 +28,9 @@ typedef struct {
 // Names the app and gives it its icon, looked for in ./assets and beside the program.
 void daw_app_setup(void);
 // Shows the system's folder chooser. daw_app_chosen_folder hands the choice over once there is one.
-void daw_app_choose_folder(void);
-int64_t daw_app_chosen_folder(uint8_t *out, size_t cap);
+enum { DAW_FOLDER_EXPORT = 0, DAW_FOLDER_SOUNDS = 1 }; // what it is for
+void daw_app_choose_folder(uint32_t what);
+int64_t daw_app_chosen_folder(uint32_t what, uint8_t *out, size_t cap);
 void daw_app_reveal(const uint8_t *path, size_t path_len);
 
 // In points from the top left of the window; `dropped` is 0 for a file from the chooser.
@@ -72,6 +73,27 @@ enum { DAW_VOCALS_MISSING = 0, DAW_VOCALS_INSTALLING = 1, DAW_VOCALS_READY = 2 }
 uint32_t daw_app_vocals_state(void);
 // Asks the user whether to install it, or shows how far that is. Does nothing if it is there.
 void daw_app_vocals_setup(void);
+// Looks into an audio file, in the background, one at a time. `listen` is for its key and its peaks, of the first 30 seconds.
+enum { DAW_LOOK_IDLE, DAW_LOOK_RUNNING, DAW_LOOK_DONE };
+typedef struct {
+    uint64_t frames;   // at DAW_SAMPLE_RATE
+    int32_t status;
+    uint32_t channels, once; // `once`: it says that it is no loop
+    uint32_t beats;    // that it says it has, or 0
+    float bpm;         // that it says, or 0
+    int32_t root;      // of the key that is heard in it, from 0 for C, or -1
+    uint32_t scale;    // MAJOR or MINOR of packages/dsp/tune.blood
+    uint8_t key[32];   // that it says, as a text that ends in a NUL
+} DawSoundFacts;
+int32_t daw_app_look_start(const uint8_t *path, size_t len, uint32_t listen);
+int32_t daw_app_look_state(void);
+// Once it is done: what was found, and how many peaks, one for every DAW_PEAK_FRAMES frames.
+uint64_t daw_app_look_take(DawSoundFacts *out, float *peaks, size_t cap);
+// Plays a file through the master, in place of the one before, as soon as it is read: `stretch` times as long and then with
+// exactly `frames` frames, or with 1 and 0 as it is, up to a minute of it.
+int32_t daw_app_try_sound(const uint8_t *path, size_t len, double stretch, uint64_t frames, uint32_t loops);
+void daw_app_hush_sound(void);
+int32_t daw_app_tried(void); // to be asked often: DAW_PLUGIN_LOADING while it is read, 0, or once why it cannot be played
 void daw_app_choose_audio(void);
 // The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);

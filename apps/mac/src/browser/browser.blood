@@ -1,0 +1,615 @@
+/// The browser at the left: the folders of sounds the person has added, the project's own audio, and the presets there are. It
+/// finds the files, tries them out in time with the song, and puts them where they are wanted. `sound_index` says what is known of
+/// a file. Its views are in `browser_view`.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum BrowserTab { Files, Sounds }
+
+/// Something the browser lists. `File` has its whole path, and `Project` its name in the project's audio folder.
+@derive(Eq)
+pub enum SoundItem { File { path: str }, Project { file: str }, Instrument { ix: u64 }, Eq { ix: u64 }, Amp { ix: u64 }, Track { name: str }, Plugin { id: str, name: str } }
+
+/// A heading if it has no `item`. `note` is what is known of a file.
+pub struct SoundRow { item: Option<SoundItem>, name: str, note: str = "", favorite: bool = false }
+
+/// The list of a folder being read: folders in it that are still to be read, files still to be asked for their size, and those
+/// that have been.
+pub struct SoundScan { path: str, dirs: Vec<str> = [""], names: Vec<str> = [], found: Vec<SoundFile> = [] }
+
+/// A row under the pointer with the button down, and where in the window the pointer is and was.
+pub struct HeldSound { item: SoundItem, x: f32, y: f32, from_x: f32, from_y: f32 }
+
+pub struct Browser {
+    open: bool = false
+    tab: BrowserTab = .Files
+    query: str = ""
+    typing: bool = false
+    kind: Option<SoundKind> = .None
+    near_tempo: bool = false
+    in_key: bool = false
+    only_favorites: bool = false
+    index: SoundIndex = SoundIndex {}
+    /// The index has been read, or there is none. `stays`: it could not be, and is not written over.
+    read: bool = false
+    stays: bool = false
+    /// It differs from its file since `changed_ms`.
+    changed: bool = false
+    changed_ms: u64 = 0
+    /// The folders still to be read, by path, and the one that is.
+    waiting: Vec<str> = []
+    scan: Option<SoundScan> = .None
+    /// The folder and the file that is being listened to.
+    looking: Option<(str, str)> = .None
+    rows: Vec<SoundRow> = []
+    /// How many fit that `rows` has no room for.
+    more: u64 = 0
+    stale: bool = true
+    listed_ms: u64 = 0
+    /// The tempo and the key that `rows` was made for.
+    listed_bpm: f32 = 0.0
+    listed_key: Option<SongKey> = .None
+    /// The saved presets of plugins: the plugin's id, its name and the preset's.
+    plugin_presets: Vec<(str, str, str)> = []
+    picked: Option<SoundItem> = .None
+    plays: Option<SoundItem> = .None
+    held: Option<HeldSound> = .None
+}
+
+/// How many files a tick asks for their size, how many MIDI files it reads, and how many rows are drawn.
+priv const SCAN_STEP: u64 = 200
+priv const MIDI_STEP: u64 = 20
+priv const MOST_ROWS: u64 = 250
+priv const DEEPEST: u64 = 16
+/// How long the index may differ from its file while it grows, and how often the list is made anew meanwhile.
+priv const INDEX_MS: u64 = 15_000
+priv const LIST_MS: u64 = 500
+/// The longest preview, as `PREVIEW_SECONDS` in `sounds.c`.
+priv const TRIED_MOST: u64 = 60 * 48_000
+priv const HEARD_PEAKS: u64 = 30 * 48_000 / 512 + 1
+/// The pointer has to go this far before a press is a drag.
+priv const DRAG_FROM: f32 = 4.0
+
+/// What names it among the favorites.
+pub fn SoundItem.id(i: SoundItem) -> str {
+    match i {
+        .File { path } => "file:$path", .Project { file } => "project:$file", .Instrument { ix } => "instrument:${preset_name(ix)}", .Eq { ix } => "eq:${eq_preset_name(ix)}"
+        .Amp { ix } => "amp:${amp_start_name(ix)}", .Track { name } => "track:$name", .Plugin { id, name } => "plugin:$id:$name"
+    }
+}
+
+pub fn SoundItem.name(i: SoundItem) -> str {
+    match i { .File { path } => leaf(path), .Project { file } => file.clone(), .Instrument { ix } => preset_name(ix), .Eq { ix } => eq_preset_name(ix), .Amp { ix } => amp_start_name(ix), .Track { name } => name.clone(), .Plugin { name, .. } => name.clone() }
+}
+
+/// Whether a click plays it.
+pub fn SoundItem.heard(i: SoundItem) -> bool { match i { .File { path } => !is_midi_file(path), .Project { .. } => true, _ => false } }
+
+// The index
+
+priv fn State.index_path(s: State) -> str { "${s.support}/sounds.json" }
+
+priv fn mark_index(mut s: State) {
+    if !s.browser.changed { s.browser.changed_ms = s.engine.now_ms }
+    s.browser.changed = true
+    s.browser.stale = true
+}
+
+/// Reads the index, once, and has its folders looked through again.
+priv fn open_index(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    s.browser.read = true
+    let path = s.index_path()
+    try { s.browser.index = read_sound_index(std.sys.Fs.read_text(path)?)? } catch {
+        std.sys.IoError { kind, .. } => if kind != .NotFound { s.browser.stays = true; log("warn", "sounds.read", "status=io $kind the index is not written in this session") }
+        std.Malformed { .. } => put_index_aside(mut s, path)
+        std.json.Bad { .. } => put_index_aside(mut s, path)
+    }
+    find_sounds(mut s)
+}
+
+priv fn put_index_aside(mut s: State, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let name = unused_path("$path.bad")?
+        std.sys.Fs.rename(path, name)?
+        log("warn", "sounds.read", "status=json the index begins anew, the old one is kept as $name")
+    } catch { e => { s.browser.stays = true; log("warn", "sounds.read", "status=io $e the index is not written in this session") } }
+}
+
+/// Writes the index if it has changed. While it grows only now and then, unless `now`.
+pub fn keep_index(mut s: State, now: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.support == "" || s.browser.stays || !s.browser.changed || (!now && s.indexes() && s.engine.now_ms < s.browser.changed_ms + INDEX_MS) { return }
+    s.browser.changed = false
+    try {
+        std.sys.Fs.make_dir_all(s.support)?
+        std.sys.Fs.write_atomic(s.index_path(), std.bytes.of_str(std.json.encode(s.browser.index)))?
+    } catch { e => log("warn", "sounds.write", "status=io $e") }
+}
+
+/// Has every folder looked through again, for files that are new, gone or changed.
+pub fn find_sounds(mut s: State) {
+    s.browser.scan = .None
+    s.browser.waiting = [f.path.clone() for f in s.browser.index.folders]
+}
+
+pub fn State.indexes(s: State) -> bool { s.browser.scan.is_some() || !s.browser.waiting.is_empty() || s.browser.looking.is_some() || s.browser.index.unlooked().is_some() }
+
+/// Whether the browser needs its ticks now.
+pub fn State.browses(s: State) -> bool { s.browser.plays.is_some() || s.browser.scan.is_some() || !s.browser.waiting.is_empty() || (s.browser.open && s.browser.looking.is_some()) }
+
+priv fn sound_folder(x: SoundIndex, path: str) -> Option<u64> {
+    for i in 0..x.folders.len() { if x.folders[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Adds a folder. One that is in another, or has one in it, would be listed twice, so it is not taken.
+pub fn add_sound_folder(mut s: State, chosen: str) {
+    let path = chosen.clone()
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if !path.starts_with("/") || path == "/" { s.message = "Choose a folder of sounds"; return }
+    if s.browser.index.folders.len() >= MOST_FOLDERS { s.message = "$MOST_FOLDERS folders is the limit"; return }
+    for f in s.browser.index.folders {
+        if f.path == path || path.starts_with("${f.path}/") { s.message = "${leaf(path)} is there already"; return }
+        if f.path.starts_with("$path/") { s.message = "${leaf(path)} has ${leaf(f.path)} in it, which is there already"; return }
+    }
+    s.browser.index.folders.push(SoundFolder { path: path.clone() })
+    s.browser.waiting.push(path.clone())
+    mark_index(mut s)
+    s.message = "Looking for sounds in ${leaf(path)}"
+}
+
+/// Takes a folder off the list. Its files stay where they are.
+pub fn drop_sound_folder(mut s: State, path: str) {
+    s.browser.index.folders.retain { f => f.path != path }
+    s.browser.waiting.retain { p => p != path }
+    if s.browser.scan is .Some(x) { if x.path == path { s.browser.scan = .None } }
+    mark_index(mut s)
+}
+
+/// Reads some more of the folder whose turn it is.
+priv fn scan_on(mut s: State) needs { std.sys.Fs } {
+    if s.browser.scan.is_none() {
+        if s.browser.waiting.is_empty() { return }
+        s.browser.scan = .Some(SoundScan { path: s.browser.waiting[0].clone() })
+        s.browser.waiting = [s.browser.waiting[i].clone() for i in 1..s.browser.waiting.len()]
+    }
+    let .Some(x) = std.mem.take(mut s.browser.scan) else { return }
+    let .Some(ix) = sound_folder(s.browser.index, x.path) else { return }
+    let budget = SCAN_STEP
+    while budget > 0 && x.found.len() < MOST_SOUNDS {
+        budget -= 1
+        if !x.names.is_empty() {
+            let at = x.names.pop() ?? ""
+            try {
+                let info = std.sys.Fs.stat("${x.path}/$at")?
+                x.found.push(SoundFile { at, size: info.len, stamp: info.modified.ns })
+            } catch { std.sys.IoError { .. } => {} }
+            continue
+        }
+        if x.dirs.is_empty() { break }
+        let dir = x.dirs.pop() ?? ""
+        let depth: u64 = 0
+        for i in 0..dir.len() { if dir.byte(i) == 47 { depth += 1 } }
+        try {
+            for e in std.sys.Fs.list("${x.path}/$dir")? {
+                if e.hidden || e.name.starts_with(".") { continue }
+                // Links are left out: they may lead out of the folder, or round in it.
+                if e.kind == .Dir { if depth < DEEPEST { x.dirs.push("$dir${e.name}/") } } else if e.kind == .File && is_sound_file(e.name) { x.names.push("$dir${e.name}") }
+            }
+        } catch { std.sys.IoError { .. } => if dir == "" {
+            // As when its disk is not connected. What is known of it stays.
+            s.browser.index.folders[ix].gone = true
+            s.browser.stale = true
+            return
+        } }
+    }
+    if (x.names.is_empty() && x.dirs.is_empty()) || x.found.len() >= MOST_SOUNDS {
+        let others = s.browser.index.count() - s.browser.index.folders[ix].files.len()
+        x.found.truncate(MOST_SOUNDS.saturating_sub(others))
+        s.browser.index.folders[ix].gone = false
+        s.browser.index.folders[ix].take(x.found)
+        mark_index(mut s)
+        return
+    }
+    s.browser.scan = .Some(x)
+}
+
+/// Takes what was found out about a file, and begins with the next.
+priv fn look_on(mut s: State) needs { Audio, std.sys.Fs } {
+    if s.browser.looking is .Some((folder, at)) {
+        if Audio.app_look_state() == LOOK_RUNNING { return }
+        let said = SoundFacts {}
+        let peaks = Vec.filled<f32>(HEARD_PEAKS, 0.0)
+        let n = Audio.app_look_take(mut said, mut peaks.items.slice_mut(0, HEARD_PEAKS))
+        if s.indexed(folder, at) is .Some((i, k)) {
+            let heard: Option<Beat> = if n > 0 && said.once == 0 && said.bpm == 0.0 { find_beat([peaks[i] for i in 0..n], SAMPLE_RATE / PEAK_FRAMES.to_f64(), 120.0) } else { .None }
+            s.browser.index.folders[i].files[k].settle(said, heard)
+            mark_index(mut s)
+        }
+        s.browser.looking = .None
+    }
+    // Nothing reads beside a recording or an export.
+    if s.engine.recording != 0 || s.export.running() { return }
+    for _ in 0..MIDI_STEP { if !look_at_midi(mut s) { break } }
+    let .Some((i, k)) = s.browser.index.unlooked() else { return }
+    let (folder, at) = (s.browser.index.folders[i].path.clone(), s.browser.index.folders[i].files[k].at.clone())
+    if is_midi_file(at) { return }
+    let (bpm, key) = named_facts(leaf(at))
+    if Audio.app_look_start(std.bytes.of_str("$folder/$at"), if bpm.is_some() && key.is_some() { 0 } else { 1 }) == 0 { s.browser.looking = .Some((folder, at)) } else {
+        // Such as a path that is too long. It is there, and nothing is known of it.
+        s.browser.index.folders[i].files[k].looked = true
+        mark_index(mut s)
+    }
+}
+
+/// Reads the next file here if it is a MIDI file, which is small.
+priv fn look_at_midi(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Some((i, k)) = s.browser.index.unlooked() else { return false }
+    let at = s.browser.index.folders[i].files[k].at.clone()
+    if !is_midi_file(at) { return false }
+    let bpm = first_tempo("${s.browser.index.folders[i].path}/$at")
+    s.browser.index.folders[i].files[k].settle_midi(bpm)
+    mark_index(mut s)
+    true
+}
+
+/// The tempo a MIDI file begins with.
+priv fn first_tempo(path: str) -> Option<f32> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.len > MAX_MIDI_FILE { return .None }
+        let bytes = std.sys.Fs.read(path)?
+        let song = read_midi(bytes)?
+        if song.tempos.is_empty() { .None } else { .Some(song.tempos[0].bpm) }
+    } catch { std.sys.IoError { .. } => .None, BadMidi { .. } => .None }
+}
+
+priv fn State.indexed(s: State, folder: str, at: str) -> Option<(u64, u64)> {
+    let .Some(i) = sound_folder(s.browser.index, folder) else { return .None }
+    for k in 0..s.browser.index.folders[i].files.len() { if s.browser.index.folders[i].files[k].at == at { return .Some((i, k)) } }
+    .None
+}
+
+/// What the index knows of a whole path. Nothing is known outside the folders.
+pub fn State.sound_at(s: State, path: str) -> Option<SoundFile> {
+    for f in s.browser.index.folders { if path.starts_with("${f.path}/") { for x in f.files { if path.len() == f.path.len() + 1 + x.at.len() && path.ends_with(x.at) { return .Some(x.clone()) } } } }
+    .None
+}
+
+/// The project's recordings, as files of sounds.
+pub fn State.own_sounds(s: State) -> Vec<SoundFile> {
+    let out: Vec<SoundFile> = []
+    for x in s.session.sources {
+        if recording_of(x.file) != x.file || is_frozen_file(x.file) { continue }
+        let f = SoundFile { at: x.file.clone() }
+        f.settle(SoundFacts { frames: x.frames }, .None)
+        out.push(f)
+    }
+    out
+}
+
+// The list
+
+priv fn State.sound_ask(s: State) -> SoundAsk { SoundAsk { words: s.browser.query.trim().clone(), kind: s.browser.kind, bpm: if s.browser.near_tempo { s.tempo_here() } else { 0.0 }, key: if s.browser.in_key { s.session.key } else { .None } } }
+
+/// Makes the list anew.
+pub fn list_sounds(mut s: State) {
+    let ask = s.sound_ask()
+    let rows: Vec<SoundRow> = []
+    let more: u64 = 0
+    let favorites = s.browser.index.favorites.clone()
+    let only = s.browser.only_favorites
+    if s.browser.tab == .Files {
+        let own = [f.clone() for f in s.own_sounds() if f.fits("project", ask)]
+        let shown = [f.clone() for f in own if !only || favorites.contains(SoundItem.Project { file: f.at.clone() }.id())]
+        if !shown.is_empty() { rows.push(SoundRow { item: .None, name: "In this project" }) }
+        for f in shown { if rows.len() < MOST_ROWS { let item = SoundItem.Project { file: f.at.clone() }; rows.push(SoundRow { name: f.at.clone(), note: f.said(), favorite: favorites.contains(item.id()), item: .Some(item) }) } else { more += 1 } }
+        let last = s.browser.index.folders.len()
+        for (i, k) in s.browser.index.search(ask) {
+            let folder = s.browser.index.folders[i]
+            let item = SoundItem.File { path: "${folder.path}/${folder.files[k].at}" }
+            let favorite = favorites.contains(item.id())
+            if only && !favorite { continue }
+            if rows.len() >= MOST_ROWS { more += 1; continue }
+            if i != last { rows.push(SoundRow { item: .None, name: "${leaf(folder.path)}${if folder.gone { " (not connected)" } else { "" }}" }); last = i }
+            rows.push(SoundRow { name: leaf(folder.files[k].at), note: folder.files[k].said(), favorite, item: .Some(item) })
+        }
+    } else {
+        for (title, items) in s.preset_items() {
+            let fit = [i.clone() for i in items if has_words("$title ${i.name()}", ask.words) && (!only || favorites.contains(i.id()))]
+            if !fit.is_empty() { rows.push(SoundRow { item: .None, name: title.clone() }) }
+            for i in fit { rows.push(SoundRow { name: i.name(), note: s.item_note(i), favorite: favorites.contains(i.id()), item: .Some(i.clone()) }) }
+        }
+    }
+    s.browser.rows = rows
+    s.browser.more = more
+    s.browser.stale = false
+    s.browser.listed_ms = s.engine.now_ms
+    s.browser.listed_bpm = s.tempo_here()
+    s.browser.listed_key = s.session.key
+}
+
+/// The presets there are, by what they are for.
+pub fn State.preset_items(s: State) -> Vec<(str, Vec<SoundItem>)> {
+    [
+        ("Instruments", [SoundItem.Instrument { ix } for ix in 0..PRESETS if preset(ix).kit == 0])
+        ("Drum kits", [SoundItem.Instrument { ix } for ix in 0..PRESETS if preset(ix).kit != 0])
+        ("Track templates", [SoundItem.Track { name: n.clone() } for n in s.templates.tracks])
+        ("Plugin presets", [SoundItem.Plugin { id: p.0.clone(), name: p.2.clone() } for p in s.browser.plugin_presets])
+        ("EQ", [SoundItem.Eq { ix } for ix in 0..EQ_PRESETS])
+        ("Amp", [SoundItem.Amp { ix } for ix in 0..AMP_STARTS])
+    ]
+}
+
+priv fn State.item_note(s: State, i: SoundItem) -> str {
+    let .Plugin { id, name } = i else { return "" }
+    for p in s.browser.plugin_presets { if p.0 == id && p.2 == name { return p.1.clone() } }
+    ""
+}
+
+/// Looks for the saved presets of the plugins that can be used.
+pub fn find_plugin_presets(mut s: State) needs { std.sys.Fs } {
+    let all: Vec<(str, str, str)> = []
+    if s.support != "" {
+        let there = try { [e.name.clone() for e in std.sys.Fs.list("${s.support}/Plugin Presets")? if e.kind == .Dir] } catch { std.sys.IoError { .. } => [] }
+        for p in s.plugins { if there.contains(template_name(p.id)) { for name in names_in(s.preset_dir(p.id)) { all.push((p.id.clone(), p.name.clone(), name.clone())) } } }
+    }
+    s.browser.plugin_presets = all
+    s.browser.stale = true
+}
+
+/// Opens the browser in the inspector's place, or closes it.
+pub fn show_browser(mut s: State, open: bool) needs { Audio, std.sys.Fs } {
+    s.browser.open = open
+    s.browser.typing = false
+    s.browser.held = .None
+    if open { find_plugin_presets(mut s); find_templates(mut s); list_sounds(mut s) } else { hush_sound(mut s) }
+    lay_out(mut s)
+}
+
+/// Whether there is a panel at the left. The browser takes the inspector's place while it is open.
+pub fn State.shows_left(s: State) -> bool { s.show_inspector || s.browser.open }
+
+pub fn favor_sound(mut s: State, item: SoundItem, on: bool) {
+    let id = item.id()
+    s.browser.index.favorites.retain { f => f != id }
+    if on { s.browser.index.favorites.push(id) }
+    mark_index(mut s)
+}
+
+/// What every tick does for the browser.
+pub fn serve_browser(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.support != "" && !s.browser.read { open_index(mut s) }
+    let bytes = Vec.filled<u8>(MAX_PATH, 0)
+    let n = Audio.app_chosen_folder(FOLDER_SOUNDS, mut bytes.items.slice_mut(0, MAX_PATH))
+    if n > 0 { add_sound_folder(mut s, std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "") }
+    if s.engine.recording == 0 && !s.export.running() { scan_on(mut s) } else if s.browser.plays.is_some() { hush_sound(mut s) }
+    look_on(mut s)
+    keep_index(mut s, false)
+    if s.browser.plays.is_some() {
+        let at: f32 = 0.0
+        let status = Audio.app_tried()
+        if status != 0 && status != PLUGIN_LOADING { s.browser.plays = .None; s.message = "This file could not be played (status $status)" }
+        else if status == 0 && Audio.preview_state(mut at) == PREVIEW_NONE { s.browser.plays = .None }
+    }
+    // The rows stay where they are while one is dragged.
+    if s.browser.open && s.browser.held.is_none() {
+        let moved = (s.browser.near_tempo && s.browser.listed_bpm != s.tempo_here()) || (s.browser.in_key && s.browser.listed_key != s.session.key)
+        if (s.browser.stale || moved) && s.engine.now_ms >= s.browser.listed_ms + LIST_MS { list_sounds(mut s) }
+    }
+}
+
+// Trying out
+
+/// How a file is played at a tempo: stretched by how much, over how many frames, and whether it goes round. Without frames it is
+/// played as it is.
+@derive(Copy, Eq)
+pub struct SoundFit { stretch: f64 = 1.0, frames: u64 = 0, loops: bool = false }
+
+/// The tempo a loop counts as in a song, which may be half or twice its own, and how many frames of it make its beats.
+pub fn SoundFile.counted(f: SoundFile, here: f32) -> Option<(f32, u64)> {
+    if f.beats == 0 || !(f.bpm > 0.0) { return .None }
+    .Some((tempo_beside(f.bpm, here), std.f64.round(f.beats.to_f64() * 60.0 / f.bpm.to_f64() * SAMPLE_RATE).to_u64()))
+}
+
+pub fn SoundFile.fit(f: SoundFile, here: f32) -> SoundFit {
+    let .Some((bpm, own)) = f.counted(here) else { return SoundFit {} }
+    let stretch = bpm.to_f64() / here.to_f64()
+    let frames = std.f64.round(own.to_f64() * stretch).to_u64()
+    if frames == 0 || frames > TRIED_MOST { return SoundFit {} }
+    SoundFit { stretch: if (stretch - 1.0).abs() < 0.000_01 { 1.0 } else { stretch }, frames, loops: true }
+}
+
+/// The file of an item, and what is known of it.
+priv fn State.item_file(s: State, item: SoundItem) -> Option<(str, SoundFile)> {
+    match item {
+        .File { path } => if s.sound_at(path) is .Some(f) { .Some((path.clone(), f)) } else { .None }
+        .Project { file } => {
+            for f in s.own_sounds() { if f.at == file { return .Some((s.audio_path(file), f.clone())) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Plays a file, or stops it if it is the one that plays.
+pub fn try_sound(mut s: State, item: SoundItem) needs { Audio } {
+    let same = if s.browser.plays is .Some(now) { now == item } else { false }
+    hush_sound(mut s)
+    if same { return }
+    if s.engine.recording != 0 { return }
+    let .Some((path, f)) = s.item_file(item) else { s.message = "${item.name()} is not there any more"; return }
+    let fit = f.fit(s.tempo_here())
+    Audio.preview_level(gain_of(s.settings.preview_db))
+    let status = Audio.app_try_sound(std.bytes.of_str(path), fit.stretch, fit.frames, if fit.loops { 1 } else { 0 })
+    if status != 0 { s.message = "${item.name()} could not be played (status $status)"; return }
+    s.browser.plays = .Some(item.clone())
+    let known = f.said()
+    s.message = "${item.name()}${if known == "" { "" } else { ": $known" }}${if fit.loops { ", at the song's tempo" } else { "" }}"
+}
+
+pub fn hush_sound(mut s: State) needs { Audio } {
+    if s.browser.plays.is_none() { return }
+    s.browser.plays = .None
+    Audio.app_hush_sound()
+}
+
+// Using
+
+/// Where something from the browser goes.
+@derive(Copy, Eq)
+pub enum SoundSpot { Nowhere, Lane { track: u64, at: u64 }, Sampler { track: u64 }, Strip { bus: u64 } }
+
+/// What is under a point of the window for an item. A track past the last one is a new one.
+pub fn State.spot_for(s: State, item: SoundItem, x: f32, y: f32) -> SoundSpot {
+    let place = Place { x, y, dropped: 1 }
+    let left = s.window_w - s.arrange.lane_w - HEAD_W
+    if x < left { return .Nowhere }
+    let in_rack = s.over_rack(y)
+    let top = y - (TOP_H + EDIT_H + RULER_H + s.tempo_lane_h() + 2.0)
+    let in_lanes = top >= 0.0 && top < s.lanes_h()
+    if !in_rack && !in_lanes { return .Nowhere }
+    let audio = item.heard()
+    if audio && s.sampler_under(place) is .Some(track) { return .Sampler { track } }
+    let file = audio || item is .File { .. }
+    if in_rack { return if file { .Nowhere } else { .Strip { bus: s.focus } } }
+    if file { let (track, at) = landing(s, place); return .Lane { track, at } }
+    match s.row_at(top + s.arrange.lanes_top) { .Track { ix, .. } => .Strip { bus: ix }, .Group { ix, .. } => .Strip { bus: GROUP_BUS + ix }, _ => .Strip { bus: s.session.tracks.len() } }
+}
+
+/// What letting go there does, in a few words, or nothing.
+pub fn State.spot_said(s: State, item: SoundItem, spot: SoundSpot) -> str {
+    match spot {
+        .Nowhere => ""
+        .Sampler { track } => "Sampler of ${s.session.tracks[track].name}"
+        .Lane { track, at } => {
+            if item is .File { path } && is_midi_file(path) { return "MIDI at ${s.bar_text(at)}" }
+            "${if track < s.session.tracks.len() && !s.session.tracks[track].is_midi() { s.session.tracks[track].name.clone() } else { "New track" }} at ${s.bar_text(at)}"
+        }
+        .Strip { bus } => {
+            if item is .Track { .. } { return "New track" }
+            if bus < s.session.tracks.len() || is_group(bus) || bus >= AUX_BUS { s.strip(bus).name.clone() } else if item is .Instrument { .. } { "New track" } else { "" }
+        }
+    }
+}
+
+/// Puts an item where it was let go of.
+pub fn drop_sound(mut s: State, item: SoundItem, x: f32, y: f32) needs { Audio, std.sys.Fs, std.sys.Stdio } { put_item(mut s, item, s.spot_for(item, x, y)) }
+
+/// Puts an item where the selection is: audio on the selected track at the playhead, a preset on the strip that is shown.
+pub fn use_item(mut s: State, item: SoundItem) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let file = item is .File { .. } | .Project { .. }
+    put_item(mut s, item, if file { .Lane { track: s.selected_track, at: s.engine.position } } else { .Strip { bus: s.focus } })
+}
+
+priv fn put_item(mut s: State, item: SoundItem, spot: SoundSpot) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if spot == .Nowhere { return }
+    if s.engine.recording != 0 { s.message = "Stop recording first"; return }
+    hush_sound(mut s)
+    s.history.label = "Add ${item.name()}"
+    match spot {
+        .Nowhere => {}
+        .Sampler { track } => if s.item_file(item) is .Some((path, _)) { sample_file(mut s, path, track); s.history.label = "Sampler" }
+        .Lane { track, at } => {
+            if item is .File { path } && is_midi_file(path) { if s.sound_at(path).is_some() { take_midi_file(mut s, path, s.ticks_at(at)) }; return }
+            put_clip(mut s, item, track, at)
+        }
+        .Strip { bus } => put_preset(mut s, item, bus)
+    }
+}
+
+/// Makes a clip of a file. A loop is cut to its beats and follows the song's tempo.
+priv fn put_clip(mut s: State, item: SoundItem, onto: u64, at: u64) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some((path, f)) = s.item_file(item) else { s.message = "${item.name()} is not there any more"; return }
+    let track = onto
+    let fresh = track >= s.session.tracks.len() || s.session.tracks[track].is_midi()
+    if fresh && s.session.tracks.len() >= MAX_TRACKS { s.message = "$MAX_TRACKS tracks is the limit"; return }
+    // What is in the project already needs no copy.
+    let (source, frames) = if item is .Project { file } && s.session.source_named(file) is .Some(ix) { (ix, s.session.sources[ix].frames) } else if take_file(mut s, path, leaf(path)) is .Some(got) { got } else { return }
+    if fresh { track = add_audio_track(mut s, "") }
+    let counted = f.counted(s.session.tempo_at(s.ticks_at(at)))
+    let long = if counted is .Some((_, own)) { std.num.min(own, frames) } else { frames }
+    let clip = Clip.of(track, at, source, 0, long)
+    if counted is .Some((bpm, _)) { clip.warp = std.f32.clamp(bpm, WARP_MIN, WARP_MAX) }
+    s.session.clips.push(clip)
+    let ix = s.session.clips.len() - 1
+    select_track(mut s, track)
+    select_clip(mut s, .Some(.Audio { ix }))
+    if counted.is_some() { fit_clip(mut s, ix) }
+    heard_again(mut s, [track])
+    s.message = "${item.name()} is on ${s.session.tracks[track].name}${if counted.is_some() { " and follows the tempo" } else { "" }}"
+}
+
+priv fn put_preset(mut s: State, item: SoundItem, onto: u64) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let bus = onto
+    let there = s.buses().contains(bus)
+    match item {
+        .Track { name } => { add_tracks_of(mut s, name); tell_trouble(mut s, name) }
+        .Instrument { ix } => {
+            if !there || bus >= AUX_BUS || !s.session.tracks[bus].is_midi() {
+                if s.session.tracks.len() >= MAX_TRACKS { s.message = "$MAX_TRACKS tracks is the limit"; return }
+                bus = s.session.tracks.len()
+                update_tracks(mut s, .AddTrack { kind: .Midi })
+            }
+            let t = s.session.tracks[bus]
+            if t.insert_in(INSTRUMENT_SLOT).is_some() || t.out.to != "" || t.synth.wave == OWN_SOUND || t.synth.wave == PADS { update_synth(mut s, .UseSynth { track: bus }) }
+            update_synth(mut s, .SynthPreset { track: bus, preset: ix })
+            select_track(mut s, bus)
+        }
+        .Eq { ix } => if there { set_fx(mut s, bus, s.strip(bus).fx.with_eq_preset(ix)); s.message = "${s.strip(bus).name} has the EQ ${eq_preset_name(ix)}" }
+        .Amp { ix } => if there { set_fx(mut s, bus, FxParams { amp: AmpParams { on: true, ..amp_start(ix) }, ..s.strip(bus).fx }); s.message = "${s.strip(bus).name} has the amp ${amp_start_name(ix)}" }
+        .Plugin { id, name } => if there { put_plugin(mut s, bus, id, name) }
+        .File { .. } | .Project { .. } => {}
+    }
+}
+
+/// Gives a strip's plugin a saved preset. A strip without the plugin gets it, in its first free slot.
+priv fn put_plugin(mut s: State, bus: u64, id: str, name: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if refuse_frozen(mut s, bus) { return }
+    for x in s.strip(bus).inserts { if x.id == id && x.status == 0 { let slot = x.slot; load_preset(mut s, bus, slot, name); return } }
+    let known: Option<PluginInfo> = .None
+    for p in s.plugins { if p.id == id { known = .Some(p.clone()) } }
+    let .Some(p) = known else { s.message = "The plugin of $name is not installed"; return }
+    let midi = bus < AUX_BUS && s.session.tracks[bus].is_midi()
+    let slot = INSERTS
+    if p.plays && midi { slot = INSTRUMENT_SLOT } else if p.processes { for k in 0..INSERTS { if slot == INSERTS && s.strip(bus).insert_in(k).is_none() { slot = k } } }
+    if slot == INSERTS && slot != INSTRUMENT_SLOT { s.message = if p.processes { "${s.strip(bus).name} has no free slot" } else { "${p.name} is an instrument: drop it on a MIDI track" }; return }
+    let state = match read_preset("${s.preset_dir(id)}/$name.json", id) { .Ok(text) => text.clone(), .Err(why) => { notice(mut s, "$name was not loaded", why); return } }
+    if slot == INSTRUMENT_SLOT { drop_others(mut s, bus) }
+    change_strip(mut s, bus) { mut t => t.inserts.push(Insert { slot, id: p.id.clone(), name: p.name.clone(), state: state.clone() }) }
+    let ix = s.strip(bus).inserts.len() - 1
+    let status = start_insert(bus, s.strip(bus).inserts[ix])
+    change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
+    mark_insert(mut s, bus, ix)
+    if slot == INSTRUMENT_SLOT { let _ = sync_instrument(s.session.tracks[bus], bus) }
+    sync_autos(s, bus)
+    s.message = "${s.strip(bus).name} has ${p.name} with $name"
+}
+
+// For AI programs
+
+/// What `find_sound` answers. Of a file it says the folder's name and the path within it, never where the folder is.
+pub fn State.sounds_said(s: State, ask: SoundAsk, most: u64) -> str {
+    let out = ""
+    let listed: u64 = 0
+    let found: u64 = 0
+    if ask.kind.is_none() && ask.bpm == 0.0 && ask.key.is_none() {
+        for (title, items) in s.preset_items() {
+            // Plugins are not theirs to use.
+            if title == "Plugin presets" { continue }
+            for i in items {
+                if !has_words("$title ${i.name()}", ask.words) { continue }
+                found += 1
+                if listed < most { listed += 1; out.push("- $title: ${i.name()}\n") }
+            }
+        }
+    }
+    for (i, k) in s.browser.index.search(ask) {
+        let folder = s.browser.index.folders[i]
+        found += 1
+        if listed >= most { continue }
+        listed += 1
+        let known = folder.files[k].said()
+        out.push("- File: ${leaf(folder.path)}/${folder.files[k].at}, ${folder.files[k].kind().said()}${if known == "" { "" } else { ", $known" }}\n")
+    }
+    if found == 0 { return if s.browser.index.folders.is_empty() { "Nothing fits. The person has added no folders of sounds." } else { "Nothing fits." } }
+    "${if found > listed { "$listed of $found sounds that fit" } else if found == 1 { "1 sound fits" } else { "$found sounds fit" }}:\n$out"
+}

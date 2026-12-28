@@ -79,6 +79,7 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 | `set_chords` | The key of the song, and chords on its chord track. Parts that [follow the chords](compose.md#key-and-chords) play the new ones at once |
 | `set_mixer` | Level, pan, mute, solo |
 | `list_settings`, `set_setting` | Effects, what a compressor or a gate listens to, sends, the built-in instrument, a kit's drums, the master's limiter |
+| `find_sound` | Searches the presets of the built-in instruments, the EQ and the amp, the track templates, and the files of the folders that the person has added to the browser: by name, kind, tempo and key. It answers with names, and with the path of a file from the name of its folder on, never with where that folder is. Nothing outside those folders is searched |
 | `write_automation` | Points for a track's level, its pan, or any setting of `list_settings` with a number, but for the limiter's and a kit's single drums |
 | `play`, `stop`, `locate`, `loop` | |
 | `undo` | Takes back the last step, whoever made it |
@@ -107,7 +108,7 @@ There is one engine, so nothing can play or be changed meanwhile, and CrimSound 
 
 ## What is left out, on purpose
 
-Recording and arming, exporting, opening, saving, files, importing audio, and plugins with their settings. `McpTool` has no case for any of them, and a test makes sure that no tool comes out as `RemoteCommand.Record`.
+Recording and arming, exporting, opening, saving, files, importing audio, and plugins with their settings. `find_sound` tells the names of files, and there is no tool that opens one: to use it, the person drags it out of the browser. It does not tell of plugin presets. `McpTool` has no case for any of them, and a test makes sure that no tool comes out as `RemoteCommand.Record`.
 
 ## Trying it
 

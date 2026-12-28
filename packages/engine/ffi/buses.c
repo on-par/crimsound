@@ -519,6 +519,10 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
 
     Bus *master = &buses[DAW_BUS_MASTER];
     const Autos *autos = autos_of(DAW_BUS_MASTER);
+    if (!c->offline) {
+        const Clock here = clock_behind(c, plan->returns);
+        preview_mix(&here, mix_l, mix_r, n);
+    }
     run_rack(plan, DAW_BUS_MASTER, c, autos, mix_l, mix_r, n);
     PluginTime at_fader = time_behind(c, plan->master, autos);
     run_strip(master, &at_fader, mix_l, mix_r, NULL, NULL, n);

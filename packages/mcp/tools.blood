@@ -6,6 +6,10 @@ namespace daw
 /// The most points one call can put on a lane.
 pub const MAX_LANE_POINTS: u64 = 256
 
+/// The kinds of files that `find_sound` tells apart, and the most it lists.
+pub const FOUND_KINDS: [str; 4] = ["loop", "one-shot", "recording", "midi"]
+pub const MOST_FOUND: u64 = 200
+
 /// A setting's value: a number, or the name of a choice, of which a switch has "on" and "off".
 @derive(Eq)
 pub enum McpValue { Number { x: f64 }, Name { text: str } }
@@ -29,6 +33,8 @@ pub enum McpTool {
     SetChords { plan: Plan }
     SetMixer { track: str, volume: Option<f32>, pan: Option<f32>, mute: Option<bool>, solo: Option<bool> }
     ListSettings { track: str }
+    /// `kind` is one of `FOUND_KINDS`, or nothing for any, and `bpm` 0 for any tempo.
+    FindSound { query: str, kind: str, bpm: f32, key: str, most: u64 }
     SetSetting { track: str, setting: str, value: McpValue }
     WriteAutomation { track: str, setting: str, points: Vec<McpPoint> }
     /// Without tracks, all that can be heard. The answer comes when the bars have been rendered.
@@ -84,6 +90,9 @@ priv fn mcp_rows() -> Vec<McpToolRow> {
         McpToolRow { name: "list_settings", title: "List sound settings", reads: true, needed: "\"track\""
             about: "Every setting of a track's effects and built-in instrument with its name, value, unit and range, for set_setting."
             fields: TRACK_FIELD.clone() }
+        McpToolRow { name: "find_sound", title: "Find sounds", reads: true
+            about: "Searches the presets of the built-in instruments, the EQ and the amp, the track templates, and the files in the folders of sounds that the person has added, with their tempo, key and length. An instrument that it names can be given to write_music. A file cannot be opened or put on a track from here: tell the person its name, and they drag it out of the browser."
+            fields: "\"query\":{\"type\":\"string\",\"description\":\"Words that must all be in the name or its folders. All sounds if left out.\"},\"kind\":{\"type\":\"string\",\"enum\":[\"loop\",\"one-shot\",\"recording\",\"midi\"],\"description\":\"Only files of this kind\"},\"bpm\":{\"type\":\"number\",\"minimum\":20,\"maximum\":400,\"description\":\"Only files near this tempo, or half or twice of it\"},\"key\":{\"type\":\"string\",\"description\":\"Only files in this key or its relative one, such as A minor\"},\"most\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":$MOST_FOUND,\"description\":\"How many to list. 40 if left out.\"}" }
         McpToolRow { name: "set_setting", title: "Change a sound setting", needed: "\"track\",\"setting\",\"value\""
             about: "Sets one setting that list_settings names. An effect is only heard while its switch, such as Reverb, is on."
             fields: "$TRACK_FIELD,\"setting\":{\"type\":\"string\",\"description\":\"The name as list_settings gives it, such as Synth Filter Cutoff or Reverb Mix\"},\"value\":{\"type\":[\"number\",\"string\",\"boolean\"],\"description\":\"A number in the setting's own unit, or the name of a choice, such as on or Hall\"}" }
@@ -131,6 +140,8 @@ priv struct MixerArgs { track: str, volume: Option<f64> = .None, pan: Option<f64
 @derive(std.Json)
 priv struct TrackArgs { track: str }
 @derive(std.Json)
+priv struct FindArgs { query: str = "", kind: str = "", bpm: Option<f64> = .None, key: str = "", most: f64 = 40.0 }
+@derive(std.Json)
 priv struct SettingArgs { track: str, setting: str }
 @derive(std.Json)
 priv struct LaneArgs { track: str, setting: str, points: Vec<McpPoint> }
@@ -159,6 +170,7 @@ priv fn mcp_fields(name: str) -> Vec<str> {
         "set_chords" => ["key", "chords"]
         "set_mixer" => ["track", "volume", "pan", "mute", "solo"]
         "list_settings" => ["track"]
+        "find_sound" => ["query", "kind", "bpm", "key", "most"]
         "set_setting" => ["track", "setting", "value"]
         "write_automation" => ["track", "setting", "points"]
         "locate" => ["bar", "beat"]
@@ -253,6 +265,14 @@ pub fn read_mcp_tool(name: str, args: str, meter: Meter = Meter {}) -> McpTool f
             .SetMixer { track: a.track.clone(), volume: mcp_optional("volume", a.volume, DB_FLOOR, DB_TOP)?, pan: mcp_optional("pan", a.pan, -1.0, 1.0)?, mute: a.mute, solo: a.solo }
         }
         "list_settings" => .ListSettings { track: read_args<TrackArgs>(args)?.track.clone() }
+        "find_sound" => {
+            let a = read_args<FindArgs>(args)?
+            let known = a.kind == ""
+            for k in FOUND_KINDS { known = known || k == a.kind }
+            if !known { fail BadCall { why: "kind is one of ${std.text.join([k.clone() for k in FOUND_KINDS], ", ")}." } }
+            let most = mcp_within("most", a.most, 1.0, MOST_FOUND.to_f64())?.to_u64()
+            .FindSound { query: a.query.trim().clone(), kind: a.kind.clone(), bpm: mcp_optional("bpm", a.bpm, 20.0, 400.0)? ?? 0.0, key: a.key.trim().clone(), most }
+        }
         "set_setting" => {
             let a = read_args<SettingArgs>(args)?
             .SetSetting { track: a.track.clone(), setting: a.setting.clone(), value: read_mcp_value(args)? }

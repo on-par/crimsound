@@ -216,6 +216,14 @@ static OSStatus shape_file(const Job *job) {
     return st;
 }
 
+// For sounds.c, on a thread of its own: beside a copy that is being made for a clip it is another job.
+OSStatus shape_stretch(const char *from, const char *to, uint64_t frames, double stretch) {
+    Job job = {.frames = frames, .rate = 1 / stretch, .gain = 1};
+    if (snprintf(job.from, sizeof job.from, "%s", from) >= (int)sizeof job.from || snprintf(job.to, sizeof job.to, "%s", to) >= (int)sizeof job.to ||
+        snprintf(job.part, sizeof job.part, "%s.part", to) >= (int)sizeof job.part) return DAW_ERR_LIMIT;
+    return shape_file(&job);
+}
+
 // Bends first, and then transposes what came of it.
 static OSStatus run(const Job *job) {
     if (!job->bend_count) return shape_file(job);

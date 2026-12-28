@@ -1,0 +1,184 @@
+/// Rough mixes from a session to its faders, rendered by the real engine without a device.
+namespace daw
+
+priv extern service MixBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// Everything at the level it was made with: a bar, which is one second, of a kick, a bass, keys and a lead.
+priv fn song_to_mix() -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let s = State.new()
+    s.session.tracks.clear()
+    s.session.bpm = 240.0
+    let parts: [(str, u64, u32, u64); 4] = [("Kick", 12, 36, PPQ), ("Bass", 1, 36, PPQ / 2), ("Keys", 20, 60, PPQ), ("Lead", 3, 76, PPQ)]
+    for p in parts {
+        let t = new_track(.Midi, 1, s.session.auxes.len())
+        t.name = p.0.clone()
+        t.synth = preset(p.1)
+        s.session.tracks.push(t)
+        s.session.midi_clips.push(MidiClip { track: s.session.tracks.len() - 1, start: 0, len: BAR_TICKS, notes: [Note { start: k * p.3, len: p.3, pitch: p.2, velocity: 100 } for k in 0..BAR_TICKS / p.3] })
+    }
+    number_tracks(mut s.session)
+    sync_engine(s)
+    forget_history(mut s)
+    s
+}
+
+priv fn mix_out(mut s: State) needs { Audio, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for _ in 0..25000u64 {
+        if !s.export.running() { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+        Audio.poll(mut s.engine)
+        follow_export(mut s)
+        serve_mixing(mut s)
+    }
+}
+
+/// How loud the engine renders what it plays now, whatever the session says.
+priv fn engine_heard() -> SoundReport needs { Audio, std.sys.Clock, std.sys.Stdio } {
+    Audio.bounce_clear()
+    let _ = Audio.bounce_add(MASTER_BUS.to_u32(), std.bytes.of_str("-"))
+    let _ = Audio.bounce_start(BounceSpec { from: 0, to: 48_000, format: MEASURE, tail: TAIL_NONE, ..BounceSpec {} })
+    let now = BounceStatus { state: BOUNCE_RUNNING }
+    let engine = EngineStatus {}
+    while now.state == BOUNCE_RUNNING { std.sys.Clock.sleep(std.time.millis(1)); Audio.poll(mut engine); Audio.bounce_status(mut now) }
+    sound_report(heard_blocks(0, now.frames))
+}
+
+test "a rough mix lands at its target without clipping, and a second one changes nothing" {
+    provide { std.sys.Host, Audio, MixBench } {
+        assert MixBench.prepare(engine_sizes()) == 0
+        let s = song_to_mix()
+        let was = session_text(s)
+        mix_song(mut s)
+        assert s.compose.mixing.running && s.export.running()
+        mix_out(mut s)
+        assert !s.compose.mixing.running && !s.compose.mixing.failed && s.compose.mixing.changed
+        let now = engine_heard()
+        assert std.f32.abs(now.integrated - MIX_TARGET) < 1.0 && now.true_peak < 0.0
+        // What it says is what it did, a line for each track, and one step of undo.
+        assert s.export.check.open && s.export.check.findings.len() == 5 && s.compose.mixing.said.contains("Kick (kick): from 0.0 dB")
+        assert s.history.undo.len() == 1 && s.undo_label() == "Undo Rough Mix"
+        assert s.session.tracks[3].sends[1].db == -14.0 && s.session.tracks[0].fx.eq_preset() == .Some(4)
+        let mixed = session_text(s)
+        mix_song(mut s)
+        mix_out(mut s)
+        assert !s.compose.mixing.changed && s.compose.mixing.said.starts_with("Nothing to change") && session_text(s) == mixed && s.history.undo.len() == 1
+        step(mut s, false)
+        assert session_text(s) == was
+    }
+}
+
+test "a fader that was moved since stays, and so does one with automation" {
+    provide { std.sys.Host, Audio, MixBench } {
+        assert MixBench.prepare(engine_sizes()) == 0
+        let s = song_to_mix()
+        s.session.tracks[2].autos = [AutoLane { name: "Volume", target: Target { kind: VOLUME }, points: [AutoPoint { at: 0, value: 0.8 }] }]
+        for t in mut s.session.tracks { t.mixed = .Some(t.db) }
+        // Every track has been mixed, and then the bass was turned by hand.
+        s.session.tracks[1].db = -9.5
+        sync_engine(s)
+        forget_history(mut s)
+        mix_song(mut s)
+        mix_out(mut s)
+        assert s.compose.mixing.changed && s.session.tracks[1].db == -9.5 && s.session.tracks[2].db == 0.0 && s.session.tracks[0].db != 0.0
+        assert s.compose.mixing.said.contains("Bass (bass): left at -9.5 dB") && s.compose.mixing.said.contains("automated")
+        // It is still that person's the next time. Places and EQ were given with the first mix, and are not given again.
+        assert s.session.tracks[1].mixed == .Some(0.0) && !s.session.tracks[0].fx.eq.on
+    }
+}
+
+test "before and after are as loud as each other, and the next change ends it" {
+    provide { std.sys.Host, Audio, MixBench } {
+        assert MixBench.prepare(engine_sizes()) == 0
+        let s = song_to_mix()
+        for t in mut s.session.tracks { t.db = -8.0 }
+        s.session.tracks[1].db = 0.0
+        sync_engine(s)
+        forget_history(mut s)
+        assert !s.can_compare()
+        mix_song(mut s)
+        mix_out(mut s)
+        assert s.can_compare() && s.can(.Before)
+        let (text, after) = (session_text(s), engine_heard())
+        update(mut s, .Do { act: .Before })
+        assert s.hears_before() && session_text(s) == text
+        let before = engine_heard()
+        assert std.f32.abs(before.integrated - after.integrated) < 0.5 && before.bands != after.bands
+        update(mut s, .Do { act: .Before })
+        assert !s.hears_before() && engine_heard().integrated == after.integrated
+        // Any change shows itself in the new mix.
+        toggle_before(mut s)
+        update(mut s, .Mixer(.Mute { bus: 0 }))
+        assert !s.hears_before() && !s.can_compare()
+        update(mut s, .Mixer(.Mute { bus: 0 }))
+        assert engine_heard().integrated == after.integrated
+    }
+}
+
+test "a mix that is stopped is taken back, and what cannot be mixed is refused" {
+    provide { std.sys.Host, Audio, MixBench } {
+        assert MixBench.prepare(engine_sizes()) == 0
+        let s = song_to_mix()
+        let was = session_text(s)
+        s.session.tracks[0].solo = true
+        assert begin_mix(mut s, 1, false, false, .None) is .Some(solo) && solo.contains("soloed")
+        s.session.tracks[0].solo = false
+        s.engine.playing = 1
+        assert begin_mix(mut s, 1, false, false, .None) is .Some(playing) && playing.contains("Stop playing")
+        s.engine.playing = 0
+        mix_song(mut s)
+        for _ in 0..25000u64 {
+            if s.compose.mixing.round > 1 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+            Audio.poll(mut s.engine)
+            follow_export(mut s)
+            serve_mixing(mut s)
+        }
+        assert session_text(s) != was
+        update(mut s, .Export(.CancelExport))
+        mix_out(mut s)
+        assert s.compose.mixing.failed && s.export.check.note.contains("stopped") && session_text(s) == was && !s.can_compare()
+    }
+}
+
+test "the mix is asked for in words, with no model" {
+    provide { std.sys.Host, Audio, MixBench } {
+        assert MixBench.prepare(engine_sizes()) == 0
+        let s = song_to_mix()
+        s.settings.compose_provider = "offline"
+        assert request_compose(mut s, .Bar, "", "mix this with groups").is_none()
+        assert s.asks() && s.mixes_for_request()
+        mix_out(mut s)
+        let n = s.compose.log.len()
+        assert !s.asks() && s.compose.log[n - 1].stage == .Done && s.compose.log[n - 1].step == s.history.now_id && s.compose.reply.contains("LUFS")
+        let db = s.session.tracks[1].db
+        assert request_compose(mut s, .Bar, "", "the bass is too loud").is_none()
+        assert std.f32.abs(s.session.tracks[1].db - db + 3.0) < 0.001
+        assert s.compose.reply == "Done."
+        assert s.undo_label() == "Undo Mix"
+        assert request_compose(mut s, .Bar, "", "the tuba is too loud").is_none()
+        assert s.compose.trouble && s.compose.reply.contains("tuba")
+    }
+}
+
+test "a master is as loud as was asked for, and the mix under it stays the same" {
+    provide { std.sys.Host, Audio, MixBench } {
+        assert MixBench.prepare(engine_sizes()) == 0
+        let s = song_to_mix()
+        let was = session_text(s)
+        assert begin_mix(mut s, 1, false, false, .Some(-14.0)).is_none()
+        mix_out(mut s)
+        assert !s.compose.mixing.failed && s.session.limiter.on && s.session.limiter.drive_db > 0.0 && s.history.undo.len() == 1
+        let now = engine_heard()
+        assert std.f32.abs(now.integrated + 14.0) < 1.0 && now.true_peak < s.session.limiter.ceiling_db + 0.2
+        assert s.compose.mixing.said.contains("With the limiter it is at")
+        // The faders were set without the limiter, so what it does is not taken for the mix.
+        let text = session_text(s)
+        assert begin_mix(mut s, 2, false, false, .Some(-14.0)).is_none()
+        mix_out(mut s)
+        assert !s.compose.mixing.changed && session_text(s) == text && engine_heard().integrated == now.integrated
+        step(mut s, false)
+        assert session_text(s) == was
+    }
+}

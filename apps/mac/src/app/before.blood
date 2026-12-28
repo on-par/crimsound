@@ -1,0 +1,74 @@
+/// Before / After: the engine plays the mix as it was before the last rough mix, as loud as the new one, while the session stays
+/// what it is. The mix itself is in `apps/mac/src/compose/mixing.blood`.
+namespace daw
+
+/// The mix as it was before the last rough mix, for listening to both. It holds until the next change.
+pub struct MixBefore {
+    was: Session
+    /// Both in LUFS, and the peak of the old one in dBTP.
+    was_loud: f32
+    was_peak: f32
+    now_loud: f32 = NO_LOUDNESS
+    /// `History.now_id` of the new one.
+    id: u64 = 0
+    /// The engine plays the old one.
+    on: bool = false
+}
+
+/// Has the engine play `to` where it played `from`, and leaves the session as it is.
+priv fn swap_engine(mut s: State, from: Session, to: Session) needs { Audio, std.sys.Stdio } {
+    let kept = std.mem.replace(mut s.session, from.clone())
+    let playing = parts_of(s)
+    s.session = to.clone()
+    sync_changes(s, playing)
+    s.session = kept
+}
+
+/// The old mix with its master turned so that it is as loud as the new one, as far as its peaks allow, and how much
+/// louder it still is, in dB.
+pub fn MixBefore.level(c: MixBefore) -> (Session, f32) {
+    let by = c.now_loud - c.was_loud
+    let most = std.f32.min(DB_TOP - c.was.master.db, std.f32.max(-1.0 - c.was_peak, 0.0))
+    let turn = std.f32.max(std.f32.min(by, most), DB_FLOOR - c.was.master.db)
+    let old = c.was.clone()
+    old.master.db += turn
+    (old, turn - by)
+}
+
+/// Whether there is a mix to compare with: nothing has changed since the last rough mix.
+pub fn State.can_compare(s: State) -> bool {
+    let .Some(c) = s.before else { return false }
+    c.id != 0 && c.id == s.history.now_id && s.engine.recording == 0 && !s.export.running() && s.history.open.is_none()
+}
+
+pub fn State.hears_before(s: State) -> bool { if s.before is .Some(c) { c.on } else { false } }
+
+/// Plays the mix as it was before the last rough mix, or as it is.
+pub fn toggle_before(mut s: State) needs { Audio, std.sys.Stdio } {
+    if s.hears_before() { end_before(mut s); s.message = "After: the mix as it is"; return }
+    if !s.can_compare() { s.message = "There is nothing to compare: it works until the next change after a rough mix"; return }
+    let .Some(c) = s.before.clone() else { return }
+    let (old, over) = c.level()
+    let now = s.session.clone()
+    swap_engine(mut s, now, old)
+    c.on = true
+    s.before = .Some(c)
+    s.message = "Before: the mix as it was${if std.f32.abs(over) < 0.5 { ", as loud as the new one" } else { ", ${std.text.fmt_f32_fixed(std.f32.abs(over), 0)} dB ${if over < 0.0 { "quieter" } else { "louder" }}" }}"
+}
+
+/// The engine plays the session again. Call before anything that renders or records.
+pub fn end_before(mut s: State) needs { Audio, std.sys.Stdio } {
+    let .Some(c) = s.before.clone() else { return }
+    if !c.on { return }
+    let (old, _) = c.level()
+    let now = s.session.clone()
+    swap_engine(mut s, old, now)
+    c.on = false
+    s.before = .Some(c)
+}
+
+/// Runs after every message: the next change ends the comparison.
+pub fn watch_before(mut s: State) needs { Audio, std.sys.Stdio } {
+    if s.hears_before() && !s.can_compare() { end_before(mut s) }
+    if s.before is .Some(c) { if c.id != 0 && c.id != s.history.now_id { s.before = .None } }
+}

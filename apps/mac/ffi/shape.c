@@ -1,5 +1,5 @@
-// Writes a copy of a file that lasts longer or shorter, or sounds higher or lower, or both, for clips that follow the
-// tempo or are transposed. One at a time, on a thread of its own; the rest belongs to the main thread.
+// Writes a copy of a file that lasts longer or shorter, sounds higher or lower, is louder or softer or plays backwards,
+// for clips that follow the tempo, are transposed, normalized or reversed. One at a time, on a thread of its own; the rest belongs to the main thread.
 #include "mac.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <dispatch/dispatch.h>
@@ -19,7 +19,8 @@ typedef struct {
     char from[PATH_MAX], to[PATH_MAX], part[PATH_MAX];
     uint64_t frames;
     double rate;  // how much faster it goes
-    float cents;
+    float cents, gain;
+    bool reversed;
 } Job;
 
 typedef struct {
@@ -27,7 +28,50 @@ typedef struct {
     uint32_t channels;
     float *room; // interleaved
     OSStatus failed;
+    float gain;
+    // Read backwards: `left` frames of the file are still to come, and `held` of `turn` before those.
+    bool reversed;
+    uint64_t left;
+    float *turn;
+    uint32_t held;
 } Input;
+
+enum { TURN = 65536 };
+
+// The next frames of the file, interleaved, at the job's gain. Returns how many: fewer only at its end.
+static UInt32 pull(Input *in, float *to, UInt32 frames) {
+    UInt32 done = 0, n = in->channels;
+    while (!in->failed && done < frames) {
+        if (!in->reversed) {
+            UInt32 got = frames - done;
+            AudioBufferList list = {1, {{n, got * 4 * n, to + done * n}}};
+            in->failed = ExtAudioFileRead(in->file, &got, &list);
+            if (in->failed || !got) break;
+            done += got;
+            continue;
+        }
+        if (!in->held) {
+            if (!in->left) break;
+            UInt32 want = in->left < TURN ? (UInt32)in->left : TURN;
+            in->failed = ExtAudioFileSeek(in->file, (SInt64)(in->left - want));
+            while (!in->failed && in->held < want) {
+                UInt32 got = want - in->held;
+                AudioBufferList list = {1, {{n, got * 4 * n, in->turn + in->held * n}}};
+                in->failed = ExtAudioFileRead(in->file, &got, &list);
+                if (!in->failed && !got) in->failed = kAudioFileEndOfFileError;
+                in->held += got;
+            }
+            if (in->failed) break;
+            in->left -= want;
+        }
+        for (; in->held && done < frames; done++) {
+            in->held--;
+            memcpy(to + done * n, in->turn + in->held * n, 4 * n);
+        }
+    }
+    for (UInt32 i = 0; i < done * n; i++) to[i] *= in->gain;
+    return done;
+}
 
 // DAW_SHAPE_*, or a status below 0.
 static _Atomic int32_t state = DAW_SHAPE_IDLE;
@@ -50,10 +94,7 @@ static OSStatus feed(void *ref, AudioUnitRenderActionFlags *flags, const AudioTi
     (void)flags, (void)at, (void)bus;
     Input *in = ref;
     for (UInt32 done = 0; done < frames;) {
-        UInt32 n = frames - done < HOP ? frames - done : HOP, got = n;
-        AudioBufferList list = {1, {{in->channels, n * 4 * in->channels, in->room}}};
-        OSStatus st = in->failed ? in->failed : ExtAudioFileRead(in->file, &got, &list);
-        if (st) in->failed = st, got = 0;
+        UInt32 n = frames - done < HOP ? frames - done : HOP, got = pull(in, in->room, n);
         for (UInt32 c = 0; c < out->mNumberBuffers; c++) {
             float *to = (float *)out->mBuffers[c].mData + done;
             for (UInt32 f = 0; f < n; f++) to[f] = f < got ? in->room[f * in->channels + c] : 0;
@@ -95,28 +136,49 @@ static OSStatus open_file(const char *path, ExtAudioFileRef *file, uint32_t *cha
     return st;
 }
 
+// A copy that lasts as long and sounds as high needs no unit, and has every sample of the file.
+static OSStatus copy_file(Input *in, uint64_t frames, ExtAudioFileRef out) {
+    OSStatus st = 0;
+    for (uint64_t written = 0; !st && written < frames;) {
+        UInt32 n = frames - written < HOP ? (UInt32)(frames - written) : HOP, got = pull(in, in->room, n);
+        if (in->failed) return in->failed;
+        memset(in->room + got * in->channels, 0, (size_t)(n - got) * 4 * in->channels);
+        AudioBufferList list = {1, {{in->channels, n * 4 * in->channels, in->room}}};
+        st = ExtAudioFileWrite(out, n, &list);
+        written += n;
+    }
+    return st;
+}
+
 static OSStatus shape_file(const Job *job) {
-    Input in = {0};
+    Input in = {.gain = job->gain, .reversed = job->reversed};
+    bool plain = job->rate == 1 && job->cents == 0;
     AudioUnit unit = NULL;
     ExtAudioFileRef out = NULL;
     OSStatus st = open_file(job->from, &in.file, &in.channels);
     AudioStreamBasicDescription fmt = format(in.channels, false);
     float *planes = calloc(HOP * 2, sizeof *planes), *woven = calloc(HOP * 2, sizeof *woven);
     in.room = calloc(HOP * 2, sizeof *in.room);
-    if (!st && (!planes || !woven || !in.room)) st = DAW_ERR_NO_MEMORY;
-    if (!st) st = open_unit(&unit, &in, job);
+    if (job->reversed) in.turn = malloc(TURN * 2 * sizeof *in.turn);
+    if (!st && (!planes || !woven || !in.room || (job->reversed && !in.turn))) st = DAW_ERR_NO_MEMORY;
+    SInt64 whole = 0;
+    UInt32 whole_size = sizeof whole;
+    if (!st) st = ExtAudioFileGetProperty(in.file, kExtAudioFileProperty_FileLengthFrames, &whole_size, &whole);
+    in.left = whole > 0 ? (uint64_t)whole : 0;
+    if (!st && !plain) st = open_unit(&unit, &in, job);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)job->part, (CFIndex)strlen(job->part), false);
     if (!st) st = ExtAudioFileCreateWithURL(url, kAudioFileWAVEType, &fmt, NULL, kAudioFileFlags_EraseFile, &out);
     if (url) CFRelease(url);
     Float64 late = 0;
     UInt32 size = sizeof late;
-    if (!st) st = AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &late, &size);
+    if (!st && plain) st = copy_file(&in, job->frames, out);
+    if (!st && !plain) st = AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &late, &size);
     // Measured with clicks: slower than the original it is early beyond what it says, by 9 ms for each time the length.
     int64_t early = llround((1 / job->rate - 1) * 426), lag = llround(late * DAW_SAMPLE_RATE);
     uint64_t skip = lag > early ? (uint64_t)(lag - early) : 0, written = 0;
     AudioTimeStamp at = {.mFlags = kAudioTimeStampSampleTimeValid};
     double due = 0; // what it should have read
-    while (!st && written < job->frames) {
+    while (!st && !plain && written < job->frames) {
         double was = round(due);
         due += HOP * job->rate;
         st = AudioUnitSetParameter(unit, kNewTimePitchParam_Rate, kAudioUnitScope_Global, 0, (float)((round(due) - was) / HOP), 0);
@@ -148,11 +210,11 @@ static OSStatus shape_file(const Job *job) {
         if (!st && rename(job->part, job->to)) st = kAudioFileUnspecifiedError;
         if (st) unlink(job->part);
     }
-    free(planes), free(woven), free(in.room);
+    free(planes), free(woven), free(in.room), free(in.turn);
     return st;
 }
 
-int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t frames, double stretch, double semitones) {
+int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t frames, double stretch, double semitones, double gain, uint32_t reversed) {
     if (atomic_load(&state) != DAW_SHAPE_IDLE) return DAW_ERR_BUSY;
     if (!from_len || !to_len || from_len >= PATH_MAX || to_len + 6 >= PATH_MAX || !frames || !(stretch > 0)) return DAW_ERR_LIMIT;
     Job *job = calloc(1, sizeof *job);
@@ -163,6 +225,8 @@ int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to,
     job->frames = frames;
     job->rate = 1 / stretch;
     job->cents = (float)(semitones * 100);
+    job->gain = (float)gain;
+    job->reversed = reversed != 0;
     atomic_store(&state, DAW_SHAPE_RUNNING);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         int32_t st = shape_file(job);

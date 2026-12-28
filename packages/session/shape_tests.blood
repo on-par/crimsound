@@ -70,3 +70,63 @@ test "transposing changes no time, and both are saved" {
     p.clips[0].pitch = 25
     assert !p.valid()
 }
+
+test "reversing twice gives the first sound back, also with takes, fades and a cut" {
+    let s = looped()
+    s.clips[0] = Clip { warp: 0.0, offset: 1000, frames: 90001, fade_in: 500, fade_out: 700, out_curve: EQUAL_POWER, takes: [Take { source: 0, src: 100, frames: 60000 }, Take { source: 0, src: 7, frames: 100000, at: 40000 }], comp: [Seg { from: 0, take: 0 }, Seg { from: 50000, take: 1 }, Seg { from: 80000, take: SILENCE }], ..s.clips[0] }
+    let was = s.clips[0].clone()
+    s.reshape(0, Shape { reversed: true })
+    let c = s.clips[0].clone()
+    assert c.start == was.start && c.frames == was.frames && c.fade_in == 700 && c.in_curve == EQUAL_POWER && c.fade_out == 500
+    assert s.sources[c.takes[0].source].file == "beat.wav~1000000~0~r.wav"
+    // Every sample is where its mirror image was.
+    let (a, b) = (was.runs(), c.runs())
+    assert a.len() == 2 && b.len() == 2
+    for i in 0..2 {
+        let (x, y) = (a[i], b[1 - i])
+        assert x.take == y.take && x.to - x.from == y.to - y.from
+        assert x.from - was.offset == c.offset + c.frames - y.to
+        let (p, q) = (was.takes[x.take], c.takes[y.take])
+        assert p.src + x.from - p.at == 192000 - (q.src + y.to - q.at)
+    }
+    s.reshape(0, Shape {})
+    let back = s.clips[0]
+    assert back.offset == was.offset && back.fade_in == 500 && back.comp.len() == 3
+    for i in 0..2 { assert back.takes[i].source == 0 && back.takes[i].src == was.takes[i].src && back.takes[i].at == was.takes[i].at && back.takes[i].frames == was.takes[i].frames }
+    for i in 0..3 { assert back.comp[i].from == was.comp[i].from && back.comp[i].take == was.comp[i].take }
+}
+
+test "a copy's name keeps its level and its direction, and a warped clip keeps them at another tempo" {
+    let shape = Shape { stretch: 1_200_000, pitch: 2, level: -1234, reversed: true }
+    let .Some(c) = copied_from(shaped_name("a.wav", shape)) else { assert false; return }
+    assert c.file == "a.wav" && c.shape == shape
+    for own in ["a~r.wav", "a~g5.wav", "a~1200000~0~g96001.wav"] { assert copied_from(own).is_none() }
+    let s = looped()
+    s.reshape(0, Shape { level: 3000, reversed: true })
+    s.bpm = 100.0
+    let _ = s.follow_tempo(120.0, [])
+    assert s.clips[0].shape() == (Shape { stretch: 1_200_000, level: 3000, reversed: true })
+}
+
+test "a slipped clip keeps its place and its length, and shows no more than there is" {
+    let c = Clip { offset: 1000, ..Clip.of(0, 5000, 0, 0, 2000) }
+    c.takes[0].frames = 10000
+    c.slip(300)
+    assert c.start == 5000 && c.frames == 2000 && c.offset == 700
+    c.slip(9999)
+    assert c.offset == 0
+    c.slip(-9999)
+    assert c.start == 5000 && c.frames == 2000 && c.offset == 8000
+}
+
+test "names, mutes and colours are saved, and need the version that has them" {
+    let s = looped()
+    s.midi_clips.push(MidiClip { track: 2, start: 0, len: BAR_TICKS, name: "Hook", mute: true, color: 0x112233 })
+    assert project_of(s).version == CLIP_VERSION
+    s.clips[0].name = "Verse"
+    s.clips[0].color = 0xff0000
+    s.reshape(0, Shape { level: -500, reversed: true })
+    let back = try { session_of(read_project(write_project(project_of(s)))?) } catch { _ => { assert false; return } }
+    assert back.clips[0].name == "Verse" && back.clips[0].color == 0xff0000 && !back.clips[0].mute && back.clips[0].level == -500 && back.clips[0].reversed
+    assert back.midi_clips[0].name == "Hook" && back.midi_clips[0].mute && back.midi_clips[0].color == 0x112233
+}

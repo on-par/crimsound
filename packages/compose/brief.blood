@@ -1,0 +1,79 @@
+/// What a model knows of a song beyond its notes: the brief and the rules the person has written for it, which tracks
+/// are locked, and what was said before. All of it has a size, so that a long song and a long conversation still fit.
+namespace daw
+
+/// How much of the last turns is sent in full, how much is kept of those before, and how long one line of that is.
+pub const TURNS_ROOM: u64 = 9000
+pub const OLDER_ROOM: u64 = 2000
+priv const OLDER_LINE: u64 = 140
+priv const SAID_ROOM: u64 = 4000
+/// The longest request there can be, all told.
+pub const MAX_REQUEST: u64 = 72_000
+
+priv fn flat_text(text: str) -> str { std.text.join(words_of(text), " ") }
+
+/// The brief, the rules and the locks, or "" if there are none.
+pub fn brief_told(s: Session) -> str {
+    let out = ""
+    if s.brief.trim() != "" { out.push("What the person says of this song: ${cut_text(flat_text(s.brief), MAX_BRIEF)}\n") }
+    let rules = [cut_text(flat_text(r), MAX_RULE) for r in kept_rules(s.rules) if r.trim() != ""]
+    if !rules.is_empty() {
+        out.push("Rules of the person for this song, which hold for everything you do:\n")
+        for r in rules { out.push("- $r\n") }
+    }
+    let locked: Vec<str> = [std.json.encode(t.name.clone()) for t in s.tracks if t.locked]
+    if !locked.is_empty() { out.push("Locked by the person, and not to be changed in any way: ${std.text.join(locked, ", ")}\n") }
+    if out == "" { "" } else { "BRIEF\n$out" }
+}
+
+/// How much of a turn is sent. Only the last plan is worth its length: the notes in the project are what the others came to.
+pub fn turn_told(t: Turn, last: bool) -> str {
+    let plan = cut_text(t.plan, if last { PLAN_ROOM } else { 400 })
+    "Person: ${cut_text(t.said, SAID_ROOM)}\nYou: $plan\n${if t.note == "" { "" } else { "(${t.note})\n" }}"
+}
+
+/// Moves turns that no longer fit into the summary of older ones: what was asked and what came of it, a line each. The
+/// last turn always stays. Of the summary the beginning goes first.
+pub fn fold_turns(mut turns: Vec<Turn>, mut older: str) {
+    while turns.len() > 1 {
+        let room: u64 = 0
+        for i in 0..turns.len() { room += turn_told(turns[i], i + 1 == turns.len()).len() }
+        if room <= TURNS_ROOM && turns.len() <= MAX_TURNS { break }
+        let t = turns[0].clone()
+        turns.drop_front(1)
+        let came = said_of(t.plan)
+        if t.note != "" { came = if came == "" { t.note.clone() } else { "$came (${t.note})" } }
+        older.push("- ${shortened(t.said)}${if came == "" { "" } else { " -> ${shortened(came)}" }}\n")
+    }
+    while older.len() > OLDER_ROOM {
+        let end = older.find("\n") ?? older.len() - 1
+        older = older[end + 1..older.len()].clone()
+    }
+}
+
+/// One line of the summary.
+priv fn shortened(text: str) -> str { let flat = flat_text(text); if flat.len() <= OLDER_LINE { flat } else { "${cut_text(flat, OLDER_LINE)}..." } }
+
+/// The sentence of a plan, or the answer itself if it is only words.
+priv fn said_of(answer: str) -> str {
+    if !answer.contains("{") { return answer.clone() }
+    try { let p = read_plan(answer, true)?; if p.say != "" { p.say.clone() } else { p.ask.clone() } } catch { BadPlan { .. } => "" }
+}
+
+/// A line for the brief that a request suggests: a wish that is to hold from now on. The person decides.
+pub fn lasting_wish(said: str) -> Option<str> {
+    let text = flat_text(said)
+    let low = std.text.lower(text)
+    for start in ["from now on", "from here on", "in this song always", "always ", "never ", "remember that ", "remember: ", "keep in mind that ", "keep in mind "] {
+        if !low.starts_with(start) { continue }
+        let keeps = start == "always " || start == "never "
+        let rest = if keeps { text.clone() } else { text[start.len()..text.len()].trim() }
+        while rest.starts_with(",") || rest.starts_with(":") { rest = rest[1..rest.len()].trim() }
+        return if rest.len() < 4 { .None } else { .Some(cut_text(rest, MAX_RULE)) }
+    }
+    for end in [" from now on", " from here on"] {
+        let tail = if low.ends_with(".") { low[0..low.len() - 1].clone() } else { low.clone() }
+        if tail.ends_with(end) && tail.len() > end.len() + 4 { return .Some(cut_text(text[0..tail.len() - end.len()].trim(), MAX_RULE)) }
+    }
+    .None
+}

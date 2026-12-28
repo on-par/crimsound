@@ -16,18 +16,30 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 ## The way of a request
 
 1. Speech or typing at the Mac, or a paired device, gives text. `request_compose` in `door.blood` takes it or says why not. One request is in flight at a time.
-2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". With **No model**, `read_phrase` takes the rest.
+2. `read_acts` takes what is certain, such as "play" or "loop bars 1 to 4 and mute the bass". What is said [about the mix](#mixing) goes to a program that has the tools, which can listen to what comes of it. With **No model**, `read_phrase` takes the rest.
 3. Anything else goes to the provider: `compose_rules`, and `compose_request` with the tracks, tempo and notes there are and the last turns.
 4. `read_plan` reads the answer. If it is no plan, the reason is sent back once.
 5. `apply_plan` puts it on the timeline, and then `do_acts` does what the plan's `do` says. Both are one step of undo. Whether it plays is [decided apart](#when-it-is-done).
 
-What was asked, what came of it and what it changed is in `Compose.log`, the last 24 exchanges, in memory only. **Log** in the bar shows it.
+What was asked, what came of it and what it changed is in `Compose.log`, the last 200 exchanges at most. **Log** in the bar shows it. An exchange also says which tracks and bars it changed (`Exchange.places`, found by comparing the session before and after). **Show** selects them, and **Undo This** takes them back while that is the last step; the model is told.
 
 ## A tempo that is named
 
 The rules tell a model to set a tempo that the request names. In a long request it may miss it, so the app looks too, for plans, for programs with tools and for songs. `tempo_said` reads the words: a number beside "BPM", "beats per minute" or "tempo", from 40 to 240. It counts only if it is certain. If several tempos are named, or one with a bar, a part of the song or a word such as "not" or "then speed up" beside it, the model has the say alone.
 
 `State.tempo_missed` then sets it, as part of the same step of undo, if the song still has the tempo it had when the request was made. A tempo the model has set itself stays, such as 70 for "140 BPM, half time", and so do changes of tempo later in the song. If the music begins behind such a change, nothing is set.
+
+## What stays with a song
+
+**The brief** is a short text of the person's on what the song is, and **rules** that hold for all of it. They are written on Compose's page in the settings, **Brief** in the bar opens it, and they are saved in `project.json` and undone like anything else. At most 1500 bytes and 12 rules of 200. They go with every request, before the conversation, into the rules of a program that works with tools, and into what `get_project` answers (`brief_told`).
+
+CrimSound offers a line, and adds it only when **Keep** is pressed: a rule after a request such as "from now on, no strings" or "never use a piano" (`lasting_wish`), and the request itself as the brief once a whole song has been written while the brief is empty.
+
+**A lock** on a track, in the menu of a right click, keeps it from everything but the person's own hand and remote control. `State.lock_refuses` in `door.blood` tries a plan or an edit on a copy of the session and compares the track; for one control it is enough which strip it is on. The reason goes back to the model, and `carry_out` refuses in any case. So a change of the chord track is refused while a locked part follows it, and so are bars that are inserted on all tracks. The rough mix leaves locked tracks alone. A locked track may still move in the list, and what it is heard through, a return, its group or the master, is not locked with it. Sections cannot be locked: there are none yet.
+
+**The conversation** is in `conversation.json` beside `project.json`, 512 KB at most, the oldest exchanges going first. It is written when the project is saved, and after an exchange if nothing else is unsaved. Opening the project brings back the log, the turns and what the versions were, though none of those can be chosen any more. One that cannot be read is renamed to `conversation.json.damaged`, and the project opens without it. **Clear** in the log empties it, **New** only begins a new conversation. Neither touches the brief.
+
+**What is sent of it** is cut by size (`fold_turns`): up to twelve of the last turns, 9000 bytes together, only the last with its whole plan. Of each before that a line stays, what was asked and what came of it, 2000 bytes in all. A request is below 72 000 bytes with all of that; the lyrics that Song and Lyrics add come on top.
 
 ## Listening
 
@@ -92,6 +104,26 @@ An answer that cannot be used is asked for once more with the reason, and then t
 All of one stretch of writing is one step of undo. "Undo the bridge" takes back a single section, which Go On then writes anew.
 
 How far it is, is in `Session.song` (`SongWork`, project format 21): it is saved with the project and goes with undo, so a song goes on after the app was closed. `Session.song_places` is the one place that says where its sections are. They are the outline's own: inserting or cutting bars in the song does not move them.
+
+## Mixing
+
+**Track > Rough Mix**, "mix this" at the bar and the tool `rough_mix` are the same, and need no model. `packages/compose/mix.blood` decides, and `apps/mac/src/compose/mixing.blood` listens and carries it out.
+
+1. Each track that can be heard and has clips gets a role (`role_of`): from its name, such as "Kick", "vox" or "Gtr 2", else from its instrument or the drums it plays, else from its notes: low ones one at a time are a bass, long chords a pad, short ones keys, a line above that a lead. Audio whose name says nothing is "other".
+2. The song is rendered into numbers as [Mix Check](mcp.md#what-analyze-tells) does it, 128 bars at most.
+3. `shape_tracks` gives a track what it has none of yet: a place (`role_pans`: vocal, lead, kick, snare and bass in the middle, two of a kind on either side), the EQ's preset for its role with a low cut below its lowest note if that is C3 or higher, and sends (`role_sends`). A return with a reverb or a delay is made if there is none.
+4. `mix_faders` sets each fader so that the track is as loud as its role should be beside a lead vocal, in LU: lead and drums -2; kick, snare and bass -4; keys and guitar -6; backing vocals, brass and other -7; plucks -8; pads and strings -9; cymbals -10; percussion -12. The whole comes to -18 LUFS, or less if a true peak would go above -2 dBTP. A single track stays below -3 dBTP, and a fader between -30 and +6 dB.
+5. It listens again and corrects, up to four times in all, until every fader is within 0.2 dB of where it belongs.
+
+It is one step of undo. A track remembers where its fader was left (`Track.mixed`, saved with the project). A fader that stands elsewhere the next time was moved by somebody, by hand or in words, and stays, and so does one with automation. Places, EQ and sends are only ever given once. "Mix this from scratch" moves all faders. Groups for drums and backing vocals are made if they are asked for: "mix this with groups". A mix that is there already, within 0.75 dB, is not touched. If it is cancelled, all of it is taken back.
+
+Other words that need no model: "the bass is too loud" (3 dB), "turn the keys up a bit", "more reverb on the vocal", "less delay on the lead", "pan the guitars apart", "pan the keys left". `tracks_meant` finds the tracks by name, and else by role. With a provider, a name nobody has goes to the model. A program with tools gets all of these: its rules tell it to begin with `rough_mix`, to `analyze`, change and `analyze` again, and to stop when nothing is left that matters or after three rounds. A model without tools answers with `mix` in its plan, and cannot check what comes of it.
+
+**Before / After** (Shift+B, or the button in the panel) has the engine play the mix as it was before the last rough mix, turned to be as loud as the new one as far as its peaks allow, and back. The project stays the new one all the time. The next change ends it, and so do exporting and recording.
+
+If asked for a master, "master this" or "mix and master this to -16", or `master_lufs` in the tool, it then drives the master's limiter until the song is within 0.5 LU of that loudness, -14 LUFS if none is named, listening up to five times. The faders are always set with the limiter out of the way, so that mixing again does not take its loudness for the mix. Without such a request the limiter stays as it is, and the answer says how loud the song is with it. To bring only an export to a loudness, see **Normalize > Loudness** there.
+
+It sets no compressor, sidechain, de-esser or gate: all of these depend on a threshold that is heard rather than looked up. A program with tools can set them.
 
 ## Versions
 
@@ -241,11 +273,12 @@ A built-in program that writes a plan is given its text and nothing else: as few
 
 ## What is sent, and what is kept
 
-- The provider gets the words, the last six requests with their plans, and the names, tempo, key, chords and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
-- Step by step it is sent the words, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. With `analyze` it is told numbers about the sound of the mix. Never audio or a path.
+- The provider gets the words, the brief with its rules, the last requests with their plans and a line for each older one, and the names, tempo, key, chords and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
+- Step by step it is sent the words, the brief with its rules, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. With `analyze` and `rough_mix` it is told numbers about the sound of the mix. Never audio or a path.
 - Programs run as the user and use their own sign-in. The app starts them and does not read their credentials, and of what a sign-in check writes it keeps only whether somebody is signed in. The descriptions of Claude Code and Codex take `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` out of their environment, so that they use the plan and not a key.
 - A user's own program gets the same text as the others. What it does with it, only its maker knows.
 - Keys are in the login keychain. Blood code never gets one back: it writes `{key}` in a header, and `ask.m` puts it in. Services need HTTPS, except on this Mac, and redirects are not followed.
+- The conversation is kept on this Mac, in the project's folder. It holds what was asked, the answers, and plans with their notes, so whoever gets the folder can read it.
 - Speech recognition is refused if it would leave this Mac.
 
 ## Limits

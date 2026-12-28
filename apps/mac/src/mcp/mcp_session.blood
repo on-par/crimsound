@@ -270,7 +270,7 @@ priv fn State.check_mcp_plan(s: State, plan: Plan) fails { BadCall } {
 pub fn State.mcp_wishes(s: State, tool: McpTool) -> Vec<Wish> fails { BadCall } {
     let out: Vec<Wish> = []
     match tool {
-        .GetProject | .GetNotes { .. } | .Describe { .. } | .GetClips { .. } | .GetAutomation { .. } | .GetChanges | .ListSettings { .. } | .BeginStep | .Analyze { .. } => {}
+        .GetProject | .GetNotes { .. } | .Describe { .. } | .GetClips { .. } | .GetAutomation { .. } | .GetChanges | .ListSettings { .. } | .BeginStep | .Analyze { .. } | .RoughMix { .. } => {}
         .EditNotes { .. } | .EditClips { .. } | .EditBars { .. } | .EditTracks { .. } => if s.edit_wish(tool)? is .Some(w) { out.push(w) }
         .SetChords { plan } => out.push(.Write { plan: plan.clone(), bar: .None })
         .WriteMusic { plan } => {
@@ -368,7 +368,7 @@ pub fn State.strips_asked(s: State, tracks: Vec<str>) -> Vec<CheckStrip> fails {
     all
 }
 
-/// Uses a tool, and says what came of it. Of `Analyze` nothing has come yet: `State.export.check` has it later. `name` is what undo calls its step.
+/// Uses a tool, and says what came of it. Of `Analyze` and `RoughMix` nothing has come yet: `State.export.check` and `Compose.mixing` have it later. `name` is what undo calls its step.
 pub fn run_mcp_tool(mut s: State, work: u64, name: str, tool: McpTool) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } fails { BadCall } {
     if s.mcp_refuses(tool) is .Some(why) { fail BadCall { why } }
     if s.mcp_look(tool)? is .Some(text) { return text }
@@ -376,12 +376,18 @@ pub fn run_mcp_tool(mut s: State, work: u64, name: str, tool: McpTool) -> str ne
         if begin_check(mut s, s.strips_asked(tracks)?, from, to) is .Some(why) { fail BadCall { why } }
         return ""
     }
+    if tool is .RoughMix { groups, anew, master } {
+        if begin_mix(mut s, work, groups, anew, master) is .Some(why) { fail BadCall { why } }
+        return ""
+    }
     let bar = s.bar_here()
     let before = s.history.now_id
     // An undo is no change of the program's own, and the transport is not undone.
     let whose = if tool is .Undo { 0 } else { work }
     let said = ""
-    for w in s.mcp_wishes(tool)? {
+    let wishes = s.mcp_wishes(tool)?
+    if whose != 0 { for w in wishes { if s.lock_refuses(w) is .Some(why) { fail BadCall { why } } } }
+    for w in wishes {
         if w is .Session { said: text, .. } { said = text.clone() }
         if carry_out(mut s, whose, name, w) is .Some(why) { fail BadCall { why: refusal_said(why) } }
     }

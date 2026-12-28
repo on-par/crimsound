@@ -205,35 +205,38 @@ static void retire(Regions *old) {
     retired = old;
 }
 
+// Checked here, so that whoever plays the list may trust every index. NULL if there is no memory.
+static Regions *list_of(const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count) {
+    Regions *fresh = malloc(sizeof *fresh + count * (sizeof *regions + sizeof *fresh->reach) + ramp_count * sizeof *ramps);
+    if (!fresh) return NULL;
+    fresh->count = 0;
+    fresh->ramps = memcpy(fresh->regions + count, ramps, ramp_count * sizeof *ramps);
+    uint64_t *reach = (uint64_t *)((DawRamp *)(fresh->regions + count) + ramp_count);
+    fresh->reach = reach;
+    for (size_t i = 0; i < count; i++) {
+        const DawRegion *k = &regions[i];
+        bool known = k->source >= 0 && k->source < MAX_SOURCES && sources[k->source].frames;
+        if (!known || k->end <= k->start || k->src > sources[k->source].frames || k->end - k->start > sources[k->source].frames - k->src ||
+            (uint64_t)k->first + k->count > ramp_count || (i && k->start < regions[i - 1].start)) {
+            daw_log("warn", "regions.set", (int32_t)i, "a region outside its source, or out of order, was left out");
+            continue;
+        }
+        uint64_t before = fresh->count ? reach[fresh->count - 1] : 0;
+        reach[fresh->count] = k->end > before ? k->end : before;
+        fresh->regions[fresh->count++] = *k;
+    }
+    return fresh;
+}
+
 int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count) {
     if (track >= PLAYERS) {
         daw_log("warn", "regions.set", DAW_ERR_LIMIT, "no such track");
         return DAW_ERR_LIMIT;
     }
     Regions *fresh = NULL;
-    if (count) {
-        fresh = malloc(sizeof *fresh + count * (sizeof *regions + sizeof *fresh->reach) + ramp_count * sizeof *ramps);
-        if (!fresh) {
-            daw_log("error", "regions.set", DAW_ERR_NO_MEMORY, "no room for a track's regions: it keeps its previous ones");
-            return DAW_ERR_NO_MEMORY;
-        }
-        fresh->count = 0;
-        fresh->ramps = memcpy(fresh->regions + count, ramps, ramp_count * sizeof *ramps);
-        uint64_t *reach = (uint64_t *)((DawRamp *)(fresh->regions + count) + ramp_count);
-        fresh->reach = reach;
-        // Checked here, so that the audio thread may trust every index.
-        for (size_t i = 0; i < count; i++) {
-            const DawRegion *k = &regions[i];
-            bool known = k->source >= 0 && k->source < MAX_SOURCES && sources[k->source].frames;
-            if (!known || k->end <= k->start || k->src > sources[k->source].frames || k->end - k->start > sources[k->source].frames - k->src ||
-                (uint64_t)k->first + k->count > ramp_count || (i && k->start < regions[i - 1].start)) {
-                daw_log("warn", "regions.set", (int32_t)i, "a region outside its source, or out of order, was left out");
-                continue;
-            }
-            uint64_t before = fresh->count ? reach[fresh->count - 1] : 0;
-            reach[fresh->count] = k->end > before ? k->end : before;
-            fresh->regions[fresh->count++] = *k;
-        }
+    if (count && !(fresh = list_of(regions, count, ramps, ramp_count))) {
+        daw_log("error", "regions.set", DAW_ERR_NO_MEMORY, "no room for a track's regions: it keeps its previous ones");
+        return DAW_ERR_NO_MEMORY;
     }
     bool streams = stream_any();
     if (streams) {
@@ -350,6 +353,74 @@ static AudioStreamBasicDescription float_format(uint32_t channels) {
 static bool remove_file(CFURLRef url) {
     char path[PATH_MAX];
     return CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof path) && unlink(path) == 0;
+}
+
+int32_t daw_audio_regions_write(const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count, uint64_t from, uint64_t to, uint32_t channels, const uint8_t *path, size_t path_len) {
+    if (channels < 1 || channels > 2 || to <= from) return kAudio_ParamError;
+    Regions *list = list_of(regions, count, ramps, ramp_count);
+    if (!list) return DAW_ERR_NO_MEMORY;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, path, (CFIndex)path_len, false);
+    AudioStreamBasicDescription fmt = float_format(channels);
+    ExtAudioFileRef out = NULL;
+    OSStatus st = url ? ExtAudioFileCreateWithURL(url, kAudioFileWAVEType, &fmt, NULL, kAudioFileFlags_EraseFile, &out) : kAudio_ParamError;
+    (void)stream_offline_error();
+    enum { CHUNKS = 64 };
+    static float woven[CHUNKS * CHUNK * 2]; // main thread only
+    for (uint64_t at = from; st == noErr && at < to;) {
+        uint32_t held = 0;
+        while (held < CHUNKS * CHUNK && at < to) {
+            float l[CHUNK] = {0}, r[CHUNK] = {0};
+            uint32_t n = to - at < CHUNK ? (uint32_t)(to - at) : CHUNK;
+            mix(list, at, STEADY, true, l, r, n);
+            for (uint32_t f = 0; f < n; f++) {
+                woven[(held + f) * channels] = l[f];
+                woven[(held + f) * channels + channels - 1] = r[f];
+            }
+            held += n;
+            at += n;
+        }
+        st = stream_offline_error(); // rather no file than one with a hole
+        AudioBufferList part = {1, {{channels, held * 4 * channels, woven}}};
+        if (st == noErr) st = ExtAudioFileWrite(out, held, &part);
+    }
+    if (out) {
+        OSStatus closed = ExtAudioFileDispose(out);
+        if (st == noErr) st = closed;
+        if (st != noErr && !remove_file(url)) daw_log("warn", "regions.write.remove", 0, "a part of it stays");
+    }
+    if (url) CFRelease(url);
+    free(list);
+    if (st != noErr) daw_log("error", "regions.write", st, "the clips were not written to a file");
+    return st;
+}
+
+int32_t daw_audio_source_measure(int32_t id, uint64_t from, uint64_t frames, float gain, uint32_t first, uint32_t loudness, float *peak, float *lufs) {
+    static void *tap, *stats; // of the calls since `first`
+    static float most;
+    if (id < 0 || id >= MAX_SOURCES || from > sources[id].frames || frames > sources[id].frames - from) return DAW_ERR_LIMIT;
+    if (first) {
+        free(tap), free(stats);
+        tap = loudness ? calloc(1, master_tap_bytes()) : NULL;
+        stats = loudness ? calloc(1, master_stats_bytes()) : NULL;
+        most = 0;
+    }
+    if (loudness && (!tap || !stats)) return DAW_ERR_NO_MEMORY;
+    (void)stream_offline_error();
+    for (uint64_t done = 0; done < frames;) {
+        float l[CHUNK] = {0}, r[CHUNK] = {0}, g[CHUNK];
+        uint32_t n = frames - done < CHUNK ? (uint32_t)(frames - done) : CHUNK;
+        for (uint32_t f = 0; f < n; f++) g[f] = gain;
+        add_source(&sources[id], from + done, g, true, l, r, n);
+        most = fmaxf(most, fmaxf(clips_abs_peak(l, n), clips_abs_peak(r, n)));
+        LoudnessBlock block;
+        if (loudness && daw_loudness_tap(tap, l, n, r, n, &block)) daw_loudness_add(stats, &block);
+        done += n;
+    }
+    Loudness read = {.integrated = -120};
+    if (loudness) daw_loudness_read(stats, &read);
+    *peak = most;
+    *lufs = read.integrated;
+    return stream_offline_error();
 }
 
 // In pieces, so its length does not matter. What was written of a file that failed is removed again.

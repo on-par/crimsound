@@ -16,7 +16,21 @@ pub enum PhraseAct {
     Solo { track: str, on: bool }
     /// A bar from 0.
     GoTo { bar: u64 }
+    /// The whole mix, by the roles of the tracks. `groups` makes groups of drums and backing vocals, and `anew` also
+    /// moves the faders that somebody has set since the last one. `master` is the loudness to master to, in LUFS.
+    MixAll { groups: bool, anew: bool, master: Option<f32> }
+    /// Louder or quieter, in dB.
+    Nudge { track: str, by: i32 }
+    /// More or less reverb, or delay with `echo`, in dB.
+    Wash { track: str, echo: bool, by: i32 }
+    /// A place in percent, below 0 to the left.
+    Place { track: str, to: i32 }
+    /// Several tracks of a kind on either side.
+    Apart { track: str }
 }
+
+/// Whether it is about the mix. A model that can listen does better at that.
+pub fn PhraseAct.mixes(a: PhraseAct) -> bool { match a { .MixAll { .. } | .Nudge { .. } | .Wash { .. } | .Place { .. } | .Apart { .. } => true, _ => false } }
 
 pub enum Phrase { Act { act: PhraseAct }, Make { plan: Plan }, Unknown }
 
@@ -225,6 +239,7 @@ pub fn read_order(text: str) -> Option<PhraseAct> {
         return .Some(match verb { "mute " => .Mute { track, on: true }, "unmute " => .Mute { track, on: false }, "solo " => .Solo { track, on: true }, _ => .Solo { track, on: false } })
     }
     let .Some(act) = read_act(said) else { return .None }
+    if act.mixes() { return .None }
     match act { .Undo | .Redo => .None, _ => .Some(act) }
 }
 
@@ -243,6 +258,10 @@ pub fn read_acts(text: str) -> Vec<PhraseAct> {
     for p in pieces {
         if p == "" { continue }
         let .Some(act) = read_act(p) else { return [] }
+        // "Mix and master this" is one thing to do.
+        if act is .MixAll { groups, anew, master } && !out.is_empty() {
+            if out[out.len() - 1] is .MixAll { groups: g, anew: a, master: m } { out[out.len() - 1] = .MixAll { groups: g || groups, anew: a || anew, master: if master.is_some() { master } else { m } }; continue }
+        }
         out.push(act)
     }
     out
@@ -279,7 +298,65 @@ pub fn read_act(text: str) -> Option<PhraseAct> {
         if first == "solo" { return .Some(.Solo { track: name, on: true }) }
         if first == "unsolo" { return .Some(.Solo { track: name, on: false }) }
     }
-    .None
+    w.mix_act()
+}
+
+/// What is said of a level is how much, in dB.
+priv fn Words.much(w: Words, plain: i32) -> i32 { if w.has(["bit", "little", "slightly", "touch", "tad"]) { (plain + 1) / 2 } else if w.has(["lot", "much", "way", "far"]) { plain * 2 } else { plain } }
+
+/// What is left as the name of a track once these are taken away, or "" if it names none.
+priv fn Words.name_without(w: Words, words: [str]) -> str {
+    let out: Vec<str> = []
+    for i in 0..w.low.len() { if !among(words, w.low[i]) && !among(["the", "track", "tracks", "a", "an", "my", "please", "bit", "little", "slightly", "touch", "tad", "lot", "much", "way", "far", "can", "you", "could"], w.low[i]) { out.push(w.said[i].clone()) } }
+    let name = std.text.join(out, " ")
+    // A place, a comparison or a second wish is more than a name, and for whoever can understand it.
+    if out.len() > 4 { return "" }
+    for x in out { if among(["in", "at", "on", "to", "from", "of", "with", "than", "next", "beside", "against", "compared", "but", "when", "while", "until", "during", "bar", "bars", "so", "because", "for", "not", "don't", "only"], std.text.lower(x)) { return "" } }
+    // What these mean is only known from what was said before.
+    if among(["it", "that", "this", "them", "everything", "all", "mix", "song", "music"], std.text.lower(name)) { "" } else { name }
+}
+
+/// How loud a master is if nobody says, in LUFS: what most streaming services play songs at.
+priv const PLAIN_MASTER: f32 = -14.0
+
+/// The mix in words: "mix this", "master this to -14", "the bass is too loud", "more reverb on the vocal", "pan the guitars apart".
+priv fn Words.mix_act(w: Words) -> Option<PhraseAct> {
+    let first = w.low[0]
+    if w.has(["mix", "master"]) {
+        let lufs: f32 = PLAIN_MASTER
+        for x in w.low {
+            let n = try { std.num.parse_f64(x.replace("-", "").replace("lufs", ""))? } catch { _ => 0.0 }
+            if n != 0.0 { lufs = -n.to_f32(); continue }
+            if !among(["mix", "master", "to", "lufs", "this", "it", "the", "song", "please", "me", "a", "rough", "do", "make", "for", "everything", "project", "with", "groups", "again", "anew", "from", "scratch", "can", "you", "all", "tracks"], x) { return .None }
+        }
+        if lufs != TARGET_LUFS.clamp(lufs) { return .None }
+        return .Some(.MixAll { groups: w.has(["groups"]), anew: w.has(["again", "anew", "scratch"]), master: if w.has(["master"]) { .Some(lufs) } else { .None } })
+    }
+    let echo = w.has(["delay", "echo"])
+    if echo || w.has(["reverb"]) {
+        let sign: i32 = if w.has(["more", "add", "give"]) { 1 } else if w.has(["less"]) { -1 } else { return .None }
+        if w.after(["on", "to", "for", "in"]).is_none() && first != "give" { return .None }
+        let name = w.name_without(["more", "less", "add", "give", "some", "reverb", "delay", "echo", "on", "to", "for", "in", "of"])
+        return if name == "" { .None } else { .Some(.Wash { track: name, echo, by: sign * w.much(4) }) }
+    }
+    if first == "pan" || first == "spread" {
+        let name = w.name_without(["pan", "spread", "apart", "wide", "left", "right", "center", "centre", "middle", "hard", "to", "in", "out"])
+        if name == "" { return .None }
+        if w.has(["apart", "wide"]) || first == "spread" { return .Some(.Apart { track: name }) }
+        let to: i32 = if w.has(["hard"]) { 100 } else if w.has(["bit", "little", "slightly"]) { 20 } else { 50 }
+        if w.has(["left"]) == w.has(["right"]) { return if w.has(["center", "centre", "middle"]) { .Some(.Place { track: name, to: 0 }) } else { .None } }
+        return .Some(.Place { track: name, to: if w.has(["left"]) { -to } else { to } })
+    }
+    let up = w.has(["buried", "louder", "quiet", "soft"]) || first == "turn" && w.has(["up"])
+    let down = w.has(["loud", "quieter", "softer"]) || first == "turn" && w.has(["down"])
+    if up == down { return .None }
+    // "Too loud" and "buried" are complaints, "louder" and "turn up" are orders. "A soft piano" is neither.
+    let wrong = w.has(["is", "are"]) && (w.has(["too"]) || w.has(["buried"]))
+    if !wrong && !(first == "turn" || w.has(["louder", "quieter", "softer"])) { return .None }
+    let name = w.name_without(["is", "are", "too", "buried", "loud", "quiet", "soft", "louder", "quieter", "softer", "turn", "up", "down", "make"])
+    if name == "" { return .None }
+    let by = w.much(if wrong { 3 } else { 2 })
+    .Some(.Nudge { track: name, by: if up { by } else { -by } })
 }
 
 /// `before` is what the chords were last, so that a bass can follow them, and `there` the signature of the bars it is for.

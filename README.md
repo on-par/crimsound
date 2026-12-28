@@ -108,6 +108,7 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | C, K | Loop, metronome |
 | B | Hear the reference song instead of the mix, and back |
 | M, S, A | Mute or solo the selected tracks or group, show the automation |
+| Shift+B | The mix as it was before the last rough mix, and back |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
@@ -118,6 +119,8 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | Cmd+A | Select all clips, or all notes with the piano roll open |
 | Backspace, Delete | Delete the selected breakpoints or notes, or else the selected clips |
 | Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
+| Option+R, Shift+M, Option+J | Reverse the selected audio clips; mute the selected clips; make one clip of them |
+| Left, Right, Shift+Left, Shift+Right | With the piano roll closed: move the selected clips by the grid, or by a bar |
 | Option+W, Option+Up, Option+Down | Warp the selected audio clips to the tempo; transpose them by a semitone |
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
 | Cmd+G, Shift+Cmd+G, Option+Cmd+G | Group the selected tracks, ungroup, fold or unfold the group |
@@ -166,9 +169,17 @@ Every strip has four plugin slots, in the inspector and the mixer, processed aft
 
 ## Clips, fades and takes
 
-With the pointer, drag a clip to move it, or either edge to trim it; nothing in the file is lost. Hold Option to drag a copy. Edges and cuts land on the grid that **Snap** sets, unless Shift is held. Shift-click or a box drawn over empty lane space selects several clips, which then move, copy, duplicate and delete together. The scissors split where you click, the fade tool drags the fade of the nearer edge, and the pencil draws MIDI clips. The waveform of a stereo clip shows the left channel above the right one. A split never changes the sound: fades and crossfades run on across the cut.
+With the pointer, drag a clip to move it, or either edge to trim it; nothing in the file is lost. Hold Option to drag a copy. Edges and cuts land on the grid that **Snap** sets, unless Shift is held. Shift-click or a box drawn over empty lane space selects several clips, which then move, copy, duplicate and delete together. Hold Command to slip instead: the clip's edges stay, and the sound inside moves. The scissors split where you click, the fade tool drags the fade of the nearer edge, and the pencil draws MIDI clips. The waveform of a stereo clip shows the left channel above the right one. A split never changes the sound: fades and crossfades run on across the cut.
 
 The two handles at the top of a selected audio clip set its fades, and the bar under the transport has its gain (from silence to +24 dB), fades and their curves (linear or equal power). Two clips that overlap crossfade over the overlap; **Crossfade** gives the selected clip and the one that follows it an overlap of 10, 50 or 200 ms, or none.
+
+A click on the clip's name in that bar, or a right click on the clip, opens the **Clip** menu:
+
+- **Rename Clip**, also by a double click on an audio clip. **Mute Clip** silences only that clip. **Color** gives it one of its own.
+- **Reverse Clip** plays it backwards, between the same edges. **Normalize** brings its highest peak to 0, -1 or -3 dBFS, or its loudness to -14, -16 or -23 LUFS, and its gain back to 0 dB. Each plays a file beside the recording, as **Warp** does, and the recording is never changed. Reversed twice, it plays the recording itself again.
+- **Strip Silence...** cuts out what stays below a threshold for longer than a time. The bar sets both, and the timeline shades what would go. The cuts fade over 5 and 20 ms.
+- **Consolidate Clips** makes one new file and clip of the selected clips of a track, with their gains, fades and crossfades. Muted ones stay as they are.
+- **Flatten Takes** and **Pack into Takes**: see below.
 
 Recording over an audio clip adds a take to it, and recording with the loop on adds one per round. **Takes** unfolds them under the **COMP** row, which shows what is heard: swipe over a take to hear it there, click it to switch the stretch between two changes to it, drag a change to move it, and click a take's name to use all of it. Where the comp changes takes it crossfades over 10 ms. **Flatten** replaces the clip by plain clips that sound the same, **Pack** turns the selected overlapping clips of a track into takes of one clip.
 
@@ -244,6 +255,8 @@ Drag along the strip above the ruler to set the loop, and the ruler itself to mo
 ## Automation
 
 **Mix Check** at the right of the mixer listens to the loop, or without one to the song from its beginning, 128 bars at most, and lists what stands out: clipping, what is lost in mono, tracks that are loud in the same range at the same time, and a song that is equally loud all the way through. A click on a line shows its strip. It renders the bars as an export does, so it takes a few seconds, does not work while the project plays, and nothing else can be done until it is over or cancelled.
+
+**Track > Rough Mix**, also in the panel of Mix Check, sets a balance to work on: levels, places, EQ and reverb by what each track is, at about -18 LUFS with room above it. It finds out from names, instruments and notes, listens to the result and corrects it, and lists what it did to each track. Faders you have moved since the last one stay as they are. **Shift+B** plays the mix from before it and back, equally loud, until the next change. At the bar, "mix this", "master this to -14", which also drives the limiter until the song is that loud, "the bass is too loud", "more reverb on the vocal" and "pan the guitars apart" work without a model too. How it decides is in [docs/compose.md](docs/compose.md#mixing).
 
 **Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. A group's lanes lie below its row. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 
@@ -339,7 +352,7 @@ A tempo jumps, or it glides there from the change before, evenly in time: **Tran
 
 **View > Tempo Lane** (T) shows the tempo as a line above the tracks. A click adds a change there, a drag moves it, a double click or Delete takes it away. An Option-click on a point lets the tempo glide there or jump again, and so does its right-click menu. Shift lets go of the grid and of whole beats per minute. The first point is the tempo the project begins with, and only goes up and down.
 
-The project format is at version 23. A project says the lowest version that has all it holds: 23 with MIDI effects that are on or set, or their automation, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 24. A project says the lowest version that has all it holds: 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Time signatures
 
@@ -372,7 +385,11 @@ Say or type what you want to hear, and it is written as MIDI notes on tracks: "f
 
 When a composition is done, a green message over the timeline says so, with a button to play it. It does not play by itself, unless you say so, as in "a house beat, and play it", or turn on **Play what was composed as soon as it is done** in **Settings > Compose**.
 
-If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation. **Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
+If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation, with what each request changed: **Show** selects it, **Undo This** takes back the last one. It is saved with the project, until **Clear**.
+
+**Brief** says what the song is, with rules such as "never change the drums", and goes with every request. After "from now on, no strings" CrimSound offers to keep that as a rule. To keep a track as it is, right-click it and choose **Lock Against Compose**: AI programs cannot change it either.
+
+**Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
 
 The bar also has **Lyrics**: describe a song, such as "a slow country song about leaving home", and it writes the words, to edit and put on a vocal track. **Song** writes words with a melody, or a melody for the words you have.
 

@@ -1,0 +1,133 @@
+/// What stays with a project of its conversation with Compose: `conversation.json` beside `project.json`, and offers of a line for
+/// the brief. The file is written when the project is saved, and after an exchange if nothing else is unsaved, so the two agree.
+/// A project opens without it just as well, and one that is damaged is put aside.
+namespace daw
+
+priv const TALK_VERSION: u64 = 1
+/// The most that is written, in bytes. The oldest exchanges go first.
+pub const MAX_TALK: u64 = 512_000
+priv const MOST_READ: u64 = 4_000_000
+
+@derive(std.Json)
+priv struct SavedExchange { req: str, from: str = "", said: str = "", stage: str = "", reply: str = "", changed: str = "", fresh: bool = false, options: Vec<Plan> = [], picked: u64 = 0, bar: u64 = 0, places: Vec<ChangedAt> = [] }
+
+@derive(std.Json)
+priv struct SavedTalk { version: u64, log: Vec<SavedExchange> = [], turns: Vec<Turn> = [], older: str = "", chords: str = "" }
+
+priv fn stage_key(x: Stage) -> str { match x { .Done => "done", .Question => "question", .Failed => "failed", _ => "cancelled" } }
+
+/// The conversation as text, no longer than `MAX_TALK`.
+pub fn talk_text(s: State) -> str {
+    let talk = SavedTalk { version: TALK_VERSION, turns: s.compose.turns.clone(), older: s.compose.older.clone(), chords: s.compose.chords.clone() }
+    let room = std.json.encode(talk).len()
+    let kept: Vec<SavedExchange> = []
+    for k in 0..s.compose.log.len() {
+        let e = s.compose.log[s.compose.log.len() - 1 - k]
+        let one = SavedExchange { req: e.req.clone(), from: if e.from == .Device { "device" } else { "" }, said: e.said.clone(), stage: stage_key(e.stage), reply: e.reply.clone(), changed: e.changed.clone(), fresh: e.fresh, options: e.options.clone(), picked: e.picked, bar: e.bar, places: e.places.clone() }
+        room += std.json.encode(one).len() + 1
+        if room > MAX_TALK { break }
+        kept.push(one)
+    }
+    kept.reverse()
+    talk.log = kept
+    std.json.encode(talk)
+}
+
+/// Takes over a conversation that `talk_text` wrote. What the versions were is known again, but none can be chosen any more: the
+/// steps they belong to are gone.
+pub fn take_talk(mut s: State, text: str) -> bool {
+    let talk = try { std.json.decode<SavedTalk>(text)? } catch { _ => return false }
+    if talk.version != TALK_VERSION { return false }
+    let log: Vec<Exchange> = []
+    for i in talk.log.len().saturating_sub(MAX_LOG)..talk.log.len() {
+        let e = talk.log[i]
+        if e.req == "" || e.picked > e.options.len() { return false }
+        log.push(Exchange {
+            req: e.req.clone(), from: if e.from == "device" { .Device } else { .Bar }, said: e.said.clone(), reply: e.reply.clone(), changed: e.changed.clone(), fresh: e.fresh
+            stage: match e.stage { "done" => .Done, "question" => .Question, "failed" => .Failed, _ => .Cancelled }
+            versions: e.options.len(), picked: e.picked, options: e.options.clone(), bar: e.bar, places: e.places.clone()
+            // No state has this number.
+            base: std.u64.MAX
+        })
+    }
+    s.compose.log = log
+    s.compose.turns = talk.turns.clone()
+    s.compose.older = talk.older.clone()
+    s.compose.chords = talk.chords.clone()
+    fold_turns(mut s.compose.turns, mut s.compose.older)
+    true
+}
+
+/// Begins with the conversation of the project that has just been opened, or with none.
+pub fn open_talk(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.asks() { cancel_compose(mut s) }
+    s.compose.log.clear()
+    s.compose.turns.clear()
+    s.compose.older = ""
+    s.compose.chords = ""
+    s.compose.reply = ""
+    s.compose.trouble = false
+    s.compose.offer = ""
+    s.compose.rule = ""
+    s.compose.finished = .None
+    s.compose.fresh = false
+    s.compose.unsaved = false
+    s.compose.tools = ToolRun {}
+    s.compose.seen_id = s.history.last_id
+    if s.project.untitled { return }
+    let path = "${s.project.dir}/conversation.json"
+    try {
+        if !std.sys.Fs.exists(path)? { return }
+        let bytes = std.sys.Fs.read(path)?
+        let text = if bytes.len() > MOST_READ { "" } else { std.text.from_utf8_slice(bytes.view_of()) ?? "" }
+        if take_talk(mut s, text) { return }
+        let aside = unused_path("$path.damaged")?
+        std.sys.Fs.rename(path, aside)?
+        log("warn", "compose.talk", "status=damaged")
+        s.message = "${s.message}. Its conversation could not be read, and is kept as ${leaf(aside)}"
+    } catch { e => log("warn", "compose.talk", "status=io $e") }
+}
+
+/// Writes it beside the project. A project loses nothing if that fails, so it is only logged.
+pub fn write_talk(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    s.compose.unsaved = false
+    if s.project.untitled { return }
+    let path = "${s.project.dir}/conversation.json"
+    try {
+        // Not into a folder that has been moved away.
+        if !std.sys.Fs.exists("${s.project.dir}/project.json")? { return }
+        if s.compose.log.is_empty() && s.compose.turns.is_empty() && !std.sys.Fs.exists(path)? { return }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(talk_text(s)))?
+    } catch { e => log("warn", "compose.talk", "status=io $e") }
+}
+
+/// Forgets all of it, on disk too. The brief stays.
+pub fn clear_talk(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.asks() { return }
+    forget_conversation(mut s)
+    s.compose.log.clear()
+    s.compose.chords = ""
+    s.compose.fresh = false
+    s.compose.shows_log = false
+    write_talk(mut s)
+}
+
+// Offers for the brief
+
+/// Offers a line for the brief if a request suggests one: a wish that is to last, or a whole song while the brief is empty.
+pub fn offer_line(mut s: State, said: str, plan: Plan) {
+    s.compose.offer = ""
+    if lasting_wish(said) is .Some(rule) {
+        if s.session.rules.len() < MAX_RULES && !s.session.rules.contains(rule) { s.compose.offer = rule; s.compose.for_rules = true }
+        return
+    }
+    let bars: f64 = 0.0
+    for p in plan.parts { bars = std.f64.max(bars, p.bar - 1.0 + p.bars * std.f64.max(p.repeat, 1.0)) }
+    if s.session.brief.trim() == "" && plan.parts.len() >= 3 && bars >= 16.0 { s.compose.offer = cut_text(std.text.join(words_of(said), " "), MAX_BRIEF); s.compose.for_rules = false }
+}
+
+pub fn take_offer(mut s: State) {
+    let line = std.mem.take(mut s.compose.offer)
+    if line == "" { return }
+    if s.compose.for_rules { s.session.rules.push(line); s.session.rules = kept_rules(s.session.rules) } else { s.session.brief = line }
+}

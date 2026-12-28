@@ -5,7 +5,7 @@ namespace daw
 priv const FADE_SPAN: f32 = 96000.0
 priv const CHIP: f32 = 18.0
 /// Everything in the bar beside an audio clip's four bars.
-priv const BUTTONS_W: f32 = 836.0
+priv const BUTTONS_W: f32 = 878.0
 
 pub fn draw_edit_bar(s: State, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 0.0) })
@@ -28,13 +28,17 @@ pub fn draw_edit_bar(s: State, mut v: ui.View<Msg>) {
         small_chip(mut v, "copy", "Duplicate", false, LIT, 52.0, CHIP, .Arrange(.DuplicateClip))
         tip(mut v, s.with_key("Duplicate the clip", .Duplicate))
         space_by(mut v, "g3", 2.0)
-        if s.audio_clip() is .Some(ix) { draw_clip_tools(s, s.session.clips[ix], mut v) }
+        if s.arrange.rename is .Some(r) && r.clip.is_some() {
+            let _ = draw_name_field(s, std.u64.MAX, "Clip name", mut v)
+        } else if s.audio_clip().is_some() && s.arrange.silence.open { draw_silence_tools(s, mut v) }
+        else if s.audio_clip() is .Some(ix) { draw_clip_tools(s, s.session.clips[ix], mut v) }
         else if s.roll_clip().is_some() || s.session.tracks[s.selected_track].is_midi() {
             let loops = if s.roll_clip() is .Some(ix) { s.session.midi_clips[ix].loop_len > 0 } else { false }
             small_chip(mut v, "clip", "+ MIDI Clip", false, LIT, 62.0, CHIP, .Arrange(.NewClip))
             tip(mut v, "Add an empty MIDI clip")
             small_chip(mut v, "loop", "Loop", loops, AMBER, 38.0, CHIP, .Arrange(.LoopClip))
             tip(mut v, s.with_key("Loop the clip", .Loop))
+            if s.roll_clip().is_some() { draw_clip_button(s, mut v) }
             draw_midi_tools(s, mut v)
         } else { v.text("hint", "Select an audio clip to set its gain, fades and curves", v.style(ink(10.0, ui.FACE_REGULAR, FAINT, .Left))) }
         v.space()
@@ -70,20 +74,35 @@ priv fn tool_button(s: State, mut v: ui.View<Msg>, key: str, label: str, does: s
     }
 }
 
+/// The selected clip's name, which opens its menu.
+priv fn draw_clip_button(s: State, mut v: ui.View<Msg>) {
+    let .Some(clip) = s.arrange.selected else { return }
+    dropdown(s, mut v, "menu", "Clip", s.clip_title(clip), false, 88.0, CHIP, .Clip)
+}
+
+/// What counts as silence, while the timeline shows what would go.
+priv fn draw_silence_tools(s: State, mut v: ui.View<Msg>) {
+    let set = s.arrange.silence
+    let cuts: u64 = 0
+    for c in s.picked() { if c is .Audio { ix } { cuts += s.stripped_of(ix).len() } }
+    let span = SILENCE_DB_MAX - SILENCE_DB_MIN
+    value_bar(mut v, "level", "Silence threshold", "Below", gain_text(set.db), Bar { ratio: (set.db - SILENCE_DB_MIN) / span, home: (Silence {}.db - SILENCE_DB_MIN) / span, w: 120.0, h: CHIP }) { r => Msg.Arrange(.SilenceLevel { db: std.f32.round(SILENCE_DB_MIN + r * (SILENCE_DB_MAX - SILENCE_DB_MIN)) }) }
+    let long = SILENCE_MS_MAX - SILENCE_MS_MIN
+    value_bar(mut v, "time", "Shortest silence", "For over", ms_text(set.ms), Bar { ratio: std.f32.sqrt((set.ms - SILENCE_MS_MIN) / long), home: std.f32.sqrt((Silence {}.ms - SILENCE_MS_MIN) / long), w: 130.0, h: CHIP }) { r => Msg.Arrange(.SilenceTime { ms: std.f32.round((SILENCE_MS_MIN + r * r * (SILENCE_MS_MAX - SILENCE_MS_MIN)) / 10.0) * 10.0 }) }
+    small_chip(mut v, "strip", "Strip Silence", cuts > 0, GREEN, 76.0, CHIP, .Arrange(.StripSilence))
+    tip(mut v, "Cut the shaded silence out of the selected clips")
+    small_chip(mut v, "cancel", "Cancel", false, LIT, 42.0, CHIP, .Arrange(.ShowSilence { open: false }))
+    v.text("found", if cuts == 1 { "1 stretch would go" } else { "$cuts stretches would go" }, v.style(ink(10.0, ui.FACE_REGULAR, MUTED, .Left)))
+}
+
 priv fn curve_text(curve: u32) -> str { if curve == LINEAR { "Linear" } else { "Eq pow" } }
 
 priv fn draw_clip_tools(s: State, c: Clip, mut v: ui.View<Msg>) {
+    draw_clip_button(s, mut v)
     let crossed = false
     for x in track_crossings(s, c.track) { crossed = crossed || x.to == c.end() }
     small_chip(mut v, "cross", "Crossfade", crossed, AMBER, 54.0, CHIP, .Arrange(.Crossfade))
     tip(mut v, "Crossfade with the clip that this one overlaps")
-    if s.arrange.also.is_empty() {
-        small_chip(mut v, "flatten", "Flatten", false, LIT, 42.0, CHIP, .Arrange(.Flatten))
-        tip(mut v, "Flatten the chosen takes into one clip")
-    } else {
-        small_chip(mut v, "pack", "Pack", false, LIT, 42.0, CHIP, .Arrange(.Pack))
-        tip(mut v, "Pack the chosen clips into takes of one clip")
-    }
     dropdown(s, mut v, "warp", "Warp", if c.warp > 0.0 { "Warp ${bpm_text(c.warp)}" } else { "Warp off" }, c.warp <= 0.0, 90.0, CHIP, .Warp)
     let span = CLIP_DB_MAX - CLIP_DB_MIN
     // The bars take what the buttons leave.

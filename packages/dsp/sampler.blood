@@ -1,0 +1,118 @@
+/// Playing a sound of your own at any pitch: from one point of it to another, once or around a loop, forwards or backwards.
+///
+/// `play_span` runs on the audio thread: nothing here may allocate, lock, use a service or trap.
+namespace daw
+
+/// Which part of a sound is played, in frames: `from` up to `to`, and with `loops` around `loop_from` up to `loop_to`, which
+/// lie within it. `root` is the key at which it sounds as it was recorded, with cents behind the point.
+@repr(C) @derive(Copy, Eq)
+pub struct SampleSpan { from: u64 = 0, to: u64 = 0, loop_from: u64 = 0, loop_to: u64 = 0, root: f32 = 60.0, loops: bool = false, reverse: bool = false }
+
+/// Where a voice is in its span, counted from the end it began at. All zeros is one that has not begun.
+@repr(C) @derive(Copy)
+pub struct SampleHead { at: f64 = 0.0, round: bool = false }
+
+/// The synth's wave that plays a sound of your own. Its unison does not count then.
+pub const OWN_SOUND: u32 = 13
+
+/// How a synth plays one: which part, how many channels it has, interleaved, and with `shot` to its end, whenever the key is let go.
+@repr(C) @derive(Copy, Eq)
+pub struct OwnSound { span: SampleSpan = SampleSpan {}, channels: u64 = 1, shot: bool = false }
+
+/// Fitted to so many samples of all channels together. A loop would never come to its end, so it is held.
+pub fn OwnSound.within(o: OwnSound, samples: u64) -> OwnSound {
+    let channels = std.num.clamp(o.channels, 1, 2)
+    let span = o.span.within(samples / channels)
+    OwnSound { span, channels, shot: o.shot && !span.loops }
+}
+
+/// The settings a new sampler begins with, which leave the sound as it is.
+pub fn sampler_params() -> SynthParams {
+    SynthParams { wave: OWN_SOUND, unison: 1, detune: 0.0, spread: 0.0, sub: 0.0, cutoff_hz: CUTOFF_HZ.max, resonance: 0.4, filter_octaves: 0.0, key_track: 0.0, amp: Envelope { attack_ms: 1.0, sustain: 1.0, release_ms: 60.0, decay_ms: 700.0 } }
+}
+
+/// The shortest loop, in frames.
+pub const LEAST_LOOP: u64 = 32
+/// Over how many frames the end of a loop turns into what comes before its beginning.
+priv const SEAM: u64 = 256
+/// Over how many frames a sound that is cut off ends, and one whose loop has nothing before it dips at the seam.
+priv const DIP: u64 = 64
+/// Six octaves up. Beyond that nothing would be left of it.
+priv const MOST_SPEED: f64 = 64.0
+
+/// The span with all points in order and inside a sound of `frames`.
+pub fn SampleSpan.within(s: SampleSpan, frames: u64) -> SampleSpan {
+    let to = std.num.min(s.to, frames)
+    let from = std.num.min(s.from, to)
+    let loop_to = std.num.clamp(s.loop_to, from, to)
+    let loop_from = std.num.clamp(s.loop_from, from, loop_to)
+    SampleSpan { from, to, loop_from, loop_to, loops: s.loops && loop_to - loop_from >= LEAST_LOOP, root: if std.f32.is_finite(s.root) { std.f32.clamp(s.root, 0.0, 127.0) } else { 60.0 }, ..s }
+}
+
+/// How many frames of the sound pass in one, for a key.
+pub fn SampleSpan.speed(s: SampleSpan, pitch: f32) -> f64 { std.f64.min(std.f32.exp2((pitch - s.root) / 12.0).to_f64(), MOST_SPEED) }
+
+/// Sample `q` of a channel, counted from where playing begins, and silence outside the sound.
+@inline
+priv fn SampleSpan.pick(s: SampleSpan, sound: [f32], channels: u64, side: u64, q: i64) -> f32 {
+    let i = if s.reverse { s.to.to_i64() - 1 - q } else { s.from.to_i64() + q }
+    if i < 0 { return 0.0 }
+    let at = i.to_u64() * channels + side
+    if at < sound.len() { sound[at] } else { 0.0 }
+}
+
+/// Between two samples, on a curve through four.
+@inline
+priv fn SampleSpan.sample(s: SampleSpan, sound: [f32], channels: u64, side: u64, at: f64) -> f32 {
+    let whole = std.f64.floor(at)
+    let t = (at - whole).to_f32()
+    let q = whole.to_i64()
+    let b = s.pick(sound, channels, side, q)
+    let c = s.pick(sound, channels, side, q + 1)
+    if t == 0.0 { return b }
+    let a = s.pick(sound, channels, side, q - 1)
+    let d = s.pick(sound, channels, side, q + 2)
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+/// Adds the next `n` frames of a span to `x` and `y`, at `speed` and the gain `was`, which goes to `now` over them. `sound` has
+/// its channels interleaved, one or two. The span must have been brought `within` it. False once it is over.
+pub fn play_span(mut h: SampleHead, s: SampleSpan, sound: [f32], channels: u64, speed: f64, was: f32, now: f32, n: u64, mut x: [f32], mut y: [f32]) -> bool {
+    let len = (s.to - s.from).to_f64()
+    if channels == 0 || len < 1.0 || !(speed > 0.0) { return false }
+    let step = std.f64.min(speed, MOST_SPEED)
+    let first = (if s.reverse { s.to - s.loop_to } else { s.loop_from - s.from }).to_f64()
+    let round = (s.loop_to - s.loop_from).to_f64()
+    let last = first + round
+    // The end of the loop fades into what leads up to its beginning, so nothing jumps when it goes back there. Without
+    // that much before it, it dips instead, and keeps its length in either case.
+    let seam = std.f64.min(SEAM.to_f64(), round / 2.0)
+    let leads = first >= seam
+    let dip = std.f64.min(DIP.to_f64(), round / 4.0)
+    let end = std.f64.min(DIP.to_f64(), len / 2.0)
+    let rise = (now - was) / n.to_f32()
+    let gain = was
+    for i in 0..n {
+        gain += rise
+        if s.loops && h.at >= last {
+            h.at = first + (h.at - last) - std.f64.floor((h.at - last) / round) * round
+            h.round = true
+        }
+        if !s.loops && h.at >= len { return false }
+        let at = h.at
+        let (a, b) = (s.sample(sound, channels, 0, at), s.sample(sound, channels, channels - 1, at))
+        let loud = gain
+        if s.loops && leads && at > last - seam {
+            let t = ((at - (last - seam)) / seam).to_f32()
+            a += (s.sample(sound, channels, 0, at - round) - a) * t
+            b += (s.sample(sound, channels, channels - 1, at - round) - b) * t
+        } else if s.loops && !leads {
+            if at > last - dip { loud *= ((last - at) / dip).to_f32() }
+            if h.round && at < first + dip { loud *= ((at - first) / dip).to_f32() }
+        } else if !s.loops && at > len - end { loud *= ((len - at) / end).to_f32() }
+        x[i] += a * loud
+        y[i] += b * loud
+        h.at = at + step
+    }
+    s.loops || h.at < len
+}

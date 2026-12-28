@@ -177,7 +177,7 @@ static OSStatus shape_file(const Job *job) {
     if (!st && plain) st = copy_file(&in, job->frames, out);
     if (!st && !plain) st = AudioUnitGetProperty(unit, kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0, &late, &size);
     // Measured with clicks: slower than the original it is early beyond what it says, by 9 ms for each time the length.
-    int64_t early = llround((1 / job->rate - 1) * 426), lag = llround(late * job->hz);
+    int64_t early = llround((1 / job->rate - 1) * 426 * job->hz / DAW_SAMPLE_RATE), lag = llround(late * job->hz);
     uint64_t skip = lag > early ? (uint64_t)(lag - early) : 0, written = 0;
     AudioTimeStamp at = {.mFlags = kAudioTimeStampSampleTimeValid};
     double due = 0; // what it should have read

@@ -590,7 +590,7 @@ int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out
         float *fitted = realloc(samples, frames * 4 * channels);
         if (fitted) samples = fitted;
     }
-    Source source = {samples, stream, total, channels};
+    Source source = {.samples = samples, .stream = stream, .frames = total, .channels = channels};
     if (st == noErr) st = add(source, 0, out);
     if (st != noErr) free_source(&source);
     return st;
@@ -611,7 +611,7 @@ int32_t clips_adopt(const char *path, uint64_t start, uint64_t frames, uint32_t 
     if (url) CFRelease(url);
     if (st == noErr) st = ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof fmt, &fmt);
     if (st == noErr) st = stream_end(made, file);
-    if (st == noErr) st = add((Source){NULL, made, frames, channels}, start, out);
+    if (st == noErr) st = add((Source){.stream = made, .frames = frames, .channels = channels}, start, out);
     else if (file) ExtAudioFileDispose(file);
     if (st == noErr) return 0;
     daw_log("error", "take.open", st, path);

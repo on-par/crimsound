@@ -19,6 +19,36 @@ pub fn Sampler.valid(p: Sampler) -> bool {
     true
 }
 
+/// A handle on the waveform.
+@derive(Copy, Eq)
+pub enum SampleGrip { From, To, LoopFrom, LoopTo }
+
+/// The handles there are, with their places in frames.
+pub fn Sampler.points(p: Sampler) -> Vec<(SampleGrip, u64)> {
+    let out: Vec<(SampleGrip, u64)> = [(SampleGrip.From, p.from), (SampleGrip.To, p.to)]
+    if p.loops { out.push((SampleGrip.LoopFrom, p.loop_from)); out.push((SampleGrip.LoopTo, p.loop_to)) }
+    out
+}
+
+/// Moves a handle as far as the others let it, over a sound of `frames`.
+pub fn Sampler.move_point(mut p: Sampler, grip: SampleGrip, to: u64, frames: u64) {
+    let at = std.num.min(to, frames)
+    match grip {
+        .From => p.from = std.num.min(at, p.to.saturating_sub(LEAST_LOOP))
+        .To => p.to = std.num.min(std.num.max(at, p.from + LEAST_LOOP), frames)
+        .LoopFrom => p.loop_from = std.num.clamp(at, p.from, std.num.max(p.loop_to.saturating_sub(LEAST_LOOP), p.from))
+        .LoopTo => p.loop_to = std.num.clamp(at, std.num.min(p.loop_from + LEAST_LOOP, p.to), p.to)
+    }
+    p.loop_to = std.num.clamp(p.loop_to, p.from, p.to)
+    p.loop_from = std.num.clamp(p.loop_from, p.from, p.loop_to)
+    if p.cuts.is_empty() { return }
+    // The slices are of what lies between start and end.
+    let cuts: Vec<u64> = [p.from]
+    for i in 1..p.cuts.len() - 1 { if p.cuts[i] > p.from && p.cuts[i] < p.to { cuts.push(p.cuts[i]) } }
+    cuts.push(p.to)
+    p.cuts = cuts
+}
+
 /// For the synth.
 pub fn Sampler.sound(p: Sampler) -> OwnSound {
     let cuts: [u32; 65] = [0; 65]
@@ -38,7 +68,7 @@ pub fn Session.sampled_by(s: Session, file: str) -> Vec<u64> {
 /// Cuts from its beginning to its end at a grid: every `frames`, as many as there are keys for.
 pub fn Sampler.cut_evenly(p: Sampler, frames: f64) -> Vec<u64> {
     if !(frames >= LEAST_LOOP.to_f64()) || p.to <= p.from { return [] }
-    let out = [p.from]
+    let out: Vec<u64> = [p.from]
     for i in 1..MAX_SLICES + 1 {
         let at = p.from + std.f64.round(i.to_f64() * frames).to_u64()
         // What is left over is no slice of its own if it is only a few frames.

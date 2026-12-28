@@ -3,18 +3,8 @@ namespace daw
 
 /// Takes seven columns of bars in two panels.
 pub fn draw_sampler(s: State, track: u64, w: f32, mut v: ui.View<Msg>) {
-    let own = s.session.tracks[track].sampler.clone()
-    let wide = 4.0 * w + 3.0 * GAP
-    section(mut v, "sample", sample_title(s, track), 4.0, w) { mut v =>
-        let h = 3.0 * ROW_H + 8.0 + if s.has_previews() { s.preview_height() + 6.0 } else { 0.0 }
-        v.stack("wave", fixed(wide, h)) { mut v =>
-            fill(mut v, 0.0, 0.0, wide, h, rgb(WELL), 3.0)
-            if own is .Some(p) { if s.sound_of(track) is .Some(source) { draw_sample(s, p, source, track, wide, h, mut v); return } }
-            let why = if own.is_some() { "Its file is missing from the project's audio folder" } else { "Drop an audio file or a clip on this track" }
-            write_at(mut v, why, 8.0, h * 0.5 - 8.0, wide - 16.0, 11.0, rgb(MUTED), .Center)
-        }
-    }
-    let p = own ?? Sampler { file: "" }
+    section(mut v, "sample", sample_title(s, track), 4.0, w) { mut v => draw_wave_box(s, track, 4.0 * w + 3.0 * GAP, mut v) }
+    let p = s.session.tracks[track].sampler ?? Sampler { file: "" }
     section(mut v, "play", if p.cuts.is_empty() { "Playing" } else { "Playing: ${p.cuts.len() - 1} slices from C2" }, 3.0, w) { mut v =>
         column(mut v, "how", w) { mut v =>
             small_chip(mut v, "shot", "One-Shot", p.shot, GREEN, w, ROW_H, .Sampler(.Switch { track, which: .Shot }))
@@ -39,24 +29,38 @@ pub fn draw_sampler(s: State, track: u64, w: f32, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn wave_height(s: State) -> f32 { 3.0 * ROW_H + 8.0 + if s.has_previews() { s.preview_height() + 6.0 } else { 0.0 } }
+
+priv fn draw_wave_box(s: State, track: u64, w: f32, mut v: ui.View<Msg>) { v.stack("wave", fixed(w, wave_height(s))) { mut v => draw_well(s, track, w, wave_height(s), mut v) } }
+
+priv fn draw_well(s: State, track: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    fill(mut v, 0.0, 0.0, w, h, rgb(WELL), 3.0)
+    let own = s.session.tracks[track].sampler.clone()
+    if own is .Some(p) { if s.sound_of(track) is .Some(source) { draw_sample(s, p, source, track, w, h, mut v); return } }
+    let why = if own.is_some() { "Its file is missing from the project's audio folder" } else { "Drop an audio file or a clip on this track" }
+    write_at(mut v, why, 8.0, h * 0.5 - 8.0, w - 16.0, 11.0, rgb(MUTED), .Center)
+}
+
 priv fn sample_title(s: State, track: u64) -> str {
     let p = s.session.tracks[track].sampler ?? return "Sampler"
     let ix = s.sound_of(track) ?? return "${p.file} is missing"
     "${p.file}, ${std.text.fmt_f32_fixed((s.session.sources[ix].frames.to_f64() / SAMPLE_RATE).to_f32(), 2)} s"
 }
 
+/// Where a frame of `n` is in a picture `w` wide.
+priv fn place_in(at: u64, n: u64, w: f32) -> f32 { std.f32.clamp(at.to_f32() / std.num.max(n, 1).to_f32(), 0.0, 1.0) * w }
+
 /// The sound, dark where it is not played, with the loop in amber and slices as thin lines.
 priv fn draw_sample(s: State, p: Sampler, source: u64, track: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
-    let frames = std.num.max(s.session.sources[source].frames, 1).to_f32()
-    let place = |at: u64| -> f32 { std.f32.clamp(at.to_f32() / frames, 0.0, 1.0) * w }
+    let n = s.session.sources[source].frames
     v.canvas_static("lines", ui.Size { w, h }) { mut c => paint_sample(mut c, s.loaded[source].wave, w, h) }
-    fill(mut v, 0.0, 0.0, place(p.from), h, rgb(WELL).with_alpha(0.72), 3.0)
-    fill(mut v, place(p.to), 0.0, w - place(p.to), h, rgb(WELL).with_alpha(0.72), 3.0)
-    if p.loops { fill(mut v, place(p.loop_from), 0.0, place(p.loop_to) - place(p.loop_from), h, rgb(AMBER).with_alpha(0.12)) }
-    for x in p.cuts { fill(mut v, std.f32.min(place(x), w - 1.0), 0.0, 1.0, h, rgb(LIT).with_alpha(0.5)) }
+    fill(mut v, 0.0, 0.0, place_in(p.from, n, w), h, rgb(WELL).with_alpha(0.72), 3.0)
+    fill(mut v, place_in(p.to, n, w), 0.0, w - place_in(p.to, n, w), h, rgb(WELL).with_alpha(0.72), 3.0)
+    if p.loops { fill(mut v, place_in(p.loop_from, n, w), 0.0, place_in(p.loop_to, n, w) - place_in(p.loop_from, n, w), h, rgb(AMBER).with_alpha(0.12)) }
+    for x in p.cuts { fill(mut v, std.f32.min(place_in(x, n, w), w - 1.0), 0.0, 1.0, h, rgb(LIT).with_alpha(0.5)) }
     for (grip, at) in p.points() {
         let color = match grip { .From | .To => GREEN, _ => AMBER }
-        fill(mut v, std.f32.clamp(place(at) - 1.0, 0.0, w - 2.0), 0.0, 2.0, h, rgb(color))
+        fill(mut v, std.f32.clamp(place_in(at, n, w) - 1.0, 0.0, w - 2.0), 0.0, 2.0, h, rgb(color))
     }
     clear_button(mut v, "hit", "Points of the sound", .Mixer(.Release))
     tip(mut v, "Drag the lines: green for start and end, amber for the loop")

@@ -1,0 +1,153 @@
+namespace daw
+
+priv extern service SamplerBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// Two seconds of 440 Hz in four strokes of a quarter of a second, half a second apart: at 120 one on every beat.
+priv fn strokes() -> std.bytes.Bytes {
+    let frames: u64 = 96000
+    let out = std.bytes.Bytes.with_capacity(44 + frames * 2)
+    out.push_str("RIFF")
+    put_le(mut out, 36 + frames * 2, 4)
+    out.push_str("WAVEfmt ")
+    for (x, n) in [(16u64, 4u64), (1, 2), (1, 2), (48000, 4), (96000, 4), (2, 2), (16, 2)] { put_le(mut out, x, n) }
+    out.push_str("data")
+    put_le(mut out, frames * 2, 4)
+    for i in 0..frames {
+        let x = if i % 24000 < 12000 { std.f64.sin(std.f64.TAU * i.to_f64() * 440.0 / 48000.0) * 12000.0 } else { 0.0 }
+        put_le(mut out, (x.to_i64() + 65536).to_u64() & 65535, 2)
+    }
+    out
+}
+
+priv fn put_le(mut b: std.bytes.Bytes, x: u64, n: u64) { for i in 0..n { b.push_byte((x >> (8 * i) & 255).to_u8()) } }
+
+/// A project with that file as a clip on the first track, and a MIDI track.
+priv fn with_strokes(name: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = "build/$name"
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all("$dir/audio")?
+    std.sys.Fs.write_atomic("$dir/audio/strokes.wav", strokes().view_of())?
+    let s = State.new()
+    s.session.bpm = 120.0
+    s.session.tracks = [new_track(.Audio, 1, 2), new_track(.Midi, 1, 2)]
+    number_tracks(mut s.session)
+    s.project.dir = dir.clone()
+    s.project.untitled = false
+    let got = EngineClip {}
+    assert Audio.source_load(std.bytes.of_str("$dir/audio/strokes.wav"), mut got) == 0
+    let source = add_source(mut s, "strokes.wav", got)
+    s.session.clips.push(Clip.of(0, 48000, source, 0, got.frames))
+    s.arrange.selected = .Some(.Audio { ix: 0 })
+    forget_history(mut s)
+    s
+}
+
+test "a clip becomes a sampler on a new track, at the note it was recorded at, and undo takes it away" {
+    provide { std.sys.Host, Audio, SamplerBench } {
+        assert SamplerBench.prepare(engine_sizes()) == 0
+        let s = with_strokes("sampler-clip-test")?
+        update(mut s, .Sampler(.OfClip))
+        assert s.session.tracks.len() == 3 && s.selected_track == 2 && s.undo_label() == "Undo Sampler"
+        let .Some(p) = s.session.tracks[2].sampler.clone() else { assert false; return }
+        assert p.file == "strokes.wav" && p.to == 96000 && (p.root - 69.0).abs() < 0.1
+        assert s.session.tracks[2].synth == sampler_params() && s.sound_of(2) == .Some(0)
+        update(mut s, .Undo)
+        assert s.session.tracks.len() == 2
+        update(mut s, .Redo)
+        assert s.session.tracks[2].sampler == .Some(p)
+        // The synth again, and back to the sound, which it kept.
+        update(mut s, .Synth(.UseSynth { track: 2 }))
+        assert s.session.tracks[2].synth == (SynthParams {}) && s.session.tracks[2].sampler.is_some()
+        update(mut s, .Sampler(.Use { track: 2 }))
+        assert s.session.tracks[2].synth.wave == OWN_SOUND
+        // A recording that is too long is refused before there is a track for it.
+        s.session.sources[0].frames = LONGEST_SOUND + 1
+        s.arrange.selected = .Some(.Audio { ix: 0 })
+        update(mut s, .Sampler(.OfClip))
+        assert s.session.tracks.len() == 3 && s.message.contains("Consolidate")
+    }
+}
+
+test "a clip that is dragged onto a MIDI track is its sampler's sound, and stays where it was" {
+    provide { std.sys.Host, Audio, SamplerBench } {
+        assert SamplerBench.prepare(engine_sizes()) == 0
+        let s = with_strokes("sampler-drag-test")?
+        let x = s.x_of(96000)
+        for (kind, x, y) in [(PointerKind.Down, x, 40.0f32), (.Move, x + 60.0, 40.0), (.Move, x + 60.0, LANE_H + 40.0), (.Up, x + 60.0, LANE_H + 40.0)] { update(mut s, .Arrange(.Lane { track: 0, p: Pointer { kind, x, y } })) }
+        assert s.session.tracks[1].sampler.is_some() && s.session.clips[0].start == 48000 && s.session.clips[0].track == 0
+        assert s.undo_label() == "Undo Sampler" && s.history.undo.len() == 1
+        update(mut s, .Undo)
+        assert s.session.tracks[1].sampler.is_none() && s.session.clips[0].start == 48000
+    }
+}
+
+test "a sound is cut where its strokes begin, or at the grid, and a clip plays the slices" {
+    provide { std.sys.Host, Audio, SamplerBench } {
+        assert SamplerBench.prepare(engine_sizes()) == 0
+        let s = with_strokes("sampler-slice-test")?
+        update(mut s, .Sampler(.OfClip))
+        update(mut s, .Sampler(.Slice { track: 2, by: .Onsets }))
+        let .Some(p) = s.session.tracks[2].sampler.clone() else { assert false; return }
+        assert p.cuts.len() == 5 && p.shot && p.cuts[0] == 0 && p.cuts[4] == 96000
+        for i in 1..4u64 { assert p.cuts[i] <= i * 24000 && p.cuts[i] + 480 > i * 24000 }
+        update(mut s, .Sampler(.Slice { track: 2, by: .Beats { each: 2.0 } }))
+        assert (s.session.tracks[2].sampler ?? p).cuts == [i * 12000 for i in 0..9u64]
+        update(mut s, .Sampler(.SliceClip { track: 2 }))
+        let c = s.session.midi_clips[s.session.midi_clips.len() - 1]
+        assert c.track == 2 && c.notes.len() == 8 && c.notes[7].pitch == FIRST_SLICE + 7 && c.len == BAR_TICKS
+        assert s.undo_label() == "Undo Slices to Clip"
+        update(mut s, .Sampler(.Slice { track: 2, by: .Whole }))
+        assert (s.session.tracks[2].sampler ?? p).cuts.is_empty()
+    }
+}
+
+test "the nearest handle goes with the pointer, and a drag is one step of undo" {
+    provide { std.sys.Host, Audio, SamplerBench } {
+        assert SamplerBench.prepare(engine_sizes()) == 0
+        let s = with_strokes("sampler-points-test")?
+        update(mut s, .Sampler(.OfClip))
+        let steps = s.history.undo.len()
+        update(mut s, .Sampler(.Point { track: 2, begins: true, x: 0.1 }))
+        // Past the middle, where the end would be nearer.
+        for x in [0.4f32, 0.75] { update(mut s, .Sampler(.Point { track: 2, begins: false, x })) }
+        update(mut s, .Mixer(.Release))
+        let p = s.session.tracks[2].sampler ?? Sampler { file: "" }
+        assert p.from == 72000 && p.to == 96000 && s.history.undo.len() == steps + 1 && s.undo_label() == "Undo Sample Points"
+        update(mut s, .Sampler(.Switch { track: 2, which: .Reverse }))
+        update(mut s, .Sampler(.Root { track: 2, root: 200.0 }))
+        let q = s.session.tracks[2].sampler ?? Sampler { file: "" }
+        assert q.reverse && q.root == 127.0 && root_text(q.root) == "G9" && root_text(60.25) == "C4 +25"
+    }
+}
+
+test "a project with a sampler opens again, and one whose file is gone says so" {
+    provide { std.sys.Host, Audio, SamplerBench } {
+        assert SamplerBench.prepare(engine_sizes()) == 0
+        let s = with_strokes("sampler-open-test")?
+        update(mut s, .Sampler(.OfClip))
+        s.session.clips = []
+        let text = write_project(project_of(s.session))
+        let t = State.new()
+        assert load(mut t, text, Project { dir: s.project.dir.clone() })? == 0 && t.sound_of(2).is_some()
+        std.sys.Fs.remove("${s.project.dir}/audio/strokes.wav")?
+        let u = State.new()
+        assert load(mut u, text, Project { dir: s.project.dir.clone() })? == 1 && u.sound_of(2).is_none()
+        assert u.session.tracks[2].sampler == s.session.tracks[2].sampler && page_says(mut u, 2, "missing")
+        // Saved as it is, it still names its file.
+        assert write_project(project_of(u.session)) == text
+    }
+}
+
+priv fn draw_the_sampler(s: State, mut v: ui.View<Msg>) { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_instrument(s, s.focus, 100.0, 100.0, mut v) } }
+
+/// Whether the instrument's page of a track says something.
+priv fn page_says(mut s: State, track: u64, text: str) -> bool {
+    s.focus = track
+    s.synth_page = .Sample
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_the_sampler)
+    sample_title(s, track).contains(text) && w.node_count() > 20
+}

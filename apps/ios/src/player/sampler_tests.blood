@@ -1,0 +1,136 @@
+/// A track's sampler in the real engine.
+namespace companion
+
+priv extern service SampleLab {
+    fn set_cores(cores: u32) = "daw_audio_set_cores"
+    fn bounced() -> i32 = "crimsound_test_bounced"
+    fn render(blocks: u32) -> f32 = "crimsound_test_render"
+    fn read(path: [u8], mut out: [f32]) -> i64 = "crimsound_test_read"
+    fn sine(path: [u8], hz: f32, frames: u32) -> i32 = "crimsound_test_sine"
+    fn allocations() -> u32 = "crimsound_test_allocations"
+}
+
+/// One key held for two beats at 120, from the start, over half a second of a tone recorded at C4.
+priv fn keyed(key: u32) -> daw.Session {
+    let s = daw.Session.new()
+    s.tracks = [daw.new_track(.Midi, 1, s.auxes.len())]
+    let notes: Vec<daw.Note> = [daw.Note { start: 0, len: 1920, pitch: key, velocity: 127 }]
+    s.midi_clips = [daw.MidiClip { track: 0, start: 0, len: 3840, notes }]
+    s.midi_clips[0].tidy()
+    daw.number_tracks(mut s)
+    s.limiter.on = false
+    s.tracks[0].sampler = .Some(daw.sampler_of("tone.wav", 24000))
+    s.tracks[0].synth = daw.sampler_params()
+    s.sources = [daw.Source { file: "tone.wav", frames: 24000 }]
+    s
+}
+
+priv fn played_by(path: str, s: daw.Session, ids: Vec<i32>) -> Vec<f32> needs { Engine, SampleLab } {
+    sync_engine(s, ids)
+    Engine.bounce_clear()
+    assert Engine.bounce_add(0, std.bytes.of_str(path)) == 0
+    assert Engine.bounce_start(daw.BounceSpec { from: 0, to: 60000, tail: daw.TAIL_NONE }) == 0
+    assert SampleLab.bounced() == 0
+    let out = Vec.filled<f32>(60000, 0.0)
+    assert SampleLab.read(std.bytes.of_str(path), mut out) > 0
+    out
+}
+
+/// How often the left channel goes up through zero, and the last frame that is not silent.
+priv fn waves(x: Vec<f32>) -> (u64, u64) {
+    let (ups, last) = (0u64, 0u64)
+    for i in 1..x.len() {
+        if x[i - 1] <= 0.0 && x[i] > 0.0 { ups += 1 }
+        if x[i].abs() > 0.001 { last = i }
+    }
+    (ups, last)
+}
+
+test "a key plays the sound, an octave up at twice the frequency for half as long" {
+    provide { std.sys.Host, Engine, SampleLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (tone, out) = ("${tmp.path()}/tone.wav", "${tmp.path()}/out.wav")
+        assert SampleLab.sine(std.bytes.of_str(tone), 480.0, 24000) == 0
+        let _ = Engine.init(daw.engine_sizes())
+        SampleLab.set_cores(1)
+        Engine.sources_clear()
+        let got = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str(tone), mut got) == 0 && got.frames == 24000
+        let (ups, end) = waves(played_by(out, keyed(60), [got.id]))
+        assert ups >= 239 && ups <= 241 && end > 23800 && end < 24100
+        let (high, short) = waves(played_by(out, keyed(72), [got.id]))
+        assert high >= 239 && high <= 241 && short > 11800 && short < 12100
+        // Round a loop it lasts as long as the key, at the same pitch.
+        let s = keyed(60)
+        s.tracks[0].sampler = .Some(daw.Sampler { loops: true, loop_from: 4800, loop_to: 14400, ..daw.sampler_of("tone.wav", 24000) })
+        let (looped, held) = waves(played_by(out, s, [got.id]))
+        assert held > 47000 && held < 52000 && looped > 470 && looped < 560
+        // Cut in two, C2 has the first half and C sharp the second, and other keys have nothing.
+        for (key, end) in [(36u32, 9600u64), (37, 14400)] {
+            let s = keyed(key)
+            s.tracks[0].sampler = .Some(daw.Sampler { shot: true, cuts: [0, 9600, 24000], ..daw.sampler_of("tone.wav", 24000) })
+            let (_, last) = waves(played_by(out, s, [got.id]))
+            assert last > end - 200 && last < end + 100
+        }
+        let s = keyed(60)
+        s.tracks[0].sampler = .Some(daw.Sampler { cuts: [0, 9600, 24000], ..daw.sampler_of("tone.wav", 24000) })
+        assert waves(played_by(out, s, [got.id])) == (0, 0)
+        // A file that is missing is silent, and so is a sampler once the sources have gone.
+        assert waves(played_by(out, keyed(60), [-1])) == (0, 0)
+        Engine.sources_clear()
+        assert Engine.source_load(std.bytes.of_str("${tmp.path()}/none.wav"), mut got) != 0
+    }
+}
+
+test "a sound is put in, changed and taken out while its track plays, and the audio thread allocates nothing" {
+    provide { std.sys.Host, Engine, SampleLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let _ = Engine.init(daw.engine_sizes())
+        SampleLab.set_cores(1)
+        Engine.sources_clear()
+        let ids: Vec<i32> = []
+        // The second is long enough to be streamed, and is read whole for the sampler.
+        for (name, frames) in [("a.wav", 24000u32), ("b.wav", 960000)] {
+            assert SampleLab.sine(std.bytes.of_str("${tmp.path()}/$name"), 480.0, frames) == 0
+            let got = daw.EngineClip {}
+            assert Engine.source_load(std.bytes.of_str("${tmp.path()}/$name"), mut got) == 0
+            ids.push(got.id)
+        }
+        let s = keyed(60)
+        s.sources = [daw.Source { file: "a.wav", frames: 24000 }, daw.Source { file: "b.wav", frames: 960000 }]
+        s.tracks[0].sampler = .None
+        sync_engine(s, ids)
+        Engine.seek(0)
+        assert Engine.play() == 0
+        let _ = SampleLab.render(4)
+        let before = SampleLab.allocations()
+        for round in 0..24u64 {
+            s.tracks[0].sampler = match round % 3 { 0 => .Some(daw.sampler_of("a.wav", 24000)), 1 => .Some(daw.Sampler { loops: true, ..daw.sampler_of("b.wav", 960000) }), _ => .None }
+            sync_sound(s, ids, 0)
+            Engine.seek(0)
+            let peak = SampleLab.render(6)
+            assert if round % 3 == 2 { peak < 0.00001 } else { peak > 0.05 }
+        }
+        assert SampleLab.allocations() == before
+        // The sources go while it sounds.
+        s.tracks[0].sampler = .Some(daw.sampler_of("b.wav", 960000))
+        sync_sound(s, ids, 0)
+        Engine.seek(0)
+        assert SampleLab.render(3) > 0.05
+        Engine.sources_clear()
+        let _ = SampleLab.render(3)
+        assert SampleLab.render(1) < 0.00001
+        Engine.stop()
+    }
+}
+
+test "a sampler whose file is missing opens, and the app says so" {
+    let s = keyed(60)
+    let p = Player {}
+    p.open(daw.read_project(daw.write_project(daw.project_of(s)))?, "/nowhere")
+    assert p.session.tracks[0].sampler.is_some() && p.session.sources.len() == 1 && p.ids == [-1]
+    p.reading[0] = .Unreadable
+    assert unreadable_files(p.count(.Unreadable)) != ""
+}

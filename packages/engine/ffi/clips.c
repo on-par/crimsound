@@ -18,6 +18,7 @@
 // Longer files are streamed. Ten seconds of stereo take 3.7 MB, not much more than what is read ahead of
 // a stream anyway, so nothing is gained by streaming less, and drum hits and loops never touch the disk.
 #define MOST_IN_MEMORY (10ull * DAW_SAMPLE_RATE)
+#define MOST_WHOLE (60ull * DAW_SAMPLE_RATE) // the longest sound for a sampler: 23 MB in stereo
 #define AHEAD (2ull * DAW_SAMPLE_RATE) // what is read ahead of the playhead
 #define HEAD 8192u // what has to be there before playback starts, jumps or gets new regions
 #define MOST_HEADS 512u // pages kept for the beginnings of regions far from the playhead
@@ -26,6 +27,7 @@
 typedef struct {
     float *samples; // interleaved, or
     Stream *stream;
+    float *whole; // all that the stream has, once a sampler plays it
     uint64_t frames; // 0 while the place is free
     uint32_t channels;
 } Source;
@@ -145,7 +147,7 @@ static int32_t add(Source source, uint64_t start, DawClip *out) {
 }
 
 int32_t clips_add(uint64_t start, float *samples, uint64_t frames, uint32_t channels, DawClip *out) {
-    return add((Source){samples, NULL, frames, channels}, start, out);
+    return add((Source){.samples = samples, .frames = frames, .channels = channels}, start, out);
 }
 
 // What the streams under a stretch of the timeline have to have read, `due` frames from now. With `out`
@@ -269,6 +271,7 @@ void clips_poll(void) {
 
 static void free_source(Source *s) {
     free(s->samples);
+    free(s->whole);
     stream_free(s->stream);
 }
 
@@ -279,6 +282,7 @@ void daw_audio_sources_clear(void) {
     stream_hold();
     for (int t = 0; t < PLAYERS; t++) retire(atomic_exchange(&players[t].live, NULL));
     stream_release();
+    midi_drop_sounds();
     bool quiet = engine_wait_quiescent();
     if (!quiet) {
         daw_log("warn", "sources.clear", DAW_ERR_BUSY, "the renderer may still read them: they are kept until the next time");
@@ -288,6 +292,41 @@ void daw_audio_sources_clear(void) {
         free_source(&sources[s]);
         sources[s] = (Source){0};
     }
+}
+
+const float *clips_whole(int32_t id, uint64_t *frames, uint32_t *channels) {
+    if (id < 0 || id >= MAX_SOURCES || !sources[id].frames) {
+        daw_log("warn", "source.whole", DAW_ERR_LIMIT, "no such source");
+        return NULL;
+    }
+    Source *s = &sources[id];
+    *frames = s->frames;
+    *channels = s->channels;
+    if (s->samples) return s->samples;
+    if (s->whole) return s->whole;
+    if (s->frames > MOST_WHOLE) {
+        daw_log("warn", "source.whole", DAW_ERR_LIMIT, "too long for a sampler, which takes a minute");
+        return NULL;
+    }
+    (void)stream_offline_error();
+    float *all = malloc(s->frames * s->channels * sizeof *all);
+    if (!all) {
+        daw_log("error", "source.whole", DAW_ERR_NO_MEMORY, "no room for a sampler's sound");
+        return NULL;
+    }
+    for (uint64_t at = 0; at < s->frames;) {
+        uint32_t n = s->frames - at < CHUNK ? (uint32_t)(s->frames - at) : CHUNK;
+        const float *in = stream_frames(s->stream, at, &n, true);
+        int32_t error = stream_offline_error();
+        if (!in || error) {
+            free(all);
+            daw_log("error", "source.whole", error, "a sampler's sound could not be read");
+            return NULL;
+        }
+        memcpy(all + at * s->channels, in, (size_t)n * s->channels * sizeof *all);
+        at += n;
+    }
+    return s->whole = all;
 }
 
 // Only for shutdown, once nothing renders any more.
@@ -438,6 +477,21 @@ int32_t daw_audio_source_outline(int32_t id, uint64_t from, uint32_t step, float
             float *bin = &out[(done + f) / step], x = fmaxf(fabsf(l[f]), fabsf(r[f]));
             if (x > *bin) *bin = x;
         }
+        done += n;
+    }
+    return stream_offline_error();
+}
+
+int32_t daw_audio_source_mono(int32_t id, uint64_t from, float *out, size_t count) {
+    if (id < 0 || id >= MAX_SOURCES || from > sources[id].frames) return DAW_ERR_LIMIT;
+    (void)stream_offline_error();
+    memset(out, 0, count * sizeof *out);
+    float halves[CHUNK];
+    for (uint32_t f = 0; f < CHUNK; f++) halves[f] = 0.5f;
+    uint64_t frames = count < sources[id].frames - from ? count : sources[id].frames - from;
+    for (uint64_t done = 0; done < frames;) {
+        uint32_t n = frames - done < CHUNK ? (uint32_t)(frames - done) : CHUNK;
+        add_source(&sources[id], from + done, halves, true, out + done, out + done, n);
         done += n;
     }
     return stream_offline_error();

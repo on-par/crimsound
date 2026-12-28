@@ -1,0 +1,67 @@
+/// A track's sampler: which file of the project's audio its synth plays, and how. The sound itself is a `Source`, as that of a clip
+/// is, so it is copied, saved and missed in the same way.
+namespace daw
+
+/// All points are in frames of the file. `cuts` are where its slices begin, in order, and the last one's end: none is one sound over
+/// all keys. `root` is the key it was recorded at, with cents behind the point.
+@derive(Eq, std.Json)
+pub struct Sampler { file: str, from: u64 = 0, to: u64 = 0, loop_from: u64 = 0, loop_to: u64 = 0, loops: bool = false, reverse: bool = false, shot: bool = false, root: f32 = 60.0, cuts: Vec<u64> = [] }
+
+/// One that plays all of a file.
+pub fn sampler_of(file: str, frames: u64) -> Sampler { Sampler { file: file.clone(), to: frames, loop_to: frames } }
+
+/// Whether it can be used as it is in a file that somebody may have changed by hand.
+pub fn Sampler.valid(p: Sampler) -> bool {
+    if p.file == "" || p.file.contains("/") || !std.f32.is_finite(p.root) || p.root < 0.0 || p.root > 127.0 { return false }
+    if p.from > p.to || p.to > MAX_FRAMES || p.loop_from > p.loop_to || p.loop_to > MAX_FRAMES { return false }
+    if p.cuts.len() == 1 || p.cuts.len() > MAX_SLICES + 1 { return false }
+    for i in 0..p.cuts.len() { if p.cuts[i] > std.u32.MAX.to_u64() || (i > 0 && p.cuts[i] <= p.cuts[i - 1]) { return false } }
+    true
+}
+
+/// For the synth.
+pub fn Sampler.sound(p: Sampler) -> OwnSound {
+    let cuts: [u32; 65] = [0; 65]
+    let n = std.num.min(p.cuts.len(), MAX_SLICES + 1)
+    for i in 0..n { cuts[i] = p.cuts[i].to_u32() }
+    let span = SampleSpan { from: p.from, to: p.to, loop_from: p.loop_from, loop_to: p.loop_to, root: p.root, loops: p.loops, reverse: p.reverse }
+    OwnSound { span, shot: p.shot, slices: if n > 1 { (n - 1).to_u32() } else { 0 }, cuts }
+}
+
+/// The tracks that play a file in their sampler.
+pub fn Session.sampled_by(s: Session, file: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.tracks.len() { if s.tracks[i].sampler is .Some(p) { if p.file == file { out.push(i) } } }
+    out
+}
+
+/// Cuts from its beginning to its end at a grid: every `frames`, as many as there are keys for.
+pub fn Sampler.cut_evenly(p: Sampler, frames: f64) -> Vec<u64> {
+    if !(frames >= LEAST_LOOP.to_f64()) || p.to <= p.from { return [] }
+    let out = [p.from]
+    for i in 1..MAX_SLICES + 1 {
+        let at = p.from + std.f64.round(i.to_f64() * frames).to_u64()
+        // What is left over is no slice of its own if it is only a few frames.
+        if at + LEAST_LOOP >= p.to { break }
+        out.push(at)
+    }
+    if out.len() <= MAX_SLICES { out.push(p.to) }
+    out
+}
+
+/// A clip that plays the slices one after the other, as long as they were, in the song's tempo from tick `start` on.
+pub fn Session.slices_clip(s: Session, track: u64, start: u64) -> Option<MidiClip> {
+    let .Some(p) = s.tracks[track].sampler else { return .None }
+    if p.cuts.len() < 2 { return .None }
+    let first = s.frames_of(start)
+    let notes: Vec<Note> = []
+    let last = start
+    for i in 0..p.cuts.len() - 1 {
+        let (a, b) = (s.ticks_at(first + p.cuts[i] - p.cuts[0]), s.ticks_at(first + p.cuts[i + 1] - p.cuts[0]))
+        last = std.num.max(b, a + 1)
+        notes.push(Note { start: a - start, len: last - a, pitch: FIRST_SLICE + i.to_u32(), velocity: 127 })
+    }
+    let c = MidiClip { track, start, len: last - start, notes }
+    c.tidy()
+    .Some(c)
+}

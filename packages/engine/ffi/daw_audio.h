@@ -3,6 +3,7 @@
 // Every call is made from the UI thread. A non-zero int32_t result is an OSStatus or a DAW_ERR_*.
 #pragma once
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #define DAW_SAMPLE_RATE 48000
@@ -324,6 +325,8 @@ int32_t daw_audio_source_measure(int32_t id, uint64_t from, uint64_t frames, flo
 // Writes the highest sample of every `step` frames of a source from `from` on, of all its channels, as often as `count` says.
 // It may take a while.
 int32_t daw_audio_source_outline(int32_t id, uint64_t from, uint32_t step, float *out, size_t count);
+// The samples of a source from `from` on, its two channels as one, with silence after its end.
+int32_t daw_audio_source_mono(int32_t id, uint64_t from, float *out, size_t count);
 // Writes what regions sound like together from `from` to `to` as a float WAV with one or two channels. The transport
 // goes on meanwhile. What was written of a file that failed is removed again.
 int32_t daw_audio_regions_write(const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count, uint64_t from, uint64_t to, uint32_t channels, const uint8_t *path, size_t path_len);
@@ -332,6 +335,17 @@ int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t 
 
 int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);
 void daw_midi_set_synth(uint32_t track, const void *params);
+// How a track's synth plays a sound of your own: `OwnSound` in packages/dsp/sampler.blood, with the same fields.
+typedef struct {
+    uint64_t from, to, loop_from, loop_to;
+    float root;
+    bool loops, reverse;
+    uint64_t channels;
+    bool shot;
+    uint32_t slices, cuts[65];
+} DawOwnSound;
+// `source` is what daw_audio_source_load gave, or below 0 for none. The channels are those of the source.
+int32_t daw_midi_set_own_sound(uint32_t track, const DawOwnSound *own, int32_t source);
 // What happens to a track's notes before its instrument. `scale` has a bit per note of the octave from C in the song's key.
 void daw_midi_set_note_fx(uint32_t track, const void *params, uint32_t scale);
 // Replaces a track's notes and controllers, each sorted by time.

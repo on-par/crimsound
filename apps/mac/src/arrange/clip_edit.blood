@@ -374,7 +374,7 @@ pub fn lane_pointer(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys
         }
         .Up => {
             match std.mem.replace(mut s.drag, .Nothing) {
-                .Clip { clip, moved, .. } => if moved { refit_clips(mut s) } else { select_clip(mut s, .Some(clip)) }
+                .Clip { clip, moved, copy, grip, .. } => if moved { if copy || grip != .Body || !drop_in_sampler(mut s, clip, track, p) { refit_clips(mut s) } } else { select_clip(mut s, .Some(clip)) }
                 .Pin { clip, pin, to, moved, .. } => if moved { drop_marker(mut s, clip, pin, to) }
                 .Clear { from, .. } => seek(mut s, from)
                 _ => {}
@@ -384,6 +384,18 @@ pub fn lane_pointer(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys
             s.arrange.kept.clear()
         }
     }
+}
+
+/// An audio clip that is let go over a MIDI track becomes the sound of its sampler, and stays where it was.
+priv fn drop_in_sampler(mut s: State, clip: ClipRef, track: u64, p: Pointer) -> bool needs { Audio, std.sys.Stdio } {
+    let .Audio { ix } = clip else { return false }
+    let .Track { ix: onto, .. } = s.row_at(s.track_top(track) + p.y) else { return false }
+    if s.arrange.held.len() != 1 || onto >= s.session.tracks.len() || !s.session.tracks[onto].is_midi() || s.session.hides(onto) { return false }
+    s.session.clips[ix].start = s.arrange.held[0].start
+    sync_regions(s, s.session.clips[ix].track)
+    s.history.label = "Sampler"
+    let _ = sample_clip(mut s, ix, .Some(onto))
+    true
 }
 
 priv fn lane_down(mut s: State, track: u64, p: Pointer) needs { Audio, std.sys.Stdio } {

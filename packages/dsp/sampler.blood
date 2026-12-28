@@ -15,15 +15,30 @@ pub struct SampleHead { at: f64 = 0.0, round: bool = false }
 /// The synth's wave that plays a sound of your own. Its unison does not count then.
 pub const OWN_SOUND: u32 = 13
 
+/// The key of the first slice, and how many there can be: up to the highest key.
+pub const FIRST_SLICE: u32 = 36
+pub const MAX_SLICES: u64 = 64
+
 /// How a synth plays one: which part, how many channels it has, interleaved, and with `shot` to its end, whenever the key is let go.
+/// Cut into `slices`, it has one on each key from `FIRST_SLICE` on, as it was recorded: from one of the `cuts` to the next.
 @repr(C) @derive(Copy, Eq)
-pub struct OwnSound { span: SampleSpan = SampleSpan {}, channels: u64 = 1, shot: bool = false }
+pub struct OwnSound { span: SampleSpan = SampleSpan {}, channels: u64 = 1, shot: bool = false, slices: u32 = 0, cuts: [u32; 65] = [0; 65] }
 
 /// Fitted to so many samples of all channels together. A loop would never come to its end, so it is held.
 pub fn OwnSound.within(o: OwnSound, samples: u64) -> OwnSound {
     let channels = std.num.clamp(o.channels, 1, 2)
     let span = o.span.within(samples / channels)
-    OwnSound { span, channels, shot: o.shot && !span.loops }
+    let slices = std.num.min(o.slices, MAX_SLICES.to_u32())
+    OwnSound { span, channels, shot: o.shot && (slices > 0 || !span.loops), slices, ..o }
+}
+
+/// What a key plays of a sound with so many `frames`: the span, and how fast. A key without a slice has none.
+pub fn OwnSound.for_key(o: OwnSound, key: u32, pitch: f32, frames: u64) -> (SampleSpan, f64) {
+    if o.slices == 0 { return (o.span, o.span.speed(pitch)) }
+    if key < FIRST_SLICE || key - FIRST_SLICE >= o.slices { return (SampleSpan {}, 1.0) }
+    let i = (key - FIRST_SLICE).to_u64()
+    let s = SampleSpan { from: o.cuts[i].to_u64(), to: o.cuts[i + 1].to_u64(), root: key.to_f32(), reverse: o.span.reverse }.within(frames)
+    (s, s.speed(pitch))
 }
 
 /// The settings a new sampler begins with, which leave the sound as it is.

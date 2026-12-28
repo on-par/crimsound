@@ -208,6 +208,14 @@ Right-click, two-finger click or Control-click a header or a strip in the mixer 
 
 The number in a track's header is on the track's colour. Click it, or the colour beside the name of a track or group in the inspector, to choose another one. With several tracks selected they all get it. The colour stays with the track wherever it moves, is saved with the project, and shows on the iPhone too.
 
+### Freezing and bouncing
+
+**Track > Freeze Track** renders a track with its instrument, rack and plugins into a file in the project's folder, and plays that instead. Its plugins are let go of, which frees the processor and memory they took. Volume, pan, mute, sends and their automation work as before. A frozen track has a snowflake in its header: click it, or choose the command again, to unfreeze, and its clips, plugins and settings are as they were. Changing any of them on a frozen track asks to unfreeze it first. After a tempo change, and if a file is missing, it is made again as soon as the song stops. A sidechain in a frozen track stays as it was when it was frozen. The iPhone plays the file, so it also has what plugins do.
+
+**Track > Bounce in Place...** (Opt+B) makes a new audio track of the selected clips, or of the whole track if none is selected, with or without rack and plugins. The new track gets the volume, pan and sends of the old one, whose clips are muted, removed or kept, as you choose. Echoes and reverb ring out in both.
+
+Both show how far they are, with a button to cancel. Nothing can play or be changed meanwhile.
+
 ### Groups
 
 **Track > Group Tracks** (Cmd+G) puts the selected tracks, audio and MIDI alike, into a group with a strip of its own: fader, pan, mute, solo, meter, rack, plugins, sends and automation. Compress the group and you compress the sum of its tracks, while each keeps its own notes, clips and effects.
@@ -355,7 +363,7 @@ A tempo jumps, or it glides there from the change before, evenly in time: **Tran
 
 **View > Tempo Lane** (T) shows the tempo as a line above the tracks. A click adds a change there, a drag moves it, a double click or Delete takes it away. An Option-click on a point lets the tempo glide there or jump again, and so does its right-click menu. Shift lets go of the grid and of whole beats per minute. The first point is the tempo the project begins with, and only goes up and down.
 
-The project format is at version 25. A project says the lowest version that has all it holds: 25 with warp markers or a clip that is stretched the second way, 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 26. A project says the lowest version that has all it holds: 26 with a frozen track, 25 with warp markers or a clip that is stretched the second way, 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Time signatures
 

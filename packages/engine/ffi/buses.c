@@ -364,6 +364,10 @@ static void work_track(void *ctx, uint32_t job) {
     run_rack(plan, t, c, autos, l, r, n);
     if (plan->taps[t]) keep_key(plan, t, c, autos, l, r, n);
     line_run(&pad_lines[t], plan->pads[t], l, r, n);
+    if (m->taps && m->taps->early_l[t]) {
+        memcpy(m->taps->early_l[t], l, n * sizeof *l);
+        memcpy(m->taps->early_r[t], r, n * sizeof *r);
+    }
     scale_ramped(r, &(float){b->cur_open}, m->heard.open[t], n);
     scale_ramped(l, &b->cur_open, m->heard.open[t], n);
 }
@@ -479,7 +483,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
         for (uint32_t k = 0; k < s->tracks; k++) {
             const uint32_t t = next[k];
             const PluginTime now = time_behind(c, 0, autos_of(t));
-            midi_collect(t, &now, GET(buses[t].mute) && !(plan->taps[t] & TAP_PRE), n);
+            midi_collect(t, &now, GET(buses[t].mute) && !(plan->taps[t] & TAP_PRE) && !(taps && taps->early_l[t]), n);
         }
         work_strips(&m, next, s->tracks, work_track);
         for (uint32_t k = 0; k < s->tracks; k++) mix_track(&m, *next++);

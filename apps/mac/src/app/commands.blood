@@ -9,6 +9,7 @@ pub enum Act {
     About, Settings
     New, Open, Save, SaveAs, Revert, Import, Vocal, Export, ExportMidi
     Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Markers, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
+    Freeze, BounceInPlace
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mix, Before, Mute, Solo, Arm, Automation, Takes
     Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, GlideTempo, RemoveTempo, AddSignature, RemoveSignature, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, TempoLane, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
@@ -20,7 +21,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 92] = [
+pub const COMMANDS: [Command; 94] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -61,6 +62,8 @@ pub const COMMANDS: [Command; 92] = [
     Command { act: .TrackUp, id: "track-up", title: "Move Track Up", menu: "Track" }
     Command { act: .TrackDown, id: "track-down", title: "Move Track Down", menu: "Track" }
     Command { act: .DeleteTrack, id: "delete-track", title: "Delete Track", menu: "Track" }
+    Command { act: .Freeze, id: "freeze", title: "Freeze Track", menu: "Track", rule: true }
+    Command { act: .BounceInPlace, id: "bounce-in-place", title: "Bounce in Place...", menu: "Track", key: "opt+b" }
     Command { act: .Group, id: "group-tracks", title: "Group Tracks", menu: "Track", key: "cmd+g", rule: true }
     Command { act: .Ungroup, id: "ungroup-tracks", title: "Ungroup Tracks", menu: "Track", key: "cmd+shift+g" }
     Command { act: .Fold, id: "fold-group", title: "Fold Group", menu: "Track", key: "cmd+opt+g" }
@@ -246,7 +249,7 @@ pub fn choose_key(mut s: State, ix: u64, key: str) {
 // Doing it
 
 /// Whether a dialog is open, where keys are for its text fields and nothing else happens.
-pub fn State.in_dialog(s: State) -> bool { s.ask.is_some() || s.show_settings || s.menu.is_some() || s.picker.is_some() || s.targets.is_some() || s.export.open || s.export.midi.is_some() || !s.arrange.midi_files.is_empty() }
+pub fn State.in_dialog(s: State) -> bool { s.ask.is_some() || s.show_settings || s.menu.is_some() || s.picker.is_some() || s.targets.is_some() || s.export.open || s.freeze.panel.is_some() || s.export.midi.is_some() || !s.arrange.midi_files.is_empty() }
 
 /// Whether a command does anything now. What is off is grey in the menu.
 pub fn State.can(s: State, act: Act) -> bool {
@@ -287,6 +290,8 @@ pub fn State.applies(s: State, act: Act) -> bool {
         }
         .Fold => s.session.tracks[s.selected_track].group.is_some()
         .DuplicateTrack => !recording && s.session.tracks.len() < MAX_TRACKS && s.arrange.beside.is_empty() && s.group_shown().is_none()
+        .Freeze => !recording && s.group_shown().is_none()
+        .BounceInPlace => !recording && s.session.tracks.len() < MAX_TRACKS
         .AddAudio | .AddMidi => !recording && s.session.tracks.len() < MAX_TRACKS
         .Arm | .Cycle | .AddTempo | .AddSignature => !recording
         .Talk => !recording
@@ -308,6 +313,7 @@ pub fn State.ticked(s: State, act: Act) -> bool {
         .StripSilence => s.arrange.silence.open
         .Markers => s.arrange.markers.shown
         .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes, .Before => s.hears_before()
+        .Freeze => t.frozen != ""
         .Cycle => s.session.loop_on, .Click => s.session.metronome, .CountIn => s.session.count_in, .Compare => s.compare.on, .Typing => s.typing
         .Inspector => s.show_inspector, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .TempoLane => s.arrange.tempo.open, .Diagnostics => s.show_hud
         .GlideTempo => if s.session.tempo_mark(s.ticks_at(s.engine.position)) is .Some(i) { s.session.tempos[i].ramp } else { false }
@@ -326,6 +332,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .RenameClip => .Arrange(.BeginClipName), .MuteClip => .Arrange(.MuteClips), .Reverse => .Arrange(.Reverse), .Normalize => .Arrange(.Normalize { db: -1.0, loudness: false }), .StripSilence => .Arrange(.ShowSilence { open: !s.arrange.silence.open }), .Consolidate => .Arrange(.Consolidate)
         .SelectAll => .SelectAllNotes, .Quantize => if s.edits_notes() { .Roll(.Quantize) } else { .Arrange(.QuantizeAudio { grid: 0 }) }, .MuteNotes => .Roll(.MuteNotes)
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)
+        .Freeze => .Freeze(.Toggle { track }), .BounceInPlace => .Freeze(.OpenBounce { track: .None })
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })
         .Mute => .Tracks(.MuteChosen), .Solo => .Tracks(.SoloChosen), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track: s.strip_shown() }), .Takes => .Tracks(.ToggleTakes { track })

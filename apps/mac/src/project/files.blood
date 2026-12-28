@@ -37,6 +37,8 @@ pub enum Ask {
     /// `lock` keeps other instances off the folder while the user thinks.
     Recover { dir: str, name: str, lock: i32 }
     Notice { title: str, text: str }
+    /// Something of a frozen track was to be changed.
+    Frozen { uid: u64, name: str }
 }
 
 @derive(Copy)
@@ -192,7 +194,7 @@ priv fn audio_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Audio of the session's own folder that it knows nothing of: a take that a crash cut off.
-priv fn strays(s: State) -> Vec<str> needs { std.sys.Fs } { [f.clone() for f in audio_in(s.project.dir) if s.session.source_named(f).is_none() && copied_from(f).is_none()] }
+priv fn strays(s: State) -> Vec<str> needs { std.sys.Fs } { [f.clone() for f in audio_in(s.project.dir) if s.session.source_named(f).is_none() && copied_from(f).is_none() && !is_frozen_file(f)] }
 
 /// Puts such takes on a track of their own, one after the other. Returns how many.
 priv fn adopt_strays(mut s: State) -> u64 needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -321,6 +323,9 @@ pub fn answer(mut s: State, reply: Reply) needs { Audio, std.sys.Fs, std.sys.Std
     let .Some(ask) = std.mem.take(mut s.ask) else { return }
     match ask {
         .Notice { .. } => {}
+        .Frozen { uid, .. } => if reply is .Yes {
+            if s.session.bus_of(uid) is .Some(track) { unfreeze(mut s, [track]); s.history.label = "Unfreeze Track"; commit(mut s) }
+        }
         .Unsaved { then } => match reply {
             .Yes => {
                 s.after_save = .Some(then)
@@ -379,7 +384,7 @@ priv fn settle_in(mut s: State, missing: u64, title: str) needs { Audio, std.sys
 
 priv fn silent_inserts(s: State) -> u64 {
     let n: u64 = 0
-    for bus in s.buses() { for x in s.strip(bus).inserts { if x.status != 0 && x.status != PLUGIN_LOADING { n += 1 } } }
+    for bus in s.buses() { for x in s.strip(bus).inserts { if x.status != 0 && x.status != PLUGIN_LOADING && x.status != PLUGIN_RESTS { n += 1 } } }
     n
 }
 
@@ -567,7 +572,7 @@ priv fn save_as(mut s: State, dir: str) needs { Audio, std.sys.Fs, std.sys.Stdio
         for x in s.session.sources { for f in [x.file.clone(), recording_of(x.file)] { if !files.contains(f) { files.push(f.clone()) } } }
         for file in files {
             let from = s.audio_path(file)
-            if std.sys.Fs.exists(from)? { let _ = std.sys.Fs.copy_file_with(from, "$build/audio/$file", std.sys.CopyOptions {})? } else if copied_from(file).is_none() { missing += 1 }
+            if std.sys.Fs.exists(from)? { let _ = std.sys.Fs.copy_file_with(from, "$build/audio/$file", std.sys.CopyOptions {})? } else if copied_from(file).is_none() && !is_frozen_file(file) { missing += 1 }
         }
         std.sys.Fs.write_durable("$build/project.json", std.bytes.of_str(text), .Ordered)?
         if std.sys.Fs.exists(dir)? {

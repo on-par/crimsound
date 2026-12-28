@@ -10,8 +10,8 @@ pub enum Act {
     New, Open, Save, SaveAs, Revert, Import, Vocal, Export, ExportMidi
     Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Delete, SelectAll, Quantize, MuteNotes
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
-    Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, RemoveTempo, AddSignature, RemoveSignature, Typing, Panic, Compose, Talk
-    Inspector, Rack, Mixer, Roll, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
+    Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, GlideTempo, RemoveTempo, AddSignature, RemoveSignature, Typing, Panic, Compose, Talk
+    Inspector, Rack, Mixer, Roll, TempoLane, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
     Pointer, Scissors, Fade, Pencil
     NudgeLeft, NudgeRight, NudgeUp, NudgeDown, BarLeft, BarRight, OctaveUp, OctaveDown
 }
@@ -20,7 +20,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 81] = [
+pub const COMMANDS: [Command; 83] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -71,6 +71,7 @@ pub const COMMANDS: [Command; 81] = [
     Command { act: .CountIn, id: "count-in", title: "Count-In", menu: "Transport" }
     Command { act: .Compare, id: "compare", title: "Hear the Reference Song", menu: "Transport", key: "b" }
     Command { act: .AddTempo, id: "add-tempo", title: "Add Tempo Change at Playhead", menu: "Transport", rule: true }
+    Command { act: .GlideTempo, id: "glide-tempo", title: "Glide to Tempo Change", menu: "Transport" }
     Command { act: .RemoveTempo, id: "remove-tempo", title: "Remove Tempo Change", menu: "Transport" }
     Command { act: .AddSignature, id: "add-signature", title: "Add Time Signature Change at Playhead", menu: "Transport" }
     Command { act: .RemoveSignature, id: "remove-signature", title: "Remove Time Signature Change", menu: "Transport" }
@@ -82,6 +83,7 @@ pub const COMMANDS: [Command; 81] = [
     Command { act: .Rack, id: "rack", title: "FX Rack", menu: "View", key: "e" }
     Command { act: .Mixer, id: "mixer", title: "Mixer", menu: "View", key: "x" }
     Command { act: .Roll, id: "piano-roll", title: "Piano Roll", menu: "View", key: "p" }
+    Command { act: .TempoLane, id: "tempo-lane", title: "Tempo Lane", menu: "View", key: "t" }
     Command { act: .ZoomIn, id: "zoom-in", title: "Zoom In", menu: "View", key: "cmd+right", rule: true }
     Command { act: .ZoomOut, id: "zoom-out", title: "Zoom Out", menu: "View", key: "cmd+left" }
     Command { act: .ZoomFit, id: "zoom-fit", title: "Zoom to Fit", menu: "View", key: "z" }
@@ -273,7 +275,7 @@ pub fn State.applies(s: State, act: Act) -> bool {
         .Arm | .Cycle | .AddTempo | .AddSignature => !recording
         .Talk => !recording
         .Compare => s.session.reference.is_some()
-        .RemoveTempo => !recording && s.session.tempo_mark(s.ticks_at(s.engine.position)).is_some()
+        .GlideTempo | .RemoveTempo => !recording && s.session.tempo_mark(s.ticks_at(s.engine.position)).is_some()
         .RemoveSignature => !recording && s.session.signature_mark(s.session.bar_of(s.ticks_at(s.engine.position))).is_some()
         _ => true
     }
@@ -285,7 +287,8 @@ pub fn State.ticked(s: State, act: Act) -> bool {
     match act {
         .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes
         .Cycle => s.session.loop_on, .Click => s.session.metronome, .CountIn => s.session.count_in, .Compare => s.compare.on, .Typing => s.typing
-        .Inspector => s.show_inspector, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .Diagnostics => s.show_hud
+        .Inspector => s.show_inspector, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .TempoLane => s.arrange.tempo.open, .Diagnostics => s.show_hud
+        .GlideTempo => if s.session.tempo_mark(s.ticks_at(s.engine.position)) is .Some(i) { s.session.tempos[i].ramp } else { false }
         _ => false
     }
 }
@@ -303,7 +306,8 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })
         .Mute => .Tracks(.MuteChosen), .Solo => .Tracks(.SoloChosen), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track: s.strip_shown() }), .Takes => .Tracks(.ToggleTakes { track })
-        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .AddSignature => .Transport(.AddSignature), .RemoveSignature => .Transport(.RemoveSignature), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
+        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .TempoLane => .Arrange(.ToggleTempoLane), .AddSignature => .Transport(.AddSignature), .RemoveSignature => .Transport(.RemoveSignature), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
+        .GlideTempo => .Arrange(.GlideTempo { at: if s.session.tempo_mark(s.ticks_at(s.engine.position)) is .Some(i) { s.session.tempos[i].at } else { 0 } })
         .Compose => .Compose(.Write), .Talk => .Compose(.Talk { by_key: true })
         .Inspector => .Panels(.ToggleInspector), .Rack => .Panels(.ToggleRack), .Mixer => .Panels(.ToggleMixer), .Roll => .Roll(.Toggle), .Diagnostics => .Panels(.ToggleHud), .ResetPanes => .Panels(.ResetPanes)
         .ZoomIn => .Arrange(.Zoom { factor: 1.25 }), .ZoomOut => .Arrange(.Zoom { factor: 0.8 }), .ZoomFit => .Arrange(.ZoomFit)

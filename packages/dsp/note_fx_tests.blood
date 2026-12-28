@@ -261,3 +261,40 @@ test "every setting has a range that it is pulled into, a number that finds it, 
     }
     assert count == 12
 }
+
+test "while the tempo glides or jumps, every step is heard once and near its line" {
+    // From 60 to 240 and back in two beats each, and at once a little before a line.
+    for glides in [true, false] {
+        for chunk in [64u64, 500, 512] {
+            let s = NoteFxState {}
+            let p = NoteFx { arp: ArpFx { on: true, mode: ARP_UP, rate: 11.0, span: 0.5 } }
+            let (beat, steps, frame) = (0.0f64, 0u64, 0u64)
+            let out: Vec<MidiEvent> = Vec.filled<MidiEvent>(768, MidiEvent { offset: 0, status: 0, a: 0, b: 0 })
+            while beat < 128.0 {
+                let bpm = bpm_on_the_way(beat, glides)
+                let keys: Vec<MidiEvent> = if frame == 0 { [MidiEvent { offset: 0, status: 0x90, a: 60, b: 100 }] } else { [] }
+                let count = note_fx(mut s, p, 0, beat, 2_880_000.0 / bpm, false, keys.view_of(), mut out, chunk)
+                // Where each frame of the stretch really is.
+                let at: Vec<f64> = []
+                for _ in 0..chunk { at.push(beat); beat += bpm_on_the_way(beat, glides) / 2_880_000.0 }
+                for i in 0..count {
+                    if out[i].status != 0x90 { continue }
+                    // In frames. Over a jump at the faster tempo, which is the one that carries a step past its place.
+                    let off = (at[out[i].offset.to_u64()] - steps.to_f64() / 8.0).abs() * 2_880_000.0 / if glides { bpm } else { 240.0 }
+                    assert off < if glides { 8.0 } else { chunk.to_f64() }
+                    steps += 1
+                }
+                frame += chunk
+            }
+            // The last may still be to come.
+            let due = std.f64.ceil(beat * 8.0).to_u64()
+            assert steps == due || steps + 1 == due
+        }
+    }
+}
+
+priv fn bpm_on_the_way(beat: f64, glides: bool) -> f64 {
+    let x = beat / 4.0 - std.f64.floor(beat / 4.0)
+    if !glides { return if x < 0.499 { 60.0 } else { 240.0 } }
+    if x < 0.5 { 60.0 + 360.0 * x } else { 420.0 - 360.0 * x }
+}

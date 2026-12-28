@@ -2,18 +2,22 @@
 namespace companion
 
 priv extern service Clicks {
+    /// The beat, in quarter notes, and with `bpm` the tempo that the engine has at a frame.
+    fn beat(frame: u64) -> f64 = "crimsound_test_beat"
+    fn bpm(frame: u64) -> f64 = "crimsound_test_bpm"
     /// What the metronome adds from a frame on.
     fn clicks(from: u64, mut out: [f32]) = "crimsound_test_clicks"
 }
 
-/// Where clicks begin, and which of them are accented: those are higher, so they rise faster.
+/// Where clicks begin, and which of them are accented: those are higher, 1760 Hz and not 1175, so they swing down sooner.
+/// A click that begins between two samples is given by the one before it.
 priv fn clicks_in(wave: Vec<f32>) -> Vec<(u64, bool)> {
     let out: Vec<(u64, bool)> = []
     let quiet: u64 = 1000
     for i in 0..wave.len() {
         // One begins with a sample of silence.
         if wave[i] == 0.0 { quiet += 1; continue }
-        if quiet > 100 { out.push((i - 1, wave[i] > 0.066)) }
+        if quiet > 100 { out.push((i - 1, i + 17 < wave.len() && wave[i + 17] < 0.0)) }
         quiet = 0
     }
     out
@@ -36,5 +40,48 @@ test "the click counts three and then six, with its accents on one" {
         }
         // Nothing that makes no sense takes the place of what is there.
         assert Engine.set_tempos(daw.engine_tempos(s).view_of(), []) != 0
+    }
+}
+
+test "over ten minutes of gliding, the engine is where the session says" {
+    provide { std.sys.Host, Engine, Clicks } {
+        let s = daw.Session.new()
+        s.bpm = 80.0
+        // Up and down, and with a jump now and then, and one glide of over five minutes.
+        for k in 1..40u64 {
+            let at = k * 7 * 960 + if k > 20 { 700 * daw.PPQ } else { 0 }
+            assert s.set_tempo(at, 60.0 + (k * 37 % 160).to_f32())
+            s.set_ramp(at, k % 5 != 0)
+        }
+        assert Engine.set_tempos(daw.engine_tempos(s).view_of(), daw.engine_signatures(s).view_of()) == 0
+        assert s.frames_of(1500 * daw.PPQ) > 10 * 60 * 48_000
+        let tick: u64 = 0
+        while tick < 1500 * daw.PPQ {
+            let frame = s.frames_of(tick)
+            // How far off, in samples.
+            assert (Clicks.beat(frame) - s.ticks_exact(frame) / daw.PPQ.to_f64()).abs() * daw.beat_at_bpm(s.tempo_at(tick)) < 1.0
+            assert (Clicks.bpm(frame) - s.tempo_at(tick).to_f64()).abs() < 0.01
+            tick += 311
+        }
+    }
+}
+
+test "the click over a glide from 80 to 160 is where the maths says" {
+    provide { std.sys.Host, Engine, Clicks } {
+        let s = daw.Session.new()
+        s.bpm = 80.0
+        assert s.set_tempo(8 * daw.BAR_TICKS, 160.0)
+        s.set_ramp(8 * daw.BAR_TICKS, true)
+        assert Engine.set_tempos(daw.engine_tempos(s).view_of(), daw.engine_signatures(s).view_of()) == 0
+        let wave = Vec.filled<f32>(s.frames_of(10 * daw.BAR_TICKS), 0.0)
+        Clicks.clicks(0, mut wave)
+        let found = clicks_in(wave)
+        assert found.len() == 40
+        for k in 0..40u64 {
+            // 32 beats at a mean of 120 last 16 s, and the square of the tempo grows evenly with the beats.
+            let beat = k.to_f64()
+            let seconds = if k < 32 { beat * 120.0 / (80.0 + std.f64.sqrt(6400.0 + 19200.0 * beat / 32.0)) } else { 16.0 + (beat - 32.0) * 60.0 / 160.0 }
+            assert (found[k].0.to_f64() - seconds * 48_000.0).abs() <= 1.5 && found[k].1 == (k % 4 == 0)
+        }
     }
 }

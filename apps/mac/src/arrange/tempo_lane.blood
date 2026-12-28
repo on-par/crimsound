@@ -1,0 +1,233 @@
+/// The tempo as a line above the tracks, with a point for each change to add, drag and delete. A tempo glides evenly in
+/// time, so between two points the line is straight.
+namespace daw
+
+pub const TEMPO_H: f32 = 64.0
+priv const TEMPO_PAD: f32 = 9.0
+/// The least that the lane's height stands for, in beats per minute.
+priv const LEAST_SPAN: f32 = 40.0
+
+/// Points go by their tick, 0 for the tempo the project begins with. `bpm` and `marks` are from when a drag began.
+pub struct TempoLane { open: bool = false, chosen: Option<u64> = .None, bpm: f32 = 120.0, marks: Vec<TempoMark> = [] }
+
+pub fn State.tempo_lane_h(s: State) -> f32 { if s.arrange.tempo.open { TEMPO_H } else { 0.0 } }
+
+/// The lowest and the highest tempo the lane shows. A drag keeps them, or the point would run from the pointer.
+pub fn State.tempo_range(s: State) -> (f32, f32) {
+    if s.drag is .Tempo { low, high, .. } { return (low, high) }
+    let low = std.f32.max(std.f32.floor(s.session.slowest() / 10.0 - 1.0) * 10.0, BPM_MIN)
+    let high = std.f32.min(std.f32.max(std.f32.ceil(s.session.fastest() / 10.0 + 1.0) * 10.0, low + LEAST_SPAN), BPM_MAX)
+    (std.f32.min(low, high - LEAST_SPAN), high)
+}
+
+priv fn tempo_y(range: (f32, f32), bpm: f32) -> f32 { TEMPO_PAD + (range.1 - bpm) / (range.1 - range.0) * (TEMPO_H - 2.0 * TEMPO_PAD) }
+
+/// A tempo a project may have, in whole beats per minute or `fine`, in tenths.
+priv fn tempo_near(bpm: f32, fine: bool) -> f32 { std.f32.clamp(if fine { std.f32.round(bpm * 10.0) / 10.0 } else { std.f32.round(bpm) }, BPM_MIN, BPM_MAX) }
+
+/// The point within reach of a place in the lane, the last of them if there are several.
+pub fn State.tempo_point(s: State, x: f32, y: f32) -> Option<u64> {
+    let range = s.tempo_range()
+    let found: Option<u64> = .None
+    if (s.x_of(0) - x).abs() < 7.0 && (tempo_y(range, s.session.bpm) - y).abs() < 9.0 { found = .Some(0) }
+    for m in s.session.tempos { if (s.x_of(s.frames_of(m.at)) - x).abs() < 7.0 && (tempo_y(range, m.bpm) - y).abs() < 9.0 { found = .Some(m.at) } }
+    found
+}
+
+/// Gives the session another tempo map. Warped clips go along.
+priv fn put_tempos(mut s: State, bpm: f32, marks: Vec<TempoMark>) needs { Audio, std.sys.Stdio } {
+    let (was, old) = (s.session.bpm, s.session.tempos.clone())
+    if was == bpm && old == marks { return }
+    s.session.bpm = bpm
+    s.session.tempos = marks.clone()
+    warp_to_tempo(mut s, was, old)
+    sync_tempo(s)
+}
+
+/// A press on a point takes hold of it, a double click deletes it, and with Option the tempo glides there or jumps again.
+/// A press anywhere else adds one. Shift lets go of the grid and of whole beats per minute.
+pub fn tempo_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 {
+        s.drag = .Nothing
+        s.message = "Stop recording before changing the tempo"
+        return
+    }
+    match p.kind {
+        .Down => tempo_down(mut s, p)
+        .Move => tempo_move(mut s, p)
+        .Up => s.drag = .Nothing
+    }
+}
+
+priv fn tempo_down(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio } {
+    s.drag = .Nothing
+    s.point = .None
+    let (low, high) = s.tempo_range()
+    let hit = s.tempo_point(p.x, p.y)
+    let at = hit ?? if p.shift { s.ticks_at(s.frame_at(p.x)) } else { s.line_near(s.session.ticks_exact(s.frame_at(p.x))) }
+    s.arrange.tempo.chosen = .Some(at)
+    if hit.is_some() && p.clicks == 2 { let _ = delete_tempo_point(mut s); return }
+    if hit.is_some() && p.opt { glide_tempo(mut s, at); return }
+    if at > 0 && !s.session.tempos_at(at) {
+        let next = s.session.clone()
+        if !next.set_tempo(at, tempo_near(high - (p.y - TEMPO_PAD) / (TEMPO_H - 2.0 * TEMPO_PAD) * (high - low), p.shift)) { s.message = "$MAX_TEMPOS tempo changes is the limit"; return }
+        s.history.label = "Add Tempo Change"
+        put_tempos(mut s, next.bpm, next.tempos)
+    }
+    s.arrange.tempo.bpm = s.session.bpm
+    s.arrange.tempo.marks = s.session.tempos.clone()
+    s.drag = .Tempo { at, from_x: p.x, from_y: p.y, sideways: false, upright: false, low, high }
+    say_tempo(mut s, at)
+}
+
+priv fn tempo_move(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio } {
+    let .Tempo { at, from_x, from_y, sideways, upright, low, high } = s.drag else { return }
+    // Each way only once the pointer has clearly gone it, as with breakpoints.
+    let across = at > 0 && (sideways || (p.x - from_x).abs() > DRAG_START)
+    let up = upright || (p.y - from_y).abs() > DRAG_START
+    if !across && !up { return }
+    s.drag = .Tempo { at, from_x, from_y, sideways: across, upright: up, low, high }
+    let marks = s.arrange.tempo.marks.clone()
+    let bpm = s.arrange.tempo.bpm
+    let rise = if up { (from_y - p.y) / (TEMPO_H - 2.0 * TEMPO_PAD) * (high - low) } else { 0.0 }
+    if at == 0 {
+        s.history.label = "Tempo"
+        put_tempos(mut s, tempo_near(bpm + rise, p.shift), marks)
+        say_tempo(mut s, 0)
+        return
+    }
+    let ix: u64 = 0
+    while ix < marks.len() && marks[ix].at < at { ix += 1 }
+    if ix == marks.len() { return }
+    if up { marks[ix].bpm = tempo_near(marks[ix].bpm + rise, p.shift) }
+    if across {
+        let frame = std.f64.max(frames_over(bpm, s.arrange.tempo.marks.view_of(), at.to_f64()) + ((p.x - from_x) / s.arrange.pps).to_f64() * SAMPLE_RATE, 0.0)
+        let want = tick_reached(bpm, marks, ix, frame)
+        let least = if ix == 0 { 1 } else { marks[ix - 1].at + 1 }
+        let most = if ix + 1 < marks.len() { marks[ix + 1].at - 1 } else { MAX_BARS * BAR_TICKS }
+        marks[ix].at = std.num.clamp(if p.shift { std.f64.round(want).to_u64() } else { s.line_near(want) }, least, most)
+    }
+    s.history.label = "Move Tempo Change"
+    let to = marks[ix].at
+    put_tempos(mut s, bpm, marks)
+    s.arrange.tempo.chosen = .Some(to)
+    say_tempo(mut s, to)
+}
+
+/// The tick at which mark `ix` has to be to lie on a frame. That is not where the tick of that frame is now: until the mark
+/// comes the music goes on as before it, or glides towards it for longer.
+pub fn tick_reached(bpm: f32, marks: Vec<TempoMark>, ix: u64, frame: f64) -> f64 {
+    let (from, now) = if ix == 0 { (0u64, bpm) } else { (marks[ix - 1].at, marks[ix - 1].bpm) }
+    let before = frames_over(bpm, marks[0..ix], from.to_f64())
+    let mean = if marks[ix].ramp { (now + marks[ix].bpm) / 2.0 } else { now }
+    from.to_f64() + std.f64.max(frame - before, 0.0) / beat_at_bpm(mean) * PPQ.to_f64()
+}
+
+priv fn say_tempo(mut s: State, at: u64) { s.message = "${bpm_text(s.session.tempo_at(at))} BPM at ${s.bar_text(s.frames_of(at))}${if at > 0 { ". Option-click the point to glide there or jump" } else { "" }}" }
+
+/// Lets the tempo glide to the change at a tick, or jump again.
+pub fn glide_tempo(mut s: State, at: u64) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the tempo"; return }
+    let next = s.session.clone()
+    let on = false
+    for m in next.tempos { if m.at == at { on = !m.ramp } }
+    if !next.tempos_at(at) { s.message = "The tempo can glide only to a change of it"; return }
+    next.set_ramp(at, on)
+    s.history.label = if on { "Glide to Tempo" } else { "Jump to Tempo" }
+    put_tempos(mut s, next.bpm, next.tempos)
+    s.message = "The tempo ${if on { "glides" } else { "jumps" }} to ${bpm_text(s.session.tempo_at(at))} BPM at ${s.bar_text(s.frames_of(at))}"
+}
+
+pub fn drop_tempo(mut s: State, at: u64) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the tempo"; return }
+    s.history.label = "Remove Tempo Change"
+    let (bpm, marks) = (s.session.bpm, [m for m in s.session.tempos if m.at != at])
+    put_tempos(mut s, bpm, marks)
+}
+
+/// Deletes the point clicked last. False if that was not in this lane, so that the key means something else.
+pub fn delete_tempo_point(mut s: State) -> bool needs { Audio, std.sys.Stdio } {
+    let .Some(at) = s.arrange.tempo.chosen else { return false }
+    if !s.arrange.tempo.open { return false }
+    s.drag = .Nothing
+    if at == 0 { s.message = "The project's own tempo stays: drag it to change it" } else { drop_tempo(mut s, at) }
+    s.arrange.tempo.chosen = .None
+    true
+}
+
+/// What a right click on a point offers.
+pub fn State.tempo_rows(s: State, at: u64) -> Vec<MenuRow> {
+    let glides = false
+    for m in s.session.tempos { if m.at == at { glides = m.ramp } }
+    let off = at == 0 || s.engine.recording != 0
+    [MenuRow { text: "Glide from the Point Before", picked: glides, msg: .Arrange(.GlideTempo { at }), off }, MenuRow { text: "Remove Tempo Change", picked: false, msg: .Arrange(.DropTempo { at }), rule: true, off }]
+}
+
+pub fn draw_tempo_lane(s: State, mut v: ui.View<Msg>) {
+    let range = s.tempo_range()
+    v.row("tempo", ui.Box { h: .Fixed { pt: TEMPO_H } }) { mut v =>
+        let head = v.style(ui.Style { bg: .Some(rgb(0x15181d)), pad: ui.Insets { left: 14.0, right: 8.0 } })
+        v.row("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, align: .Center, style: head }) { mut v =>
+            fill(mut v, 0.0, TEMPO_H - 1.0, HEAD_W, 1.0, rgb(LINE))
+            v.text_box("name", "Tempo", .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+            write_at(mut v, "${bpm_text(range.1)}", HEAD_W - 74.0, TEMPO_PAD - 6.0, 40.0, 9.0, rgb(MUTED))
+            write_at(mut v, "${bpm_text(range.0)}", HEAD_W - 74.0, TEMPO_H - TEMPO_PAD - 7.0, 40.0, 9.0, rgb(MUTED))
+            small_chip(mut v, "close", "x", false, CRIMSON, 18.0, 18.0, .Arrange(.ToggleTempoLane))
+            tip(mut v, "Hide the tempo lane")
+        }
+        v.stack("lane", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(0x121418) }) }) { mut v =>
+            for b in bar_lines(s, 24.0) { fill(mut v, b.x, 0.0, 1.0, TEMPO_H, rgb(0x1e2128)) }
+            fill(mut v, 0.0, TEMPO_H - 1.0, s.arrange.lane_w, 1.0, rgb(LINE))
+            draw_tempo_line(s, range, mut v)
+            v.stack("points", ui.Box { h: .Fill }) { mut v =>
+                v.decorative()
+                draw_tempo_point(s, 0, s.session.bpm, range, mut v)
+                for m in s.session.tempos { draw_tempo_point(s, m.at, m.bpm, range, mut v) }
+            }
+            playhead(s, TEMPO_H, mut v)
+        }
+        v.on_input { move ev =>
+            if ev.kind is .Down { button, .. } && button == .Right && s.tempo_point(ev.x, ev.y) is .Some(at) { if right_click(ev, .TempoPoint { at }) is .Some(m) { return .Send(m) } }
+            if pointer_of(s, ev) is .Some(p) { .Send(.Arrange(.TempoLane { p })) } else { wheel_reply(ev, 0.0) }
+        }
+    }
+}
+
+priv fn draw_tempo_point(s: State, at: u64, bpm: f32, range: (f32, f32), mut v: ui.View<Msg>) {
+    let (x, y) = (s.x_of(s.frames_of(at)), tempo_y(range, bpm))
+    if x < -60.0 || x > s.arrange.lane_w + 5.0 { return }
+    fill(mut v, x - 4.5, y - 4.5, 9.0, 9.0, rgb(0x0a0b0d), 4.5)
+    fill(mut v, x - 3.5, y - 3.5, 7.0, 7.0, rgb(if s.arrange.tempo.chosen == .Some(at) { 0xffffff } else { AMBER }), 3.5)
+    write_at(mut v, bpm_text(bpm), x + 8.0, if y < TEMPO_H / 2.0 { y + 1.0 } else { y - 14.0 }, 50.0, 9.5, rgb(TEXT))
+}
+
+/// Straight from point to point where it glides, else level and then straight up or down.
+priv fn draw_tempo_line(s: State, range: (f32, f32), mut v: ui.View<Msg>) {
+    let corners: Vec<(f32, f32)> = [(s.x_of(0), tempo_y(range, s.session.bpm))]
+    for m in s.session.tempos {
+        let x = s.x_of(s.frames_of(m.at))
+        if !m.ramp { corners.push((x, corners[corners.len() - 1].1)) }
+        corners.push((x, tempo_y(range, m.bpm)))
+    }
+    corners.push((std.f32.max(s.arrange.lane_w, corners[corners.len() - 1].0) + 1.0, corners[corners.len() - 1].1))
+    v.row("line", ui.Box { h: .Fill }) { mut v =>
+        v.decorative()
+        for n in 0..tile_count(s, TILE_W) {
+            let left = n.to_f32() * TILE_W
+            let w = std.f32.min(TILE_W, s.arrange.lane_w - left)
+            v.canvas_static("tile$n", ui.Size { w, h: TEMPO_H }) { mut g =>
+                let line = ui.canvas.StrokeStyle { width: 1.5, ink: rgb(AMBER), caps: 1u32 }
+                let strokes: u64 = 0
+                for i in 1..corners.len() {
+                    let (a, b) = (corners[i - 1], corners[i])
+                    if b.0 < left || a.0 > left + w || strokes == MAX_STROKES { continue }
+                    let slope = if b.0 > a.0 { (b.1 - a.1) / (b.0 - a.0) } else { 0.0 }
+                    let (x0, x1) = (std.f32.max(a.0, left), std.f32.min(b.0, left + w))
+                    let (y0, y1) = (a.1 + slope * (x0 - a.0), if b.0 > a.0 { a.1 + slope * (x1 - a.0) } else { b.1 })
+                    g.line(ui.canvas.Pt.new(x0 - left, y0), ui.canvas.Pt.new(x1 - left, y1), line)
+                    strokes += 1
+                }
+            }
+        }
+    }
+}

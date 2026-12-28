@@ -93,6 +93,8 @@ pub struct NoteFxState {
     step: u64 = 0
     /// The tick after the last step's, or 0.
     past: u64 = 0
+    /// How far into the song steps have been looked for, in ticks, or 0. The tempo may have carried it further than that.
+    reach: f64 = 0.0
     /// Beats since the first key, while the song stands still.
     free: f64 = 0.0
 }
@@ -258,7 +260,8 @@ priv fn NoteFxState.next_step(s: NoteFxState, p: NoteFx, t: FxTime) -> (u64, u64
     let every = p.step_ticks()
     let here = (if t.beat >= 0.0 { t.beat } else { s.free }) * TICKS
     let per_tick = t.per_beat / TICKS
-    let k = std.f64.ceil(std.f64.max(here - 1.5 / per_tick, 0.0) / every.to_f64()).to_u64()
+    let from = if t.beat >= 0.0 && s.reach > 0.0 { std.f64.min(here, s.reach) } else { here }
+    let k = std.f64.ceil(std.f64.max(from - 1.5 / per_tick, 0.0) / every.to_f64()).to_u64()
     if k * every < s.past { k = (s.past - 1) / every + 1 }
     let off = std.f64.floor(((k * every).to_f64() - here) * per_tick + 0.501)
     (k * every, if off <= 0.0 { 0 } else if off > 1_000_000_000.0 { 1_000_000_000 } else { off.to_u64() })
@@ -379,11 +382,12 @@ pub fn note_fx(mut s: NoteFxState, p: NoteFx, scale: u32, beat: f64, per_beat: f
             send(mut out, mut count, e.offset.to_u64(), e.status.to_u32(), e.a.to_u32(), e.b.to_u32())
         }
         s.clock += n
+        s.reach = 0.0
         return count
     }
     let left = events.len()
     let rolling = beat >= 0.0
-    if rolling != s.rolling || let_go { s.past = 0; if !rolling { s.free = 0.0 } }
+    if rolling != s.rolling || let_go { s.past = 0; s.reach = 0.0; if !rolling { s.free = 0.0 } }
     s.rolling = rolling
     if let_go || !p.arp.hold { for i in 0..KEYS { if s.keys[i].latched { s.keys[i].on = false; s.keys[i].latched = false } } }
     if p.mode() != s.mode { s.turn(mut out, mut count, left, p, t) }
@@ -416,7 +420,7 @@ pub fn note_fx(mut s: NoteFxState, p: NoteFx, scale: u32, beat: f64, per_beat: f
         }
     }
     s.clock += n
-    if !rolling { s.free += n.to_f64() / t.per_beat }
+    if rolling { s.reach = (beat + n.to_f64() / t.per_beat) * TICKS } else { s.free += n.to_f64() / t.per_beat }
     if s.settling {
         let done = true
         for x in s.sounding { done = done && (!x.on || x.end == NEVER) }

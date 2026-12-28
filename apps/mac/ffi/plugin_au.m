@@ -217,6 +217,7 @@ static void move_params(AuPlugin *au, const PluginTime *now, uint32_t n) {
 
 static OSStatus au_render(Plugin *p, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n) {
     AuPlugin *au = (AuPlugin *)p;
+    if (au->stuck) return kAudioUnitErr_FormatNotSupported; // so the dry signal passes
     move_params(au, now, n);
     au->in = in;
     au->in_frames = n;
@@ -268,7 +269,7 @@ static OSStatus set_up(AuPlugin *au);
 
 static void au_reset(Plugin *p, bool offline) {
     AuPlugin *au = (AuPlugin *)p;
-    if (au->rate != engine_rate()) {
+    if (au->stuck || au->rate != engine_rate()) {
         OSStatus set = AudioUnitUninitialize(au->unit);
         if (set == noErr) set = set_up(au);
         au->stuck = set != noErr;

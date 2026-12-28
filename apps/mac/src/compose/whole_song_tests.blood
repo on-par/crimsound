@@ -1,0 +1,120 @@
+namespace daw
+
+priv const PORCH: str = r#"{"title": "Porch Light", "key": "C major", "tempo": 120, "tracks": [{"track": "Keys", "instrument": "Grand Piano"}], "sections": [
+    {"name": "Verse 1", "bars": 2, "energy": 2, "plays": ["Keys"], "chords": "C | F"}, {"name": "Bridge", "bars": 4, "energy": 5, "plays": ["Keys"], "chords": "G | C"}]}"#
+
+priv fn with_outline() -> State fails { BadPlan } {
+    let s = State.new()
+    s.window_w = 1280.0
+    s.window_h = 800.0
+    forget_history(mut s)
+    s.compose.whole.outline = .Some(read_outline(PORCH)?.outline)
+    s.compose.whole.shown = true
+    s
+}
+
+/// A step as `carry_out` does it, without the engine.
+priv fn wrote(mut s: State, work: u64, song: SongWork, plan: Plan) {
+    let before = s.history.now_id
+    s.session.song = .Some(song.clone())
+    let _ = plan_session(mut s.session, plan, song.from)
+    commit(mut s)
+    fold_step(mut s, work, before, "")
+}
+
+priv fn keys_at(bar: u64, bars: u64) -> Plan { Plan { parts: [PlanPart { track: "Keys", bar: bar.to_f64(), bars: bars.to_f64(), follow: "chords" }] } }
+
+/// The song with both sections written, as one work.
+priv fn sung() -> State fails { BadPlan } {
+    let s = with_outline()?
+    let w = song_begun(s.session, "a song", s.compose.whole.outline.clone() ?? Outline {})
+    s.compose.whole.outline = .None
+    let plan = tracks_plan(w, s.session)
+    w = w.with_step(0, STEP_DONE); wrote(mut s, 7, w, plan)
+    w = w.with_step(1, STEP_DONE); wrote(mut s, 7, w, keys_at(1, 2))
+    w = w.with_step(2, STEP_DONE); wrote(mut s, 7, w, keys_at(3, 4))
+    s
+}
+
+test "words about a whole song are known from others, by what waits" {
+    let s = State.new()
+    assert s.song_words("write me a song about rain") == .Outline && s.song_words("compose it") == .None && s.song_words("go on") == .None && s.song_words("a slower bass") == .None
+    s = with_outline()?
+    assert s.song_words("compose it") == .Agree && s.song_words("a slower bass") == .None
+    s.compose.whole.changing = true
+    assert s.song_words("a longer bridge") == .Outline && s.song_words("yes") == .Agree
+    // The answer to a question about an outline.
+    s = State.new()
+    open_exchange(mut s, .Bar, "", "write a song")
+    s.compose.whole.asks = true
+    end_exchange(mut s, .Question, 0, "")
+    assert s.song_words("sung") == .Outline
+    let done = sung()?
+    assert done.song_rests() && done.song_words("go on") == .GoOn && done.song_words("undo the bridge") == .TakeBack { ix: 1 } && done.song_words("undo") == .None && done.song_words("make the bridge sparser") == .None
+}
+
+test "a whole song is one step of undo, and a section taken back is one after it" {
+    let empty = with_outline()?.history.now.clone()
+    let s = sung()?
+    assert s.history.undo.len() == 1 && s.history.undo[0] == empty && s.session.midi_clips.len() == 2
+    let whole = s.history.now.clone()
+    let (song, plan) = without_section(s.session.song.clone() ?? SongWork { outline: Outline {} }, 1)
+    wrote(mut s, 8, song, plan)
+    assert s.history.undo.len() == 2 && s.history.undo[1] == whole && s.session.midi_clips.len() == 1
+    assert if s.session.song is .Some(w) { w.next() == .Some(2) } else { false }
+}
+
+test "what an outline asks and changes makes no step, and writing does" {
+    let s = with_outline()?
+    for m in [Msg.Compose(.Agree), Msg.Compose(.ChangeOutline), Msg.Compose(.ShowSong { on: true }), Msg.Compose(.SectionBars { ix: 0, more: true }), Msg.Compose(.GoOnSong)] { assert m.aside() }
+    let step = Msg.Compose(.WriteSong { song: song_begun(s.session, "", s.compose.whole.outline.clone() ?? Outline {}), plan: Plan {} })
+    assert !step.aside() && step.step_name(s) == .Some("Compose Porch Light")
+}
+
+test "sections are made longer, livelier and fewer by hand" {
+    let s = with_outline()?
+    change_section(mut s, 0, .Some(true), .None)
+    change_section(mut s, 1, .Some(false), .Some(true))
+    change_section(mut s, 9, .Some(true), .None)
+    let o = s.compose.whole.outline.clone() ?? Outline {}
+    assert o.sections[0].bars == 4 && o.sections[1].bars == 2 && o.sections[1].energy == 5
+    assert bars_beside(1, false) == 1 && bars_beside(64, true) == 64 && bars_beside(7, true) == 8 && bars_beside(7, false) == 6
+    drop_section(mut s, 0)
+    drop_section(mut s, 0)
+    let left = s.compose.whole.outline.clone() ?? Outline {}
+    assert left.sections.len() == 1 && left.sections[0].name == "Bridge"
+    check_outline(left)?
+}
+
+priv fn song_nodes(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, { s, v => draw_compose_log(s, mut v) })
+    w.node_count()
+}
+
+test "the page shows the outline with what can be changed, and then how far it is" {
+    let s = with_outline()?
+    let height = s.foot()
+    let both = song_nodes(s)
+    let one = s.clone()
+    drop_section(mut one, 0)
+    // Every section has its name, bars, energy, tracks, chords and purpose, and what changes them.
+    assert s.shows_song() && both >= song_nodes(one) + 6
+    s.compose.whole.shown = false
+    assert !s.shows_song() && s.foot() < height
+    let done = sung()?
+    done.compose.whole.shown = true
+    assert song_nodes(done) > 15
+    let w = done.session.song.clone() ?? SongWork { outline: Outline {} }
+    assert done.step_mark(w, 1).1 == GREEN && done.step_mark(w, 3).1 == FAINT && done.step_mark(w.with_step(3, "no answer"), 3).1 == AMBER
+    done.compose.job = .Song
+    assert done.step_mark(w, 3).1 == CRIMSON && !done.song_rests()
+}
+
+test "a song's budget is kept, and has a limit from the start" {
+    let s = State.new()
+    assert s.settings.compose_song_minutes == 30 && s.settings.compose_song_requests == 40
+    s.settings.compose_song_requests = 0
+    assert std.json.decode<Settings>(std.json.encode(s.settings))?.compose_song_requests == 0
+}

@@ -172,6 +172,13 @@ int32_t daw_audio_prepare(const DawSizes *sizes);
 void daw_audio_shutdown(void);
 void daw_audio_poll(DawStatus *out);
 void daw_audio_diag(DawDiag *out);
+// How many threads the tracks of a block are spread over, the audio thread included: as many as asked for, or with 0 as many
+// as there are fast cores. An export then takes all cores.
+void daw_audio_set_cores(uint32_t cores);
+uint32_t daw_audio_own_cores(void);  // what 0 comes to
+uint32_t daw_audio_most_cores(void);
+// How many threads there are, and the largest share of a block's time each has worked since the last call.
+uint32_t daw_audio_take_loads(float *out, size_t cap);
 void daw_audio_diag_reset(void);
 
 void daw_audio_play(void);

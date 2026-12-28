@@ -67,6 +67,7 @@ typedef struct {
     bool fault_logged; // UI thread only
     // Audio thread only, down to the end.
     uint32_t seen_instrument;
+    uint32_t sounds; // the instrument to be rendered in this chunk
     const void *seen_unit;
     uint32_t fold; // masks channels: the synth has one, and would mix up equal pitches on two
     uint16_t used; // channels it has been sent anything on
@@ -115,6 +116,7 @@ typedef struct {
 } Batch;
 
 static MidiTrack tracks[DAW_MAX_TRACKS];
+static Batch batches[DAW_MAX_TRACKS]; // what midi_collect found for midi_render
 static Ring from_ui, from_devices;
 static _Atomic uint32_t live_track = DAW_LIVE;
 static _Atomic uint32_t lost_live, lost_take;
@@ -829,14 +831,15 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
     }
 }
 
-void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, float *r, uint32_t n) {
+void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n) {
     MidiTrack *t = &tracks[track];
+    Batch *out = &batches[track];
+    out->count = 0;
+    t->sounds = DAW_NO_INSTRUMENT;
     uint32_t instrument = atomic_load(&t->instrument);
     if (instrument == DAW_NO_INSTRUMENT && t->seen_instrument == DAW_NO_INSTRUMENT) return skip_live(track, n);
     void *synth = atomic_load_explicit(&t->synth, memory_order_acquire);
     const void *unit = instrument == DAW_PLUGIN_INSTRUMENT ? plugins_instrument(track) : NULL;
-    Batch out;
-    out.count = 0;
     if (instrument != t->seen_instrument || unit != t->seen_unit) {
         // The old instrument never hears the ends of its notes, so the new one starts from silence.
         t->seen_instrument = instrument;
@@ -846,15 +849,15 @@ void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, fl
         // Not just let go: what it played when it was last heard must not fade out now.
         if (synth) memset(synth, 0, synth_bytes);
         if (instrument == DAW_NO_INSTRUMENT) return skip_live(track, n);
-        silence(t, &out, t->fold ? t->used | 1u : 1u);
+        silence(t, out, t->fold ? t->used | 1u : 1u);
     }
     if (t->hush) {
         t->hush = false;
         memset(t->clip, 0, sizeof t->clip);
         t->first_end = NONE;
         t->sweep = true;
-        out.count = 0;
-        silence(t, &out, t->fold ? 0xffff : 1);
+        out->count = 0;
+        silence(t, out, t->fold ? 0xffff : 1);
     }
 
     bool playing = now->rolling && !muted, jumped = playing && (!t->playing || t->next != now->pos);
@@ -879,9 +882,9 @@ void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, fl
     t->playing = playing;
     t->next = now->pos + n;
 
-    bool all = sweep(t, &out) && flush_rests(t, track, &out, 0);
+    bool all = sweep(t, out) && flush_rests(t, track, out, 0);
     if (all && t->chasing) {
-        all = chase(t, list, &out, now->pos);
+        all = chase(t, list, out, now->pos);
         // What came in between while there was no room is part of what was just found.
         if (all) {
             uint64_t from = first_control(list, now->pos);
@@ -889,17 +892,22 @@ void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, fl
             t->chasing = t->chase_all = false;
         }
     }
-    if (all && t->starting) t->starting = !(all = start_middle(t, list, &out, now->pos));
-    if (all) all = play(t, track, list, &out, now->pos, n);
+    if (all && t->starting) t->starting = !(all = start_middle(t, list, out, now->pos));
+    if (all) all = play(t, track, list, out, now->pos, n);
     if (!all) atomic_fetch_add_explicit(&t->deferred, 1, memory_order_relaxed);
     t->note_from = list && t->note_at < list->count && list->notes[t->note_at].start < t->next ? list->notes[t->note_at].start : t->next;
     t->control_from = list && t->control_at < list->control_count && list->controls[t->control_at].frame < t->next ? list->controls[t->control_at].frame : t->next;
-    in_order(&out);
-    if (instrument == DAW_PLUGIN_INSTRUMENT) {
-        plugins_play(track, now, out.events, out.count, l, r, n);
-    } else if (synth) {
-        play_synth(t, synth, now, &out, l, r, n);
-    }
+    in_order(out);
+    t->sounds = instrument;
+}
+
+void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint32_t n) {
+    MidiTrack *t = &tracks[track];
+    Batch *batch = &batches[track];
+    if (t->sounds == DAW_NO_INSTRUMENT) return;
+    void *synth = atomic_load_explicit(&t->synth, memory_order_acquire);
+    if (t->sounds == DAW_PLUGIN_INSTRUMENT) plugins_play(track, now, batch->events, batch->count, l, r, n);
+    else if (synth) play_synth(t, synth, now, batch, l, r, n);
 }
 
 int32_t midi_init(uint64_t state_bytes, uint64_t params_bytes) {

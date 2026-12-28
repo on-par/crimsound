@@ -107,6 +107,15 @@ static OSStatus set_up(bool listen) {
     return st;
 }
 
+// The pool's helpers work beside the thread that serves the device.
+static void share_group(double block_seconds) {
+    os_workgroup_t group = NULL;
+    UInt32 size = sizeof group;
+    OSStatus st = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_OSWorkgroup, kAudioUnitScope_Global, 0, &group, &size);
+    if (st != noErr) daw_log("info", "output.group", st, "the device has no workgroup to share");
+    pool_set_group(st == noErr ? (__bridge void *)group : NULL, block_seconds);
+}
+
 static void poll_in_background(void) {
     if (now_ms() - polled_ms < UNWATCHED_MS) return;
     DawStatus unseen;
@@ -142,6 +151,7 @@ static int32_t open_device(bool listen) {
     if (st == noErr) {
         note_latency();
         if (listen) mic_time(session.inputLatency);
+        share_group(session.IOBufferDuration);
         stop_idler();
         atomic_store(&greeted, false);
         st = AudioOutputUnitStart(unit);

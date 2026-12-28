@@ -53,7 +53,7 @@ static struct {
     uint64_t left, click_at, click_wait, clicks;
 } lead;
 
-// One writer, its thread, and one reader, daw_audio_poll.
+// Each has one writer, its thread, and one reader, daw_audio_poll.
 #define NOTES 64 // a power of two
 static struct {
     _Atomic uint32_t head, tail, lost;
@@ -70,6 +70,8 @@ void daw_log(const char *level, const char *op, int32_t status, const char *deta
 }
 
 void daw_note(NoteThread thread, const char *level, const char *op, int32_t status, const char *detail) {
+    uint32_t here = thread == NOTE_RENDER ? pool_here() : 0;
+    if (here) thread = NOTE_HELPERS + here - 1;
     uint32_t head = atomic_load_explicit(&notes[thread].head, memory_order_relaxed);
     if (head - atomic_load_explicit(&notes[thread].tail, memory_order_acquire) == NOTES) {
         atomic_fetch_add_explicit(&notes[thread].lost, 1, memory_order_relaxed);
@@ -160,6 +162,8 @@ static void render_chunk(float *out, uint32_t n) {
 // as zero while a block renders. The bits are the ARM64 FPCR's FZ, and FZ16 for half precision.
 #define FLUSH_TO_ZERO ((1ull << 24) | (1ull << 19))
 
+void engine_flush_denormals(void) { __builtin_arm_wsr64("fpcr", __builtin_arm_rsr64("fpcr") | FLUSH_TO_ZERO); }
+
 static uint64_t frames_to_host(uint64_t frames) { return AudioConvertNanosToHostTime(frames * 1000000 / (DAW_SAMPLE_RATE / 1000)); }
 
 static void tell_take_clock(uint64_t frame, uint64_t host) {
@@ -241,6 +245,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         if (took > atomic_load_explicit(&load, memory_order_relaxed)) atomic_store_explicit(&load, took, memory_order_relaxed);
         atomic_store_explicit(&block_frames, frames, memory_order_relaxed);
     }
+    pool_end_block(ns, frames * (1e9 / DAW_SAMPLE_RATE));
     diag_end_render(ns, took);
     atomic_store(&rendering, false);
 }
@@ -380,6 +385,7 @@ int32_t daw_audio_init(const DawSizes *sizes) {
     midi_input_start();
     input_start();
     app_watch_power();
+    daw_audio_set_cores(0);
     return output_start();
 }
 
@@ -391,6 +397,7 @@ void daw_audio_shutdown(void) {
     input_stop();
     midi_input_stop();
     output_stop();
+    pool_stop();
     plugins_free();
     midi_free();
     autos_free();

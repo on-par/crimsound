@@ -1,0 +1,462 @@
+/// MIDI effects: what happens to notes between a track and its instrument. Chord, scale, arpeggiator or note repeat, and
+/// velocity, always in this order. The same function serves the audio thread, exports, and writing the result into clips.
+///
+/// `note_fx` runs on the audio thread: nothing here may allocate, lock, use a service or trap. Every note it starts is in
+/// `NoteFxState.sounding` until its end has been sent, so none can be left on, whatever is switched meanwhile.
+namespace daw
+
+pub const ARP_UP: u32 = 0
+pub const ARP_DOWN: u32 = 1
+pub const ARP_UP_DOWN: u32 = 2
+pub const ARP_RANDOM: u32 = 3
+pub const ARP_PLAYED: u32 = 4
+pub const ARP_MODES: u32 = 5
+
+/// The steps an arpeggio or a repeat can have, in ticks: from a whole note to a thirty-second.
+pub const NOTE_RATES: [u32; 12] = [3840, 1920, 1440, 960, 720, 640, 480, 360, 320, 240, 160, 120]
+priv const TICKS: f64 = 960.0
+
+pub fn note_rate_name(ix: u32) -> str {
+    match ix { 0 => "1/1", 1 => "1/2", 2 => "1/4 .", 3 => "1/4", 4 => "1/8 .", 5 => "1/4 T", 6 => "1/8", 7 => "1/16 .", 8 => "1/8 T", 9 => "1/16", 10 => "1/16 T", _ => "1/32" }
+}
+
+pub fn arp_mode_name(mode: u32) -> str { match mode { ARP_DOWN => "Down", ARP_UP_DOWN => "Up-Dn", ARP_RANDOM => "Rand", ARP_PLAYED => "Played", _ => "Up" } }
+
+/// Up to four notes added to each, in semitones from it. 0 adds none.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct ChordFx { on: bool = false, first: f32 = 4.0, second: f32 = 7.0, third: f32 = 0.0, fourth: f32 = 0.0 }
+
+/// Moves notes to the nearest of the song's key.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct ScaleFx { on: bool = false }
+
+/// `rate` is a place in `NOTE_RATES`, `span` how much of a step a note sounds. With `hold` it goes on when the keys are let
+/// go, until other keys are pressed or the song stops.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct ArpFx { on: bool = false, mode: u32 = ARP_UP, rate: f32 = 9.0, span: f32 = 0.7, octaves: f32 = 1.0, hold: bool = false }
+
+/// Strikes what is held again at every step. The arpeggiator goes before it.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct RepeatFx { on: bool = false, rate: f32 = 9.0, span: f32 = 0.5 }
+
+/// Brings velocities nearer to `centre` or further from it: at a `shape` of -1 all are `centre`, at 1 they are twice as far.
+/// `random` adds or takes up to 64.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct ForceFx { on: bool = false, centre: f32 = 90.0, shape: f32 = 0.0, random: f32 = 0.0 }
+
+/// All of a track's MIDI effects.
+@repr(C) @derive(Copy, Eq, std.Json)
+pub struct NoteFx { chord: ChordFx = ChordFx {}, scale: ScaleFx = ScaleFx {}, arp: ArpFx = ArpFx {}, repeat: RepeatFx = RepeatFx {}, force: ForceFx = ForceFx {} }
+
+/// Pulls every setting into its range, for values read from a project file.
+pub fn NoteFx.clamped(p: NoteFx) -> NoteFx {
+    let out = p
+    out.arp.mode = std.num.min(p.arp.mode, ARP_MODES - 1)
+    for i in 0..NOTE_FX_WORDS { if note_fx_range(i) is .Some(r) { out.set(i, r.clamp(p.get(i))) } }
+    out
+}
+
+pub fn NoteFx.any(p: NoteFx) -> bool { p.chord.on || p.scale.on || p.arp.on || p.repeat.on || p.force.on }
+
+priv const KEYS: u64 = 64
+priv const SOUNDING: u64 = 128
+priv const MADE: u64 = 5
+priv const NEVER: u64 = std.u64.MAX
+
+/// A key that is held, or was and is latched, and the notes it stands for.
+@repr(C) @derive(Copy)
+priv struct FxKey { on: bool = false, latched: bool = false, channel: u8 = 0, pitch: u8 = 0, velocity: u8 = 0, count: u8 = 0, made: [u8; 5] = [0; 5], order: u64 = 0 }
+
+/// A note the instrument is playing, by the clock of `NoteFxState`.
+@repr(C) @derive(Copy)
+priv struct FxSound { on: bool = false, channel: u8 = 0, pitch: u8 = 0, from: u64 = 0, end: u64 = 0 }
+
+/// What a track's effects remember. All zeros is one that has heard nothing.
+@repr(C) @derive(Copy)
+pub struct NoteFxState {
+    /// Frames since it began, rolling or not.
+    clock: u64 = 0
+    keys: [FxKey; 64] = [FxKey {}; 64]
+    sounding: [FxSound; 128] = [FxSound {}; 128]
+    /// How many keys were ever pressed.
+    order: u64 = 0
+    /// A bit per note of the octave from C that belongs to the song's key, or 0 for all.
+    scale: u32 = 0
+    /// What it does: 0 for passing on what comes, untouched.
+    mode: u32 = 0
+    /// Switched off, but not all it had started has ended.
+    settling: bool = false
+    rolling: bool = false
+    /// Steps are due at once, not at the next line.
+    due: bool = false
+    /// How many steps there were since the first key.
+    step: u64 = 0
+    /// The tick after the last step's, or 0.
+    past: u64 = 0
+    /// Beats since the first key, while the song stands still.
+    free: f64 = 0.0
+}
+
+priv const PASS: u32 = 1
+priv const ARP: u32 = 2
+priv const REPEAT: u32 = 3
+
+priv fn NoteFx.mode(p: NoteFx) -> u32 { if p.arp.on { ARP } else if p.repeat.on { REPEAT } else if p.any() { PASS } else { 0 } }
+
+/// The time of a stretch of `n` frames: the beat it begins at, below 0 while the song stands still, and the frames of a beat.
+/// `let_go` says that the song has stopped or jumped, so what ends now is not latched.
+@derive(Copy)
+priv struct FxTime { beat: f64, per_beat: f64, n: u64, let_go: bool }
+
+/// What a stretch gives the instrument.
+priv fn send(mut out: [MidiEvent], mut count: u64, at: u64, status: u32, a: u32, b: u32) {
+    if count >= out.len() { return }
+    out[count] = MidiEvent { offset: at.to_u32(), status: status.to_u8(), a: a.to_u8(), b: b.to_u8() }
+    count += 1
+}
+
+/// Whether there is room for `n` more, and for the ends of all that sounds.
+priv fn NoteFxState.room(s: NoteFxState, out: [MidiEvent], count: u64, left: u64) -> bool {
+    let need = count + left + 2
+    for x in s.sounding { if x.on { need += 1 } }
+    need <= out.len()
+}
+
+/// A number from 0 to 1 that only depends on these.
+priv fn chance(a: u64, b: u64) -> f64 {
+    let x = (a % 1_000_003 * 31 + b % 1_000_003 * 7919 + 12_345) % 1_000_003
+    for _ in 0..3 { x = (x * x + 12_345 * x + 6_789) % 1_000_003 }
+    x.to_f64() / 1_000_003.0
+}
+
+/// The nearest note of the key, the lower of two.
+pub fn in_key(keys: u32, pitch: i32) -> i32 {
+    if keys & 0xfff == 0 { return pitch }
+    for away in 0..12i32 {
+        for p in [pitch - away, pitch + away] { if p >= 0 && p <= 127 && (keys >> (p % 12).to_u32()) & 1 == 1 { return p } }
+    }
+    pitch
+}
+
+/// Works out the notes a key stands for.
+priv fn FxKey.fill(mut k: FxKey, p: NoteFx, scale: u32) {
+    k.count = 0
+    let more = [0.0f32, p.chord.first, p.chord.second, p.chord.third, p.chord.fourth]
+    for i in 0..MADE {
+        let by = std.f32.round(std.f32.clamp(more[i], -48.0, 48.0)).to_i32()
+        if i > 0 && (!p.chord.on || by == 0) { continue }
+        let q = k.pitch.to_i32() + by
+        if q < 0 || q > 127 { continue }
+        if p.scale.on { q = in_key(scale, q) }
+        let known = false
+        for j in 0..k.count.to_u64() { known = known || k.made[j].to_i32() == q }
+        if known { continue }
+        k.made[k.count.to_u64()] = q.to_u8()
+        k.count += 1
+    }
+}
+
+priv fn FxKey.makes(k: FxKey, pitch: u32) -> bool {
+    for i in 0..k.count.to_u64() { if k.made[i].to_u32() == pitch { return true } }
+    false
+}
+
+priv fn NoteFx.force_of(p: NoteFx, velocity: u32, place: u64, pitch: u32) -> u32 {
+    if !p.force.on { return velocity }
+    let v = p.force.centre + (velocity.to_f32() - p.force.centre) * (1.0 + p.force.shape)
+    v += (chance(place, pitch.to_u64()) * 2.0 - 1.0).to_f32() * 64.0 * p.force.random
+    if !std.f32.is_finite(v) { return velocity }
+    std.f32.clamp(std.f32.round(v), 1.0, 127.0).to_u32()
+}
+
+/// Where in the song `at` is, in ticks, for chances that fall the same way each time.
+priv fn FxTime.place(t: FxTime, s: NoteFxState, at: u64) -> u64 {
+    let beat = (if t.beat >= 0.0 { t.beat } else { s.free }) + at.to_f64() / t.per_beat
+    std.f64.round(std.f64.max(beat, 0.0) * TICKS).to_u64()
+}
+
+/// Strikes a note until `end`. One that sounds already ends first, unless it began at this very frame.
+priv fn NoteFxState.strike(mut s: NoteFxState, mut out: [MidiEvent], mut count: u64, left: u64, at: u64, channel: u32, pitch: u32, velocity: u32, end: u64) {
+    let now = s.clock + at
+    let place = SOUNDING
+    for i in 0..SOUNDING { let x = s.sounding[i]; if x.on && x.channel.to_u32() == channel && x.pitch.to_u32() == pitch { place = i; break } }
+    if place == SOUNDING { for i in 0..SOUNDING { if !s.sounding[i].on { place = i; break } } }
+    if place == SOUNDING || !s.room(out, count, left) { return }
+    if s.sounding[place].on {
+        if s.sounding[place].from == now { s.sounding[place].end = std.num.max(s.sounding[place].end, end); return }
+        send(mut out, mut count, at, 0x80 | channel, pitch, 0)
+    }
+    send(mut out, mut count, at, 0x90 | channel, pitch, velocity)
+    s.sounding[place] = FxSound { on: true, channel: channel.to_u8(), pitch: pitch.to_u8(), from: now, end }
+}
+
+/// Ends what is due at `at`. What finds no room waits for the next stretch.
+priv fn NoteFxState.finish(mut s: NoteFxState, mut out: [MidiEvent], mut count: u64, at: u64, n: u64) {
+    let now = s.clock + at
+    for i in 0..SOUNDING {
+        let x = s.sounding[i]
+        if !x.on || x.end > now { continue }
+        if count >= out.len() { s.sounding[i].end = s.clock + n; continue }
+        send(mut out, mut count, at, 0x80 | x.channel.to_u32(), x.pitch.to_u32(), 0)
+        s.sounding[i].on = false
+    }
+}
+
+priv fn NoteFxState.held(s: NoteFxState) -> u64 {
+    let n: u64 = 0
+    for k in s.keys { if k.on { n += 1 } }
+    n
+}
+
+priv fn NoteFxState.end_all(mut s: NoteFxState, at: u64) { for i in 0..SOUNDING { s.sounding[i].end = std.num.min(s.sounding[i].end, std.num.max(s.clock + at, s.sounding[i].from + 1)) } }
+
+/// The place of a key, or `KEYS`.
+priv fn NoteFxState.find(s: NoteFxState, channel: u32, pitch: u32) -> u64 {
+    for i in 0..KEYS { if s.keys[i].on && s.keys[i].channel.to_u32() == channel && s.keys[i].pitch.to_u32() == pitch { return i } }
+    KEYS
+}
+
+/// Remembers a key, and returns its place, or `KEYS` if too many are held.
+priv fn NoteFxState.press(mut s: NoteFxState, p: NoteFx, channel: u32, pitch: u32, velocity: u32) -> u64 {
+    let i = s.find(channel, pitch)
+    if i == KEYS { for k in 0..KEYS { if !s.keys[k].on { i = k; break } } }
+    if i == KEYS { return KEYS }
+    s.order += 1
+    s.keys[i] = FxKey { on: true, channel: channel.to_u8(), pitch: pitch.to_u8(), velocity: velocity.to_u8(), order: s.order }
+    s.keys[i].fill(p, s.scale)
+    i
+}
+
+/// Strikes the notes of a key, until it is let go.
+priv fn NoteFxState.sound_key(mut s: NoteFxState, mut out: [MidiEvent], mut count: u64, left: u64, at: u64, k: FxKey, p: NoteFx, t: FxTime) {
+    for i in 0..k.count.to_u64() {
+        let q = k.made[i].to_u32()
+        s.strike(mut out, mut count, left, at, k.channel.to_u32(), q, p.force_of(k.velocity.to_u32(), t.place(s, at), q), NEVER)
+    }
+}
+
+/// Ends the notes of a key that is gone and that no other one stands for.
+priv fn NoteFxState.quiet_key(mut s: NoteFxState, at: u64, k: FxKey) {
+    for i in 0..SOUNDING {
+        let x = s.sounding[i]
+        if !x.on || x.channel != k.channel || !k.makes(x.pitch.to_u32()) { continue }
+        let other = false
+        for o in s.keys { other = other || (o.on && o.channel == x.channel && o.makes(x.pitch.to_u32())) }
+        if !other { s.sounding[i].end = std.num.max(s.clock + at, x.from + 1) }
+    }
+}
+
+/// The step an arpeggio or a repeat is at, in ticks.
+priv fn NoteFx.step_ticks(p: NoteFx) -> u64 {
+    let rate = if p.arp.on { p.arp.rate } else { p.repeat.rate }
+    NOTE_RATES[if rate >= 0.0 { std.f32.round(std.f32.min(rate, 11.0)).to_u64() } else { 0 }].to_u64()
+}
+
+/// The next step that has not been: its tick, and its offset in the stretch. Rounded as notes are, and late rather than
+/// early, so that it finds the keys that are pressed on it.
+priv fn NoteFxState.next_step(s: NoteFxState, p: NoteFx, t: FxTime) -> (u64, u64) {
+    let every = p.step_ticks()
+    let here = (if t.beat >= 0.0 { t.beat } else { s.free }) * TICKS
+    let per_tick = t.per_beat / TICKS
+    let k = std.f64.ceil(std.f64.max(here - 1.5 / per_tick, 0.0) / every.to_f64()).to_u64()
+    if k * every < s.past { k = (s.past - 1) / every + 1 }
+    let off = std.f64.floor(((k * every).to_f64() - here) * per_tick + 0.501)
+    (k * every, if off <= 0.0 { 0 } else if off > 1_000_000_000.0 { 1_000_000_000 } else { off.to_u64() })
+}
+
+@repr(C) @derive(Copy)
+priv struct FxNote { channel: u8 = 0, pitch: u8 = 0, velocity: u8 = 0, order: u64 = 0 }
+
+/// All that is held, each note once: from the lowest, or in the order it was played.
+priv fn NoteFxState.chord(s: NoteFxState, played: bool, mut out: [FxNote; 64]) -> u64 {
+    let n: u64 = 0
+    for k in s.keys {
+        if !k.on { continue }
+        for i in 0..k.count.to_u64() {
+            let x = FxNote { channel: k.channel, pitch: k.made[i], velocity: k.velocity, order: k.order * MADE + i }
+            let known = false
+            for j in 0..n { known = known || (out[j].pitch == x.pitch && out[j].channel == x.channel) }
+            if known || n == 64 { continue }
+            let at = n
+            while at > 0 && (if played { out[at - 1].order > x.order } else { out[at - 1].pitch > x.pitch }) { out[at] = out[at - 1]; at -= 1 }
+            out[at] = x
+            n += 1
+        }
+    }
+    n
+}
+
+/// Which of `n` notes a step plays.
+priv fn arp_place(mode: u32, step: u64, tick: u64, n: u64) -> u64 {
+    match mode {
+        ARP_DOWN => n - 1 - step % n
+        ARP_UP_DOWN => {
+            if n < 2 { return 0 }
+            let round = 2 * n - 2
+            let i = step % round
+            if i < n { i } else { round - i }
+        }
+        ARP_RANDOM => std.num.min((chance(tick, 977) * n.to_f64()).to_u64(), n - 1)
+        _ => step % n
+    }
+}
+
+priv fn NoteFxState.play_step(mut s: NoteFxState, mut out: [MidiEvent], mut count: u64, left: u64, at: u64, tick: u64, p: NoteFx, t: FxTime) {
+    let all = [FxNote {}; 64]
+    let n = s.chord(p.arp.on && p.arp.mode == ARP_PLAYED, mut all)
+    if n == 0 { return }
+    let gate = std.f32.clamp(if p.arp.on { p.arp.span } else { p.repeat.span }, 0.01, 1.0).to_f64()
+    let len = std.num.max(std.f64.round(p.step_ticks().to_f64() / TICKS * t.per_beat * gate).to_u64(), 1)
+    let end = s.clock + at + len
+    if !p.arp.on {
+        for i in 0..n { s.strike(mut out, mut count, left, at, all[i].channel.to_u32(), all[i].pitch.to_u32(), p.force_of(all[i].velocity.to_u32(), tick, all[i].pitch.to_u32()), end) }
+    } else {
+        let octaves = std.f32.round(std.f32.clamp(p.arp.octaves, 1.0, 4.0)).to_u64()
+        let i = arp_place(p.arp.mode, s.step, tick, n * octaves)
+        let x = all[i % n]
+        let q = x.pitch.to_u32() + 12 * (i / n).to_u32()
+        while q > 127 { q -= 12 }
+        s.strike(mut out, mut count, left, at, x.channel.to_u32(), q, p.force_of(x.velocity.to_u32(), tick, q), end)
+    }
+    s.step += 1
+}
+
+/// The first key after none: the arpeggio begins anew. In a song that plays, someone who is a little late for a line is not
+/// kept waiting for the next one.
+priv fn NoteFxState.begin_steps(mut s: NoteFxState, at: u64, p: NoteFx, t: FxTime) {
+    s.step = 0
+    s.due = false
+    if t.beat < 0.0 {
+        s.free = -(at.to_f64() / t.per_beat)
+        s.past = 0
+        return
+    }
+    let every = p.step_ticks()
+    let here = (t.beat + at.to_f64() / t.per_beat) * TICKS
+    let k = std.f64.floor(here / every.to_f64() + 0.6 * TICKS / t.per_beat / every.to_f64()).to_u64()
+    s.past = k * every + 1
+    if here - (k * every).to_f64() < every.to_f64() * 0.25 { s.due = true }
+}
+
+/// Another set of effects is on: what sounds ends, and what is held begins as they have it.
+priv fn NoteFxState.turn(mut s: NoteFxState, mut out: [MidiEvent], mut count: u64, left: u64, p: NoteFx, t: FxTime) {
+    let to = p.mode()
+    if s.mode == 0 && !s.settling {
+        // Until now nobody kept account of what sounds.
+        for i in 0..KEYS { s.sounding[i] = FxSound { on: s.keys[i].on, channel: s.keys[i].channel, pitch: s.keys[i].pitch, from: 0, end: s.clock } }
+    } else { s.end_all(0) }
+    s.mode = to
+    s.settling = to == 0
+    s.finish(mut out, mut count, 0, t.n)
+    s.past = 0
+    s.step = 0
+    s.due = false
+    if t.beat < 0.0 { s.free = 0.0 }
+    for i in 0..KEYS {
+        if !s.keys[i].on { continue }
+        if s.keys[i].latched && to != ARP { s.keys[i].on = false; continue }
+        s.keys[i].fill(p, s.scale)
+        if to <= PASS { s.sound_key(mut out, mut count, left, 0, s.keys[i], p, t) }
+    }
+}
+
+/// Plays `n` frames: takes the notes and controllers of `events`, in their order, and writes what the instrument is to have
+/// into `out`. Returns how many, which are in the order they happen but for equal offsets, where ends are to go first. `beat`
+/// is where the song is, below 0 if it stands still, and `per_beat` how many frames a beat has. `let_go` says that it has
+/// stopped or jumped, which ends what is latched. `scale` has a bit per note of the octave from C in the song's key. Real-time safe.
+pub fn note_fx(mut s: NoteFxState, p: NoteFx, scale: u32, beat: f64, per_beat: f64, let_go: bool, events: [MidiEvent], mut out: [MidiEvent], n: u64) -> u64 {
+    let count: u64 = 0
+    s.scale = scale
+    let t = FxTime { beat, per_beat: if per_beat >= 1.0 { per_beat } else { 24000.0 }, n, let_go }
+    if s.mode == 0 && !s.settling && !p.any() {
+        // Off, it only keeps in mind what is held, for when it is switched on.
+        for e in events {
+            let kind = e.status.to_u32() & 0xf0
+            let channel = e.status.to_u32() & 15
+            if kind == 0x90 { let _ = s.press(p, channel, e.a.to_u32(), e.b.to_u32()) }
+            else if kind == 0x80 { let i = s.find(channel, e.a.to_u32()); if i < KEYS { s.keys[i].on = false } }
+            else if ends_all(e) { for i in 0..KEYS { s.keys[i].on = false } }
+            send(mut out, mut count, e.offset.to_u64(), e.status.to_u32(), e.a.to_u32(), e.b.to_u32())
+        }
+        s.clock += n
+        return count
+    }
+    let left = events.len()
+    let rolling = beat >= 0.0
+    if rolling != s.rolling || let_go { s.past = 0; if !rolling { s.free = 0.0 } }
+    s.rolling = rolling
+    if let_go || !p.arp.hold { for i in 0..KEYS { if s.keys[i].latched { s.keys[i].on = false; s.keys[i].latched = false } } }
+    if p.mode() != s.mode { s.turn(mut out, mut count, left, p, t) }
+    let steps = s.mode == ARP || s.mode == REPEAT
+    let next: u64 = 0
+    // Each round does all of one offset, in which every note, every end and every step has its turn once.
+    let most = 4 * n + 2 * events.len() + 8
+    for _ in 0..most {
+        let at = n
+        for x in s.sounding { if x.on && x.end < s.clock + at { at = if x.end > s.clock { x.end - s.clock } else { 0 } } }
+        if next < events.len() { at = std.num.min(at, events[next].offset.to_u64()) }
+        let step: (u64, u64) = if steps && s.held() > 0 { s.next_step(p, t) } else { (0, n) }
+        at = std.num.min(at, step.1)
+        if at >= n { break }
+        s.finish(mut out, mut count, at, n)
+        while next < events.len() && events[next].offset.to_u64() <= at {
+            let e = events[next]
+            next += 1
+            s.take(mut out, mut count, events.len() - next, at, e, p, t)
+        }
+        s.finish(mut out, mut count, at, n)
+        if !steps { continue }
+        if s.held() == 0 { continue }
+        step = s.next_step(p, t)
+        if s.due || step.1 <= at {
+            let tick = if s.due { s.past - 1 } else { step.0 }
+            if !s.due { s.past = step.0 + 1 }
+            s.due = false
+            s.play_step(mut out, mut count, events.len() - next, at, tick, p, t)
+        }
+    }
+    s.clock += n
+    if !rolling { s.free += n.to_f64() / t.per_beat }
+    if s.settling {
+        let done = true
+        for x in s.sounding { done = done && (!x.on || x.end == NEVER) }
+        if done { s.settling = false; for i in 0..SOUNDING { s.sounding[i].on = false } }
+    }
+    count
+}
+
+/// All notes off, or all sound.
+priv fn ends_all(e: MidiEvent) -> bool { e.status.to_u32() & 0xf0 == 0xb0 && (e.a == 120 || e.a == 123) }
+
+priv fn NoteFxState.take(mut s: NoteFxState, mut out: [MidiEvent], mut count: u64, left: u64, at: u64, e: MidiEvent, p: NoteFx, t: FxTime) {
+    let kind = e.status.to_u32() & 0xf0
+    let channel = e.status.to_u32() & 15
+    let pitch = e.a.to_u32()
+    if kind == 0x90 {
+        let first = s.held() == 0
+        if s.mode == ARP && p.arp.hold {
+            let fingers = false
+            for k in s.keys { fingers = fingers || (k.on && !k.latched) }
+            if !fingers { for i in 0..KEYS { s.keys[i].on = false; s.keys[i].latched = false }; first = true }
+        }
+        let i = s.press(p, channel, pitch, e.b.to_u32())
+        if i == KEYS { return }
+        if s.mode >= ARP { if first { s.begin_steps(at, p, t) } } else { s.sound_key(mut out, mut count, left, at, s.keys[i], p, t) }
+        return
+    }
+    if kind == 0x80 {
+        let i = s.find(channel, pitch)
+        if i == KEYS { send(mut out, mut count, at, e.status.to_u32(), pitch, e.b.to_u32()); return }
+        if s.mode == ARP && p.arp.hold && !t.let_go { s.keys[i].latched = true; return }
+        let k = s.keys[i]
+        s.keys[i].on = false
+        if s.mode <= PASS { s.quiet_key(at, k) }
+        return
+    }
+    if ends_all(e) {
+        for i in 0..KEYS { s.keys[i].on = false; s.keys[i].latched = false }
+        for i in 0..SOUNDING { s.sounding[i].end = std.num.min(s.sounding[i].end, s.clock + at) }
+        s.finish(mut out, mut count, at, t.n)
+    }
+    send(mut out, mut count, at, e.status.to_u32(), pitch, e.b.to_u32())
+}

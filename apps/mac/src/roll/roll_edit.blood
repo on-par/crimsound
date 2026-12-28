@@ -7,7 +7,7 @@ pub enum Tool { Draw, Select }
 
 /// The panel that is open over the notes.
 @derive(Copy, Eq)
-pub enum RollMenu { Closed, Grid, Scale, View }
+pub enum RollMenu { Closed, Grid, Scale, View, Feel }
 
 /// What the lane below the notes shows.
 @derive(Copy, Eq)
@@ -42,10 +42,17 @@ pub struct Roll {
     scale: u32 = 0
     /// The song's key when it was last looked at: a scale that is the key goes along with it.
     key: Option<SongKey> = .None
+    feel: RollFeel = RollFeel {}
     /// Pages along with the playhead, unless the user has scrolled `away` from it.
     follow: bool = true
     away: bool = false
 }
+
+/// How much the tools that change the feel of notes do. `taken` is the groove that was taken from a clip.
+@derive(Copy)
+pub struct RollFeel { human: f32 = 0.4, seed: u64 = 1, strum: f32 = 24.0, groove: f32 = 1.0, taken: Option<Groove> = .None }
+
+pub const STRUM: Range = Range { min: 4.0, max: 120.0 }
 
 /// What a drag began with. Every move starts from it again, so nothing is lost on the way there and back.
 pub struct RollBase { clip: u64 = 0, len: u64 = 0, notes: Vec<Note> = [], controls: Vec<Control> = [] }
@@ -352,6 +359,22 @@ pub fn quantize(mut s: State) needs { Audio, std.sys.Stdio } {
     }
     changed(mut s, ix)
     s.message = "Quantized $count note(s) to ${grid_name(step)}"
+}
+
+/// Changes how the selected notes, or all of the clip, lie in time and how hard they are struck.
+pub fn change_feel(mut s: State, how: Feel) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    let (first, marks) = s.roll_signatures()
+    let count = s.session.midi_clips[ix].feel(how, first, marks.view_of())
+    changed(mut s, ix)
+    s.message = if count == 0 { "There are no notes to change" } else { "Changed $count note(s)" }
+}
+
+pub fn take_groove(mut s: State) {
+    let .Some(ix) = s.roll_clip() else { return }
+    let (first, marks) = s.roll_signatures()
+    s.roll.feel.taken = s.session.midi_clips[ix].groove(first, marks.view_of())
+    s.message = if s.roll.feel.taken.is_some() { "Took the groove: open another clip and choose Taken" } else { "There are no notes to take a groove from" }
 }
 
 /// The topmost note at a point of the piano roll.
@@ -754,11 +777,12 @@ pub fn fit_to_chords(mut s: State) needs { Audio, std.sys.Stdio } {
     s.message = if moved == 0 { "They fit already" } else { "Moved $moved note(s) to fit" }
 }
 
-/// Lets Scale Lock go along with the song's key if it was set to it. One that is off stays off, with the key's root ready.
-pub fn follow_key(mut s: State) {
+/// Has the tracks' effects keep to the song's key, and lets Scale Lock go along with it if it was set to it. One that is off stays off, with the key's root ready.
+pub fn follow_key(mut s: State) needs { Audio } {
     if s.roll.key == s.session.key { return }
     let locked = if s.roll.key is .Some(k) { s.roll.scale == k.scale && s.roll.root == k.root } else { false }
     s.roll.key = s.session.key
+    for i in 0..s.session.tracks.len() { if s.session.tracks[i].is_midi() { sync_note_fx(s, i) } }
     if s.session.key is .Some(k) {
         if locked { s.roll.scale = k.scale }
         if locked || s.roll.scale == 0 { s.roll.root = k.root }

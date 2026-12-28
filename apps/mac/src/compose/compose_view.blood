@@ -28,6 +28,7 @@ pub fn draw_compose(s: State, mut v: ui.View<Msg>) {
         else { chip(mut v, "send", "Compose", c.text.trim() != "", CRIMSON, 72.0, if c.text.trim() == "" { .Compose(.Write) } else { .Compose(.Send) }) }
         if !s.asks() && !c.fresh && !c.log.is_empty() { draw_versions(s, c.log.len() - 1, mut v) }
         if c.says { chip(mut v, "quiet", "Quiet", false, LIT, 48.0, .Compose(.Cancel)) }
+        if c.whole.outline.is_some() || s.session.song.is_some() { chip(mut v, "outline", "Outline", s.shows_song(), if c.whole.outline.is_some() { AMBER } else { LIT }, 56.0, .Compose(.ShowSong { on: !s.shows_song() })) }
         if !c.log.is_empty() { chip(mut v, "log", "Log", c.shows_log, LIT, 36.0, .Compose(.ShowLog { on: !c.shows_log })) }
         if !c.turns.is_empty() && !s.asks() { chip(mut v, "new", "New", false, LIT, 40.0, .Compose(.Forget)) }
         chip(mut v, "with", s.composer().name, false, LIT, 104.0, .Compose(.OpenPage))
@@ -42,10 +43,16 @@ pub fn draw_compose(s: State, mut v: ui.View<Msg>) {
 priv fn State.compose_line(s: State) -> (str, u32) {
     let c = s.compose
     if c.listening { return (if c.text == "" { "Listening..." } else { c.text.clone() }, TEXT) }
+    if c.job == .Song && s.asks() {
+        let seconds = s.engine.now_ms.saturating_sub(c.since_ms) / 1000
+        let (what, title) = if s.session.song is .Some(w) { (if w.next() is .Some(k) { w.step_name(k) } else { "" }, w.outline.title.clone()) } else { ("", "") }
+        return ("${s.composer().name} is writing \"$title\": $what${if c.again { ", once more" } else { "" }}, $seconds s", MUTED)
+    }
     if s.asks() {
         let seconds = s.engine.now_ms.saturating_sub(c.since_ms) / 1000
-        return ("${s.composer().name} is ${if c.writing_lyrics { "writing lyrics" } else { "composing" }}${if c.again { " once more" } else { "" }}, $seconds s: ${c.asked}", MUTED)
+        return ("${s.composer().name} is ${if c.writing_lyrics { "writing lyrics" } else if c.job == .Outline { "drawing up an outline" } else { "composing" }}${if c.again { " once more" } else { "" }}, $seconds s: ${c.asked}", MUTED)
     }
+    if c.whole.changing && c.text == "" { return ("What should be different in the outline: \"a longer bridge, and no drums in the first verse\"", FAINT) }
     if c.trouble { return (c.reply.clone(), AMBER) }
     if c.text != "" { return (c.text.clone(), TEXT) }
     if c.reply != "" { return (c.reply.clone(), if !c.fresh && !c.log.is_empty() && c.log[c.log.len() - 1].stage == .Done { GREEN } else { TEXT }) }
@@ -61,6 +68,7 @@ priv const LOG_LINE_H: f32 = 15.0
 
 /// What stands over the bar: the conversation, or the question that is being answered. With the line under it.
 pub fn State.log_height(s: State) -> f32 {
+    if s.shows_song() { return s.song_height() }
     if s.shows_talk() { return std.f32.floor(std.f32.clamp(s.window_h * 0.24, LOG_LEAST, LOG_MOST)) + 1.0 }
     if s.question().is_some() { QUESTION_H + 1.0 } else { 0.0 }
 }
@@ -68,6 +76,7 @@ pub fn State.log_height(s: State) -> f32 {
 priv fn State.shows_talk(s: State) -> bool { s.compose.shows_log && !s.compose.log.is_empty() }
 
 pub fn draw_compose_log(s: State, mut v: ui.View<Msg>) {
+    if s.shows_song() { draw_song(s, mut v); return }
     if s.shows_talk() { draw_talk(s, mut v); return }
     let .Some(i) = s.question() else { return }
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), pad: ui.Insets.xy(12.0, 0.0) })

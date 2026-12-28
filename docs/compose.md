@@ -4,11 +4,11 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 
 | Where | What |
 |---|---|
-| `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`), phrases that need no model (`phrase`), parts that follow the chord track (`follow`), a tempo that a request names (`tempo_said`), for how long it may listen (`listening`), and a plan into a `Session` (`perform`) |
+| `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`, `genre`), how a part is played (`touch`), settings that move and transitions (`moves`), phrases that need no model (`phrase`), parts that follow the chord track (`follow`), [whole songs](#a-whole-song) (`outline`, and `writing` for one step after the other), a tempo that a request names (`tempo_said`), for how long it may listen (`listening`), and a plan into a `Session` (`perform`) |
 | `apps/mac/ffi/ask.m` | Starts a program or posts to a service, with a time limit. The keys, in the keychain |
 | `apps/mac/ffi/speech.m` | Speech to text, on this Mac only, and answers read out |
 | `packages/listen/ffi/heard.h` | What was understood since listening began, for the `speech.m` of both apps. `make test-heard` |
-| `apps/mac/src/compose` | `finished` decides whether a composition plays, and tells that it is done. The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step, `tempo` sets a named tempo that was missed |
+| `apps/mac/src/compose` | `finished` decides whether a composition plays, and tells that it is done. The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step, `whole_song` for writing a song from its outline, with `outline_view` as its page, `tempo` sets a named tempo that was missed |
 | `packages/mcp`, `apps/mcp`, `apps/mac/src/mcp` | The tools for that, which other AI programs can use too: see [mcp.md](mcp.md) |
 | `apps/compose-eval`, `evals/compose` | How well all of this does: see [Measuring it](#measuring-it) |
 | `apps/ios/src/compose` | The iPhone's page, which sends requests to the Mac: see [remote.md](remote.md) |
@@ -77,6 +77,22 @@ With **Work step by step** in **Settings > Compose**, a program is started with 
 
 To look again, start the program against a server of your own in place of its model, and read the list of tools it sends.
 
+## A whole song
+
+One answer cannot hold a song. So a request for one gets an outline first, and then a request for each section.
+
+1. `asks_whole_song` reads the person's words: "write a whole song about rain", "make me a slow ballad", "outline a waltz". Only what is certain counts. While a song has an outline, **Outline** beside the bar shows its page.
+2. The provider is asked with `outline_rules` for an `Outline`: title, key, tempo, time signature, up to 16 tracks with their sounds and what they are for, and the sections, each with its bars, energy from 1 to 5, purpose, tracks and chords. Nothing is written yet. On the page, sections get longer or shorter, louder or quieter, or go; words change the rest ("make the bridge shorter and call it Break").
+3. **Compose It**, or "compose it", begins. The song stands behind all music there is. The first step needs no provider: `tracks_plan` makes the tracks and sets the tempo, the signature, the key and the chord track from the outline.
+4. Then `SongRun` asks for one section at a time, for the transitions, and for a rough mix. `step_request` has the outline, what the step is to write, and the project with what was written so far, so that a second verse can take up the first. `read_step` refuses a plan that writes outside the section's bars or on other tracks, and takes no tempo, chords or instruments from it, since the outline has settled them.
+5. It is done, or it rests: when somebody stops it, when it has used the minutes or requests of **Settings > Compose** (`compose_song_minutes`, 30, and `compose_song_requests`, 40), or when two steps in a row fail. **Go On** writes the rest.
+
+An answer that cannot be used is asked for once more with the reason, and then the step is skipped, and the page says so. Steps are always asked for as plans, also with **Work step by step** on.
+
+All of one stretch of writing is one step of undo. "Undo the bridge" takes back a single section, which Go On then writes anew.
+
+How far it is, is in `Session.song` (`SongWork`, project format 21): it is saved with the project and goes with undo, so a song goes on after the app was closed. `Session.song_places` is the one place that says where its sections are. They are the outline's own: inserting or cutting bars in the song does not move them.
+
 ## Versions
 
 A plan with `versions` offers up to three. The first is written, the others are kept with the exchange. `pick_version` takes the last step back and writes another in its place, so there is always one step. It does so only if the song is as that exchange left it, or as it was before it (`State.pick_way`, by the numbers of the undo steps). Whatever the person has changed since is a step of its own and is never taken back: then nothing is written, and the bar says why. Opening another song ends the offer.
@@ -99,13 +115,35 @@ With `Settings.compose_speak` the app reads its answers out, if they were asked 
   {"track": "Keys", "instrument": "Electric Keys", "bar": 1, "bars": 8, "follow": "chords", "style": "sustained"},
   {"track": "Strings", "instrument": "Strings", "bar": 5, "bars": 4, "chords": "Dm | Gm | Bb | A", "style": "sustained"},
   {"track": "Lead", "bar": 5, "bars": 1, "notes": "D5 0 1.5 90; F5 1.5 .5 84; A4+C5 2 2 96"},
-  {"track": "Drums", "instrument": "Studio Kit", "bars": 1, "repeat": 8, "swing": 0.3, "drums": [{"hit": "kick", "steps": "X.....x...x....."}]}
-]}
+  {"track": "Drums", "instrument": "Studio Kit", "bars": 1, "repeat": 8, "swing": 0.3, "vary": 0.3, "fill": "every 4", "feel": "laid back", "drums": [{"hit": "kick", "steps": "X.....x...x....."}]}
+], "transitions": [{"kind": "riser", "bar": 9, "bars": 2}]}
 ```
 
 `compose_rules` in `prompt.blood` describes every field to the model, and `plan.blood` holds the limits. A field that is new belongs in both: a test fails if the rules do not name it. Beside music, a plan may have `"ask": "The verse or the whole song?"`, which stands alone, `"do": ["go to bar 5", "play"]`, and `"versions": [PLAN, PLAN]` in place of music of its own. Chords and styles are there so that a model can be short: the app chooses the notes.
 
 `"signature": "3/4"` sets the time signature from bar 1, and `"signatures": [{"bar": 9, "signature": "6/8"}]` changes it later. A bar of a part is as long as the signature makes it, and beats in `notes` are quarter notes from 0, so a bar of 6/8 has three. Steps of drums are sixteenths unless `grid` says how many share a bar. A part is written in the signature of its first bar: one that goes on past a change has to be two parts.
+
+## How a part is played
+
+A model writes plain notes on the grid and says how they are played. The app does the rest, in `touch.blood`, from the notes, their places and a seed, so the same plan always gives the same notes. Whatever is asked for, notes stay in the part's bars and on their pitches, never overlap on one pitch, and have velocities from 1 to 127. A part without these fields is written exactly as it is said.
+
+| Field | Does |
+|---|---|
+| `feel`, `amount` | `laid back`, `pushed`, `tight` or `loose`: moves notes by up to a sixteenth of a beat, and accents them by the habits of what plays the track (`player_of`): a drummer's hats and late snare, a pianist's rolled chords, a guitarist's strokes down on the beat and up between |
+| `dynamics` | `p < f > mp`, evenly over the whole part. A note's own velocity counts beside the part's |
+| `accents` | Steps over one bar |
+| `vary` | Bars after the first one differ: a kick less or more, ghost notes, an open hat, a note less between the beats |
+| `fill` | `end` or `every 4`: half a bar of snare and toms, and a crash on what follows |
+| `articulation` | For all notes. Behind a single note, also `bend` and `fall`. Bends are pitch bend, up to 2 semitones, vibrato the mod wheel, and `pedal` a pedal that changes with the bar and the chord. Notes that are struck together do not bend |
+| `seed` | Another take of the same |
+| `beat` | A genre's drums. `style` takes the same names for chords, and `bass-` before one for a bass: `genre.blood` |
+| `automation` | Points for any setting that `list_settings` names, over the part's bars. Behind them the setting goes back to where it was, if the track plays on |
+
+A part that says one of the first six, or has a fill, is written out over its rounds and not looped, since no two of them are alike. One that follows the chords keeps how it is played (`Follow.touch`, project format 20), and only the bars whose chord changes are worked out again. Its pedal stays where it was.
+
+`transitions` lead into a bar: `riser` and `reverse cymbal` get a track of their own, with noise from the built-in synth and a lane or two, and `drum drop` empties the drums' bars.
+
+A new genre is a row in `genre.blood` and its name in `GENRES`.
 
 ## Key and chords
 
@@ -163,6 +201,14 @@ make eval-compose PROVIDER=claude ARGS="--runs 1 --cases easy,edit-03 --name bef
 It asks as the app does, plans only: the same rules, the same request, once more if the answer is no plan. What the app adds by itself, such as [a tempo that was missed](#a-tempo-that-is-named), is not in it, nor is working step by step.
 
 `--judge` also asks the provider what no program can check, for the cases that have a `judge`: "Does this sound like bossa?", with the notes as text. The verdicts are in the table, and do not count.
+
+A whole song is written, and told as a table, with
+
+```sh
+make eval-compose PROVIDER=claude ARGS="--song 'Write a whole song: a slow waltz about snow'"
+```
+
+It agrees to the outline as it comes, and takes one request for each step. The numbers of notes and requests are facts, but whether the song is any good is for ears.
 
 To read what an answer wrote: `build/compose-eval show evals/compose CASE claude build/eval-compose/claude/CASE.1.json`.
 

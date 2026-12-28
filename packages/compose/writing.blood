@@ -1,0 +1,86 @@
+/// Writing a song step by step: what comes next, and what an answer comes to. It asks nobody and changes no session: that
+/// is done by whoever drives it, the app or `make eval-compose`, so a script can stand in for a provider.
+namespace daw
+
+/// One stretch of writing, from when it begins or goes on until it rests or is done. How far the song is, is in
+/// `Session.song`.
+pub struct SongRun {
+    /// What it may take, and has taken. 0 is no limit.
+    most_requests: u64 = 0
+    most_ms: u64 = 0
+    requests: u64 = 0
+    since_ms: u64 = 0
+    /// The step asked for has been asked once, and this was wrong with the answer.
+    again: bool = false
+    why: str = ""
+    answer: str = ""
+    /// The step before was skipped. Two in a row say more of the provider than of the song.
+    skipped: Option<u64> = .None
+}
+
+pub enum SongNext {
+    Ask { request: str }
+    /// A step that needs no provider.
+    Write { song: SongWork, plan: Plan }
+    /// It rests until the person has it go on.
+    Rest { why: str }
+    Finished
+}
+
+pub enum SongCame {
+    Write { song: SongWork, plan: Plan }
+    /// The step is to be asked for once more.
+    Again
+    Skip { song: SongWork }
+    Rest { song: SongWork, why: str }
+}
+
+pub const SONG_GONE: str = "The song's outline is no longer in the project, so writing stopped."
+
+/// What comes next, with the session as it is.
+pub fn SongRun.next(r: SongRun, s: Session, now_ms: u64) -> SongNext {
+    let .Some(w) = s.song else { return .Rest { why: SONG_GONE } }
+    let .Some(k) = w.next() else { return .Finished }
+    if w.outline.steps()[k] == .Tracks { return .Write { song: w.with_step(k, STEP_DONE), plan: tracks_plan(w, s) } }
+    if r.most_requests > 0 && r.requests >= r.most_requests { return .Rest { why: "It has used the ${r.requests} requests that a song may take." } }
+    if r.most_ms > 0 && now_ms.saturating_sub(r.since_ms) >= r.most_ms { return .Rest { why: "It has used the ${r.most_ms / 60_000} minutes that a song may take." } }
+    let request = step_request(s, w, k)
+    .Ask { request: if r.again { step_again(request, r.answer, r.why) } else { request } }
+}
+
+/// What an answer comes to, or that there was none, for the reason `failed`.
+pub fn SongRun.take(mut r: SongRun, s: Session, answer: str, failed: str) -> SongCame {
+    let .Some(w) = s.song else { return .Rest { song: SongWork { outline: Outline {} }, why: SONG_GONE } }
+    let .Some(k) = w.next() else { return .Rest { song: w.clone(), why: SONG_GONE } }
+    let why = failed.clone()
+    if why == "" {
+        try {
+            let plan = read_step(s, w, k, answer, r.again)?
+            r.again = false
+            r.skipped = .None
+            return .Write { song: w.with_step(k, STEP_DONE), plan }
+        } catch { BadPlan { why: bad } => { why = bad.clone() } }
+    }
+    if !r.again {
+        r.again = true
+        r.why = why
+        r.answer = if failed == "" { answer.clone() } else { "" }
+        return .Again
+    }
+    r.again = false
+    if r.skipped is .Some(before) {
+        // Neither is given up: it goes on with them.
+        let back = w.clone()
+        back.steps[before] = ""
+        r.skipped = .None
+        return .Rest { song: back, why: "Two steps in a row failed. $why" }
+    }
+    r.skipped = .Some(k)
+    .Skip { song: w.with_step(k, why.trim()) }
+}
+
+/// What is said of a song when its writing has ended.
+pub fn song_done_said(w: SongWork, r: SongRun, now_ms: u64) -> str {
+    let skipped = w.skipped()
+    "\"${w.outline.title}\" is written: ${w.written()} of ${w.outline.sections.len()} sections, ${clock_said(w.outline.seconds())}, in ${r.requests} ${if r.requests == 1 { "request" } else { "requests" }} and ${clock_said(now_ms.saturating_sub(r.since_ms).to_f64() / 1000.0)}.${if skipped == "" { "" } else { " $skipped" }}"
+}

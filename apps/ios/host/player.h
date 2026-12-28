@@ -16,6 +16,11 @@ void player_begin(void (^news)(void));
 
 // What Blood calls, in ../src/player/engine.blood, besides the engine itself. All of it on the main thread.
 int32_t crimsound_player_play(void); // 0, or why there is no sound
+// Opens the microphone and begins the take whose files daw_audio_record_add has made. 0, or why it did not begin.
+int32_t crimsound_player_record(void);
+void crimsound_player_record_end(void); // after daw_audio_record_stop: gives the microphone back
+float crimsound_player_mic_peak(void);  // since the last call
+uint32_t crimsound_player_aloud(void);  // it plays through the iPhone's own speaker, which the microphone hears
 void crimsound_player_set_end(uint64_t frame);
 void crimsound_player_poll(DawStatus *out); // instead of daw_audio_poll
 // The folder of the project the app opens with, and in the simulator a file to export it to. Their lengths, 0 for none.

@@ -16,7 +16,7 @@ static const CGFloat beat = 160, row = 7;
 @property NSInteger resumeAt;
 @property NSArray<NSString *> *words;
 @property NSArray<NSValue *> *ranges;
-@property NSInteger ppq, selected, start, duration, pitch;
+@property NSInteger ppq, beatSteps, barSteps, selected, start, duration, pitch;
 @property NSPoint anchor;
 @property BOOL resizing;
 @end
@@ -109,10 +109,11 @@ static const CGFloat beat = 160, row = 7;
     NSRectFill(dirty);
     NSDictionary *label = @{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSInteger perBeat = MAX(self.beatSteps ?: 4, 1), perBar = MAX(self.barSteps ?: 16, 1); // in quarters of a quarter note
     for (NSInteger j = floor(NSMinX(dirty)*4/beat); j <= NSMaxX(dirty)*4/beat; j++) {
-        [[NSColor colorWithWhite:1 alpha:j%16==0 ? .36 : j%4==0 ? .18 : .06] setFill];
+        [[NSColor colorWithWhite:1 alpha:j%perBar==0 ? .36 : j%perBar%perBeat==0 ? .18 : .06] setFill];
         NSRectFill(NSMakeRect(j*beat/4, 0, 1, 230));
-        if (j%4==0) [[NSString stringWithFormat:@"%ld.%ld", j/16+1, j/4%4+1]
+        if (j%perBar%perBeat==0) [[NSString stringWithFormat:@"%ld.%ld", (long)(j/perBar+1), (long)(j%perBar/perBeat+1)]
             drawAtPoint:NSMakePoint(j*beat/4+5, 5) withAttributes:label];
     }
     NSArray *names = @[@"C",@"C♯",@"D",@"D♯",@"E",@"F",@"F♯",@"G",@"G♯",@"A",@"A♯",@"B"];
@@ -184,6 +185,8 @@ static NSData *editSong(NSDictionary *sheet) {
     NSView *panel = [[NSView alloc] initWithFrame:NSMakeRect(0,0,840,435)];
     SongGrid *grid = [SongGrid new];
     grid.ppq = [sheet[@"ppq"] integerValue];
+    grid.beatSteps = [sheet[@"beat"] integerValue];
+    grid.barSteps = [sheet[@"bar"] integerValue];
     grid.notes = [sheet[@"notes"] mutableCopy];
     grid.status = [NSTextField labelWithString:@""];
     grid.status.frame = NSMakeRect(0,244,840,22);

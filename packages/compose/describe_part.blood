@@ -14,13 +14,16 @@ priv fn short(x: f64) -> str {
 }
 
 /// A tick as "bar 3 beat 2.5", from 1.
-pub fn place_said(tick: u64) -> str { "bar ${tick / BAR_TICKS + 1} beat ${short((tick % BAR_TICKS).to_f64() / PPQ.to_f64() + 1.0)}" }
+pub fn place_said(s: Session, tick: u64) -> str { "bar ${s.bar_of(tick) + 1} beat ${beat_said(s, tick)}" }
+
+/// The beat of its bar that a tick is on, from 1, as the signature counts.
+pub fn beat_said(s: Session, tick: u64) -> str { let p = s.bar_place(tick); short((tick - p.start).to_f64() / p.signature.beat_ticks().to_f64() + 1.0) }
 
 /// What a MIDI track plays from bar `from` to bar `to`, both from 1 and `to` included.
 pub fn describe_part(s: Session, track: u64, from: u64, to: u64) -> str {
     let t = s.tracks[track]
-    let base = (from - 1) * BAR_TICKS
-    let notes = [x for x in sounds_in(s, track, base, to * BAR_TICKS) if x.start >= base]
+    let base = s.bar_tick(from - 1)
+    let notes = [x for x in sounds_in(s, track, base, s.bar_tick(to)) if x.start >= base]
     let out = "Track #${track + 1} ${name_quoted(t.name)}, ${sound_said(t)}, bars $from-$to: "
     if notes.is_empty() { out.push("no notes begin there.\n"); return out }
     let bars = to - from + 1
@@ -44,27 +47,27 @@ pub fn describe_part(s: Session, track: u64, from: u64, to: u64) -> str {
     out.push("$n notes, ${short(n.to_f64() / bars.to_f64())} to a bar.\n")
     if !drums { out.push("Range ${pitch_name(low)} to ${pitch_name(high)}, ${if starts * 5 < n * 4 { "chords or several voices, ${short(n.to_f64() / starts.to_f64())} notes at a time" } else { "mostly one note at a time" }}.\n") }
     out.push("Velocity $soft to $loud, ${sum / n} on average. ${onbeat * 100 / n} % begin on a beat, ${offgrid * 100 / n} % off the grid of sixteenths and triplets. Notes last ${short(length.to_f64() / n.to_f64() / PPQ.to_f64())} beats on average.\n")
-    if drums { out.push("Drums: ${drums_said(notes, bars)}.\n") } else {
+    if drums { out.push("Drums: ${drums_said(s, notes, bars)}.\n") } else {
         let heard = NoteTally {}
         for x in notes { heard.hear(x.pitch.to_f32(), (x.end - x.start).to_f32() / PPQ.to_f32()) }
         if heard.key() is .Some(k) { out.push("Fits ${key_name(k.0)} ${std.text.lower(tune_scale_name(k.1))}.\n") }
-        out.push("Chords, bar by bar (NC is silence, ? has no name): ${chords_in(sounds_in(s, track, base, to * BAR_TICKS), from - 1, std.num.min(to, from + MOST_CHORD_BARS - 1))}\n")
+        out.push("Chords, bar by bar (NC is silence, ? has no name): ${chords_in(s, sounds_in(s, track, base, s.bar_tick(to)), from - 1, std.num.min(to, from + MOST_CHORD_BARS - 1))}\n")
     }
-    let repeats = repeats_said(notes, from, to)
+    let repeats = repeats_said(s, notes, from, to)
     if repeats != "" { out.push("$repeats\n") }
     out
 }
 
 /// How often each drum is hit in a bar, and where in the first bar it plays.
-priv fn drums_said(notes: Vec<Sound>, bars: u64) -> str {
+priv fn drums_said(s: Session, notes: Vec<Sound>, bars: u64) -> str {
     let keys: Vec<u32> = []
     for x in notes { if !keys.contains(x.pitch) { keys.push(x.pitch) } }
     keys.sort()
     let out: Vec<str> = []
     for k in keys {
         let own = [x for x in notes if x.pitch == k]
-        let bar = own[0].start / BAR_TICKS
-        let beats = [short((x.start % BAR_TICKS).to_f64() / PPQ.to_f64() + 1.0) for x in own if x.start / BAR_TICKS == bar]
+        let bar = s.bar_of(own[0].start)
+        let beats = [beat_said(s, x.start) for x in own if s.bar_of(x.start) == bar]
         let shown = [beats[i].clone() for i in 0..std.num.min(beats.len(), 16)]
         out.push("${drum_name(k)} ${short(own.len().to_f64() / bars.to_f64())} to a bar, in bar ${bar + 1} at beats ${std.text.join(shown, " ")}")
     }
@@ -72,13 +75,14 @@ priv fn drums_said(notes: Vec<Sound>, bars: u64) -> str {
 }
 
 /// Which bars play the same as an earlier one.
-priv fn repeats_said(notes: Vec<Sound>, from: u64, to: u64) -> str {
+priv fn repeats_said(s: Session, notes: Vec<Sound>, from: u64, to: u64) -> str {
     let plays: Vec<str> = []
     let i: u64 = 0
     for bar in from - 1..std.num.min(to, from + MOST_CHORD_BARS) {
         let text = ""
-        while i < notes.len() && notes[i].start < (bar + 1) * BAR_TICKS {
-            text.push("${notes[i].start - bar * BAR_TICKS} ${notes[i].pitch} ${notes[i].end - notes[i].start};")
+        let place = s.bar_place(s.bar_tick(bar))
+        while i < notes.len() && notes[i].start < place.end() {
+            text.push("${notes[i].start - place.start} ${notes[i].pitch} ${notes[i].end - notes[i].start};")
             i += 1
         }
         plays.push(text)
@@ -99,7 +103,7 @@ pub fn describe_clips(s: Session, track: u64) -> str {
     let out = "Track #${track + 1} ${name_quoted(s.tracks[track].name)}, ${if s.tracks[track].is_midi() { "MIDI" } else { "audio" }}: ${if all.is_empty() { "no clips" } else { "${all.len()} ${if all.len() == 1 { "clip" } else { "clips" }}" }}.\n"
     for i in 0..std.num.min(all.len(), MOST_CLIPS_TOLD) {
         let (start, end) = s.span_of(all[i])
-        out.push("${i + 1}: ${place_said(std.f64.round(start).to_u64())} to ${place_said(std.f64.round(end).to_u64())}, ${short((end - start) / PPQ.to_f64())} beats")
+        out.push("${i + 1}: ${place_said(s, std.f64.round(start).to_u64())} to ${place_said(s, std.f64.round(end).to_u64())}, ${short((end - start) / PPQ.to_f64())} beats")
         match all[i] {
             .Audio { ix } => {
                 let c = s.clips[ix]
@@ -127,5 +131,5 @@ pub fn describe_clips(s: Session, track: u64) -> str {
     out
 }
 
-/// A note as get_notes and write_music have it, with beats from 0 at `bar`, from 0.
-pub fn note_told(x: Sound, bar: u64) -> str { "${pitch_name(x.pitch)} ${fmt_beats(x.start - bar * BAR_TICKS)} ${fmt_beats(x.end - x.start)} ${x.velocity}" }
+/// A note as get_notes and write_music have it, with beats, which are quarter notes, from 0 at tick `base`.
+pub fn note_told(x: Sound, base: u64) -> str { "${pitch_name(x.pitch)} ${fmt_beats(x.start - base)} ${fmt_beats(x.end - x.start)} ${x.velocity}" }

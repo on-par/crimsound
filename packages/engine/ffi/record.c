@@ -8,7 +8,7 @@
 // and at our own rate, samples are copied as they are. Otherwise they are resampled, by a ratio that
 // follows the drift between the clocks.
 #include "input.h"
-#include <CoreAudio/HostTime.h>
+#include "host_time.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -215,7 +215,7 @@ static void follow(void) {
     uint64_t frame, host;
     if (!engine_take_clock(&frame, &host)) return;
     bool was = w.one_clock;
-    w.one_clock = output_shares_clock(w.in->device);
+    w.one_clock = input_shares_clock(w.in);
     if (w.one_clock != was) w.sum = w.drift = w.apart = 0;
     double apart = (place_at(host) - (w.at + ((double)frame - (double)w.done) * step())) / w.in->rate;
     if (fabs(apart) > JUMP) {
@@ -250,7 +250,7 @@ static bool convert(void) {
         // Reckoned from the block it is in, so there is nothing to extrapolate.
         if (at >= (double)w.end) return false;
         w.at = at;
-        w.one_clock = output_shares_clock(w.in->device);
+        w.one_clock = input_shares_clock(w.in);
         w.rolled = true;
     }
     uint64_t limit = engine_take_length(), left = limit > w.done ? limit - w.done : 0;
@@ -378,7 +378,7 @@ static void drop_all(void) {
 }
 
 static int32_t ready_input(void) {
-    int32_t st = daw_audio_input_open();
+    int32_t st = input_ready();
     if (st != 0) return st;
     Input *in = input_now();
     for (uint32_t i = 0; i < strand_count; i++)

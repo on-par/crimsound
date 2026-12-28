@@ -4,7 +4,7 @@
 // as can be: it is found by watching, for a moment after the input opens, how much has come in whenever
 // a block is due. After that the time stamps of both devices steer it. How full the ring is could not:
 // it depends on where the blocks of the two happen to lie, which wanders when their clocks differ.
-#include "input.h"
+#include "mac_input.h"
 
 #define SPARE 48.0         // frames of input to be left at the tightest moment, twice as many after each gap
 #define MOST_SPARE 1536.0

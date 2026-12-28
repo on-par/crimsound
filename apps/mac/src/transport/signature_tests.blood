@@ -1,0 +1,64 @@
+/// The time signature as it is set at the playhead, and what counts in it.
+namespace daw
+
+priv extern service SignatureBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// The playhead at the beginning of a bar, from 0.
+priv fn at_bar(mut s: State, bar: u64) { s.engine.position = s.bar_start(bar) }
+
+test "a signature is set and changed at the playhead, each as a step of undo" {
+    provide { std.sys.Host, Audio, SignatureBench } {
+        assert SignatureBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        forget_history(mut s)
+        let clips = [c.start for c in s.session.midi_clips]
+        update(mut s, .Transport(.Signature { to: Signature { beats: 3, unit: 4 } }))
+        assert s.session.signature == (Signature { beats: 3, unit: 4 }) && s.session.signatures.is_empty()
+        // There is no change to add on bar 1, nor one to take away.
+        update(mut s, .Transport(.AddSignature))
+        assert s.session.signatures.is_empty() && !s.can(.RemoveSignature)
+        at_bar(mut s, 8)
+        update(mut s, .Transport(.AddSignature))
+        at_bar(mut s, 9)
+        update(mut s, .Transport(.Signature { to: Signature { beats: 6, unit: 8 } }))
+        assert s.session.signature == (Signature { beats: 3, unit: 4 }) && s.session.signatures == [SignatureMark { bar: 8, beats: 6, unit: 8 }]
+        assert s.signature_here() == (Signature { beats: 6, unit: 8 }) && s.signature_rows()[0].text == "2/4"
+        assert [c.start for c in s.session.midi_clips] == clips
+        assert [n.clone() for n in s.history.undo_names] == ["Time Signature", "Add Signature Change", "Time Signature"]
+        update(mut s, .Undo)
+        assert s.session.signatures == [SignatureMark { bar: 8, beats: 3, unit: 4 }]
+        update(mut s, .Redo)
+        assert s.session.signatures == [SignatureMark { bar: 8, beats: 6, unit: 8 }]
+        at_bar(mut s, 20)
+        assert s.can(.RemoveSignature)
+        update(mut s, .Transport(.RemoveSignature))
+        assert s.session.signatures.is_empty()
+        s.engine.recording = 1
+        // `update` reads the engine again afterwards, which does not record.
+        assert !s.can(.AddSignature)
+        update(mut s, .Transport(.Signature { to: Signature {} }))
+        assert s.session.signature == (Signature { beats: 3, unit: 4 })
+    }
+}
+
+test "the loop keeps its bars, and the grid each bar's lines" {
+    let s = State.new()
+    s.session.bpm = 120.0
+    s.session.signatures = [SignatureMark { bar: 2, beats: 7, unit: 8 }]
+    // Two bars of 4/4, and then 1.75 s a bar.
+    assert s.bar_start(2) == 192_000 && s.bar_start(3) == 192_000 + 84_000
+    assert s.line_near((2 * BAR_TICKS + 3360 + 10).to_f64()) == 2 * BAR_TICKS + 3360
+    assert s.bar_text(s.bar_start(3)) == "004.01.01"
+}
+
+test "a clip's grid in the piano roll begins with the song's bars" {
+    let s = State.new()
+    s.session.signature = Signature { beats: 3, unit: 4 }
+    s.session.signatures = [SignatureMark { bar: 4, beats: 6, unit: 8 }]
+    s.session.midi_clips = [MidiClip { track: 0, start: s.session.bar_tick(2), len: 12 * PPQ }]
+    s.arrange.selected = .Some(.Midi { ix: 0 })
+    assert s.roll_signatures() == (Signature { beats: 3, unit: 4 }, [SignatureMark { bar: 2, beats: 6, unit: 8 }])
+    assert s.roll_bar() == 3 * PPQ
+}

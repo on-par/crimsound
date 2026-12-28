@@ -11,7 +11,7 @@ pub enum Act {
     Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Markers, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
     Freeze, BounceInPlace
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mute, Solo, Arm, Automation, Takes
-    Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, RemoveTempo, Typing, Panic, Compose, Talk
+    Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, RemoveTempo, AddSignature, RemoveSignature, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
     Pointer, Scissors, Fade, Pencil
     NudgeLeft, NudgeRight, NudgeUp, NudgeDown, BarLeft, BarRight, OctaveUp, OctaveDown
@@ -81,6 +81,8 @@ pub const COMMANDS: [Command; 87] = [
     Command { act: .Compare, id: "compare", title: "Hear the Reference Song", menu: "Transport", key: "b" }
     Command { act: .AddTempo, id: "add-tempo", title: "Add Tempo Change at Playhead", menu: "Transport", rule: true }
     Command { act: .RemoveTempo, id: "remove-tempo", title: "Remove Tempo Change", menu: "Transport" }
+    Command { act: .AddSignature, id: "add-signature", title: "Add Time Signature Change at Playhead", menu: "Transport" }
+    Command { act: .RemoveSignature, id: "remove-signature", title: "Remove Time Signature Change", menu: "Transport" }
     Command { act: .Typing, id: "typing", title: "Musical Typing", menu: "Transport", key: "cmd+k", rule: true }
     Command { act: .Panic, id: "panic", title: "Silence All Notes", menu: "Transport", key: "cmd+." }
     Command { act: .Compose, id: "compose", title: "Compose by Words", menu: "Transport", key: "cmd+j", rule: true }
@@ -285,10 +287,11 @@ pub fn State.applies(s: State, act: Act) -> bool {
         .Freeze => !recording && s.group_shown().is_none()
         .BounceInPlace => !recording && s.session.tracks.len() < MAX_TRACKS
         .AddAudio | .AddMidi => !recording && s.session.tracks.len() < MAX_TRACKS
-        .Arm | .Cycle | .AddTempo => !recording
+        .Arm | .Cycle | .AddTempo | .AddSignature => !recording
         .Talk => !recording
         .Compare => s.session.reference.is_some()
         .RemoveTempo => !recording && s.session.tempo_mark(s.ticks_at(s.engine.position)).is_some()
+        .RemoveSignature => !recording && s.session.signature_mark(s.session.bar_of(s.ticks_at(s.engine.position))).is_some()
         _ => true
     }
 }
@@ -324,17 +327,17 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })
         .Mute => .Tracks(.MuteChosen), .Solo => .Tracks(.SoloChosen), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track: s.strip_shown() }), .Takes => .Tracks(.ToggleTakes { track })
-        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
+        .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .AddSignature => .Transport(.AddSignature), .RemoveSignature => .Transport(.RemoveSignature), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
         .Compose => .Compose(.Write), .Talk => .Compose(.Talk { by_key: true })
         .Inspector => .Panels(.ToggleInspector), .Rack => .Panels(.ToggleRack), .Mixer => .Panels(.ToggleMixer), .Roll => .Roll(.Toggle), .Diagnostics => .Panels(.ToggleHud), .ResetPanes => .Panels(.ResetPanes)
         .ZoomIn => .Arrange(.Zoom { factor: 1.25 }), .ZoomOut => .Arrange(.Zoom { factor: 0.8 }), .ZoomFit => .Arrange(.ZoomFit)
         .Taller => .Roll(.Zoom { x: 1.0, y: 1.2, at_x: 0.0, at_y: 0.0 }), .Lower => .Roll(.Zoom { x: 1.0, y: 1.0 / 1.2, at_x: 0.0, at_y: 0.0 }), .RollFit => .Roll(.Fit)
         .Pointer => .Arrange(.PickTool { tool: .Pointer }), .Scissors => .Arrange(.PickTool { tool: .Scissors }), .Fade => .Arrange(.PickTool { tool: .Fade }), .Pencil => .Arrange(.PickTool { tool: .Pencil })
         .NudgeLeft if !s.edits_notes() => .Arrange(.NudgeClips { ticks: -s.nudge_ticks() }), .NudgeRight if !s.edits_notes() => .Arrange(.NudgeClips { ticks: s.nudge_ticks() })
-        .BarLeft if !s.edits_notes() => .Arrange(.NudgeClips { ticks: -BAR_TICKS.to_i64() }), .BarRight if !s.edits_notes() => .Arrange(.NudgeClips { ticks: BAR_TICKS.to_i64() })
+        .BarLeft if !s.edits_notes() => .Arrange(.NudgeClips { ticks: -s.nudge_bar() }), .BarRight if !s.edits_notes() => .Arrange(.NudgeClips { ticks: s.nudge_bar() })
         .NudgeLeft => .Roll(.Nudge { ticks: -step, rise: .Level }), .NudgeRight => .Roll(.Nudge { ticks: step, rise: .Level })
         .NudgeUp => .Roll(.Nudge { ticks: 0, rise: .Steps { n: 1 } }), .NudgeDown => .Roll(.Nudge { ticks: 0, rise: .Steps { n: -1 } })
-        .BarLeft => .Roll(.Nudge { ticks: -BAR_TICKS.to_i64(), rise: .Level }), .BarRight => .Roll(.Nudge { ticks: BAR_TICKS.to_i64(), rise: .Level })
+        .BarLeft => .Roll(.Nudge { ticks: -s.roll_bar().to_i64(), rise: .Level }), .BarRight => .Roll(.Nudge { ticks: s.roll_bar().to_i64(), rise: .Level })
         .OctaveUp => .Roll(.Nudge { ticks: 0, rise: .Semitones { n: 12 } }), .OctaveDown => .Roll(.Nudge { ticks: 0, rise: .Semitones { n: -12 } })
     }
 }

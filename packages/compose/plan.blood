@@ -17,15 +17,23 @@ priv const MAX_QUESTION: u64 = 500
 @derive(std.Json)
 pub struct PlanTempo { bar: f64 = 1.0, bpm: f64 }
 
-/// One drum's line: `x` strikes, `X` strikes harder, `o` softly, and anything else rests. `grid` steps are a bar.
+/// From `bar`, counted from 1, bars are as `signature` says, such as "6/8".
 @derive(std.Json)
-pub struct PlanDrum { hit: str, steps: str, grid: f64 = 16.0 }
+pub struct PlanSignature { bar: f64 = 1.0, signature: str }
+
+/// One drum's line: `x` strikes, `X` strikes harder, `o` softly, and anything else rests. `grid` steps are a bar, or if it
+/// is 0 each is a sixteenth.
+@derive(std.Json)
+pub struct PlanDrum { hit: str, steps: str, grid: f64 = 0.0 }
 
 /// Chords for the chord track from `bar`, counted from 1: bars with | between, played `repeat` times.
 @derive(std.Json)
 pub struct PlanChords { bar: f64 = 0.0, chords: str, repeat: f64 = 1.0 }
 
-/// The chords in ticks from its beginning, and how long all of them are.
+/// A bar while nothing says yet how long it is: any number of chords up to 16 but 11 and 13 share it evenly.
+priv const ANY_BAR: u64 = BAR_TICKS * 21
+
+/// The chords in bars of any length, and how many bars that is.
 pub fn PlanChords.read(c: PlanChords) -> (Vec<ChordAt>, u64) fails { BadPlan } {
     if !within_plan(c.bar, 0.0, (MAX_BARS - MAX_PART_BARS).to_f64()) { fail BadPlan { why: "The bars of chords count from 1." } }
     let text = c.chords.trim()
@@ -35,7 +43,24 @@ pub fn PlanChords.read(c: PlanChords) -> (Vec<ChordAt>, u64) fails { BadPlan } {
     let bars = text.split("|").len()
     if !within_plan(c.repeat, 1.0, 256.0) || bars.to_f64() * c.repeat > MAX_PART_BARS.to_f64() { fail BadPlan { why: "Chords may be at most $MAX_PART_BARS bars, with repeat." } }
     let whole = bars * std.f64.round(c.repeat).to_u64()
-    (try { chords_of(text, whole)? } catch { BadChord { symbol } => fail BadPlan { why: "\"$symbol\" is not a chord symbol." } }, whole * BAR_TICKS)
+    (try { chords_of(text, whole, ANY_BAR)? } catch { BadChord { symbol } => fail BadPlan { why: "\"$symbol\" is not a chord symbol." } }, whole)
+}
+
+/// The chords in ticks from tick `from`, and how long all of them are, with bars as long as the signatures there make
+/// them. From within a bar on, they are all as long as that one.
+pub fn PlanChords.laid(c: PlanChords, s: Session, from: u64) -> (Vec<ChordAt>, u64) fails { BadPlan } {
+    let (chords, bars) = c.read()?
+    let out: Vec<ChordAt> = []
+    for x in chords { out.push(ChordAt { at: place_in(s, from, x.at), len: place_in(s, from, x.at + x.len) - place_in(s, from, x.at), chord: Harmony { root: x.chord.root, tones: x.chord.tones.clone(), bass: x.chord.bass }, name: x.name.clone() }) }
+    (out, place_in(s, from, bars * ANY_BAR))
+}
+
+/// How far behind tick `from` something lies that is `x` behind it in bars of `ANY_BAR`.
+priv fn place_in(s: Session, from: u64, x: u64) -> u64 {
+    let (bar, into) = (x / ANY_BAR, x % ANY_BAR)
+    let here = s.bar_place(from)
+    let p = if from == here.start { s.bar_place(s.bar_tick(here.bar + bar)) } else { BarPlace { start: from + bar * here.signature.bar_ticks(), ..here } }
+    p.start - from + (into * p.signature.bar_ticks() + ANY_BAR / 2) / ANY_BAR
 }
 
 /// What one track gets in the bars from `bar`, counted from 1. `mode` is `replace` what is there, `add` to it, `clear` it,
@@ -75,6 +100,9 @@ pub struct Plan {
     /// Such as "D minor", and chords for the chord track.
     key: str = ""
     chords: Vec<PlanChords> = []
+    /// The time signature of the beginning, or of the whole song.
+    signature: str = ""
+    signatures: Vec<PlanSignature> = []
     parts: Vec<PlanPart> = []
     /// Tracks to take away, by name.
     remove: Vec<str> = []
@@ -113,7 +141,7 @@ pub fn Plan.check(p: Plan) fails { BadPlan } {
     if p.r#do.len() > MAX_ORDERS { fail BadPlan { why: "\"do\" has more than $MAX_ORDERS entries." } }
     for o in p.r#do { if read_order(o).is_none() { fail BadPlan { why: "\"do\" cannot be \"${o[0..o.floor_char_boundary(80)]}\". It knows only: $ORDERS." } } }
     if !p.versions.is_empty() {
-        if p.has_music() { fail BadPlan { why: "Beside \"versions\" there is only \"say\" and \"do\": music, tempo, key, chords and removal belong into each version." } }
+        if p.has_music() { fail BadPlan { why: "Beside \"versions\" there is only \"say\" and \"do\": music, tempo, signature, key, chords and removal belong into each version." } }
         if p.versions.len() > MAX_PLAN_VERSIONS { fail BadPlan { why: "There are more than $MAX_PLAN_VERSIONS versions." } }
         for one in p.versions {
             if one.is_question() || !one.r#do.is_empty() || !one.versions.is_empty() { fail BadPlan { why: "A version has no \"ask\", \"do\" or \"versions\" of its own." } }
@@ -131,22 +159,35 @@ pub fn Plan.check(p: Plan) fails { BadPlan } {
     if p.key.trim() != "" && song_key_named(p.key).is_none() { fail BadPlan { why: "\"key\" must be such as D minor, F# major, A dorian or E minor pentatonic." } }
     if p.chords.len() > MAX_PARTS { fail BadPlan { why: "There are more than $MAX_PARTS entries in \"chords\"." } }
     for c in p.chords { let _ = c.read()? }
-    for part in p.parts { let _ = part.render()? }
+    let named: Vec<str> = [x.signature.clone() for x in p.signatures]
+    if p.signature != "" { named.push(p.signature.clone()) }
+    for x in named { if signature_named(x).is_none() { fail BadPlan { why: "A signature is up to $MAX_BEATS beats over 2, 4, 8 or 16, such as 3/4 or 6/8." } } }
+    for x in p.signatures { if !within_plan(x.bar, 1.0, MAX_BARS.to_f64()) { fail BadPlan { why: "The bars of signatures count from 1." } } }
+    if p.signatures.len() > MAX_SIGNATURES { fail BadPlan { why: "There are too many signatures." } }
+    for part in p.parts { let _ = part.render(p.signature_for(part, Signature {}))? }
 }
 
 /// Whether it changes nothing in the song, though it may ask something or have the app do something.
 pub fn Plan.is_empty(p: Plan) -> bool { !p.has_music() && p.versions.is_empty() }
 
-priv fn Plan.has_music(p: Plan) -> bool { p.tempo.is_some() || !p.tempos.is_empty() || p.key.trim() != "" || !p.chords.is_empty() || !p.parts.is_empty() || !p.remove.is_empty() }
+/// The signature that a part is written in, as far as the plan says it, or else `there`.
+priv fn Plan.signature_for(p: Plan, part: PlanPart, there: Signature) -> Signature {
+    let found = signature_named(p.signature) ?? there
+    let last: f64 = 0.0
+    for x in p.signatures { if x.bar <= part.bar && x.bar >= last { found = signature_named(x.signature) ?? found; last = x.bar } }
+    found
+}
+
+priv fn Plan.has_music(p: Plan) -> bool { p.tempo.is_some() || !p.tempos.is_empty() || p.signature != "" || !p.signatures.is_empty() || p.key.trim() != "" || !p.chords.is_empty() || !p.parts.is_empty() || !p.remove.is_empty() }
 
 pub fn Plan.is_question(p: Plan) -> bool { p.ask.trim() != "" }
 
-/// What a part puts on the timeline. `loop_len` is 0 unless it repeats.
-pub struct Rendered { start: Option<u64>, len: u64, loop_len: u64, notes: Vec<Note> }
+/// What a part puts on the timeline: from which bar, from 0, for how many. `loop_len` is 0 unless it repeats.
+pub struct Rendered { bar: Option<u64>, bars: u64, len: u64, loop_len: u64, notes: Vec<Note> }
 
-/// The part as notes, in ticks from its beginning. Those of one that follows the chord track need a session, see
-/// `follow_part`. `start` is empty if the plan does not say where.
-pub fn PlanPart.render(p: PlanPart) -> Rendered fails { BadPlan } {
+/// The part as notes, in ticks from its beginning, in bars of one signature. Those of one that follows the chord track need
+/// a session, see `follow_part`. `bar` is empty if the plan does not say where.
+pub fn PlanPart.render(p: PlanPart, signature: Signature = Signature {}) -> Rendered fails { BadPlan } {
     let name = p.track.trim()
     if name == "" || name.len() > 64 { fail BadPlan { why: "Every part needs the name of a track." } }
     if p.mode != "replace" && p.mode != "add" && p.mode != "clear" && p.mode != "keep" { fail BadPlan { why: "$name: mode must be replace, add, clear or keep." } }
@@ -159,20 +200,21 @@ pub fn PlanPart.render(p: PlanPart) -> Rendered fails { BadPlan } {
         if p.chords.trim() != "" || p.notes.trim() != "" || !p.drums.is_empty() { fail BadPlan { why: "$name: a part with follow has a style, and no chords, notes or drums of its own." } }
     }
     let bars = std.f64.ceil(p.bars).to_u64()
-    let one = bars * BAR_TICKS
+    let bar = signature.bar_ticks()
+    let one = bars * bar
     let repeat = std.f64.round(p.repeat).to_u64()
     let notes: Vec<Note> = []
     if p.chords.trim() != "" {
-        let chords = try { chords_of(p.chords, bars)? } catch { BadChord { symbol } => fail BadPlan { why: "$name: \"$symbol\" is not a chord symbol." } }
+        let chords = try { chords_of(p.chords, bars, bar)? } catch { BadChord { symbol } => fail BadPlan { why: "$name: \"$symbol\" is not a chord symbol." } }
         play_chords(chords, p.style, p.octave, p.velocity, mut notes)
     }
     read_notes(name, p.notes, p.velocity, one, mut notes)?
-    for d in p.drums { d.render(name, one, p.velocity, mut notes)? }
+    for d in p.drums { d.render(name, one, bar, p.velocity, mut notes)? }
     if notes.len() > MAX_PART_NOTES { fail BadPlan { why: "$name: there are too many notes." } }
     if p.swing > 0.0 { swing(mut notes, p.swing) }
-    let start: Option<u64> = if p.bar >= 1.0 { .Some((std.f64.floor(p.bar).to_u64() - 1) * BAR_TICKS) } else { .None }
+    let from: Option<u64> = if p.bar >= 1.0 { .Some(std.f64.floor(p.bar).to_u64() - 1) } else { .None }
     // With one round there is nothing to loop, and the chords of the track need not repeat.
-    Rendered { start, len: one * repeat, loop_len: if repeat > 1 && p.follow == "" { one } else { 0 }, notes }
+    Rendered { bar: from, bars: bars * repeat, len: one * repeat, loop_len: if repeat > 1 && p.follow == "" { one } else { 0 }, notes }
 }
 
 /// Moves every second sixteenth later, up to the triplet at 1.
@@ -209,19 +251,19 @@ priv fn read_notes(name: str, text: str, velocity: f64, one: u64, mut out: Vec<N
     }
 }
 
-priv fn PlanDrum.render(d: PlanDrum, name: str, one: u64, velocity: f64, mut out: Vec<Note>) fails { BadPlan } {
+priv fn PlanDrum.render(d: PlanDrum, name: str, one: u64, bar: u64, velocity: f64, mut out: Vec<Note>) fails { BadPlan } {
     let pitch = drum_of(d.hit) ?? fail BadPlan { why: "$name: \"${d.hit}\" is not a drum." }
-    if !within_plan(d.grid, 1.0, 96.0) { fail BadPlan { why: "$name: grid is the number of steps in a bar." } }
+    if d.grid != 0.0 && !within_plan(d.grid, 1.0, 96.0) { fail BadPlan { why: "$name: grid is the number of steps in a bar." } }
     let steps: Vec<u8> = []
     for i in 0..d.steps.len() { if d.steps.byte(i) > 32 && d.steps.byte(i) != 124 { steps.push(d.steps.byte(i)) } }
     if steps.is_empty() || steps.len() > 4096 { fail BadPlan { why: "$name: ${d.hit} has no steps." } }
-    let grid = std.f64.round(d.grid).to_u64()
-    let count = one / BAR_TICKS * grid
+    let grid = if d.grid == 0.0 { bar / (PPQ / 4) } else { std.f64.round(d.grid).to_u64() }
+    let count = one / bar * grid
     for i in 0..count {
         let force = match steps[i % steps.len()] { 120 => velocity, 88 => velocity + 24.0, 111 => velocity * 0.45, _ => 0.0 }
         if force <= 0.0 { continue }
-        let start = i * BAR_TICKS / grid
-        out.push(Note { start, len: std.num.max(BAR_TICKS / grid / 2, MIN_TICKS), pitch, velocity: std.f64.clamp(force, 1.0, 127.0).to_u32() })
+        let start = i * bar / grid
+        out.push(Note { start, len: std.num.max(bar / grid / 2, MIN_TICKS), pitch, velocity: std.f64.clamp(force, 1.0, 127.0).to_u32() })
         if out.len() > MAX_PART_NOTES { return }
     }
 }

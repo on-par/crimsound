@@ -65,10 +65,10 @@ pub fn edit_notes(mut s: Session, track: u64, pick: NotePick, change: NoteChange
     let done = NotesEdited {}
     let clips = s.midi_clips.clone()
     if !change.nothing() {
-        for i in 0..clips.len() { if clips[i].track == track && clips[i].start < pick.to && clips[i].end() > pick.from { edit_clip_notes(mut clips, i, pick, change, mut done)? } }
+        for i in 0..clips.len() { if clips[i].track == track && clips[i].start < pick.to && clips[i].end() > pick.from { edit_clip_notes(s, mut clips, i, pick, change, mut done)? } }
     }
     let fresh = clips.len()
-    for n in add { put_note(mut clips, fresh, track, n, mut done)? }
+    for n in add { put_note(s, mut clips, fresh, track, n, mut done)? }
     s.midi_clips = clips
     done
 }
@@ -143,7 +143,14 @@ pub fn swung_line(at: u64, step: u64, swing: f64) -> u64 {
     best
 }
 
-priv fn edit_clip_notes(mut clips: Vec<MidiClip>, ix: u64, pick: NotePick, change: NoteChange, mut done: NotesEdited) fails { BadEdit } {
+/// The same for a grid that begins anew with every bar, whose end is a line too.
+priv fn Session.grid_line(s: Session, at: u64, step: u64, swing: f64) -> u64 {
+    let bar = s.bar_place(at)
+    let line = bar.start + swung_line(at - bar.start, step, swing)
+    if line >= bar.end() || bar.end() - at < std.num.max(line, at) - std.num.min(line, at) { bar.end() } else { line }
+}
+
+priv fn edit_clip_notes(s: Session, mut clips: Vec<MidiClip>, ix: u64, pick: NotePick, change: NoteChange, mut done: NotesEdited) fails { BadEdit } {
     let c = clips[ix].clone()
     // All rounds of a clip that repeats are changed together only if all of them are meant alike.
     let whole = c.loop_len > 0 && c.start >= pick.from && c.end() <= pick.to && pick.starts.is_empty() && !change.moves()
@@ -172,7 +179,7 @@ priv fn edit_clip_notes(mut clips: Vec<MidiClip>, ix: u64, pick: NotePick, chang
         let force = if change.velocity is .Some(v) { v.to_f64() } else { n.velocity.to_f64() }
         force *= change.velocity_by
         let len = std.num.max(std.f64.round((change.len ?? n.len).to_f64() * change.len_by).to_u64(), MIN_TICKS)
-        if change.grid > 0 { to = std.f64.round(to.to_f64() + (swung_line(to, change.grid, change.swing).to_f64() - to.to_f64()) * change.strength).to_u64() }
+        if change.grid > 0 { to = std.f64.round(to.to_f64() + (s.grid_line(to, change.grid, change.swing).to_f64() - to.to_f64()) * change.strength).to_u64() }
         if change.humanize > 0.0 {
             force += loose(to, n.pitch, 1) * LOOSE_VELOCITY * change.humanize
             to = std.f64.round(std.f64.max(to.to_f64() + loose(to, n.pitch, 2) * LOOSE_TICKS * change.humanize, 0.0)).to_u64()
@@ -180,7 +187,7 @@ priv fn edit_clip_notes(mut clips: Vec<MidiClip>, ix: u64, pick: NotePick, chang
         places.push(to)
         c.notes[i] = Note { pitch: pitch.to_u32(), velocity: std.f64.round(std.f64.clamp(force, 1.0, 127.0)).to_u32(), len, mute: change.mute ?? n.mute, ..n }
     }
-    let hidden: Vec<u64> = if whole { [] } else { make_way(clips, ix, mut c, chosen, places)? }
+    let hidden: Vec<u64> = if whole { [] } else { make_way(s, clips, ix, mut c, chosen, places)? }
     for k in 0..chosen.len() {
         let i = chosen[k]
         if !whole { c.notes[i].start = places[k] - c.start + c.offset }
@@ -195,7 +202,7 @@ priv fn edit_clip_notes(mut clips: Vec<MidiClip>, ix: u64, pick: NotePick, chang
 
 /// Lengthens a clip, by whole bars, so that the `chosen` notes can begin at `places`, but never over another clip that it
 /// did not overlap before. Returns the notes that lay hidden there and would be heard now.
-priv fn make_way(clips: Vec<MidiClip>, ix: u64, mut c: MidiClip, chosen: Vec<u64>, places: Vec<u64>) -> Vec<u64> fails { BadEdit } {
+priv fn make_way(s: Session, clips: Vec<MidiClip>, ix: u64, mut c: MidiClip, chosen: Vec<u64>, places: Vec<u64>) -> Vec<u64> fails { BadEdit } {
     let first = c.start
     let (last, reach) = (0u64, 0u64)
     for k in 0..places.len() {
@@ -203,8 +210,8 @@ priv fn make_way(clips: Vec<MidiClip>, ix: u64, mut c: MidiClip, chosen: Vec<u64
         last = std.num.max(last, places[k])
         reach = std.num.max(reach, places[k] + c.notes[chosen[k]].len)
     }
-    let from = if first < c.start { first / BAR_TICKS * BAR_TICKS } else { c.start }
-    let to = if reach > c.end() { up_to(reach, BAR_TICKS) } else { c.end() }
+    let from = if first < c.start { s.bar_place(first).start } else { c.start }
+    let to = if reach > c.end() { s.bar_tick(s.bar_after(reach)) } else { c.end() }
     for k in 0..clips.len() {
         let o = clips[k]
         if k == ix || o.track != c.track { continue }
@@ -221,15 +228,15 @@ priv fn make_way(clips: Vec<MidiClip>, ix: u64, mut c: MidiClip, chosen: Vec<u64
 }
 
 /// Puts a note into the clip that is there, or into a new one of whole bars. Clips from place `fresh` on are such.
-priv fn put_note(mut clips: Vec<MidiClip>, fresh: u64, track: u64, n: Note, mut done: NotesEdited) fails { BadEdit } {
+priv fn put_note(s: Session, mut clips: Vec<MidiClip>, fresh: u64, track: u64, n: Note, mut done: NotesEdited) fails { BadEdit } {
     if n.start + n.len > MAX_BARS / 2 * BAR_TICKS { fail BadEdit { why: "That is beyond the end of what a project can hold." } }
     done.added += 1
     done.now.push(Sound { start: n.start, end: n.start + n.len, pitch: n.pitch, velocity: n.velocity })
     let ix = clips.len()
     for i in 0..clips.len() { if clips[i].track == track && n.start >= clips[i].start && n.start < clips[i].end() { ix = i } }
     if ix == clips.len() {
-        let from = n.start / BAR_TICKS * BAR_TICKS
-        let to = up_to(n.start + n.len, BAR_TICKS)
+        let from = s.bar_place(n.start).start
+        let to = s.bar_tick(s.bar_after(n.start + n.len))
         // The clip before this place, which grows if it is new too.
         let before: Option<u64> = .None
         for i in 0..clips.len() {

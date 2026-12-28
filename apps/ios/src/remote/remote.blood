@@ -83,6 +83,8 @@ pub struct Remote {
     /// The Mac's own state. Without it no control is shown.
     state: Option<daw.RemoteState> = .None
     position: u64 = 0
+    bar: u64 = 1
+    beat: u64 = 1
     meters: Vec<daw.RemoteMeter> = []
     heard_at: u64 = 0
     /// The Mac has not answered for a while.
@@ -242,7 +244,7 @@ pub fn Remote.hears(mut r: Remote, bytes: [u8]) {
     r.heard_at = r.now
     match move news {
         .State(s) => { r.state = .Some(move s); r.lost = .None; r.refusals = 0; r.stranger_to = "" }
-        .Meters(m) => { r.position = m.position; r.meters = m.meters.clone() }
+        .Meters(m) => { r.position = m.position; r.bar = m.bar; r.beat = m.beat; r.meters = m.meters.clone() }
         .Answer(a) => r.answered(a)
         .Paired { .. } => ()
     }
@@ -399,15 +401,10 @@ priv fn Remote.press(mut r: Remote, what: Press) {
     let _ = r.ask(command)
 }
 
-/// Frames in a bar at the Mac's tempo.
-priv fn bar_frames(s: daw.RemoteState) -> f64 { daw.SAMPLE_RATE * 60.0 / std.f64.max(s.bpm.to_f64(), 1.0) * daw.BEATS_PER_BAR.to_f64() }
-
 /// The playhead's bar and beat, both from 1, and the time in seconds.
 pub fn Remote.place(r: Remote) -> (u64, u64, f64) {
-    let .Some(s) = r.state else { return (1, 1, 0.0) }
-    // A frame may be rounded down to just before its beat.
-    let beat = ((r.position.to_f64() + 1.0) / (bar_frames(s) / daw.BEATS_PER_BAR.to_f64())).to_u64()
-    (beat / daw.BEATS_PER_BAR + 1, beat % daw.BEATS_PER_BAR + 1, r.position.to_f64() / daw.SAMPLE_RATE)
+    if r.state.is_none() { return (1, 1, 0.0) }
+    (r.bar, r.beat, r.position.to_f64() / daw.SAMPLE_RATE)
 }
 
 /// Where the Mac has a knob.
@@ -443,7 +440,7 @@ priv fn Remote.command_for(r: Remote, knob: Knob, x: f32) -> Option<daw.RemoteCo
         .Fader { track } => .Fader { track, db: x }
         .Pan { track } => .Pan { track, pan: x }
         .Tempo => .Tempo { bpm: x }
-        .Bar => .Locate { frame: std.f64.ceil(x.to_f64() * bar_frames(s)).to_u64() }
+        .Bar => .GoToBar { bar: x.to_u64() }
         .LoopFrom => .LoopBars { on: s.loop_on, from: x.to_u64(), to: s.loop_to }
         .LoopTo => .LoopBars { on: s.loop_on, from: s.loop_from, to: x.to_u64() }
     })

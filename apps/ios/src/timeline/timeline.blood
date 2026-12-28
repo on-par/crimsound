@@ -4,7 +4,7 @@ namespace companion
 pub const HEAD_W: f32 = 92.0
 pub const BAR_H: f32 = 40.0
 pub const RULER_H: f32 = 24.0
-/// What the ruler has below the bars for tempo changes, if there are any.
+/// What the ruler has below the bars for changes of tempo and signature, if there are any.
 pub const MARKS_H: f32 = 16.0
 pub const LANE_H: f32 = 84.0
 /// Points per second when zoomed in as far as it goes.
@@ -45,14 +45,14 @@ pub fn Timeline.bpm(t: Timeline) -> f64 { std.f64.clamp(t.project.bpm.to_f64(), 
 pub fn Timeline.seconds(t: Timeline, ticks: u64) -> f64 { daw.frames_over(t.bpm().to_f32(), t.project.tempos.view_of(), ticks.to_f64()) / daw.SAMPLE_RATE }
 
 /// Where a bar begins, counted from 0, and the bar at a time.
-pub fn Timeline.bar_start(t: Timeline, bar: u64) -> f64 { t.seconds(bar * daw.BAR_TICKS) }
+pub fn Timeline.bar_start(t: Timeline, bar: u64) -> f64 { t.seconds(daw.bar_tick_over(t.project.signature, t.project.signatures.view_of(), bar)) }
 
-pub fn Timeline.bar_at(t: Timeline, at: f64) -> u64 { (t.ticks(at) / daw.BAR_TICKS.to_f64()).to_u64() }
+pub fn Timeline.bar_at(t: Timeline, at: f64) -> u64 { daw.bar_over(t.project.signature, t.project.signatures.view_of(), t.ticks(at).to_u64()).bar }
 
 pub fn Timeline.ticks(t: Timeline, at: f64) -> f64 { std.f64.max(daw.ticks_over(t.bpm().to_f32(), t.project.tempos.view_of(), at * daw.SAMPLE_RATE), 0.0) }
 
 /// The length of the first bar.
-pub fn Timeline.bar(t: Timeline) -> f64 { t.seconds(daw.BAR_TICKS) }
+pub fn Timeline.bar(t: Timeline) -> f64 { t.bar_start(1) }
 
 pub fn frames_s(frames: u64) -> f64 { frames.to_f64() / daw.SAMPLE_RATE }
 
@@ -60,18 +60,26 @@ pub fn Timeline.lane_w(t: Timeline) -> f32 { std.f32.max(t.w - HEAD_W, 1.0) }
 
 pub fn Timeline.lanes_h(t: Timeline) -> f32 { std.f32.max(t.h - BAR_H - t.ruler_h(), 1.0) }
 
-pub fn Timeline.ruler_h(t: Timeline) -> f32 { if t.project.tempos.is_empty() { RULER_H } else { RULER_H + MARKS_H } }
+pub fn Timeline.ruler_h(t: Timeline) -> f32 { if t.project.tempos.is_empty() && t.project.signatures.is_empty() { RULER_H } else { RULER_H + MARKS_H } }
 
-/// Where the tempo is another one, in seconds, and what it is from there on. The first is the project's own, and none if it
-/// never changes.
-pub fn Timeline.tempo_marks(t: Timeline) -> Vec<(f64, str)> {
-    if t.project.tempos.is_empty() { return [] }
-    let out: Vec<(f64, str)> = [(0.0, bpm_text(t.bpm()))]
-    for m in t.project.tempos {
-        if m.at == 0 { out.clear() }
-        out.push((t.seconds(m.at), bpm_text(m.bpm.to_f64())))
+/// Where the tempo or the time signature is another one, in seconds, and what it is from there on. The first is the
+/// project's own, and none if neither changes.
+pub fn Timeline.marks(t: Timeline) -> Vec<(f64, str)> {
+    let (tempos, signatures) = (t.project.tempos.clone(), t.project.signatures.clone())
+    if tempos.is_empty() && signatures.is_empty() { return [] }
+    let first: Vec<str> = []
+    if !signatures.is_empty() { first.push(t.project.signature.format()) }
+    if !tempos.is_empty() { first.push(bpm_text(t.bpm())) }
+    let all: Vec<(u64, str)> = [(0, std.text.join(first, " "))]
+    for m in signatures { all.push((daw.bar_tick_over(t.project.signature, signatures.view_of(), m.bar), m.signature().format())) }
+    for m in tempos {
+        let there = false
+        // Both at one place are one mark.
+        for x in mut all { if x.0 == m.at { x.1 = "${x.1} ${bpm_text(m.bpm.to_f64())}"; there = true } }
+        if !there { all.push((m.at, bpm_text(m.bpm.to_f64()))) }
     }
-    out
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    [(t.seconds(x.0), x.1.clone()) for x in all]
 }
 
 pub fn bpm_text(bpm: f64) -> str {

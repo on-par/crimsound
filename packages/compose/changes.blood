@@ -6,7 +6,7 @@ namespace daw
 /// for each bar, which differs if what is in it does.
 pub struct StripLook { id: str, name: str, mix: str, sound: str, effects: str, lanes: str, home: str, bars: Vec<u64> }
 
-pub struct SongLook { tempo: str, harmony: str, strips: Vec<StripLook>, order: str }
+pub struct SongLook { tempo: str, signature: str, harmony: str, strips: Vec<StripLook>, order: str }
 
 priv const LOOK_PRIME: u64 = 1_099_511_627_689
 
@@ -35,16 +35,16 @@ pub fn look_of(s: Session) -> SongLook {
     for t in s.tracks { strips.push(look_at(t, "t${t.uid}")) }
     for c in s.midi_clips {
         if c.track >= s.tracks.len() { continue }
-        for x in c.sounds() { mark_bar(mut strips[c.track].bars, x.start / BAR_TICKS, stir(stir(stir(stir(3, x.start), x.end), x.pitch.to_u64()), x.velocity.to_u64() * 2 + if x.mute { 1 } else { 0 })) }
-        for e in c.changes() { if !e.entry && !e.leave { mark_bar(mut strips[c.track].bars, e.c.at / BAR_TICKS, stir(stir(stir(5, e.c.at), (e.c.status * 256 + e.c.a).to_u64()), e.c.b.to_u64())) } }
-        mark_bar(mut strips[c.track].bars, c.start / BAR_TICKS, stir(stir(7, c.start), c.len))
+        for x in c.sounds() { mark_bar(mut strips[c.track].bars, s.bar_of(x.start), stir(stir(stir(stir(3, x.start), x.end), x.pitch.to_u64()), x.velocity.to_u64() * 2 + if x.mute { 1 } else { 0 })) }
+        for e in c.changes() { if !e.entry && !e.leave { mark_bar(mut strips[c.track].bars, s.bar_of(e.c.at), stir(stir(stir(5, e.c.at), (e.c.status * 256 + e.c.a).to_u64()), e.c.b.to_u64())) } }
+        mark_bar(mut strips[c.track].bars, s.bar_of(c.start), stir(stir(7, c.start), c.len))
     }
     for c in s.clips {
         if c.track >= s.tracks.len() { continue }
         let h = stir(stir(stir(stir(11, c.start), c.frames), c.offset), ((c.gain_db + 100.0) * 100.0).to_u64())
         h = stir(stir(stir(h, c.fade_in), c.fade_out), c.stretch + (c.pitch + 50).to_u64())
         for r in c.runs() { h = stir(stir(stir(h, r.from), r.to), c.takes[r.take].source * 7 + c.takes[r.take].src) }
-        for bar in s.ticks_at(c.start) / BAR_TICKS..(s.ticks_at(c.end()) + BAR_TICKS - 1) / BAR_TICKS { mark_bar(mut strips[c.track].bars, bar, h) }
+        for bar in s.bar_of(s.ticks_at(c.start))..s.bar_after(s.ticks_at(c.end())) { mark_bar(mut strips[c.track].bars, bar, h) }
     }
     for t in s.groups { if t.uid != 0 { strips.push(look_at(t, "t${t.uid}")) } }
     for i in 0..s.auxes.len() { strips.push(look_at(s.auxes[i], "a$i")) }
@@ -52,14 +52,15 @@ pub fn look_of(s: Session) -> SongLook {
     master.effects.push(std.json.encode(s.limiter))
     strips.push(master)
     let tempo = bpm_said(s.bpm)
-    for m in s.tempos { tempo.push(", ${bpm_said(m.bpm)} from ${place_said(m.at)}") }
-    SongLook { tempo, harmony: harmony_told(s), strips, order: std.text.join(["${t.uid}" for t in s.tracks], " ") }
+    for m in s.tempos { tempo.push(", ${bpm_said(m.bpm)} from ${place_said(s, m.at)}") }
+    SongLook { tempo, signature: signatures_said(s), harmony: harmony_told(s), strips, order: std.text.join(["${t.uid}" for t in s.tracks], " ") }
 }
 
 /// What is different now, a line for each strip.
 pub fn changes_between(was: SongLook, now: SongLook) -> Vec<str> {
     let out: Vec<str> = []
     if was.tempo != now.tempo { out.push("The tempo is ${now.tempo} now.") }
+    if was.signature != now.signature { out.push("The time signature is ${now.signature} now.") }
     if was.harmony != now.harmony { out.push(if now.harmony == "" { "The key and the chord track are empty now." } else { "Key and chords are other ones now. ${now.harmony.trim().replace("\n", " ")}" }) }
     let (gone, fresh) = (0u64, 0u64)
     for a in was.strips {

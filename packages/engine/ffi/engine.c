@@ -316,8 +316,13 @@ bool engine_take_clock(uint64_t *frame, uint64_t *host) {
 
 uint64_t engine_take_length(void) { return engine_roll_host_time() != 0 ? atomic_load(&take_rolled) : 0; }
 
-// The length of a beat at a place.
-static double engine_beat(uint64_t pos) { return DAW_SAMPLE_RATE * 60.0 / tempo_at(pos, NULL); }
+// The length of a beat at a place, and with `bar` how many of them a bar has there.
+static double engine_beat(uint64_t pos, uint32_t *bar) {
+    double at, bpm = tempo_at(pos, &at);
+    DawSignature s = signature_at(at);
+    if (bar) *bar = s.beats;
+    return DAW_SAMPLE_RATE * 60.0 / bpm * 4 / s.unit;
+}
 
 static void stay_awake(void) { app_keep_awake(AWAKE_TRANSPORT, atomic_load(&playing) || atomic_load(&recording)); }
 
@@ -326,7 +331,9 @@ void engine_begin_take(bool cycle) {
     // A take that starts beyond the loop never reaches its end, so it runs on in one piece.
     engine_ahead(&pos, &(uint64_t){0}, &(uint64_t){0});
     cycle = cycle && atomic_load(&loop_on) && to > from && pos < to;
-    uint64_t bar = atomic_load(&count_in) && !atomic_load(&playing) ? (uint64_t)llround(4 * engine_beat(pos)) : 0;
+    uint32_t beats;
+    double beat = engine_beat(pos, &beats);
+    uint64_t bar = atomic_load(&count_in) && !atomic_load(&playing) ? (uint64_t)llround(beats * beat) : 0;
     clips_prepare(pos);
     atomic_store(&cycle_start, cycle ? from : 0);
     atomic_store(&cycle_end, cycle ? to : 0);
@@ -430,7 +437,7 @@ void daw_audio_poll(DawStatus *out) {
         .latency = plan_now()->total,
         .block = atomic_load(&block_frames),
         .load = atomic_exchange(&load, 0.0f),
-        .count_in = (uint32_t)ceil((double)left / engine_beat(atomic_load(&roll_frame))),
+        .count_in = (uint32_t)ceil((double)left / engine_beat(atomic_load(&roll_frame), NULL)),
         .interrupted = atomic_exchange(&interrupted, false),
         .input_status = input_status(),
         .take_status = record_status(),

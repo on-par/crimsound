@@ -25,13 +25,21 @@ priv struct AcousticChannel {
 @repr(C) @derive(Copy)
 priv struct AcousticMode { low: f32 = 0.0, band: f32 = 0.0 }
 
-/// State variable bandpass. Frequency is 2 sin(pi Hz / 48000), at most 0.5.
+/// State variable bandpass. Frequency is 2 sin(pi Hz / rate), at most 0.63.
 @inline
 priv fn AcousticMode.ring(mut m: AcousticMode, input: f32, frequency: f32, damping: f32) -> f32 {
     m.low += frequency * m.band
     m.band += frequency * (input - m.low - damping * m.band)
     m.band
 }
+
+/// Such a frequency at another rate than the 48 kHz it is for.
+@inline
+priv fn ringing_at(frequency: f32, rate: f32) -> f32 { if rate == SAMPLE_RATE.to_f32() { frequency } else { 2.0 * std.f32.sin(std.f32.asin(frequency * 0.5) / per_48k(rate)) } }
+
+/// The modes of the body, and how a pick's contact and its sheen fade, at the rate that is played.
+@derive(Copy)
+priv struct Soundboard { air: f32, wood: f32, middle: f32, pick: f32, pole: f32, contact: f32, loss: f32 }
 
 priv fn acoustic_pluck(mut rec: Recording, key: u32, strike: u32, order: u64) {
     let force = strike.to_f32() / 127.0
@@ -49,27 +57,28 @@ priv fn acoustic_pluck(mut rec: Recording, key: u32, strike: u32, order: u64) {
 }
 
 @inline
-priv fn AcousticChannel.color(mut c: AcousticChannel, x: f32, pole: f32, tilt: f32, pick: f32, contact: f32) -> f32 {
-    let string = tilted(mut c.low, pole, tilt, x)
+priv fn AcousticChannel.color(mut c: AcousticChannel, x: f32, b: Soundboard, tilt: f32, contact: f32) -> f32 {
+    let string = tilted(mut c.low, b.pole, tilt, x)
     // Broad air and soundboard modes near 100 and 185 Hz. Pull back
     // the boxy mids around 710 Hz without thinning the wound strings.
-    let air = c.air.ring(string, 0.0131, 0.38)
-    let body = c.wood.ring(string, 0.0242, 0.45)
-    let middle = c.middle.ring(string, 0.093, 0.85)
-    let edge = c.edge.ring(x, pick, 0.65)
+    let air = c.air.ring(string, b.air, 0.38)
+    let body = c.wood.ring(string, b.wood, 0.45)
+    let middle = c.middle.ring(string, b.middle, 0.85)
+    let edge = c.edge.ring(x, b.pick, 0.65)
     string + 0.105 * air + 0.10 * body - 0.24 * middle + contact * edge
 }
 
-priv fn acoustic_play(mut a: Acoustic, released: bool, n: u64, mut x: [f32; 16], mut y: [f32; 16]) {
+priv fn acoustic_play(mut a: Acoustic, released: bool, rate: f32, n: u64, mut x: [f32; 16], mut y: [f32; 16]) {
     // The pick leaves in tens of ms. Upper partials fade over a second,
     // much faster once the hand touches the string again.
     let loss: f32 = if released { 0.0014 } else { 0.000016 }
+    let b = Soundboard { air: ringing_at(0.0131, rate), wood: ringing_at(0.0242, rate), middle: ringing_at(0.093, rate), pick: ringing_at(a.pick, rate), pole: share_at(a.pole, rate), contact: share_at(0.00055, rate), loss: share_at(loss, rate) }
     for i in 0..n {
         let tilt = 0.82 + a.sheen
-        x[i & 15] = a.channels[0].color(x[i & 15], a.pole, tilt, a.pick, a.contact)
-        y[i & 15] = a.channels[1].color(y[i & 15], a.pole, tilt, a.pick, a.contact)
-        a.contact -= 0.00055 * a.contact
-        a.sheen -= loss * a.sheen
+        x[i & 15] = a.channels[0].color(x[i & 15], b, tilt, a.contact)
+        y[i & 15] = a.channels[1].color(y[i & 15], b, tilt, a.contact)
+        a.contact -= b.contact * a.contact
+        a.sheen -= b.loss * a.sheen
     }
     if a.contact.abs() < 0.000001 { a.contact = 0.0 }
     if a.sheen < 0.000001 { a.sheen = 0.0 }

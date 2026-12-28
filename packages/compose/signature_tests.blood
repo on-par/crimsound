@@ -1,0 +1,66 @@
+namespace daw
+
+test "a plan sets a signature, and its parts are as long as the bars there" {
+    let s = Session.new()
+    let plan = read_plan(r#"{"signature":"3/4","signatures":[{"bar":5,"signature":"7/8"}],"tempos":[{"bar":5,"bpm":90}],"parts":[
+        {"track":"Keys","bar":1,"bars":4,"chords":"C | F G F | G | C"},
+        {"track":"Beat","bar":5,"bars":1,"repeat":2,"drums":[{"hit":"hat","steps":"x."}]}]}"#)?
+    let _ = plan_session(mut s, plan, 0)
+    assert s.signature == (Signature { beats: 3, unit: 4 }) && s.signatures == [SignatureMark { bar: 4, beats: 7, unit: 8 }] && s.tempos[0].at == 12 * PPQ
+    let (keys, beat) = (s.midi_clips[0].clone(), s.midi_clips[1].clone())
+    assert keys.start == 0 && keys.len == 12 * PPQ && beat.start == 12 * PPQ && beat.loop_len == 7 * PPQ / 2 && beat.len == 7 * PPQ
+    // Steps are sixteenths, of which 7/8 has fourteen.
+    assert beat.notes.len() == 7 && beat.notes[1].start == PPQ / 2
+    assert describe_notes(s, s.tracks.len() - 2, 1, 4).contains(": C | F/C G/B F/C | G/B | C\n")
+    assert describe_project(s, Now { at: s.bar_tick(4) + PPQ }).contains("Signature 3/4, 7/8 from bar 5.\nStopped, playhead at bar 5 beat 3.")
+    assert compose_request(s, Here { bar: 0 }, [], "more").contains("Signature 3/4, 7/8 from bar 5.")
+}
+
+test "a signature that is none is refused" {
+    for text in [r#"{"signature":"4/3"}"#, r#"{"signature":"waltz"}"#, r#"{"signatures":[{"bar":0,"signature":"3/4"}]}"#] {
+        assert try { let _ = read_plan(text)?; false } catch { BadPlan { .. } => true }
+    }
+    assert !read_plan(r#"{"signature":"6/8"}"#)?.is_empty()
+}
+
+test "a beat without a model fits the bar" {
+    assert read_phrase("a rock beat", "", Signature { beats: 5, unit: 4 }) is .Make { plan } && [d.steps.len() for d in plan.parts[0].drums] == [20, 20, 20]
+    assert read_phrase("a waltz beat", "") is .Make { plan } && plan.signature == "3/4" && plan.parts.len() == 1
+    assert read_phrase("6/8 at bar 9", "") is .Make { plan } && plan.signature == "" && plan.signatures[0].bar == 9.0 && plan.signatures[0].signature == "6/8"
+    assert read_phrase("a rock beat", "") is .Make { plan } && plan.signature == ""
+}
+
+test "a sketched melody begins every line with a bar of any length" {
+    for x in SIGNATURES {
+        let notes = sketch_melody("one two three four five six seven\none two three", 0, MAJOR, x)
+        assert notes.len() == 10
+        let bar = x.bar_ticks()
+        assert notes[7].start % bar < PPQ && notes[7].start >= notes[6].start + notes[6].len
+        for i in 1..notes.len() { assert notes[i].start >= notes[i - 1].start + notes[i - 1].len && notes[i].len > 0 }
+    }
+}
+
+test "chords share the bars of any signature, and are told as they were written" {
+    let s = Session.new()
+    let plan = read_plan(r#"{"signature":"3/4","signatures":[{"bar":3,"signature":"7/8"}],"chords":[{"bar":2,"chords":"C F G | Am | F G"}],"parts":[{"track":"Pad","bar":3,"bars":2,"follow":"chords"}]}"#)?
+    assert follow_trouble(s, plan, 0) == ""
+    let _ = plan_session(mut s, plan, 0)
+    assert [m.at for m in s.chords] == [3 * PPQ, 4 * PPQ, 5 * PPQ, s.bar_tick(2), s.bar_tick(3), s.bar_tick(3) + 1680, s.bar_tick(4)]
+    assert chords_told(s) == "from bar 2: C F G | Am | F G"
+    let pad = s.midi_clips[s.midi_clips.len() - 1].clone()
+    assert pad.start == s.bar_tick(2) && pad.end() == s.bar_tick(4) && strangers(pad).is_empty()
+    // Chords that lie only in the first bars do not count for a part behind them.
+    assert follow_trouble(s, read_plan(r#"{"parts":[{"track":"Pad","bar":9,"bars":1,"follow":"chords"}]}"#)?, 0).contains("bars 9-9")
+}
+
+test "what a part is like is told in the bars and beats there are" {
+    let s = Session.new()
+    let _ = plan_session(mut s, read_plan(r#"{"signature":"6/8","parts":[{"track":"Beat","bar":1,"bars":1,"repeat":3,"drums":[{"hit":"kick","steps":"x....."},{"hit":"snare","steps":"......x....."}]}]}"#)?, 0)
+    let beat = s.tracks.len() - 1
+    let text = describe_part(s, beat, 1, 3)
+    assert text.contains("Snare 1 to a bar, in bar 1 at beats 4") && text.contains("2 as 1, 3 as 1")
+    assert describe_clips(s, beat).contains("bar 1 beat 1 to bar 4 beat 1")
+    let was = look_of(s)
+    assert s.set_signature(5, Signature { beats: 3, unit: 4 })
+    assert changes_between(was, look_of(s)) == ["The time signature is 6/8, 3/4 from bar 6 now."]
+}

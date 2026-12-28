@@ -25,34 +25,9 @@ pub fn sync_regions(s: State, track: u64) needs { Audio } {
     let _ = Audio.set_regions(track.to_u32(), regions.view_of(), ramps.view_of())
 }
 
-/// Puts one pass of a recording on a track. Over clips that are already there, and not muted, it becomes a take of
-/// theirs, and they become one clip. Returns the clip's place.
+/// `Session.record_pass`, which logs what the user should not wonder about.
 pub fn record_pass(mut s: State, track: u64, source: u64, src: u64, start: u64, frames: u64) -> u64 needs { std.sys.Stdio } {
-    let into: Option<u64> = .None
-    let rest: Vec<u64> = []
-    for i in 0..s.session.clips.len() {
-        let c = s.session.clips[i]
-        if c.track != track || c.mute || c.start >= start + frames || c.end() <= start { continue }
-        // A recording as it came cannot be a take beside shaped ones: it is laid over them.
-        if c.warp > 0.0 || !c.shape().plain() { into = .None; rest.clear(); break }
-        if into is .None { into = .Some(i) } else { rest.push(i) }
-    }
-    let .Some(ix) = into else {
-        s.session.clips.push(Clip.of(track, start, source, src, frames))
-        return s.session.clips.len() - 1
-    }
-    let folder = s.session.clips[ix].clone()
-    folder.unmute()
-    let fits = true
-    for i in rest { fits = fits && folder.absorb(s.session.clips[i]) }
-    fits = fits && folder.add_take(source, src, start, frames, -folder.gain_db)
-    if !fits {
-        log("warn", "take.add", "status=$ERR_LIMIT a clip holds at most $MAX_TAKES takes: this one is laid over it")
-        s.session.clips.push(Clip.of(track, start, source, src, frames))
-        return s.session.clips.len() - 1
-    }
-    s.session.clips[ix] = folder
-    // Those absorbed all come after `ix`, whose place stays the same.
-    s.session.clips = [s.session.clips[i].clone() for i in 0..s.session.clips.len() if !rest.contains(i)]
-    ix
+    let put = s.session.record_pass(track, source, src, start, frames)
+    if put.full { log("warn", "take.add", "status=$ERR_LIMIT a clip holds at most $MAX_TAKES takes: this one is laid over it") }
+    put.clip
 }

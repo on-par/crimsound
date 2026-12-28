@@ -142,9 +142,23 @@ int main(int argc, char **argv) {
         check(folder_fetch(folder, @"a.wav", [NSFileCoordinator new], NULL) == FolderDone, @"audio is there");
         for (NSString *name in @[@"b.wav", @"", @".", @".."]) check(folder_fetch(folder, name, [NSFileCoordinator new], NULL) == FolderMissing, @"audio is missing");
         NSURL *copy = [root URLByAppendingPathComponent:@"Copy"];
-        check(folder_copy(folder, old, @[@"a.wav", @"b.wav"], copy, NULL), @"a copy is made");
+        check(folder_copy(folder, nil, old, @[@"a.wav", @"b.wav"], copy, NULL), @"a copy is made");
         check([in_folder(copy, @"project.json") isEqual:old] && [in_folder(copy, @"audio/a.wav") isEqual:text('a', 99)] && !in_folder(copy, @"audio/b.wav"), @"with the audio there is");
         check([in_folder(folder, @"project.json") isEqual:new], @"and the project it was made of is as it was");
+
+        // A recording goes in once, whole, and never over something else.
+        NSURL *takes = [root URLByAppendingPathComponent:@"Takes" isDirectory:YES], *take = [takes URLByAppendingPathComponent:@"t.wav"];
+        [NSFileManager.defaultManager createDirectoryAtURL:takes withIntermediateDirectories:YES attributes:nil error:NULL];
+        [text('t', 5000) writeToURL:take atomically:NO];
+        check(!folder_keep(nowhere, take, &error) && in_folder(takes, @"t.wav") && !in_folder(nowhere, @"audio/t.wav"), @"without a folder it stays");
+        NSURL *spare = [root URLByAppendingPathComponent:@"Spare"];
+        check(folder_copy(nil, takes, old, @[@"t.wav"], spare, NULL) && in_folder(spare, @"audio/t.wav") && in_folder(takes, @"t.wav"), @"a copy has it as well");
+        [NSFileManager.defaultManager removeItemAtURL:[folder URLByAppendingPathComponent:@"audio"] error:NULL];
+        check(folder_keep(folder, take, NULL) && [in_folder(folder, @"audio/t.wav") isEqual:text('t', 5000)] && !in_folder(takes, @"t.wav"), @"it moves in");
+        [text('t', 5000) writeToURL:take atomically:NO];
+        check(folder_keep(folder, take, NULL) && !in_folder(takes, @"t.wav"), @"it was there already");
+        [text('u', 5000) writeToURL:take atomically:NO];
+        check(!folder_keep(folder, take, &error) && error && [in_folder(folder, @"audio/t.wav") isEqual:text('t', 5000)] && in_folder(takes, @"t.wav"), @"another one is not replaced");
         puts("project folder: ok");
     }
     return 0;

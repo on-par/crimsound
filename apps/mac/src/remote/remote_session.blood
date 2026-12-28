@@ -15,6 +15,7 @@ pub fn State.messages_for(s: State, command: RemoteCommand) -> Vec<Msg> fails { 
         .Stop => if playing || recording { out.push(.Transport(.Stop)) }
         .Record => out.push(.Transport(.Record))
         .Locate { frame } => { at_rest(recording)?; out.push(.Transport(.Seek { frame })) }
+        .GoToBar { bar } => { at_rest(recording)?; out.push(.Transport(.Seek { frame: s.bar_start(bar) })) }
         .Loop { on } => { at_rest(recording)?; if on != s.session.loop_on { out.push(.Transport(.ToggleLoop)) } }
         .LoopBars { on, from, to } => {
             at_rest(recording)?
@@ -72,7 +73,7 @@ pub fn remote_state(s: State) -> RemoteState {
         })
     }
     RemoteState {
-        project: clean_line(s.project_name(), MAX_REMOTE_NAME), playing: s.engine.playing != 0, recording: s.engine.recording != 0, bpm: remote_rounded(s.tempo_here())
+        project: clean_line(s.project_name(), MAX_REMOTE_NAME), playing: s.engine.playing != 0, recording: s.engine.recording != 0, bpm: remote_rounded(s.tempo_here()), signature: s.signature_here().format()
         loop_on: s.session.loop_on, loop_from: s.session.loop_from, loop_to: s.session.loop_to
         punch_on: s.session.punch_on, punch_from: s.session.punch_from, punch_to: s.session.punch_to, undo: if s.history.undo.is_empty() { "" } else { clean_line(s.undo_label(), MAX_REMOTE_NAME) }
         master_db: remote_rounded(volume_db(s, MASTER_BUS)), tracks, compose: remote_compose_state(s), ..RemoteState {}
@@ -83,5 +84,8 @@ pub fn remote_meters(s: State) -> RemoteMeters {
     let meters: Vec<RemoteMeter> = []
     for i in 0..s.session.tracks.len() { meters.push(RemoteMeter { id: s.session.tracks[i].uid, l: remote_rounded(s.meters[i].levels.peak_l), r: remote_rounded(s.meters[i].levels.peak_r) }) }
     meters.push(RemoteMeter { id: REMOTE_MASTER, l: remote_rounded(s.meters[MASTER_BUS].levels.peak_l), r: remote_rounded(s.meters[MASTER_BUS].levels.peak_r) })
-    RemoteMeters { position: s.playhead, meters, ..RemoteMeters {} }
+    // A frame may be rounded down to just before its beat.
+    let tick = s.session.ticks_at(s.playhead + 1)
+    let at = s.session.bar_place(tick)
+    RemoteMeters { position: s.playhead, bar: at.bar + 1, beat: (tick - at.start) / at.signature.beat_ticks() + 1, meters, ..RemoteMeters {} }
 }

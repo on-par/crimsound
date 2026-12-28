@@ -290,6 +290,23 @@ void daw_midi_set_filter(uint32_t track, const uint8_t *source, size_t source_le
 // The name of a connected source, by its place among them, as daw_plugin_text gives texts, or -1.
 int64_t daw_midi_source_name(uint32_t ix, uint8_t *out, size_t cap);
 uint32_t daw_midi_setup(void); // changes whenever a source comes or goes
+// The same by the place that a source keeps while it is connected, below DAW_MIDI_PLACES. Empty if there is none.
+#define DAW_MIDI_PLACES 64
+int64_t daw_midi_place_name(uint32_t place, uint8_t *out, size_t cap);
+// What the source at a place no longer plays, but gives to daw_surface_take: for each of 16 channels two words with a bit
+// per controller, two with a bit per key, and one for the bend.
+#define DAW_CLAIM_WORDS 80
+void daw_surface_claim(uint32_t place, const uint64_t *words, size_t count);
+// While something is learned, whatever is moved goes there, or that and every key.
+enum { DAW_LEARN_NOTHING, DAW_LEARN_MOVES, DAW_LEARN_ANY };
+void daw_surface_learn(uint32_t what);
+// A control that was moved, from 0 to 1, a key that was struck, or a command of MMC as `number`.
+enum { DAW_SURFACE_CONTROL, DAW_SURFACE_KEY, DAW_SURFACE_BEND, DAW_SURFACE_MACHINE };
+typedef struct {
+    uint32_t source, kind, channel, number;
+    float value;
+} DawSurfaceEvent;
+uint64_t daw_surface_take(DawSurfaceEvent *out, size_t cap);
 // Plays a key of the computer keyboard until it is let go.
 void daw_midi_type(uint32_t ch, uint32_t pitch, uint32_t velocity);
 void daw_midi_type_stop(void);

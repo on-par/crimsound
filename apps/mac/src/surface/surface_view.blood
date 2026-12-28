@@ -1,0 +1,62 @@
+/// The settings' page about MIDI: what is connected, and which hardware works which control. And what makes a control learn.
+namespace daw
+
+/// Opens the list with Learn MIDI where the last control drawn is clicked with the right button.
+pub fn learns(mut v: ui.View<Msg>, bus: u64, target: Target) {
+    v.on_input { move ev => if right_click(ev, .Learn { what: .Control { bus, target } }) is .Some(m) { .Send(m) } else { .Pass } }
+}
+
+/// The same for a button of the top bar.
+pub fn learns_command(mut v: ui.View<Msg>, act: Act) {
+    v.on_input { move ev => if right_click(ev, .Learn { what: .Command { act } }) is .Some(m) { .Send(m) } else { .Pass } }
+}
+
+/// The same for the row that begins with a strip's mute, solo and record buttons, each `w` wide and `gap` apart.
+pub fn learns_switches(mut v: ui.View<Msg>, bus: u64, w: f32, gap: f32) {
+    v.on_input { move ev =>
+        let i = std.f32.floor(ev.x / (w + gap))
+        if bus == MASTER_BUS || ev.x < 0.0 || ev.x - i * (w + gap) > w { return .Pass }
+        let what = if i == 0.0 { Mapped.Mute { bus } } else if i == 1.0 { Mapped.Solo { bus } } else if i == 2.0 && bus < AUX_BUS { Mapped.Arm { bus } } else { return .Pass }
+        if right_click(ev, .Learn { what }) is .Some(m) { .Send(m) } else { .Pass }
+    }
+}
+
+pub fn draw_midi_page(s: State, mut v: ui.View<Msg>) {
+    v.col("sources", page_part()) { mut v =>
+        page_title(mut v, "Connected")
+        page_text(mut v, "which", if s.midi_inputs.is_empty() { "No MIDI device is connected." } else { std.text.join(s.midi_inputs, ", ") }, if s.midi_inputs.is_empty() { MUTED } else { GREEN })
+        page_switch(mut v, "machine", "Transport keys (MMC)", "Play, stop, record and rewind of a device that sends MIDI Machine Control.", s.settings.midi_machine, .Surface(.ToggleMachine))
+    }
+    v.col("maps", page_part()) { mut v =>
+        page_title(mut v, "Controls worked by hardware")
+        page_text(mut v, "how", "Right-click a fader, a knob, a mute, solo or record button, or a button for playing in the top bar, choose Learn MIDI, and move something on the hardware. From then on it no longer plays notes or is recorded, but works that control. A knob takes it over where it meets it, so nothing jumps.")
+        if s.surface.learning is .Some(l) {
+            page_row(mut v, "waits", "Waiting for the hardware", s.mapped_name(l.what, l.selected), 64.0) { mut v => page_button(mut v, "stop", "Cancel", 64.0, .Surface(.StopLearning)) }
+        }
+        if s.settings.midi_maps.is_empty() { return }
+        v.col("list", page_well(mut v)) { mut v => for i in 0..s.settings.midi_maps.len() { draw_map(s, i, mut v) } }
+    }
+}
+
+priv fn draw_map(s: State, i: u64, mut v: ui.View<Msg>) {
+    let m = s.settings.midi_maps[i]
+    let there = s.midi_inputs.contains(m.device)
+    v.col_ix(i, ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 5.0) }) }) { mut v =>
+        let what = m.works(s.focus)
+        let name = if what is .Some(x) { s.mapped_name(x, m.selected) } else { "Nothing that this version has" }
+        let strip = m.does != "command"
+        page_row(mut v, "row", name, "${source_text(m)}, ${m.device}${if there { "" } else { " (not connected)" }}", 214.0) { mut v =>
+            v.space()
+            if strip {
+                small_chip(mut v, "follow", "Selected", m.selected, GREEN, 60.0, 20.0, .Surface(.Follow { ix: i, selected: !m.selected }))
+                tip(mut v, "Works the track that is selected instead of always the same one")
+            }
+            if what is .Some(x) {
+                let waits = s.surface.learning == .Some(Learning { what: x, selected: m.selected })
+                small_chip(mut v, "learn", if waits { "Waiting" } else { "Learn" }, waits, CRIMSON, 56.0, 20.0, .Surface(.Learn { what: x, selected: m.selected }))
+                tip(mut v, "Move something else on the hardware to work this instead")
+            }
+            small_chip(mut v, "forget", "Remove", false, LIT, 56.0, 20.0, .Surface(.Forget { ix: i }))
+        }
+    }
+}

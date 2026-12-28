@@ -19,31 +19,12 @@ static struct {
     uint32_t channel;
 } filters[DAW_MAX_TRACKS];
 
-static uint32_t data_bytes(uint8_t status) { return (status & 0xf0) == 0xc0 || (status & 0xf0) == 0xd0 ? 1 : 2; }
-
 // CoreMIDI's own thread.
 static void on_packets(const MIDIPacketList *list, void *ctx, void *source) {
     (void)ctx;
     const MIDIPacket *packet = &list->packet[0];
-    for (UInt32 i = 0; i < list->numPackets; i++, packet = MIDIPacketNext(packet)) {
-        uint64_t at = packet->timeStamp ? packet->timeStamp : AudioGetCurrentHostTime();
-        uint8_t status = 0, data[2];
-        uint32_t have = 0;
-        for (UInt16 b = 0; b < packet->length; b++) {
-            uint8_t byte = packet->data[b];
-            if (byte >= 0xf8) continue; // clock and other real-time bytes may fall anywhere
-            if (byte >= 0x80) {
-                status = byte < 0xf0 ? byte : 0; // system messages are skipped with their data
-                have = 0;
-                continue;
-            }
-            if (!status) continue;
-            data[have++] = byte;
-            if (have < data_bytes(status)) continue;
-            midi_device_event((uint32_t)(uintptr_t)source, at, status, data[0], have == 2 ? data[1] : 0);
-            have = 0;
-        }
-    }
+    for (UInt32 i = 0; i < list->numPackets; i++, packet = MIDIPacketNext(packet))
+        daw_surface_bytes((uint32_t)(uintptr_t)source, packet->timeStamp ? packet->timeStamp : AudioGetCurrentHostTime(), packet->data, packet->length);
 }
 
 static NSString *source_name(MIDIEndpointRef source) {
@@ -145,6 +126,15 @@ int64_t daw_midi_source_name(uint32_t ix, uint8_t *out, size_t cap) {
             return (int64_t)text.length;
         }
         return -1;
+    }
+}
+
+int64_t daw_midi_place_name(uint32_t place, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        if (place >= DAW_MIDI_DEVICES || !sources[place].endpoint) return 0;
+        NSData *text = [sources[place].name dataUsingEncoding:NSUTF8StringEncoding];
+        if (text.length <= cap) memcpy(out, text.bytes, text.length);
+        return (int64_t)text.length;
     }
 }
 

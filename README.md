@@ -350,6 +350,10 @@ Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones 
 
 **Input** in the inspector chooses what a MIDI track listens to: all sources or one, all channels or one. It counts for playing live and for recording. Unplugging a keyboard lets go of the keys and pedal it held.
 
+**Learn MIDI** has a knob, fader or button of your hardware work one of CrimSound's. Right-click a fader, a pan, a send, a knob of the rack or of an instrument, the value of an automation lane, a mute, solo or record button, or a button for playing in the top bar, choose **Learn MIDI**, and move something on the hardware. **Learn for the Selected Track** has it work that setting of whichever track is selected, so eight knobs are enough for all of them. From then on that control is no longer played or recorded as MIDI.
+
+A knob does not make anything jump: it takes a control over where it meets or passes it, and until then the bar at the bottom says which way to turn. After the mouse, undo or automation has moved the control, the knob has to find it again. What it moves is written as automation in Touch, Latch and Write, as with the mouse, and is a step of undo. **Settings > MIDI** lists all mappings, to change or remove. They are yours, not a project's: each belongs to a device by its name, waits while that is unplugged, and names a track by its place. Play, stop, record and rewind keys that send MMC work without being learned. Knobs that turn without end and send steps instead of places are not supported.
+
 The pedal, wheels, pitch bend and channel pressure are recorded with the notes and drawn as a dotted line in the clip. Starting in the middle of a clip first sets them to what they were there. Stopping lets go of the pedal and centres the bend.
 
 **Record offset** in the inspector shifts new recordings, MIDI and audio, by up to 100 ms, for gear that arrives late. It is one setting for the whole project.

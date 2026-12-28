@@ -13,7 +13,7 @@ priv struct Bow {
     pressure: f32 = 0.0
     phase: [f32; 7] = [0.0; 7]
     drift: [f32; 7] = [0.0; 7]
-    modes: [Pole; 4] = [Pole {}; 4]
+    modes: [Pole; 7] = [Pole {}; 7]
     friction: f32 = 0.0
 }
 
@@ -35,7 +35,8 @@ priv fn new_bow(st: SynthState, pitch: u32, velocity: u8, wave: u32) -> Bow {
             let gap = st.voices[i].pitch.to_f32() - pitch.to_f32()
             if gap.abs() <= 12.0 {
                 b.stroke = st.voices[i].bow.stroke
-                b.slide = std.f32.clamp(gap * 0.17, -0.65, 0.65)
+                // A finger that falls on the string, not one that slides along it as on a guitar.
+                b.slide = std.f32.clamp(gap * 0.08, -0.28, 0.28)
                 b.speed = 7.0
                 b.pressure = 0.16
                 b.phase = st.voices[i].bow.phase
@@ -96,10 +97,13 @@ priv fn violin_body(mut p: Pole, x: f32, g: f32, damping: f32) -> f32 {
 priv fn play_violin(mut v: Voice, s: Step, dt: f32, n: u64, mut x: [f32; 16], mut y: [f32; 16]) {
     let motion = v.bow.motion(0, s.frames)
     let step = std.f32.min(0.45, dt * (1.0 + motion * 0.05776))
-    let grain = 0.034 + v.bow.pressure * (0.18 + 0.16 * v.force)
+    let grain = 0.075 + v.bow.pressure * (0.18 + 0.16 * v.force)
     let contact = 0.115 + 0.012 * v.bow.stroke + 0.021 * sine(v.bow.drift[0]) - 0.038 * v.force
     let gain = s.was.first
     let rise = (s.now.first - gain) * s.share
+    // The arm is never quite steady.
+    let turns = v.bow.drift[0] * 7.0
+    let arm = 1.0 + 0.06 * sine(turns - std.f32.floor(turns)) * sine(v.bow.drift[0])
     for i in 0..n {
         v.noise = (v.noise.to_u64() * 1664525 + 1013904223 & 0xffff_ffff).to_u32()
         let hiss = bipolar(v.noise)
@@ -114,8 +118,13 @@ priv fn play_violin(mut v: Voice, s: Step, dt: f32, n: u64, mut x: [f32; 16], mu
         let back = violin_body(mut v.bow.modes[1], drive, 0.0301, 0.20)
         let top = violin_body(mut v.bow.modes[2], drive, 0.0366, 0.17)
         let bridge = violin_body(mut v.bow.modes[3], drive, 0.181, 0.54)
+        // The plates break up into many narrow modes above. Vibrato moves the partials over them, so that each swells and
+        // fades by itself, and the gap between them and the bridge hill keeps the tone from growling like an electric string.
+        let low_plate = violin_body(mut v.bow.modes[4], drive, 0.0556, 0.13)
+        let high_plate = violin_body(mut v.bow.modes[5], drive, 0.0733, 0.11)
+        let sheen = violin_body(mut v.bow.modes[6], drive, 0.232, 0.24)
         gain += rise
-        let z = gain * (0.42 * drive + 0.53 * air + 0.61 * back + 0.52 * top + (0.48 + 0.55 * v.force) * bridge)
+        let z = gain * arm * (0.19 * drive + 0.66 * air + 0.78 * back + 0.66 * top + 0.42 * low_plate + 0.34 * high_plate + (0.44 + 0.52 * v.force) * bridge + (0.18 + 0.3 * v.force) * sheen)
         x[i & 15] = z
         y[i & 15] = z
     }

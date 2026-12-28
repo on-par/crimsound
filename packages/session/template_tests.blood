@@ -1,0 +1,166 @@
+namespace daw
+
+/// A song with a group of two tracks, a plugin on each, sends, automation, clips and a sidechain.
+priv fn dressed() -> Session {
+    let s = Session.new()
+    s.tracks[0] = Track {
+        name: "Vocal", uid: s.tracks[0].uid, db: -3.5, pan: 0.25, mute: true, input: 3, monitor: .Auto, color: 0x2dd4bf, fx: FxParams {}.with_eq_preset(1)
+        sends: [Send { db: -20.0, pre: true }, Send { db: -9.0 }]
+        inserts: [Insert { slot: 1, id: "au:aufx:one:mine", name: "One", bypass: true, state: "abc" }]
+        autos: [AutoLane { target: Target { kind: PAN }, name: "Pan", points: [AutoPoint { at: 0, value: 0.25 }] }]
+        auto_mode: .Touch, show_auto: true
+    }
+    s.tracks[2].name = "Keys"
+    s.tracks[2].synth = preset(6)
+    s.tracks[2].inserts.push(Insert { slot: INSTRUMENT_SLOT, id: "au:aumu:two:mine", name: "Two", state: "def" })
+    s.tracks[2].midi_from = "Keys"
+    s.tracks[2].midi_channel = 4
+    s.sources.push(Source { file: "take-1.wav", frames: 48000 })
+    s.clips.push(Clip.of(0, 0, 0, 0, 48000))
+    s.midi_clips.push(MidiClip { track: 2, start: 0, len: BAR_TICKS })
+    s
+}
+
+/// Through a file and back.
+priv fn kept(s: Session) -> Session fails { std.Malformed, std.json.Bad, Newer } { session_of(read_project(write_project(project_of(s)))?) }
+
+/// A strip as text, without its number.
+priv fn told(t: Track) -> str { let f = track_file(t); f.uid = 0; std.json.encode(f) }
+
+test "a track saved and loaded again is the same but for its clips" {
+    for bus in [0u64, 2] {
+        let s = dressed()
+        let t = kept(s.track_template(bus))?
+        assert t.tracks.len() == 1 && t.clips.is_empty() && t.midi_clips.is_empty() && t.sources.is_empty()
+        let song = Session.new()
+        let .Ok(added) = song.add_template(t) else { assert false; return }
+        assert added.tracks == [3] && added.returns.is_empty() && added.lost == 0
+        assert told(song.tracks[3]) == told(s.tracks[bus])
+        assert song.tracks[3].uid != song.tracks[0].uid && project_of(song).valid()
+        // A second one has a name of its own.
+        assert song.add_template(t) is .Ok(_) && song.tracks[4].name == "${s.tracks[bus].name} 2"
+    }
+}
+
+test "a frozen track is saved with what it was made from" {
+    let s = dressed()
+    s.tracks[0].frozen = "frozen-1.wav"
+    s.tracks[0].arm = true
+    let t = s.track_template(0)
+    assert t.tracks[0].frozen == "" && !t.tracks[0].arm && t.tracks[0].inserts.len() == 1
+}
+
+test "a group comes with its tracks, its numbers and its sidechains" {
+    let s = dressed()
+    let g = s.add_group() ?? 9
+    s.groups[g].name = "Band"
+    s.groups[g].db = -2.0
+    s.tracks[0].enter(.Some(g))
+    s.tracks[1].enter(.Some(g))
+    s.tracks[1].direct = true
+    s.tracks[1].comp_key = SideKey { source: s.tracks[0].uid, pre: true }
+    s.tracks[0].gate_key = SideKey { source: s.tracks[2].uid }
+    let t = kept(s.track_template(GROUP_BUS + g))?
+    // Nothing of the third track came along, so nothing listens to it.
+    assert t.tracks.len() == 2 && t.tracks[0].gate_key == (SideKey {})
+    let song = dressed()
+    let other = song.add_group() ?? 9
+    song.groups[other].name = "band"
+    song.tracks[0].enter(.Some(other))
+    let .Ok(added) = song.add_template(t) else { assert false; return }
+    assert added.tracks == [3, 4] && added.groups == [1] && added.buses() == [3, 4, GROUP_BUS + 1]
+    assert song.groups[1].name == "Band 2" && song.groups[1].db == -2.0 && song.members(1) == [3, 4] && song.tracks[4].direct
+    assert song.tracks[4].comp_key == (SideKey { source: song.tracks[3].uid, pre: true })
+    assert song.tracks[3].uid != song.tracks[0].uid && project_of(song).valid()
+    // One track of it alone is in no group.
+    assert s.track_template(1).tracks[0].group.is_none() && s.track_template(1).groups.is_empty()
+}
+
+test "sends go to returns of the same name, and one that is missing is added" {
+    let s = dressed()
+    let hall = s.add_return("Hall", FxParams { reverb: ReverbParams { on: true, mix: 1.0, ..ReverbParams {} }, ..FxParams {} }) ?? 9
+    s.auxes[hall].inserts.push(Insert { slot: 0, id: "au:aufx:hall:mine", name: "Hall" })
+    let _ = s.add_return("Unused", FxParams {})
+    s.tracks[0].sends[hall].db = -6.0
+    let t = kept(s.track_template(0))?
+    let song = Session.new()
+    song.auxes[0].name = "aux 2 reverb"
+    song.auxes[1].name = "Aux 1 Delay"
+    let .Ok(added) = song.add_template(t) else { assert false; return }
+    assert added.returns == [2] && song.auxes.len() == 3 && song.auxes[2].name == "Hall" && song.auxes[2].inserts.len() == 1
+    let x = song.tracks[3].sends.clone()
+    assert x.len() == 3 && x[0].db == -9.0 && x[1].db == -20.0 && x[1].pre && x[2].db == -6.0
+    assert song.tracks[0].sends.len() == 3
+    // Without room for another return the track comes without that send.
+    let full = Session.new()
+    for n in ["A", "B"] { let _ = full.add_return(n, FxParams {}) }
+    let .Ok(less) = full.add_template(t) else { assert false; return }
+    assert less.lost == 1 && less.returns.is_empty() && full.auxes.len() == MAX_AUXES
+}
+
+test "a template that does not fit changes nothing" {
+    let s = Session.new()
+    while s.tracks.len() < MAX_TRACKS { let _ = s.add_named_track(.Audio, "More") }
+    let before = write_project(project_of(s))
+    assert s.add_template(dressed().track_template(0)) is .Err(_)
+    assert write_project(project_of(s)) == before
+}
+
+test "strip settings are the rack and the plugins alone" {
+    let s = dressed()
+    let t = kept(s.strip_template(0))?
+    assert std.json.encode(t.tracks[0].fx) == std.json.encode(s.tracks[0].fx) && t.tracks[0].inserts.len() == 1 && t.tracks[0].db == 0.0 && t.tracks[0].autos.is_empty()
+    assert s.strip_template(2).tracks[0].inserts.is_empty()
+    assert kept(s.strip_template(AUX_BUS + 1))?.tracks[0].fx.reverb.on && s.strip_template(MASTER_BUS).tracks.len() == 1
+}
+
+test "a project template has no song in it" {
+    let s = dressed()
+    s.bpm = 133.0
+    s.tracks[1].frozen = "frozen-2.wav"
+    s.tempos.push(TempoMark { at: BAR_TICKS, bpm: 90.0 })
+    s.limiter.on = !s.limiter.on
+    s.signature = Signature { beats: 6, unit: 8 }
+    s.signatures.push(SignatureMark { bar: 4, beats: 3, unit: 4 })
+    s.brief = "About the sea"
+    s.rules = ["No drums"]
+    s.tracks[0].locked = true
+    assert !s.track_template(0).tracks[0].locked
+    s.song = .Some(SongWork { asked: "A slow one", outline: Outline {} })
+    assert !Session { song: s.song.clone(), ..Session.new() }.untouched()
+    let p = project_of(s)
+    p.export.name = "Mine"
+    let t = project_template(p)
+    assert t.valid() && t.clips.is_empty() && t.midi_clips.is_empty() && t.tempos.is_empty() && t.signatures.is_empty() && t.signature == s.signature && t.song.is_none() && t.tracks[1].frozen == "" && t.tracks[0].autos.is_empty()
+    assert t.brief == "" && t.rules.is_empty() && !t.tracks[0].locked
+    assert t.bpm == 133.0 && t.export.name == "Mine" && t.tracks.len() == 3 && t.limiter == s.limiter && t.tracks[0].inserts[0].state == "abc"
+    assert t.version < p.version && read_project(write_project(t))?.bpm == 133.0
+}
+
+test "a template from a newer version is refused" {
+    let p = project_of(dressed().track_template(0))
+    p.version = PROJECT_VERSION + 1
+    let version = try { let _ = read_project(write_project(p))?; 0 } catch { Newer { version } => version, _ => 0 }
+    assert version == PROJECT_VERSION + 1
+}
+
+test "the built-in templates can be opened, and take the place of an untouched song's tracks" {
+    for name in BUILT_IN {
+        let .Some((s, export)) = built_in(name) else { assert false; return }
+        let p = project_of(s)
+        p.export = export
+        assert p.valid() && write_project(project_of(kept(s)?)) == write_project(project_of(s))
+        let song = Session.new()
+        assert song.untouched()
+        let .Ok(added) = song.add_project(s) else { assert false; return }
+        assert added.tracks.len() == s.tracks.len() && song.tracks.len() == s.tracks.len() && song.bpm == s.bpm && song.signature == s.signature && !song.untouched()
+        for i in 0..s.tracks.len() { assert song.tracks[i].comp_key.source != 0 == (s.tracks[i].comp_key.source != 0) }
+        let busy = dressed()
+        assert busy.add_project(s) is .Ok(_) && busy.tracks.len() == 3 + s.tracks.len() && busy.bpm == 120.0
+    }
+    assert built_in("Orchestra").is_none()
+}
+
+test "a name is one a file can have" {
+    assert template_name("  My  Vocal ") == "My Vocal" && template_name("A/B: C") == "A-B- C" && template_name("../x") == "-x" && template_name(" . ") == ""
+}

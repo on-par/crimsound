@@ -182,7 +182,13 @@ typedef struct {
     uint64_t frame;
     double beat, bpm;
 } DawTempo;
-int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count);
+// The time signatures, in order, the first at beat 0: from `beat` on, bars have `beats` beats of a `unit`th note. `beat`
+// counts quarter notes, as in `DawTempo`, and is where a bar begins.
+typedef struct {
+    double beat;
+    uint32_t beats, unit;
+} DawSignature;
+int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count, const DawSignature *signatures, size_t signature_count);
 void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
@@ -216,6 +222,23 @@ void daw_audio_set_limiter(const void *params);
 void daw_audio_take_master(DawMaster *out);
 void daw_audio_reset_loudness(void);
 
+// A take: add an audio file for every track that records the input, then start, with `midi` if notes are
+// recorded as well. It follows the loop, if that is on: one long take, whose first pass ends at the
+// loop's end. If it does not start, its files are gone again.
+int32_t daw_audio_record_add(uint32_t channel, uint32_t stereo, const uint8_t *path, size_t path_len);
+int32_t daw_audio_record_start(uint32_t midi);
+// Stops the transport and waits for the sound of the last frame. `out` gets the take's span; its events
+// and files are still to be collected, and then it is to be cleared.
+void daw_audio_record_stop(DawClip *out);
+// Keeps the file added as number `ix` as a source. `id` is negative if there is nothing in it. The
+// result says what went wrong with it, which may be only its end.
+int32_t daw_audio_record_take(uint32_t ix, DawClip *out);
+void daw_audio_record_clear(void);
+// Ends a take and forgets it.
+void daw_audio_record_cancel(void);
+// The waveform of a file of the take, as daw_audio_source_peaks gives one, from a bin on.
+uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_t cap);
+
 // A finished song to compare the mix with. It plays beside the timeline to the output in place of the master, past the
 // master's rack and limiter, and is in no bounce. Its regions are set with daw_audio_set_regions, as those of this track.
 #define DAW_REFERENCE DAW_MAX_TRACKS
@@ -247,6 +270,7 @@ typedef struct {
     float gap_seconds; // the longest silence the racks' delays may leave between two echoes
     uint32_t live_plugins; // for plugins that misbehave offline: they are told it is real time
     float target_lufs; // for DAW_NORMALIZE_LOUDNESS, which needs the full mix first: a limiter keeps it under target_db
+    uint32_t rate;     // of the files: 44100, 48000, 88200 or 96000, for MP3 one of the first two
 } DawBounceSpec;
 
 typedef struct {
@@ -254,7 +278,7 @@ typedef struct {
     int32_t status;
     float progress;    // 0 to 1
     uint32_t files;
-    uint64_t frames;   // the length of each file
+    uint64_t frames;   // the length of each file, at DAW_SAMPLE_RATE
     float speed;       // seconds of audio per second of work
     float gain_db;     // what normalizing added
     float momentary, short_term, integrated, true_peak, sample_peak, correlation; // of the first file, as written

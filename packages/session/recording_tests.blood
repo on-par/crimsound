@@ -1,0 +1,47 @@
+namespace daw
+
+/// What `project.json` may have that this code does not know, and spaces that nobody else would write.
+priv const BY_HAND: str = r#"{ "version":7,"bpm":120,"metronome":false,"loop_on":false,"loop_from":0,"loop_to":4,"master_db":0, "mine":[1, 2],
+"tracks":[ {"name":"Voice","kind":"audio","db":0,"pan":0,"mute":false,"solo":false,"extra":"kept"}, {"name":"Keys","kind":"midi","db":0,"pan":0,"mute":false,"solo":false} ],
+"clips":[ ] }"#
+
+test "a recording is added in its place, and every other byte stays" {
+    let one = with_take(BY_HAND, 0, "a.wav", 48000, 96000)?
+    let (head, tail) = (BY_HAND.split_once("\"clips\":[")?.before, " ] }")
+    assert one.starts_with("${head}\"clips\":[{") && one.ends_with("}$tail")
+    let p = read_project(one)?
+    assert p.clips.len() == 1 && p.clips[0].file == "a.wav" && p.clips[0].start == 48000 && p.clips[0].frames == 96000
+    // Beside it, it is a clip of its own.
+    let two = with_take(one, 0, "b.wav", 480000, 1000)?
+    assert two.starts_with(one[0..one.len() - tail.len()]) && two.ends_with(tail)
+    assert read_project(two)?.clips.len() == 2
+}
+
+test "over what is there it becomes a take, and what it joins becomes one clip" {
+    let text = with_take(with_take(with_take(BY_HAND, 0, "a.wav", 0, 48000)?, 0, "b.wav", 96000, 48000)?, 0, "c.wav", 480000, 1000)?
+    let again = with_take(text, 0, "d.wav", 24000, 96000)?
+    let p = read_project(again)?
+    assert p.clips.len() == 2 && p.clips[1].file == "c.wav" && p.clips[0].takes.len() == 3
+    assert p.clips[0].start == 0 && p.clips[0].frames == 144000
+    // The new one is heard where it is, the old ones before and after.
+    let c = session_of(p).clips[0].clone()
+    assert [r.take for r in c.runs()] == [0, 2, 1] && c.runs()[1].from == 24000 && c.runs()[1].to == 120000
+    assert again.contains("\"extra\":\"kept\"") && again.contains("\"mine\":[1, 2]")
+}
+
+test "a recording that has no place is refused" {
+    let tried: Vec<(str, i32, str, i32)> = [(BY_HAND, 1, "a.wav", 100), (BY_HAND, 2, "a.wav", 100), (BY_HAND, 0, "a/b.wav", 100), (BY_HAND, 0, "a.wav", 0)]
+    for (text, track, file, frames) in tried { assert try { let _ = with_take(text, track.to_u64(), file, 0, frames.to_u64())?; false } catch { _ => true } }
+    let one = with_take(BY_HAND, 0, "a.wav", 0, 100)?
+    assert try { let _ = with_take(one, 0, "a.wav", 9000, 100)?; false } catch { _ => true }
+    let old = BY_HAND.replace("\"version\":7", "\"version\":3")
+    assert try { let _ = with_take(old, 0, "a.wav", 0, 100)?; false } catch { _ => true }
+}
+
+test "a track is added at the end, until there are too many" {
+    let text = with_audio_track(BY_HAND)?
+    let p = read_project(text)?
+    assert p.tracks.len() == 3 && p.tracks[2].name == "Audio 2" && p.tracks[2].kind == "audio" && text.contains("\"extra\":\"kept\"")
+    while read_project(text)?.tracks.len() < MAX_TRACKS { text = with_audio_track(text)? }
+    assert try { let _ = with_audio_track(text)?; false } catch { _ => true }
+}

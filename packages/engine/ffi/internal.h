@@ -118,19 +118,21 @@ void autos_poll(void);
 void autos_free(void);
 
 double tempo_at(uint64_t frame, double *beat); // below
+DawSignature signature_at(double beat);        // below
 
 // A place on the timeline as plugins and automation see it.
 typedef struct {
     uint64_t pos;
     bool rolling, offline;
-    double tempo, beat; // beats per minute there, and how many beats into the music it is
+    double tempo, beat; // quarter notes per minute there, and how many of them into the music it is
+    DawSignature bar;   // the bar it is in, from its own beginning
     const Autos *autos; // of the plugin's bus, or NULL
 } PluginTime;
 // The time of audio that is `lag` frames late.
 static inline PluginTime time_behind(const Clock *c, uint32_t lag, const Autos *autos) {
     Clock then = clock_behind(c, lag);
     double beat, tempo = tempo_at(then.pos, &beat);
-    return (PluginTime){then.pos, then.rolling, c->offline, tempo, beat, autos};
+    return (PluginTime){then.pos, then.rolling, c->offline, tempo, beat, signature_at(beat), autos};
 }
 
 // buses.c: strips, sends and meters
@@ -228,6 +230,10 @@ uint64_t master_limiter_bytes(void);
 uint64_t master_tap_bytes(void);
 uint64_t master_stats_bytes(void);
 
+// record.c: takes. What it reads the input from is in input.h
+int32_t record_status(void); // why the take cannot go on, or 0
+void record_quit(void);
+
 // bounce.c
 void bounce_poll(void);
 void bounce_stop(void);      // cancels and waits, for shutdown
@@ -259,6 +265,8 @@ void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool releas
 #define CHUNK 512
 // tempo.c: the tempo at a frame, and the beat it is on. Real-time safe.
 double tempo_at(uint64_t frame, double *beat);
+// The bar that a beat is in: where it begins, and its signature. Real-time safe.
+DawSignature signature_at(double beat);
 void tempo_poll(void); // frees maps the renderer has let go of
 void tempo_free(void); // once nothing renders any more
 void engine_add_click(uint64_t pos, float gain, float *l, float *r, uint32_t frames);
@@ -374,7 +382,7 @@ const void *plugins_instrument(uint32_t track);
 void plugins_poll(void); // destroys plugins the renderer has let go of, and logs render failures
 void plugins_free(void); // once nothing renders any more
 
-// Inputs, and what MIDI devices and the computer's keyboard play
+// Inputs, to which input.h adds what recording needs of them, and what MIDI devices and the computer's keyboard play
 void input_start(void);
 void input_stop(void);
 void input_poll(void); // main thread, often
@@ -383,8 +391,6 @@ int32_t input_status(void);
 void midi_input_start(void);
 void midi_input_stop(void); // also lets go of the keys of the computer's keyboard
 uint32_t midi_input_sources(void);
-int32_t record_status(void);
-void record_quit(void);
 // On the audio thread: reads the input for a chunk, then adds it to a track that wants it.
 void monitor_begin_block(uint32_t frames, uint64_t host_time); // before the chunks of a block that is heard then
 void monitor_begin(const Clock *c, uint32_t n);

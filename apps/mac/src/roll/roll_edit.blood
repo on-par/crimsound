@@ -69,6 +69,24 @@ pub fn State.grid(s: State) -> u64 {
     grid_ticks(ix)
 }
 
+/// The time signatures as the shown clip has them: from where it begins, as its bars are counted from there. A loop has
+/// that of its beginning.
+pub fn State.roll_signatures(s: State) -> (Signature, Vec<SignatureMark>) {
+    let .Some(ix) = s.roll_clip() else { return (s.session.signature, []) }
+    let c = s.session.midi_clips[ix]
+    let (first, marks) = s.session.signatures_from(c.start.saturating_sub(c.offset))
+    if c.loop_len > 0 { (first, []) } else { (first, marks) }
+}
+
+/// The length of the clip's first bar.
+pub fn State.roll_bar(s: State) -> u64 { s.roll_signatures().0.bar_ticks() }
+
+/// The line nearest to a place in the clip, of a grid that begins anew with every bar.
+priv fn State.roll_line(s: State, x: f64, step: u64) -> u64 {
+    let (first, marks) = s.roll_signatures()
+    nearest_line(first, marks.view_of(), x, step)
+}
+
 /// The same for a pointer, whom Shift frees from it.
 priv fn State.grid_for(s: State, p: Pointer) -> u64 { if p.shift { 1 } else { s.grid() } }
 
@@ -292,7 +310,7 @@ pub fn nudge(mut s: State, ticks: i64, rise: Rise) needs { Audio, std.sys.Stdio 
     let (from, _) = s.session.midi_clips[ix].region()
     let by = s.roll.fitting(s.session.midi_clips[ix].notes, rise)
     s.session.midi_clips[ix].notes = s.roll.moved(s.session.midi_clips[ix].notes, from, ticks, by, false)
-    s.session.midi_clips[ix].make_room()
+    s.session.midi_clips[ix].make_room(s.roll_bar())
     changed(mut s, ix)
 }
 
@@ -313,13 +331,15 @@ pub fn quantize(mut s: State) needs { Audio, std.sys.Stdio } {
     let some = s.session.midi_clips[ix].any_selected()
     let step = s.grid()
     let r = s.roll
+    let (first, marks) = s.roll_signatures()
     let (from, to) = s.session.midi_clips[ix].region()
     let loops = s.session.midi_clips[ix].loop_len > 0
     let count: u64 = 0
     for n in mut s.session.midi_clips[ix].notes {
         if some && !n.selected { continue }
         count += 1
-        let line = r.line_near(n.start, step)
+        let bar = bar_over(first, marks.view_of(), n.start)
+        let line = std.num.min(bar.start + r.line_near(n.start - bar.start, step), bar.end())
         // What the clip plays now, it goes on playing: past its end is the last line before it, or in a
         // loop the beginning.
         if n.start >= from && n.start < to && !loops {
@@ -391,7 +411,9 @@ priv fn grid_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
         s.drag = .Marquee { from: tick, pitch: at, to: tick, to_pitch: at }
         return
     }
-    draw_new(mut s, ix, tick.to_u64() / s.grid_for(p) * s.grid_for(p), s.roll.snapped(pitch), p.x)
+    let (first, marks) = s.roll_signatures()
+    let bar = bar_over(first, marks.view_of(), tick.to_u64()).start
+    draw_new(mut s, ix, bar + (tick.to_u64() - bar) / s.grid_for(p) * s.grid_for(p), s.roll.snapped(pitch), p.x)
 }
 
 /// Adds a note, which goes on to be stretched.
@@ -407,7 +429,7 @@ priv fn draw_new(mut s: State, ix: u64, start: u64, pitch: u32, x: f32) needs { 
     s.session.midi_clips[ix].tidy()
     begin(mut s, ix)
     for i in 0..s.roll_base.notes.len() { if s.roll_base.notes[i].selected { s.drag = .SizeNotes { ix: i, left: false, from_x: x, moved: false } } }
-    s.session.midi_clips[ix].make_room()
+    s.session.midi_clips[ix].make_room(s.roll_bar())
     audition(mut s, .Some(pitch))
     changed(mut s, ix)
 }
@@ -422,12 +444,12 @@ priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
             s.drag = .MoveNotes { ix: i, grab, from_x, from_y, moved: true, copy }
             let anchor = s.roll_base.notes[i]
             // Only a sideways drag moves a note in time, so changing pitch keeps its timing.
-            let start = if (p.x - from_x).abs() > DRAG_START { nearest(tick - grab, step) } else { anchor.start }
+            let start = if (p.x - from_x).abs() > DRAG_START { s.roll_line(tick - grab, step) } else { anchor.start }
             let row = s.roll_pitch(p.y)
             let rise = if row == anchor.pitch { Rise.Level } else { s.roll.fitting(s.roll_base.notes, .Steps { n: s.roll.steps(anchor.pitch, s.roll.snapped(row)) }) }
             s.session.midi_clips[ix].notes = s.roll.moved(s.roll_base.notes, from, start.to_i64() - anchor.start.to_i64(), rise, copy)
             s.session.midi_clips[ix].len = s.roll_base.len
-            s.session.midi_clips[ix].make_room()
+            s.session.midi_clips[ix].make_room(s.roll_bar())
             audition(mut s, s.roll.lift(anchor.pitch, rise))
             changed(mut s, ix)
         }
@@ -437,7 +459,7 @@ priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
             let anchor = s.roll_base.notes[i]
             let end = anchor.start + anchor.len
             let least = std.num.min(MIN_TICKS, s.grid())
-            let by = if left { std.num.min(nearest(tick, step), end - std.num.min(least, anchor.len)).to_i64() - anchor.start.to_i64() } else { std.num.max(nearest(tick, step), anchor.start + least).to_i64() - end.to_i64() }
+            let by = if left { std.num.min(s.roll_line(tick, step), end - std.num.min(least, anchor.len)).to_i64() - anchor.start.to_i64() } else { std.num.max(s.roll_line(tick, step), anchor.start + least).to_i64() - end.to_i64() }
             let out = s.roll_base.notes.clone()
             for n in mut out {
                 if !n.selected { continue }
@@ -451,7 +473,7 @@ priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
             s.roll.last_len = out[i].len
             s.session.midi_clips[ix].notes = out
             s.session.midi_clips[ix].len = s.roll_base.len
-            s.session.midi_clips[ix].make_room()
+            s.session.midi_clips[ix].make_room(s.roll_bar())
             changed(mut s, ix)
         }
         .Marquee { from: began, pitch, .. } => {
@@ -604,7 +626,7 @@ priv fn control_near(s: State, ix: u64, x: f32, y: f32) -> Option<u64> {
 /// The tick a controller at `x` is put at: on the grid, and where the clip plays.
 priv fn control_tick(s: State, ix: u64, p: Pointer) -> u64 {
     let (from, to) = s.session.midi_clips[ix].region()
-    let at = nearest(s.roll_tick(p.x), s.grid_for(p))
+    let at = s.roll_line(s.roll_tick(p.x), s.grid_for(p))
     if at < from { from } else if at >= to { std.num.max(to - std.num.min(s.grid_for(p), to - from), from) } else { at }
 }
 

@@ -33,9 +33,9 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 `apps/ios` mixes a project on an iPhone, and controls CrimSound on a Mac, for iOS 17 or later. It has five pages:
 
-- **Home** is where it begins: mix on this iPhone, control a Mac, or compose. **New Project** asks for a name and a place, and begins with the same tracks as on the Mac. **Try the Demo** opens the example in `apps/ios/example`, which plays the app's own instruments, and **Back to** the project from before.
+- **Home** is where it begins: mix on this iPhone, control a Mac, or compose. **New Project** asks for a name and a place, and begins with the same tracks as on the Mac, to [record onto](#recording-on-the-iphone). **Try the Demo** opens the example in `apps/ios/example`, which plays the app's own instruments, and **Back to** the project from before.
 - **Mixer** mixes the open project without a Mac: see [Mixing on the iPhone](#mixing-on-the-iphone).
-- **Timeline** shows the tracks, clips and notes of the project, and opens, plays and saves it: drag to scroll, pinch to zoom. Tempo changes are marked on its ruler.
+- **Timeline** shows the tracks, clips and notes of the project, and opens, plays and saves it: drag to scroll, pinch to zoom. Changes of tempo and time signature are marked on its ruler.
 - **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
 - **Compose** sends the Mac what you say or type, such as "four bars of mellow chords in D minor", and shows the conversation: see [Compose](#compose). The Mac composes. **Hold to Talk** listens while you hold it. The iPhone turns speech into text itself and sends only that, once you press **Send**. If the connection is lost, the request goes on, and runs once.
 
@@ -49,7 +49,15 @@ What you mix is heard at once, and **Save** writes it. The demo has no folder, s
 
 Every track, group and return has a fader, pan, mute, solo and meter, and the master stays below them. Controls move with the finger from where they are, so touching one never makes it jump, and a finger that goes up or down scrolls. A tap on a strip's name, or on **FX**, opens all of it: the instrument's sound, sends, tuning, amp, EQ with its curve and presets, compressor with its gain reduction, echo and reverb, and the limiter on the master. The arrows at the top go to the next strip. A control that automation moves cannot be dragged.
 
-Undo and redo take back up to 100 steps, until another project is opened. The button beside them writes the mix to a WAV file, as the project's export settings say, and offers to share it. A new project is empty until something is recorded, written or composed on the Mac: keep it in iCloud Drive to open it on both. Recording, editing clips and notes, automation and plugins need the Mac.
+Undo and redo take back up to 100 steps, until another project is opened. The button beside them writes the mix to a WAV file, as the project's export settings say, and offers to share it. Keep a project in iCloud Drive to open it on both. Editing clips and notes, automation and plugins need the Mac.
+
+### Recording on the iPhone
+
+**Record**, the red button beside **Play**, records the microphone onto an audio track, or whatever is plugged into the iPhone: its first input, in mono. **R** beside a track on the **Timeline** page chooses which one; without a choice it is the first audio track that is empty. The **+** in the corner above the tracks adds one. While the metronome beside it is on, a take has a click and begins after a bar of it. **Record** or **Stop** ends the take, and so does a call, or headphones that are unplugged. The rest of the project plays along: wear headphones, or the microphone hears it too. You do not hear yourself through the app. The loop is ignored.
+
+As on the Mac, recording over a clip adds a take to it, and a take is placed where you heard the music when you played, by the latencies that iOS reports. **Undo**, which appears after a take, takes it out again until something else is changed. Its file stays in the project's `audio` folder.
+
+A take is written on the iPhone and then moved into the project's folder. If that cannot be reached, the take stays on the iPhone, the title bar says so, and it is tried again whenever you save or come back to the app. **Save** saves the project as after any other change. If CrimSound is ended during a take, it offers what it had recorded at the next start. The demo has no folder: save it as a project first, or begin one.
 
 `make ios` builds it into `build/ios/Build/Products/Release-iphonesimulator/CrimSound.app`. With a simulator running:
 
@@ -219,6 +227,8 @@ The light at the top of a meter comes on above 0 dBFS and stays on until it is c
 
 The master plays to the device chosen under **Output** in its mixer strip, in the inspector with the master selected, or in **CrimSound > Settings > Audio**, once for all projects. A device with more than two outputs is listed once for every pair, such as 3/4. "System default" follows the system. If the chosen device is not connected, CrimSound says so and plays through the system's default until it is back. The output cannot be changed during a recording.
 
+**Settings > Audio > Buffer size** says how many samples the output device takes at a time, from 32 to 2048 as far as it can, and how much later you hear what you play. A small buffer answers sooner, a large one leaves more time for plugins: if it crackles, choose a larger one. **The device's own** leaves it as it is.
+
 When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
 
 Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations, lost input and lost events should all stay at 0.
@@ -254,6 +264,8 @@ The loudness panel shows momentary, short-term and integrated loudness (ITU-R BS
 **Export** writes the mix, stems or both as WAV, FLAC or MP3. **Project** runs from the start to the last clip or breakpoint, whichever is later, **Loop** over the loop, and **Selected clips** from the first of them to the end of the last, with everything that sounds there. The tail **Until silent** ends once every file has stayed below -90 dBFS for 1 s, and for longer than the longest gap between two echoes of the racks' delays or the tail a plugin asks for (10 s of it at most); 30 s is the limit.
 
 **Normalize > Loudness** brings the mix to -14, -16 or -23 LUFS or a value of your own. The export is measured first. If its peaks would go above the **Highest peak**, a limiter holds them, driven until the loudness is right. It needs the full mix; stems all get one plain gain, and less of it where one would go over that peak.
+
+**Sample rate** writes the files at 44.1, 48, 88.2 or 96 kHz (MP3: 44.1 or 48). A project itself always runs at 48 kHz and is converted as it is written, before the dither. The loudness and peaks shown are those before that, and peaks can come out a trace higher.
 
 **Dither** adds the noise that keeps quiet sounds clean when they are rounded to 16 or 24 bits. **Shaped** moves that noise to where the ear hears less of it: only for the last step, not for a file that will be worked on.
 
@@ -307,7 +319,13 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
 
-The project format is at version 18. A project says the lowest version that has all it holds: 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 19. A project says the lowest version that has all it holds: 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+
+## Time signatures
+
+A click on the signature in the top bar, beside the tempo, opens a list from 2/4 to 12/8. It sets the one that holds at the playhead. **Transport > Add Time Signature Change at Playhead** begins another at the nearest bar line, up to 256 of them, and **Remove Time Signature Change** takes away the one that holds at the playhead. The timeline's ruler marks each.
+
+The ruler, the grids, the loop, the count-in, the click and hosted plugins count in the signature of each bar, with the accent on its first beat. The tempo is always in quarter notes: at 120 BPM a bar of 6/8 lasts a second and a half. Notes, clips and automation stay where they are when a signature changes, and the bars move beneath them. The loop keeps its bar numbers.
 
 ## Auto-tuning
 
@@ -342,7 +360,7 @@ A paired [iPhone](#the-iphone-app) can send requests as well. Each uses your pla
 
 Cmd+J types a request, and holding V talks; a tap on V starts listening, and another ends it. You may pause while you talk. It listens for 10 minutes at most, or for as long as you choose under **Listen for at most** in **Settings > Compose**. When that is over, your words stay in the bar until you send them or go on. Speech becomes text on this Mac, and needs Dictation's language on it. Talking needs the app from `make app`, because macOS asks an app, not a program, for the microphone and speech recognition.
 
-Whoever composes is sent your words, the last few requests, and the track names, tempo, key, chords and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name, and have the mix measured: it is told numbers about the sound, such as loudness and peaks. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. Music is in 4/4. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
+Whoever composes is sent your words, the last few requests, and the track names, tempo, key, chords and MIDI notes of the project. Working step by step, it can also look at the mixer, the effects' settings and the project's name, and have the mix measured: it is told numbers about the sound, such as loudness and peaks. Never audio. Whatever comes back is one step of undo, and ordinary notes to edit. [docs/compose.md](docs/compose.md) has how it works and how to add a provider.
 
 ## AI programs
 

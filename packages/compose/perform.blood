@@ -1,4 +1,4 @@
-/// Carries a plan out on a session: tempo, key, chords, tracks, sounds and clips. No service and no UI, so that it can be tested, and
+/// Carries a plan out on a session: tempo, signature, key, chords, tracks, sounds and clips. No service and no UI, so that it can be tested, and
 /// so that anything with a session can do it.
 namespace daw
 
@@ -11,26 +11,28 @@ pub struct Written { track: u64, start: u64 }
 /// Parts that name no place begin at `bar`, from 0. Tracks are not taken away here: an app has more to do for that.
 pub fn plan_session(mut s: Session, plan: Plan, bar: u64) -> Option<Written> {
     if plan.tempo is .Some(bpm) { s.bpm = std.f32.clamp(bpm.to_f32(), BPM_MIN, BPM_MAX) }
-    for t in plan.tempos { let _ = s.set_tempo((std.f64.floor(std.f64.max(t.bar, 1.0)).to_u64() - 1) * BAR_TICKS, std.f32.clamp(t.bpm.to_f32(), BPM_MIN, BPM_MAX)) }
+    plan.put_signatures(mut s)
+    for t in plan.tempos { let _ = s.set_tempo(s.bar_tick(std.f64.floor(std.f64.max(t.bar, 1.0)).to_u64() - 1), std.f32.clamp(t.bpm.to_f32(), BPM_MIN, BPM_MAX)) }
     plan.put_harmony(mut s, bar)
     let first: Option<Written> = .None
     let moves: Vec<(u64, u64, u64, Vec<PlanMove>)> = []
     for part in plan.parts {
-        let r = try { part.render()? } catch { _ => continue }
+        let signature = s.signature_at(if part.bar >= 1.0 { std.f64.floor(part.bar).to_u64() - 1 } else { bar })
+        let r = try { part.render(signature)? } catch { _ => continue }
         let track = part.track_in(mut s) ?? continue
         part.sound(mut s.tracks[track])
         // How it is played depends on what plays it.
         let player = player_of(s.tracks[track])
-        if part.follow == "" { r = try { part.render(player)? } catch { _ => continue } }
-        if !part.automation.is_empty() { moves.push((track, r.start ?? bar * BAR_TICKS, r.len, part.automation.clone())) }
+        if part.follow == "" { r = try { part.render(signature, player)? } catch { _ => continue } }
+        if !part.automation.is_empty() { moves.push((track, s.bar_tick(r.bar ?? bar), r.len, part.automation.clone())) }
         if part.mode == "keep" { continue }
-        let start = r.start ?? bar * BAR_TICKS
+        let start = s.bar_tick(r.bar ?? bar)
         if start + r.len > MAX_BARS / 2 * BAR_TICKS { continue }
         let how: Option<Follow> = .None
         if part.follow != "" && part.mode != "clear" {
-            let f = Follow { style: part.style.clone(), octave: part.octave, velocity: part.velocity, swing: part.swing, touch: if part.is_touched() { .Some(part.touch(player, r.len)) } else { .None } }
+            let f = Follow { style: part.style.clone(), octave: part.octave, velocity: part.velocity, swing: part.swing, touch: if part.is_touched() || signature.bar_ticks() != BAR_TICKS { .Some(part.touch(player, r.len, signature)) } else { .None } }
             r.notes = follow_part(s, mut f, start, r.len)
-            if f.touch is .Some(t) { r.controls = touch_controls([Struck { n, at: n.start } for n in r.notes], t.articulation, [c.at for c in f.chords], r.len) }
+            if f.touch is .Some(t) { r.controls = touch_controls([Struck { n, at: n.start } for n in r.notes], t.articulation, [c.at for c in f.chords], r.len, t.bar) }
             how = .Some(f)
         }
         if r.notes.is_empty() && part.mode != "clear" { continue }
@@ -49,6 +51,12 @@ pub fn plan_session(mut s: Session, plan: Plan, bar: u64) -> Option<Written> {
     for t in plan.transitions { t.lead(mut s) }
     for (track, start, len, all) in moves { for a in all { a.apply(mut s, track, start, len) } }
     first
+}
+
+/// Sets the signatures that a plan names.
+pub fn Plan.put_signatures(p: Plan, mut s: Session) {
+    if signature_named(p.signature) is .Some(x) { s.signature = x }
+    for m in p.signatures { if signature_named(m.signature) is .Some(x) { let _ = s.set_signature(std.f64.floor(std.f64.max(m.bar, 1.0)).to_u64() - 1, x) } }
 }
 
 /// The MIDI track of the part's name, or a new one. Nothing if there are too many.

@@ -40,7 +40,7 @@ priv fn chord_notes(c: ClipChord, f: Follow) -> Vec<Note> {
     let out: Vec<Note> = []
     let .Some(chord) = harmony_of(c.name) else { return out }
     if c.keys.is_empty() { return out }
-    play_hand(ChordAt { at: c.at, len: c.len, chord, name: c.name.clone() }, Hand { keys: c.keys.clone(), next: c.next }, f.style, f.velocity, mut out)
+    play_hand(ChordAt { at: c.at, len: c.len, chord, name: c.name.clone() }, Hand { keys: c.keys.clone(), next: c.next }, f.style, f.velocity, mut out, if f.touch is .Some(t) { t.bar } else { BAR_TICKS })
     if f.swing > 0.0 { swing(mut out, f.swing) }
     if f.touch is .Some(t) {
         let struck = [Struck { n, at: if f.swing > 0.0 && n.start / (PPQ / 4) % 2 == 1 { n.start / (PPQ / 4) * (PPQ / 4) } else { n.start } } for n in out]
@@ -219,23 +219,36 @@ pub fn song_key_named(text: str) -> Option<SongKey> {
     .Some(SongKey { root: root.to_u32(), scale })
 }
 
+/// Into how many equal parts a bar has to be divided for its chords to begin with one, or 16 if that needs more.
+priv fn chord_slots(struck: Vec<ChordMark>, bar: BarPlace) -> u64 {
+    let whole = bar.signature.bar_ticks()
+    for slots in 1..16u64 {
+        if whole % slots != 0 { continue }
+        let fits = true
+        for m in struck { fits = fits && (m.at - bar.start) % (whole / slots) == 0 }
+        if fits { return slots }
+    }
+    16
+}
+
 /// The chord track as a plan writes chords: a bar between two |, % for one that goes on, NC for none. Nothing is "".
 pub fn chords_told(s: Session) -> str {
     if s.chords.is_empty() { return "" }
     // Silence at the end needs no bar of its own.
     let end = s.chords[s.chords.len() - 1].at
     if s.chords[s.chords.len() - 1].name != "" { end += 1; for c in s.midi_clips { end = std.num.max(end, c.end()) } }
-    let first = s.chords[0].at / BAR_TICKS
+    let first = s.bar_of(s.chords[0].at)
     let bars: Vec<str> = []
-    for b in first..std.num.min((end + BAR_TICKS - 1) / BAR_TICKS, first + 256) {
-        let slots: u64 = 1
-        for m in s.chords { if m.at / BAR_TICKS == b { while slots < 16 && m.at % BAR_TICKS % (BAR_TICKS / slots) != 0 { slots *= 2 } } }
+    for b in first..std.num.min(s.bar_after(end), first + 256) {
+        let bar = s.bar_place(s.bar_tick(b))
+        let struck: Vec<ChordMark> = [m.clone() for m in s.chords if m.at >= bar.start && m.at < bar.end()]
+        let slots = chord_slots(struck, bar)
         let words: Vec<str> = []
         for k in 0..slots {
-            let at = b * BAR_TICKS + k * BAR_TICKS / slots
-            let struck: Option<str> = .None
-            for m in s.chords { if m.at >= at && m.at < at + BAR_TICKS / slots { struck = .Some(m.name.clone()) } }
-            words.push(if struck is .Some(name) { if name == "" { "NC" } else { name.clone() } } else if s.chord_at(at) == "" { "NC" } else { "%" })
+            let (from, to) = (bar.start + k * bar.signature.bar_ticks() / slots, bar.start + (k + 1) * bar.signature.bar_ticks() / slots)
+            let name: Option<str> = .None
+            for m in struck { if m.at >= from && m.at < to { name = .Some(m.name.clone()) } }
+            words.push(if name is .Some(n) { if n == "" { "NC" } else { n.clone() } } else if s.chord_at(from) == "" { "NC" } else { "%" })
         }
         bars.push(std.text.join(words, " "))
     }
@@ -249,13 +262,14 @@ pub fn follow_trouble(s: Session, plan: Plan, bar: u64) -> str {
     let some = false
     for p in plan.parts { some = some || (p.follow != "" && p.mode != "clear" && p.mode != "keep") }
     if !some { return "" }
-    let next = Session { tracks: [], auxes: [], master: Track { name: "Master" }, chords: s.chords.clone() }
+    let next = Session { tracks: [], auxes: [], master: Track { name: "Master" }, chords: s.chords.clone(), signature: s.signature, signatures: s.signatures.clone() }
+    plan.put_signatures(mut next)
     plan.put_harmony(mut next, bar)
     for p in plan.parts {
         if p.follow == "" || p.mode == "clear" || p.mode == "keep" { continue }
-        let r = try { p.render()? } catch { _ => continue }
-        let start = r.start ?? bar * BAR_TICKS
-        if chords_between(next, start, start + r.len).is_empty() { return "${p.track.trim()} follows the chords, but there are none on the chord track in bars ${start / BAR_TICKS + 1}-${(start + r.len) / BAR_TICKS}. Write them with \"chords\" of the plan." }
+        let r = try { p.render(next.signature_at(if p.bar >= 1.0 { std.f64.floor(p.bar).to_u64() - 1 } else { bar }))? } catch { _ => continue }
+        let start = next.bar_tick(r.bar ?? bar)
+        if chords_between(next, start, start + r.len).is_empty() { return "${p.track.trim()} follows the chords, but there are none on the chord track in bars ${next.bar_of(start) + 1}-${next.bar_after(start + r.len)}. Write them with \"chords\" of the plan." }
     }
     ""
 }
@@ -264,8 +278,8 @@ pub fn follow_trouble(s: Session, plan: Plan, bar: u64) -> str {
 pub fn Plan.put_harmony(p: Plan, mut s: Session, bar: u64) {
     if song_key_named(p.key) is .Some(k) { s.key = .Some(k) }
     for c in p.chords {
-        let (chords, len) = try { c.read()? } catch { BadPlan { .. } => continue }
-        let from = (if c.bar >= 1.0 { std.f64.floor(c.bar).to_u64() - 1 } else { bar }) * BAR_TICKS
+        let from = s.bar_tick(if c.bar >= 1.0 { std.f64.floor(c.bar).to_u64() - 1 } else { bar })
+        let (chords, len) = try { c.laid(s, from)? } catch { BadPlan { .. } => continue }
         if from + len <= MAX_BARS / 2 * BAR_TICKS { let _ = s.put_chords(from, from + len, marks_of(chords, from, len)) }
     }
 }

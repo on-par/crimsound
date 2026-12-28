@@ -82,6 +82,9 @@ priv fn levels_of(text: str) -> Option<Vec<f64>> {
     if out.is_empty() { .None } else { .Some(out) }
 }
 
+/// How long what is counted in a bar is: a quarter note, or three eighths in 6/8 and its like.
+pub fn pulse_of(x: Signature) -> u64 { if x.unit == 8 && x.beats % 3 == 0 { PPQ * 3 / 2 } else { PPQ } }
+
 /// Why these cannot be played, or "".
 pub fn touch_trouble(t: Playing) -> str {
     if t.dynamics.len() + t.accents.len() + t.articulation.len() + t.feel.len() > 400 { return "how it is played must be said in a few words" }
@@ -103,15 +106,17 @@ pub fn player_of(t: Track) -> str {
 }
 
 /// How loud the player strikes here, beside the others, and how late, as a share of the feel.
-priv fn habit(player: str, x: Struck) -> (f64, f64) {
-    let sixteenth = x.at % BAR_TICKS / SIXTEENTH
-    if player == "drums" {
+priv fn habit(t: Playing, x: Struck) -> (f64, f64) {
+    let place = x.at % t.bar
+    // Beats, what is halfway through a quarter note, and the rest.
+    let (first, beat, eighth) = (place < SIXTEENTH, place % t.beat < SIXTEENTH, place / SIXTEENTH % 2 == 0)
+    if t.player == "drums" {
         let p = x.n.pitch
-        if p == KICK { return (if sixteenth == 0 { 1.0 } else { 0.93 }, 0.25) }
+        if p == KICK { return (if first { 1.0 } else { 0.93 }, 0.25) }
         if p == SNARE || p == CLAP || p == 40 || p == RIM { return (1.0, 1.0) }
-        return (if sixteenth % 4 == 0 { 1.0 } else if sixteenth % 2 == 0 { 0.85 } else { 0.7 }, 0.5)
+        return (if beat { 1.0 } else if eighth { 0.85 } else { 0.7 }, 0.5)
     }
-    (if sixteenth == 0 { 1.03 } else if sixteenth % 4 == 0 { 1.0 } else if sixteenth % 2 == 0 { 0.92 } else { 0.86 }, 1.0)
+    (if first { 1.03 } else if beat { 1.0 } else if eighth { 0.92 } else { 0.86 }, 1.0)
 }
 
 /// Plays notes of the ticks from `from` to `to` of a part, and all of them stay there. However a feel leans forward, no
@@ -135,10 +140,10 @@ pub fn touched(notes: Vec<Struck>, t: Playing, from: u64, to: u64) -> Vec<Struck
         let at = all[i].at
         // The next that is struck, for what is held until then.
         let next = if end < all.len() { all[end].at } else { to }
-        let up = t.player == "guitar" && at % PPQ != 0
+        let up = t.player == "guitar" && at % t.bar % t.beat != 0
         for k in i..end {
             let x = all[k]
-            let (strength, share) = habit(t.player, x)
+            let (strength, share) = habit(t, x)
             let loud = x.n.velocity.to_f64()
             if !levels.is_empty() {
                 let along = at.to_f64() / std.num.max(t.whole, 1).to_f64() * (levels.len() - 1).to_f64()
@@ -146,7 +151,7 @@ pub fn touched(notes: Vec<Struck>, t: Playing, from: u64, to: u64) -> Vec<Struck
                 let level = if levels.len() == 1 { levels[0] } else { levels[seg] + (levels[seg + 1] - levels[seg]) * (along - seg.to_f64()) }
                 loud = loud * level / std.f64.max(t.velocity, 1.0)
             }
-            if !steps.is_empty() { loud = loud * match steps[at % BAR_TICKS * steps.len() / BAR_TICKS] { 88 => 1.25, 111 => 0.7, _ => 1.0 } }
+            if !steps.is_empty() { loud = loud * match steps[at % t.bar * steps.len() / t.bar] { 88 => 1.25, 111 => 0.7, _ => 1.0 } }
             let late = 0.0f64
             if feel != "" {
                 loud = loud * (1.0 + (strength - 1.0) * depth)
@@ -168,7 +173,7 @@ pub fn touched(notes: Vec<Struck>, t: Playing, from: u64, to: u64) -> Vec<Struck
             if marks & LEGATO != 0 && next > at { len = std.num.max(len, next - at) }
             if marks & STACCATO != 0 { len = std.num.max(len * 9 / 20, MIN_TICKS) }
             let start = std.f64.round(std.f64.max(x.n.start.to_f64() + late, 0.0)).to_u64()
-            start = std.num.max(start, std.num.max(from, at / BAR_TICKS * BAR_TICKS))
+            start = std.num.max(start, std.num.max(from, at / t.bar * t.bar))
             start = std.num.min(start, to - std.num.min(MIN_TICKS, to))
             let stop = std.num.max(std.num.min(start + len, to), start + MIN_TICKS)
             out.push(Struck { n: Note { start, len: stop - start, velocity: std.f64.clamp(std.f64.round(loud), 1.0, 127.0).to_u32(), ..x.n }, at, marks })
@@ -200,16 +205,16 @@ priv fn apart(notes: Vec<Struck>) -> Vec<Struck> {
 priv fn varied(notes: Vec<Struck>, t: Playing) -> Vec<Struck> {
     if t.vary <= 0.0 { return notes.clone() }
     let bars: Vec<u64> = []
-    for x in notes { let b = x.at / BAR_TICKS; if b > 0 && !bars.contains(b) { bars.push(b) } }
+    for x in notes { let b = x.at / t.bar; if b > 0 && !bars.contains(b) { bars.push(b) } }
     let out: Vec<Struck> = notes.clone()
     for b in bars {
-        let first = b * BAR_TICKS
-        let mine: Vec<Struck> = [x for x in out if x.at / BAR_TICKS == b]
+        let first = b * t.bar
+        let mine: Vec<Struck> = [x for x in out if x.at / t.bar == b]
         if t.player == "drums" { vary_drums(mut out, mine, t, first) } else {
             let onsets: Vec<u64> = []
             for x in mine { if !onsets.contains(x.at) { onsets.push(x.at) } }
             // Something is left out between the beats, never on one.
-            if onsets.len() >= 3 { out = [x for x in out if x.at / BAR_TICKS != b || x.at % PPQ == 0 || luck(t.seed, x.at, 7) >= t.vary * 0.3] }
+            if onsets.len() >= 3 { out = [x for x in out if x.at / t.bar != b || x.at % t.bar % t.beat == 0 || luck(t.seed, x.at, 7) >= t.vary * 0.3] }
         }
     }
     out
@@ -223,7 +228,8 @@ priv fn hit_at(all: Vec<Struck>, at: u64, pitch: u32) -> bool {
 priv fn strike(at: u64, pitch: u32, loud: f64) -> Struck { Struck { n: Note { start: at, len: SIXTEENTH / 2, pitch, velocity: std.f64.clamp(loud, 1.0, 127.0).to_u32() }, at } }
 
 priv fn vary_drums(mut out: Vec<Struck>, mine: Vec<Struck>, t: Playing, first: u64) {
-    let bar = first / BAR_TICKS
+    let bar = first / t.bar
+    let count = t.bar / SIXTEENTH
     let kicks: Vec<u64> = []
     let snare = false
     let hats = false
@@ -235,13 +241,14 @@ priv fn vary_drums(mut out: Vec<Struck>, mine: Vec<Struck>, t: Playing, first: u
     if kicks.len() > 1 && luck(t.seed, bar, 1) < t.vary * 0.6 {
         let gone = kicks[(luck(t.seed, bar, 2) * kicks.len().to_f64()).to_u64()]
         out = [x for x in out if !(x.at == gone && x.n.pitch == KICK)]
-    } else if luck(t.seed, bar, 3) < t.vary * 0.6 && !hit_at(mine, first + 10 * SIXTEENTH, KICK) { out.push(strike(first + 10 * SIXTEENTH, KICK, t.velocity * 0.8)) }
+    } else if count > 10 && luck(t.seed, bar, 3) < t.vary * 0.6 && !hit_at(mine, first + 10 * SIXTEENTH, KICK) { out.push(strike(first + 10 * SIXTEENTH, KICK, t.velocity * 0.8)) }
     if snare {
-        for step in [7u64, 9, 15] { if luck(t.seed, first + step, 4) < t.vary && !hit_at(mine, first + step * SIXTEENTH, SNARE) { out.push(strike(first + step * SIXTEENTH, SNARE, t.velocity * (0.3 + 0.12 * luck(t.seed, first + step, 5)))) } }
+        for step in [7u64, 9, count - 1] { if step < count && luck(t.seed, first + step, 4) < t.vary && !hit_at(mine, first + step * SIXTEENTH, SNARE) { out.push(strike(first + step * SIXTEENTH, SNARE, t.velocity * (0.3 + 0.12 * luck(t.seed, first + step, 5)))) } }
     }
-    if hats && luck(t.seed, bar, 6) < t.vary * 0.8 && !hit_at(mine, first + 14 * SIXTEENTH, OPEN_HAT) {
-        out = [x for x in out if !(x.at >= first + 14 * SIXTEENTH && x.at < first + 16 * SIXTEENTH && x.n.pitch == CLOSED_HAT)]
-        out.push(strike(first + 14 * SIXTEENTH, OPEN_HAT, t.velocity * 0.85))
+    let last = first + std.num.max(count, 2) * SIXTEENTH - 2 * SIXTEENTH
+    if hats && luck(t.seed, bar, 6) < t.vary * 0.8 && !hit_at(mine, last, OPEN_HAT) {
+        out = [x for x in out if !(x.at >= last && x.at < first + t.bar && x.n.pitch == CLOSED_HAT)]
+        out.push(strike(last, OPEN_HAT, t.velocity * 0.85))
     }
 }
 
@@ -256,22 +263,24 @@ pub fn fill_bars(fill: str, bars: u64) -> Option<Vec<u64>> {
     .Some([b for b in 0..bars if (b + 1) % n == 0])
 }
 
-/// Half a bar of sixteenths each: snare, high, middle and low tom, and both hands together in capitals.
+/// Half a bar of 4/4 in sixteenths each: snare, high, middle and low tom, and both hands together in capitals.
 priv const FILLS: [str; 6] = ["s.sshhll", "sshhmmll", "s..ss.sS", "ssssSsSs", "h.hm.ml.", "s.hhs.ll"]
 
-/// Drums with fills in the last half of these bars, and a crash on what comes after each.
+/// Drums with fills at the end of these bars, two quarter notes long, or one beat of eighths in threes, and a crash on what comes after each.
 pub fn with_fills(notes: Vec<Struck>, t: Playing, bars: Vec<u64>) -> Vec<Struck> {
     let out = notes.clone()
     for b in bars {
-        let half = b * BAR_TICKS + BAR_TICKS / 2
-        let end = (b + 1) * BAR_TICKS
+        let end = (b + 1) * t.bar
+        // A fill leads into what follows, so of one that is too long the beginning is left out.
+        let len = std.num.min(if t.beat == PPQ * 3 / 2 { 6 } else { 8 }, t.bar / SIXTEENTH)
+        let half = end - len * SIXTEENTH
         out = [x for x in out if x.at < half || x.at >= end || x.n.pitch == KICK]
         let line = FILLS[(luck(t.seed, b, 20) * FILLS.len().to_f64()).to_u64()]
-        for i in 0..line.len() {
+        for i in line.len() - len..line.len() {
             let pitch = match line.byte(i) { 115 | 83 => SNARE, 104 => HIGH_TOM, 109 => MID_TOM, 108 => LOW_TOM, _ => continue }
             // It grows towards the bar it leads into.
             let force = t.velocity * (0.72 + 0.045 * i.to_f64()) + if line.byte(i) < 97 { 12.0 } else { 0.0 }
-            let at = half + i * SIXTEENTH
+            let at = end - (line.len() - i) * SIXTEENTH
             out.push(Struck { n: Note { start: at, len: SIXTEENTH / 2, pitch, velocity: std.f64.clamp(force, 1.0, 127.0).to_u32() }, at })
         }
         if end >= t.whole { continue }
@@ -290,7 +299,7 @@ priv fn wheel_to(at: u64, value: u32) -> Control { Control { at, status: CONTROL
 
 /// Bends, the wheel and the pedal for notes that are played. A line has them, a chord only the pedal: a bend takes all
 /// that sounds along. All of it is back at rest where its note ends.
-pub fn touch_controls(notes: Vec<Struck>, articulation: str, changes: Vec<u64>, whole: u64) -> Vec<Control> {
+pub fn touch_controls(notes: Vec<Struck>, articulation: str, changes: Vec<u64>, whole: u64, bar: u64 = BAR_TICKS) -> Vec<Control> {
     let out: Vec<Control> = []
     let before: Option<u32> = .None
     for i in 0..notes.len() {
@@ -321,7 +330,7 @@ pub fn touch_controls(notes: Vec<Struck>, articulation: str, changes: Vec<u64>, 
         }
     }
     if (marks_said(articulation) ?? 0) & PEDAL != 0 {
-        let downs: Vec<u64> = [b * BAR_TICKS for b in 0..(whole + BAR_TICKS - 1) / BAR_TICKS]
+        let downs: Vec<u64> = [b * bar for b in 0..up_to(whole, bar) / bar]
         for c in changes { if c < whole && !downs.contains(c) { downs.push(c) } }
         downs.sort_by { a, b => a.cmp(b) }
         for i in 0..downs.len() {

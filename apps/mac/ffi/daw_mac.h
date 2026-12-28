@@ -1,4 +1,4 @@
-// Public C ABI of what only the Mac app has: its window and menus, plugins, inputs, recording, MIDI devices and the
+// Public C ABI of what only the Mac app has: its window and menus, plugins, inputs, MIDI devices and the
 // remote control. Mirrored by `extern service daw.Audio` in src/engine/audio.blood, like the engine's in
 // packages/engine/ffi/daw_audio.h, whose rules hold here too.
 #pragma once
@@ -250,6 +250,17 @@ uint32_t daw_audio_output_channels(uint32_t ix);
 // name to the system's default. That is also used while the device is not connected.
 int32_t daw_audio_output_choose(const uint8_t *name, size_t len, uint32_t left);
 
+// How the output device in use runs, all 0 without one.
+typedef struct {
+    float rate;       // Hz
+    uint32_t frames;  // that it asks for at a time, at its rate
+    uint32_t least, most; // that it could
+    float latency_ms; // from when a block begins to be rendered until it is heard
+} DawOutputTiming;
+void daw_audio_output_timing(DawOutputTiming *out);
+// Asks for so many frames at a time, as near as the device can, or with 0 for as many as it had before. Opens it again.
+int32_t daw_audio_output_frames(uint32_t frames);
+
 // The input devices, by index, and a number that changes whenever one comes or goes. Names are given as
 // daw_plugin_text gives texts, or -1. DAW_LIVE asks for the name and the channels of the one that is
 // chosen, -1 and 0 if it is not connected.
@@ -267,23 +278,6 @@ enum { DAW_MONITOR_OFF, DAW_MONITOR_AUTO, DAW_MONITOR_ON };
 void daw_audio_set_track_input(uint32_t track, uint32_t channel, uint32_t stereo, uint32_t armed, uint32_t monitor);
 // Peaks are the highest between the last two calls of daw_audio_poll.
 void daw_audio_input_levels(uint32_t channel, uint32_t stereo, DawLevels *out);
-
-// A take: add an audio file for every track that records the input, then start, with `midi` if notes are
-// recorded as well. It follows the loop, if that is on: one long take, whose first pass ends at the
-// loop's end. If it does not start, its files are gone again.
-int32_t daw_audio_record_add(uint32_t channel, uint32_t stereo, const uint8_t *path, size_t path_len);
-int32_t daw_audio_record_start(uint32_t midi);
-// Stops the transport and waits for the sound of the last frame. `out` gets the take's span; its events
-// and files are still to be collected, and then it is to be cleared.
-void daw_audio_record_stop(DawClip *out);
-// Keeps the file added as number `ix` as a source. `id` is negative if there is nothing in it. The
-// result says what went wrong with it, which may be only its end.
-int32_t daw_audio_record_take(uint32_t ix, DawClip *out);
-void daw_audio_record_clear(void);
-// Ends a take and forgets it.
-void daw_audio_record_cancel(void);
-// The waveform of a file of the take, as daw_audio_source_peaks gives one, from a bin on.
-uint64_t daw_audio_take_peaks(uint32_t ix, uint64_t first_bin, float *out, size_t cap);
 
 // What of CoreMIDI a track listens to: sources with this name, or all if it is empty, and a channel from
 // 1, or all if that is 0. Musical typing always gets through.

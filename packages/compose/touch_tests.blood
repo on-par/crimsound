@@ -205,3 +205,38 @@ test "how a part is played is refused with a reason if it means nothing" {
         (r#""automation": [{"setting": "cutoff", "points": "99 500"}]"#, "in order"), (r#""automation": [{"setting": "volume", "points": ""}]"#, "needs")]
     for (more, says) in bad { assert refused("\"track\": \"Keys\", \"chords\": \"Am\", $more").contains(says) }
 }
+
+test "parts are played in the bars of any signature" {
+    let feel = r#""feel": "loose", "amount": 1, "vary": 1, "accents": "Xoo", "articulation": "pedal", "seed": 3"#
+    for name in ["3/4", "6/8", "7/8", "5/4"] {
+        let bar = (signature_named(name) ?? fail BadPlan { why: name.clone() }).bar_ticks()
+        let s = plays("{\"signature\": \"$name\", \"key\": \"C major\", \"chords\": [{\"bar\": 1, \"chords\": \"C | Am | F | G\"}], \"parts\": [{\"track\": \"Drums\", \"beat\": \"funk\", \"bar\": 1, \"bars\": 1, \"repeat\": 4, \"fill\": \"end\", $feel}, {\"track\": \"Keys\", \"instrument\": \"Grand Piano\", \"bar\": 1, \"bars\": 4, \"follow\": \"chords\", \"style\": \"pop\", $feel}, {\"track\": \"Bass\", \"bar\": 1, \"bars\": 4, \"follow\": \"chords\", \"style\": \"bass-rock\"}]}")?
+        for c in s.midi_clips {
+            assert c.len == 4 * bar
+            for n in c.notes { assert n.start + n.len <= 4 * bar && n.velocity >= 1 && n.velocity <= 127 }
+        }
+        // The pedal comes up with every bar.
+        let ups: Vec<u64> = [e.at + 1 for e in s.midi_clips[1].controls if e.status == CONTROL_CHANGE && e.a == CC_PEDAL && e.b == 0]
+        assert ups == [bar, 2 * bar, 3 * bar, 4 * bar]
+        // Each bar of the bass begins with its chord's root, however long the bar is.
+        for (k, root) in [(0u64, 0u32), (1, 9), (2, 5), (3, 7)] {
+            let struck = false
+            for n in s.midi_clips[2].notes { if n.start == k * bar && n.pitch % 12 == root { struck = true } }
+            assert struck
+        }
+    }
+}
+
+test "a fill, a drum drop and a riser are as long as the bars before them" {
+    let s = plays(r#"{"signature": "6/8", "signatures": [{"bar": 5, "signature": "3/4"}], "parts": [{"track": "Drums", "bar": 1, "bars": 1, "repeat": 4, "fill": "end", "drums": [{"hit": "closed hat", "steps": "x.x.x."}]}, {"track": "Drums", "beat": "pop", "bar": 5, "bars": 4}], "transitions": [{"kind": "riser", "bar": 5, "bars": 1.5}, {"kind": "drum drop", "bar": 7}]}"#)?
+    let bar = PPQ * 3
+    let toms = false
+    for n in s.midi_clips[0].notes {
+        // One beat of three eighths is the fill, and what comes before it stays.
+        if n.pitch != CLOSED_HAT { toms = true; assert n.start >= 3 * bar + bar / 2 }
+    }
+    assert toms
+    let riser: Vec<(u64, u64)> = [(c.start, c.end()) for c in s.midi_clips if s.tracks[c.track].name == "Riser"]
+    assert riser == [(2 * bar + bar / 2, 4 * bar)]
+    for c in s.midi_clips { if c.track == 3 { for x in c.sounds() { assert x.start < 5 * bar || x.start >= 6 * bar } } }
+}

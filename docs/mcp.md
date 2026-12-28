@@ -63,18 +63,18 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 
 | Tool | |
 |---|---|
-| `get_project` | Tempo, key, chord track, loop, transport, and every track with its sound, level, effects and bars. No notes |
+| `get_project` | Tempo, time signature, key, chord track, loop, transport, and every track with its sound, level, effects and bars. No notes |
 | `get_notes` | A MIDI track's notes in a range of bars, beats and pitches, and the chords they make |
 | `describe` | What a part is like, without its notes: how many, how high and loud, its rhythm, key, chords or drums, and which bars repeat |
 | `get_clips` | The clips of a track or of all, by number: place, length, and an audio clip's name, gain, fades and warp |
 | `get_automation` | A track's lanes and their points, in the units `write_automation` takes |
 | `analyze` | What some bars sound like, in numbers and words: see [below](#what-analyze-tells) |
-| `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo, key and chords |
+| `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo, time signature, key and chords |
 | `edit_notes` | Changes some notes and leaves the rest: chosen by bars, beats, pitch, voice or drum, and then transposed, shifted, quantized, humanized, made louder or longer, muted, deleted, or with new ones beside them |
 | `edit_clips` | Moves, copies, splits, trims, repeats, mutes and deletes clips, and sets an audio clip's gain and fades |
 | `edit_bars` | Copies, moves, inserts and deletes whole bars, on all tracks or some |
 | `edit_tracks` | Adds, renames, moves, removes, colours and groups tracks, and adds a return |
-| `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, [how they are played](compose.md#how-a-part-is-played), tempo, key and chord track, transitions, tracks to remove |
+| `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, [how they are played](compose.md#how-a-part-is-played), tempo, time signature, key and chord track, transitions, tracks to remove |
 | `set_chords` | The key of the song, and chords on its chord track. Parts that [follow the chords](compose.md#key-and-chords) play the new ones at once |
 | `set_mixer` | Level, pan, mute, solo |
 | `list_settings`, `set_setting` | Effects, what a compressor or a gate listens to, sends, the built-in instrument, a kit's drums, the master's limiter |
@@ -83,7 +83,7 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 | `undo` | Takes back the last step, whoever made it |
 | `begin_step` | What follows is a new step of undo |
 
-Tracks go by name, or by place as `#2`. If two have the same name, only the place will do. A group goes by its name, for its level, effects and automation, and where tracks are asked for it stands for all it has. Bars and beats count from 1, but the beats of notes from 0 at the first bar asked for, as in a plan.
+Tracks go by name, or by place as `#2`. If two have the same name, only the place will do. A group goes by its name, for its level, effects and automation, and where tracks are asked for it stands for all it has. Bars and beats count from 1. A beat is the lower number of the bar's time signature: 6/8 has six, and a beat that the bar does not have is refused. The beats of notes are quarter notes, whatever the signature, and count from 0 at the first bar asked for, as in a plan.
 
 Of a clip that repeats, a change of only some rounds writes it out as plain notes, and the answer says so. A clip grows for a note that leaves it, but never over another clip. Muting an audio clip sets its gain to -60 dB, and unmuting to 0 dB.
 

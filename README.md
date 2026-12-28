@@ -108,11 +108,12 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | C, K | Loop, metronome |
 | B | Hear the reference song instead of the mix, and back |
 | M, S, A | Mute or solo the selected tracks or group, show the automation |
+| Shift+B | The mix as it was before the last rough mix, and back |
 | I, E, X, P | Show or hide the inspector, FX rack, mixer, piano roll |
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
 | Cmd+N, Cmd+O, Cmd+S, Shift+Cmd+S | New, Open, Save, Save As |
-| Shift+Cmd+I, Cmd+B | Import audio, export |
+| Shift+Cmd+I, Cmd+B | Import audio or MIDI, export |
 | Cmd+Z, Shift+Cmd+Z | Undo, redo |
 | Cmd+X, Cmd+C, Cmd+V, Cmd+D | Cut, copy, paste at the playhead, duplicate |
 | Cmd+A | Select all clips, or all notes with the piano roll open |
@@ -187,9 +188,13 @@ Recording over an audio clip adds a take to it, and recording with the loop on a
 
 **Warp markers** fix playing that drifts. Choose **Show markers** in the Warp menu, or press Option+M: thin lines show where sounds begin in the selected clip. Double-click one to pin it, and drag its marker to where it should be; it keeps to the grid unless Shift is held. The sound between two markers is stretched to fit, and beside the outer ones the clip keeps its tempo, so a single marker moves the whole clip. Another double click removes a marker. **Quantize to 1/4**, **1/8** or **1/16** pins every beat it hears to the nearest grid line, as far as **Quantize strength** says and with the piano roll's swing; Cmd+U does the same on the timeline's grid. **Keep tones smooth** suits voices, guitars and chords, and **Keep beats sharp** suits drums: it leaves the beginning of every sound as it was played. Clips with markers have one take: flatten the takes of others first.
 
-**Pitch** beside it transposes the clip by up to 24 semitones either way, and its length stays; Option+Up and Option+Down go by one. Both work on all selected audio clips. The sound is worked out in the background each time you let go, and the clip is silent for that moment. The result is a file beside the recording, which itself is never changed; those no longer used stay in the project's `audio` folder. A clip also follows a tempo that changes in its middle, unless it has several takes: then only its two ends are exact until you flatten them. Takes recorded over a warped or transposed clip become clips of their own.
+**Pitch** beside it transposes the clip by up to 24 semitones either way, and its length stays; Option+Up and Option+Down go by one. Both work on all selected audio clips. The sound is worked out in the background each time you let go, and the clip is silent for that moment. The result is a file beside the recording, which itself is never changed; those no longer used stay in the project's `audio` folder. A clip also follows a tempo that changes or glides in its middle, unless it has several takes: then only its two ends are exact until you flatten them. Takes recorded over a warped or transposed clip become clips of their own.
 
 **Import...** puts audio files (WAV, AIFF, MP3, M4A, FLAC) on the selected track at the playhead, and files dropped on a lane land where you drop them. They are copied into the project as 48 kHz WAV.
+
+**Import...** and dropping also take standard MIDI files (`.mid`), of type 0 and 1. Each track of the file becomes a MIDI track with a clip of its own, named as in the file, with its notes, pedal, wheels, bend and pressure; a file of type 0 gets a track per channel. CrimSound asks first whether to take the file's tempos and time signatures or keep the song's, and whether its tracks should sound like the file's: the nearest built-in sound for each General MIDI program, and a drum kit for channel 10. A file that is damaged is refused with the reason.
+
+**File > Export MIDI...** writes the selected clips, the selected tracks or the whole song as a `.mid` file of type 1, with the song's tempo changes. Loops are written out, and muted notes are left out. To give one clip to another program, drag it off CrimSound's window and drop it in the Finder or on that program.
 
 Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). Pinch or Cmd+wheel zooms around the pointer. Hold what you drag near the left or right edge, or beyond it, and the view scrolls along, faster the further out; the piano roll does the same.
 
@@ -261,6 +266,8 @@ Drag along the strip above the ruler to set the loop, and the ruler itself to mo
 ## Automation
 
 **Mix Check** at the right of the mixer listens to the loop, or without one to the song from its beginning, 128 bars at most, and lists what stands out: clipping, what is lost in mono, tracks that are loud in the same range at the same time, and a song that is equally loud all the way through. A click on a line shows its strip. It renders the bars as an export does, so it takes a few seconds, does not work while the project plays, and nothing else can be done until it is over or cancelled.
+
+**Track > Rough Mix**, also in the panel of Mix Check, sets a balance to work on: levels, places, EQ and reverb by what each track is, at about -18 LUFS with room above it. It finds out from names, instruments and notes, listens to the result and corrects it, and lists what it did to each track. Faders you have moved since the last one stay as they are. **Shift+B** plays the mix from before it and back, equally loud, until the next change. At the bar, "mix this", "master this to -14", which also drives the limiter until the song is that loud, "the bass is too loud", "more reverb on the vocal" and "pan the guitars apart" work without a model too. How it decides is in [docs/compose.md](docs/compose.md#mixing).
 
 **Auto** unfolds a track's lanes, and **+ Lane** adds one for the volume, pan, a send, or any setting of the rack, the synth or a hosted plugin. A group's lanes lie below its row. The aux returns and the master have an **Auto** button in the mixer and the inspector, and their lanes, for the master also the limiter's drive and ceiling, lie below the tracks.
 
@@ -340,9 +347,13 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 ## Tempo changes
 
-**Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
+**Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is, unless it is warped.
 
-The project format is at version 24. A project says the lowest version that has all it holds: 24 with a frozen track, 23 with warp markers or a clip that is stretched the second way, 22 with a clip that has a name, a colour or a mute, or is reversed or normalized, 21 with the outline of a song, 20 with a part that is played with a feel of its own, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+A tempo jumps, or it glides there from the change before, evenly in time: **Transport > Glide to Tempo Change** switches the one that holds at the playhead. For a slowing end, add a change where the slowing begins, and one with a glide where it ends.
+
+**View > Tempo Lane** (T) shows the tempo as a line above the tracks. A click adds a change there, a drag moves it, a double click or Delete takes it away. An Option-click on a point lets the tempo glide there or jump again, and so does its right-click menu. Shift lets go of the grid and of whole beats per minute. The first point is the tempo the project begins with, and only goes up and down.
+
+The project format is at version 25. A project says the lowest version that has all it holds: 25 with a frozen track, 24 with warp markers or a clip that is stretched the second way, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Time signatures
 

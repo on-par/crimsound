@@ -1,0 +1,99 @@
+/// The lane of the tempo, by what the pointer does in it.
+namespace daw
+
+priv extern service TempoBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv fn point(mut s: State, kind: PointerKind, x: f32, y: f32, shift: bool = false, opt: bool = false, clicks: u32 = 1) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Arrange(.TempoLane { p: Pointer { kind, x, y, shift, opt, clicks } }))
+}
+
+/// At 120 bpm with the lane open and bars as the grid, 96 points each.
+priv fn lane_open() -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let s = State.new()
+    s.session.bpm = 120.0
+    s.arrange.snap = .Bar
+    let before = s.lanes_h()
+    forget_history(mut s)
+    update(mut s, .Do { act: .TempoLane })
+    assert s.arrange.tempo.open && s.lanes_h() == before - TEMPO_H && s.ticked(.TempoLane)
+    s
+}
+
+test "a point of the tempo is added, dragged, bent to a glide and deleted" {
+    provide { std.sys.Host, Audio, TempoBench } {
+        assert TempoBench.prepare(engine_sizes()) == 0
+        let s = lane_open()
+        let clips = s.session.midi_clips.len()
+        // The lane goes from 110 to 150, so its middle is 130.
+        assert s.tempo_range() == (110.0, 150.0)
+        point(mut s, .Down, 200.0, TEMPO_H / 2.0)
+        point(mut s, .Up, 200.0, TEMPO_H / 2.0)
+        assert s.session.tempos == [TempoMark { at: 2 * BAR_TICKS, bpm: 130.0 }]
+        let x = s.x_of(s.bar_start(2))
+        let y = TEMPO_H / 2.0
+        assert s.tempo_point(x, y) == .Some(2 * BAR_TICKS)
+        // Two bars to the right, and then up, in one step.
+        point(mut s, .Down, x, y)
+        point(mut s, .Move, x + 190.0, y)
+        assert s.session.tempos == [TempoMark { at: 4 * BAR_TICKS, bpm: 130.0 }]
+        point(mut s, .Move, x + 190.0, y - 11.5)
+        point(mut s, .Up, x + 190.0, y - 11.5)
+        assert s.session.tempos == [TempoMark { at: 4 * BAR_TICKS, bpm: 140.0 }]
+        assert [n.clone() for n in s.history.undo_names] == ["Add Tempo Change", "Move Tempo Change"]
+        update(mut s, .Arrange(.GlideTempo { at: 4 * BAR_TICKS }))
+        assert s.session.tempos[0].ramp && s.tempo_rows(4 * BAR_TICKS)[0].picked
+        assert s.bar_start(4) == std.f64.round(16.0 * 60.0 / 130.0 * SAMPLE_RATE).to_u64()
+        update(mut s, .Undo)
+        assert !s.session.tempos[0].ramp
+        update(mut s, .Undo)
+        assert s.session.tempos == [TempoMark { at: 2 * BAR_TICKS, bpm: 130.0 }]
+        // A click on it, and Delete means it and no clip.
+        point(mut s, .Down, x, y)
+        point(mut s, .Up, x, y)
+        update(mut s, .Delete)
+        assert s.session.tempos.is_empty() && s.session.midi_clips.len() == clips
+        assert !delete_tempo_point(mut s)
+    }
+}
+
+test "the first tempo only goes up and down, and none passes its neighbour" {
+    provide { std.sys.Host, Audio, TempoBench } {
+        assert TempoBench.prepare(engine_sizes()) == 0
+        let s = lane_open()
+        let y = TEMPO_H - 9.0 - 11.5
+        assert s.tempo_point(0.0, y) == .Some(0)
+        point(mut s, .Down, 0.0, y)
+        point(mut s, .Move, 300.0, y - 23.0)
+        point(mut s, .Up, 300.0, y - 23.0)
+        assert s.session.bpm == 140.0 && s.session.tempos.is_empty()
+        update(mut s, .Delete)
+        assert s.session.bpm == 140.0
+        s.session.tempos = [TempoMark { at: BAR_TICKS, bpm: 100.0 }, TempoMark { at: 3 * BAR_TICKS, bpm: 120.0 }]
+        let range = s.tempo_range()
+        let at = 9.0 + (range.1 - 100.0) / (range.1 - range.0) * (TEMPO_H - 18.0)
+        let x = s.x_of(s.bar_start(1))
+        point(mut s, .Down, x, at)
+        point(mut s, .Move, x + 2000.0, at)
+        point(mut s, .Up, x + 2000.0, at)
+        assert s.session.tempos[0].at == 3 * BAR_TICKS - 1 && s.session.tempos[1].at == 3 * BAR_TICKS
+        s.engine.recording = 1
+        point(mut s, .Down, 50.0, 20.0)
+        assert s.session.tempos.len() == 2
+    }
+}
+
+test "a point that is dragged stays under the pointer" {
+    let marks: Vec<TempoMark> = [TempoMark { at: 4 * BAR_TICKS, bpm: 200.0, ramp: true }, TempoMark { at: 40 * BAR_TICKS, bpm: 60.0 }]
+    for frame in [1000.0f64, 200_000.0, 900_000.0] {
+        for ramp in [true, false] {
+            let there = marks.clone()
+            there[0].ramp = ramp
+            let tick = tick_reached(90.0, there, 0, frame)
+            // In whole ticks, as marks are.
+            there[0].at = std.f64.round(tick).to_u64()
+            assert (frames_over(90.0, there.view_of(), there[0].at.to_f64()) - frame).abs() < 40.0
+        }
+    }
+}

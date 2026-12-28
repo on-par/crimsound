@@ -271,3 +271,10 @@ void crimsound_test_clicks(uint64_t from, float *out, size_t cap) {
 
 // Those on the audio thread and its helpers so far.
 uint32_t crimsound_test_allocations(void) { return diag_total(DIAG_ALLOCATIONS); }
+
+double crimsound_test_bpm(uint64_t frame) { return tempo_at(frame, NULL); }
+double crimsound_test_beat(uint64_t frame) {
+    double beat;
+    tempo_at(frame, &beat);
+    return beat;
+}

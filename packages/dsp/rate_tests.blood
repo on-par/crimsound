@@ -219,3 +219,131 @@ test "loudness and what is told of a mix are the same at every rate" {
         for k in 0..SOUND_BANDS { if first.bands[k] > -40.0 { assert (now.bands[k] - first.bands[k]).abs() < 0.1 } }
     }
 }
+
+/// What an instrument plays from 0.1 s on, a key held for half a second and struck again after 0.7, then what rings on: 1.3 seconds.
+priv fn played_at(rate: f64, p: SynthParams, bank: [u8], key: u8) -> Vec<f32> {
+    let st = SynthState {}
+    let out: Vec<f32> = []
+    let n = at_second(0.01, rate)
+    for block in 0..130u64 {
+        let l = Vec.filled<f32>(n, 0.0)
+        let r = Vec.filled<f32>(n, 0.0)
+        let events: Vec<MidiEvent> = []
+        for (at, status, force) in [(10u64, 0x90u8, 100u8), (60, 0x80, 0), (80, 0x90, 60), (110, 0x80, 0)] { if at == block { events.push(MidiEvent { offset: 0, status, a: key, b: force }) } }
+        assert synth_render(mut st, p, rate.to_f32(), 120.0, -1.0, events, bank, mut l, mut r)
+        for i in 0..n { out.push((l[i] + r[i]) * 0.5) }
+    }
+    out
+}
+
+/// What of a sound is below 7 kHz, since noise at another rate reaches higher.
+priv fn below_7k(x: Vec<f32>, rate: f64) -> Vec<f32> {
+    let c = coefs(.LowPass, 7000.0, 0.0, 0.7071, rate.to_f32())
+    let (a, b) = (Svf {}, Svf {})
+    [filter(mut b, c, filter(mut a, c, v)) for v in x]
+}
+
+/// How far an instrument at another rate is from itself at 48 kHz: the most by which a tenth of a second is louder or softer, and by
+/// how much all of it is, in dB, then its pitch in cents, where both have one.
+priv struct Away { tenth: f64, whole: f64, cents: f64 }
+
+priv fn away(p: SynthParams, bank: [u8], key: u8) -> Away {
+    let first = played_at(48000.0, p, bank, key)
+    let low = below_7k(first, 48000.0)
+    let out = Away { tenth: 0.0, whole: 0.0, cents: 0.0 }
+    for rate in OTHER_RATES {
+        let x = played_at(rate, p, bank, key)
+        let y = below_7k(x, rate)
+        for i in 1..13u64 {
+            let (from, to) = (i.to_f64() / 10.0, (i + 1).to_f64() / 10.0)
+            let was = stretch_db(low, 48000.0, from, to)
+            if was > -55.0 { out.tenth = std.num.max(out.tenth, (stretch_db(y, rate, from, to) - was).abs()) }
+        }
+        out.whole = std.num.max(out.whole, (stretch_db(y, rate, 0.1, 1.3) - stretch_db(low, 48000.0, 0.1, 1.3)).abs())
+        let .Some(a) = find_root(first[at_second(0.2, 48000.0)..at_second(0.6, 48000.0)], 48000.0) else { continue }
+        let .Some(b) = find_root(x[at_second(0.2, rate)..at_second(0.6, rate)], rate.to_f32()) else { continue }
+        out.cents = std.num.max(out.cents, (b - a).to_f64().abs() * 100.0)
+    }
+    out
+}
+
+/// Presets of which some is chance: noise alone, and a guitar played twice, whose second player begins on a step of 16 frames.
+priv const BY_CHANCE: [u64; 2] = [11, 30]
+
+priv fn in_tune(from: u64, to: u64) needs { std.sys.Fs } {
+    let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin") ?? []
+    assert bank.len() > 0
+    for ix in from..to {
+        let p = preset(ix)
+        if p.kit != 0 || ix == BY_CHANCE[0] || ix == BY_CHANCE[1] { continue }
+        for key in [40u8, 57, 76] {
+            let d = away(p, bank, key)
+            // The players of a section drift apart, and with them its pitch.
+            let cents = if p.wave == BOWED_SECTION { 8.0 } else { 3.0 }
+            assert d.tenth < 0.15 && d.whole < 0.07 && d.cents < cents
+        }
+    }
+}
+
+test "an instrument is in tune and as loud at every rate: presets 0 to 5" { provide { std.sys.Host } { in_tune(0, 6) } }
+test "an instrument is in tune and as loud at every rate: presets 6 to 11" { provide { std.sys.Host } { in_tune(6, 12) } }
+test "an instrument is in tune and as loud at every rate: presets 16 to 19" { provide { std.sys.Host } { in_tune(16, 20) } }
+test "an instrument is in tune and as loud at every rate: presets 20 to 23" { provide { std.sys.Host } { in_tune(20, 24) } }
+test "an instrument is in tune and as loud at every rate: presets 24 to 27" { provide { std.sys.Host } { in_tune(24, 28) } }
+test "an instrument is in tune and as loud at every rate: presets 28 to 30" { provide { std.sys.Host } { in_tune(28, 31) } }
+
+priv fn drums_alike(kit: u64) {
+    for key in [36u8, 38, 39, 42, 46, 49, 51, 56] {
+        let d = away(preset(kit), [], key)
+        // The snare that is overdriven the most: what is too high to hear drives it as well.
+        let most = if kit == 14 && key == 38 { 1.15 } else { 0.8 }
+        assert d.tenth < 1.2 && d.whole < most
+    }
+}
+
+test "a drum is as loud at every rate, to 0.8 dB: studio kit" { drums_alike(12) }
+test "a drum is as loud at every rate, to 0.8 dB: analog kit" { drums_alike(13) }
+test "a drum is as loud at every rate, to 0.8 dB but for the snare: hard kit" { drums_alike(14) }
+test "a drum is as loud at every rate, to 0.8 dB: maple kit" { drums_alike(15) }
+
+test "breath and a guitar played twice are as loud at every rate, to a fifth of a dB on the whole" {
+    provide { std.sys.Host } {
+        let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin")?
+        for ix in BY_CHANCE {
+            for key in [40u8, 57, 76] {
+                let d = away(preset(ix), bank, key)
+                assert d.tenth < 1.7 && d.whole < 0.2
+            }
+        }
+    }
+}
+
+test "every preset but the drums is in one of those tests" { for ix in 0..PRESETS { assert (ix >= 12 && ix < 16) == (preset(ix).kit != 0) } }
+
+test "a sound of your own and a pad last as long, sound as high and go round their loop at every rate" {
+    for rate in [48000.0f64, 44100.0, 88200.0, 96000.0] {
+        // Half a second at 330 Hz, as the engine loads it: at its own rate.
+        let sound = [(std.f64.sin(std.f64.TAU * 330.0 * i.to_f64() / rate) * 0.4).to_f32() for i in 0..at_second(0.5, rate)]
+        let len = sound.len()
+        for (looped, pads) in [(false, false), (true, false), (false, true)] {
+            let span = SampleSpan { from: 0, to: len, loop_from: at_second(0.2, rate), loop_to: at_second(0.4, rate), root: 60.0, loops: looped }
+            let own = OwnSound { span, shot: !looped }
+            own.pads[0] = PadSound { to: len.to_u32(), left: 1.0, right: 1.0 }
+            let st = SynthState {}
+            let out: Vec<f32> = []
+            let n = at_second(0.01, rate)
+            for block in 0..90u64 {
+                let l = Vec.filled<f32>(n, 0.0)
+                let r = Vec.filled<f32>(n, 0.0)
+                let events: Vec<MidiEvent> = if block == 0 { [MidiEvent { offset: 0, status: 0x90, a: if pads { 36 } else { 60 }, b: 127 }] } else { [] }
+                assert synth_render_own(mut st, if pads { pad_params() } else { sampler_params() }, own, sound, rate.to_f32(), 120.0, -1.0, events, [], mut l, mut r)
+                for v in l { out.push(v) }
+            }
+            let .Some(note) = find_root(out[at_second(0.1, rate)..at_second(0.45, rate)], rate.to_f32()) else { assert false; continue }
+            assert (note - 64.02).abs() < 0.02
+            let ends = out.len()
+            while ends > 0 && out[ends - 1].abs() < 0.001 { ends -= 1 }
+            if looped { assert stretch_db(out, rate, 0.8, 0.9) > -14.0 } else { assert (ends.to_f64() / rate - 0.5).abs() < 0.001 }
+        }
+    }
+}

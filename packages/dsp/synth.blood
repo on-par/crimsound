@@ -232,7 +232,7 @@ pub struct SynthState {
     shot: bool = false
 }
 
-/// Everything that glides moves once per this many frames; gains are drawn out over them.
+/// Everything that glides moves once per this many frames, at any rate; gains are drawn out over them.
 priv const STEP: u64 = 16
 /// Attacks aim past full level, so they arrive instead of approaching it forever.
 priv const OVERSHOOT: f32 = 1.25
@@ -243,7 +243,7 @@ priv const SILENT: f32 = 0.0001
 /// Headroom for a handful of full-velocity voices.
 priv const VOICE_GAIN: f32 = 0.24
 priv const KIT_GAIN: f32 = 0.5
-/// Five milliseconds: how long a cut, a full change of velocity or a jump of the LFO takes.
+/// Five milliseconds at 48 kHz: how long a cut, a full change of velocity or a jump of the LFO takes.
 priv const FADE: f32 = 240.0
 
 /// Plays a block, adding to `l` and `r`. `beat` is the transport's place at its start, below 0 while it
@@ -460,10 +460,10 @@ priv fn scatter(x: u32) -> u32 {
 priv fn bipolar(x: u32) -> f32 { x.to_f32() / 2147483648.0 - 1.0 }
 
 @derive(Copy)
-priv struct Rates { attack: f32, decay: f32, sustain: f32, release: f32 }
+priv struct Rates { attack: f32, decay: f32, sustain: f32, release: f32, cut: f32 }
 
 priv fn Rates.of(e: Envelope, rate: f32) -> Rates {
-    Rates { attack: glide(e.attack_ms / ATTACK_SPAN, rate), decay: glide(e.decay_ms / FALL_SPAN, rate), sustain: e.sustain, release: glide(e.release_ms / FALL_SPAN, rate) }
+    Rates { attack: glide(e.attack_ms / ATTACK_SPAN, rate), decay: glide(e.decay_ms / FALL_SPAN, rate), sustain: e.sustain, release: glide(e.release_ms / FALL_SPAN, rate), cut: 1.0 / per_48k(rate) }
 }
 
 @inline
@@ -483,7 +483,7 @@ priv fn Env.next(mut e: Env, r: Rates) -> f32 {
             e.stage = IDLE
         }
     } else if e.stage == CUT {
-        e.level -= e.fall
+        e.level -= e.fall * r.cut
         if e.level < SILENT {
             e.level = 0.0
             e.stage = IDLE
@@ -593,7 +593,7 @@ priv fn SynthState.move_lfo(mut st: SynthState, p: SynthParams, beat: f64, per_f
         st.phase = std.f32.fract(next)
     }
     // Fast enough for any sine or triangle, while the jumps of the others are drawn out.
-    st.swing = slew(st.swing, lfo_at(p.lfo_shape, st.phase, st.cycle), 2.0 * frames / FADE)
+    st.swing = slew(st.swing, lfo_at(p.lfo_shape, st.phase, st.cycle), 2.0 * (frames / per_48k(rate)) / FADE)
 }
 
 /// Rounds off a step of 2 at phase 0 over the sample on either side of it (polyBLEP).
@@ -676,8 +676,9 @@ priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound
     let at = from
     while at < to {
         let end = if sounds { std.num.min(at + STEP, to) } else { to }
-        let frames = (end - at).to_f32()
-        st.move_lfo(p, if time.beat < 0.0 { -1.0 } else { time.beat + time.per_frame * end.to_f64() }, time.per_frame, frames, rate)
+        let count = (end - at).to_f32()
+        let frames = count / per_48k(rate)
+        st.move_lfo(p, if time.beat < 0.0 { -1.0 } else { time.beat + time.per_frame * end.to_f64() }, time.per_frame, count, rate)
         if sounds {
             let was = st.now
             // About 10 ms, whatever the length of the step.
@@ -686,7 +687,7 @@ priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound
             let step = Step {
                 was, now: st.now, bend: st.now.bend + swing * st.now.lfo_pitch, octaves: swing * st.now.lfo_octaves
                 level: st.now.level * (1.0 - st.now.lfo_amp * tremolo(st.now, st.swing))
-                share: 1.0 / frames, frames
+                share: 1.0 / count, frames, seconds: count / rate
             }
             for i in 0..SLOTS { if st.voices[i].amp.stage != IDLE { st.voices[i].run(patch, bank, own, sound, step, at, end, mut l, mut r, sends, mut send_l, mut send_r) } }
         }
@@ -699,9 +700,10 @@ priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound
 /// How far the LFO has turned the level down, from 0 to 1. It never turns it up.
 priv fn tremolo(g: Glides, swing: f32) -> f32 { (1.0 - g.by_wheel + g.by_wheel * g.wheel) * (0.5 - 0.5 * swing) }
 
-/// The settings at the start and the end of one control step, and what the LFO makes of them.
+/// The settings at the start and the end of one control step, and what the LFO makes of them. It has 1 / `share` frames, and
+/// `frames` is how many that would be at 48 kHz.
 @derive(Copy)
-priv struct Step { was: Glides, now: Glides, bend: f32, octaves: f32, level: f32, share: f32, frames: f32 }
+priv struct Step { was: Glides, now: Glides, bend: f32, octaves: f32, level: f32, share: f32, frames: f32, seconds: f32 }
 
 /// Adds `n` frames of an oscillator to `x` and `y`, while its gain goes from `was` to `now`. Returns
 /// its phase after them.
@@ -738,14 +740,14 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], own: OwnSound, sound: [f32
     } else if p.wave == OWN_SOUND && one {
         // At full velocity and 0 dB it is as loud as it was recorded.
         let (span, speed) = own.for_key(v.pitch, pitch, sound.len() / own.channels)
-        let goes = play_span(mut v.own, span, sound, own.channels, speed, s.was.first / VOICE_GAIN, g.first / VOICE_GAIN, n, mut x, mut y)
-        if !goes { v.amp.stage = CUT; v.amp.fall = v.amp.level / n.to_f32() }
+        let goes = play_span(mut v.own, span, sound, own.channels, speed, s.was.first / VOICE_GAIN, g.first / VOICE_GAIN, n, rate, mut x, mut y)
+        if !goes { v.amp.stage = CUT; v.amp.fall = v.amp.level / s.frames }
     } else if p.wave == PADS && one {
         // A pad whose sound was taken away is over.
         let pad = if own.pad(v.pitch) is .Some(i) { own.pads[i] } else { PadSound {} }
         let (span, speed) = pad.span(s.bend)
-        let goes = play_span(mut v.own, span, sound, own.channels, speed, s.was.first / VOICE_GAIN, g.first / VOICE_GAIN, n, mut x, mut y)
-        if !goes { v.amp.stage = CUT; v.amp.fall = v.amp.level / n.to_f32() }
+        let goes = play_span(mut v.own, span, sound, own.channels, speed, s.was.first / VOICE_GAIN, g.first / VOICE_GAIN, n, rate, mut x, mut y)
+        if !goes { v.amp.stage = CUT; v.amp.fall = v.amp.level / s.frames }
         let most = if v.gain < 0.0 { 100.0 } else { s.frames / FADE }
         v.left = slew(v.left, pad.left, most)
         v.right = slew(v.right, pad.right, most)
@@ -753,16 +755,19 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], own: OwnSound, sound: [f32
     } else if p.wave >= RECORDED && one {
         if v.sample.wave != p.wave {
             v.sample = recording(bank, p.wave, v.pitch, v.strike)
+            // They were recorded for 48 kHz.
+            v.sample.speed /= per_48k(rate)
+            v.sample.pole = share_at(v.sample.pole, rate)
             if p.wave == ACOUSTIC_GUITAR { acoustic_pluck(mut v.sample, v.pitch, v.strike, v.order) }
             if v.sample.wave == ELECTRIC_PICKUP {
                 v.sample.electric = electric_string(v.order, v.strike, v.pitch, rate)
                 electric_double(mut v.sample, v.order)
             }
         }
-        let players = if p.wave == BOWED_SECTION { section_step(mut v, s, rate) } else { s }
+        let players = if p.wave == BOWED_SECTION { section_step(mut v, s) } else { s }
         let heard = play_recording(mut v.sample, bank, players, n, mut x, mut y)
-        if v.sample.wave == ELECTRIC_PICKUP { sound_electric(mut v.sample.electric, v.amp.stage == RELEASE, n, mut x, mut y) }
-        if p.wave == ACOUSTIC_GUITAR { acoustic_play(mut v.sample.acoustic, v.amp.stage == RELEASE, n, mut x, mut y) }
+        if v.sample.wave == ELECTRIC_PICKUP { sound_electric(mut v.sample.electric, v.amp.stage == RELEASE, rate, n, mut x, mut y) }
+        if p.wave == ACOUSTIC_GUITAR { acoustic_play(mut v.sample.acoustic, v.amp.stage == RELEASE, rate, n, mut x, mut y) }
         // A string that has died away gives its voice back, even with its key or the pedal down.
         if !heard && !two && s.was.sub == 0.0 && g.sub == 0.0 && s.was.noise == 0.0 && g.noise == 0.0 {
             v.amp = Env {}
@@ -790,10 +795,11 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], own: OwnSound, sound: [f32
     if s.was.noise != 0.0 || g.noise != 0.0 {
         let gain = s.was.noise
         let rise = (g.noise - gain) * s.share
+        let much = hiss_at(rate)
         for i in 0..n {
             gain += rise
             v.noise = (v.noise.to_u64() * 1664525 + 1013904223 & 0xffff_ffff).to_u32()
-            let z = bipolar(v.noise) * gain
+            let z = bipolar(v.noise) * much * gain
             x[i & 15] += z
             y[i & 15] += z
         }

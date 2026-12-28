@@ -159,6 +159,7 @@ pub struct DrumVoice {
     level: f32 = 0.0
     cut: f32 = 0.0
     tune: f32 = 0.0
+    rate: f32 = 0.0
     left: f32 = 0.0
     right: f32 = 0.0
     body: Resonance = Resonance {}
@@ -210,7 +211,7 @@ priv fn tom(pitch: u32, analog: bool, hard: bool) -> Strike {
 priv fn fall_of(ms: f32, rate: f32) -> f32 { std.f32.exp(-6.9078 / (std.f32.max(ms, 1.0) * 0.001 * rate)) }
 
 /// Lets a drum go within 5 ms.
-pub fn DrumVoice.stop(mut d: DrumVoice) { if d.on != 0 { d.cut = 0.98 } }
+pub fn DrumVoice.stop(mut d: DrumVoice) { if d.on != 0 { d.cut = keep_at(0.98, d.rate) } }
 
 /// Repeated strikes make room for the next, except for Maple’s ringing cymbals. All hats choke one another.
 pub fn hit(mut drums: [DrumVoice], kit: u32, mix: DrumMix, pitch: u32, velocity: u8, order: u64, rate: f32) {
@@ -241,13 +242,13 @@ pub fn hit(mut drums: [DrumVoice], kit: u32, mix: DrumMix, pitch: u32, velocity:
         on: 1, pitch, order, claps: s.claps, band: if s.band { 1 } else { 0 }, seed
         body: if kit == MAPLE { resonance(pitch, s, tune, force, seed, rate) } else { Resonance {} }
         low: s.low / rate * tune, above: (s.high - s.low) / rate * tune, drop: fall_of(s.drop * 2.0, rate), ratio: s.ratio
-        tone: s.tone, over: s.over, tone_fall: fall_of(s.tone_ms, rate), noise: s.noise * (0.6 + 0.4 * force), metal: s.metal, air: 1.0, noise_fall: fall_of(s.noise_ms, rate)
-        g: std.f32.tan(std.f32.PI * hz / rate), drive: s.drive, level: force * (0.35 + 0.65 * force) * gain_of(own.db), cut: 1.0, tune
+        tone: s.tone, over: s.over, tone_fall: fall_of(s.tone_ms, rate), noise: s.noise * (0.6 + 0.4 * force) * hiss_at(rate), metal: s.metal, air: 1.0, noise_fall: fall_of(s.noise_ms, rate)
+        g: std.f32.tan(std.f32.PI * hz / rate), drive: s.drive, level: force * (0.35 + 0.65 * force) * gain_of(own.db), cut: 1.0, tune: tune / per_48k(rate), rate
         left: std.f32.cos(turn) * 1.414, right: std.f32.sin(turn) * 1.414
     }
 }
 
-/// The squares of a cymbal, in cycles per frame: those of an old drum machine, an octave and more up.
+/// The squares of a cymbal, in cycles per frame at 48 kHz: those of an old drum machine, an octave and more up.
 priv const RING: [f32; 6] = [0.011, 0.0158, 0.0197, 0.0276, 0.0289, 0.0432]
 
 /// Adds frames `from..to` of every sounding drum, `level` times as loud.
@@ -260,16 +261,20 @@ pub fn run_drums(mut drums: [DrumVoice], level: f32, from: u64, to: u64, mut l: 
 priv fn DrumVoice.run(mut d: DrumVoice, level: f32, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
     let damping: f32 = if d.band != 0 { 0.7 } else { 1.2 }
     let a1 = 1.0 / (1.0 + d.g * (d.g + damping))
+    // At 48 kHz these are 9.6 and 21.6 kHz, and claps are 11 ms apart.
+    let per = per_48k(d.rate)
+    let (fastest, most) = (0.2 / per, std.f32.min(0.45 / per, 0.45))
+    let (hands, apart) = (keep_at(0.994, d.rate), frames_at(528, d.rate).to_u32())
     // What keeps soft and hard strikes as loud as each other after the drive.
     let makeup = 1.0 / std.f32.sqrt(std.f32.max(d.drive, 1.0))
     for i in from..to {
         let x: f32 = 0.0
         if d.tone > 0.0001 {
-            let dt = std.f32.min(d.low + d.above, 0.2)
+            let dt = std.f32.min(d.low + d.above, fastest)
             d.above = d.above * d.drop
             x += d.tone * (sine(d.phase) + d.over * sine(d.phase2))
             d.phase = step_phase(d.phase, dt)
-            d.phase2 = step_phase(d.phase2, std.f32.min(dt * d.ratio, 0.45))
+            d.phase2 = step_phase(d.phase2, std.f32.min(dt * d.ratio, most))
             d.tone = d.tone * d.tone_fall
         }
         if d.air > 0.0002 {
@@ -293,8 +298,8 @@ priv fn DrumVoice.run(mut d: DrumVoice, level: f32, from: u64, to: u64, mut l: [
             d.air = d.air * d.noise_fall
             if d.claps > 0 {
                 // Each hand falls faster than the clap as a whole.
-                d.air = d.air * 0.994
-                if d.age % 528 == 527 {
+                d.air = d.air * hands
+                if d.age % apart == apart - 1 {
                     d.claps -= 1
                     d.air = 1.0
                 }

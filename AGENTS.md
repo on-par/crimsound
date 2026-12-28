@@ -16,6 +16,8 @@ make compare              # BASE=origin/main unless you name another commit
 
 It builds, tests, bundles and starts the app as it was at `BASE` and as it is at `HEAD`, and fails if the files, tests, module uses, machine code, bundle or launch differ. It opens CrimSound's window a few times, with settings of its own. `NO_LAUNCH=1` leaves that out: then nothing checks how the app finds its icon and its project from the folder it starts in.
 
+If a change to the sound code should leave the sound as it was, commit it and run `scripts/same-sound.sh`. It renders every instrument, every effect and a song at `origin/main` and at `HEAD`, in under a minute, and fails if one bit differs. It starts no app.
+
 `make verify` checks and tests the Blood code of the iPhone app, but does not build that app, which needs Xcode with the iOS SDK. After a change to `apps/ios` or to a package, run `make ios` and `make ios-device` too.
 
 [docs/release.md](docs/release.md) has how both apps are signed and released. `make release` uploads to TestFlight unless told not to: run it only when asked for a release.

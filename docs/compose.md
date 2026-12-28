@@ -121,6 +121,8 @@ With `Settings.compose_speak` the app reads its answers out, if they were asked 
 
 `compose_rules` in `prompt.blood` describes every field to the model, and `plan.blood` holds the limits. A field that is new belongs in both: a test fails if the rules do not name it. Beside music, a plan may have `"ask": "The verse or the whole song?"`, which stands alone, `"do": ["go to bar 5", "play"]`, and `"versions": [PLAN, PLAN]` in place of music of its own. Chords and styles are there so that a model can be short: the app chooses the notes.
 
+`"ramp": true` in one of `tempos` lets the tempo glide there from the change before, or from the beginning.
+
 `"signature": "3/4"` sets the time signature from bar 1, and `"signatures": [{"bar": 9, "signature": "6/8"}]` changes it later. A bar of a part is as long as the signature makes it, and beats in `notes` are quarter notes from 0, so a bar of 6/8 has three. Steps of drums are sixteenths unless `grid` says how many share a bar. A part is written in the signature of its first bar: one that goes on past a change has to be two parts.
 
 ## How a part is played
@@ -248,7 +250,6 @@ A built-in program that writes a plan is given its text and nothing else: as few
 
 ## Limits
 
-- Tempo changes jump.
 - 96 parts a plan, 512 bars a part, 4 minutes for an answer, 8 step by step.
 
 ## Songwriting on Mac

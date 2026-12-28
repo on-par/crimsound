@@ -136,15 +136,37 @@ priv fn Session.check_room(s: Session, tracks: Vec<u64>, by: u64) fails { BadEdi
     for i in tracks { for c in s.clips_on(i) { if s.span_of(c).1 + by.to_f64() > last.to_f64() { fail bad("That is beyond the end of what a project can hold.") } } }
 }
 
+/// Puts a change of tempo on a glide where it is cut, so that the two parts go on as before without each other.
+priv fn Session.cut_tempo(mut s: Session, tick: u64) fails { BadEdit } {
+    if tick == 0 || s.tempos_at(tick) || s.steady(tick, tick) { return }
+    if !s.set_tempo(tick, s.tempo_at(tick)) { fail bad("There would be too many changes of tempo.") }
+}
+
+/// The tempo that a glide has reached which ends at a tick, or nothing if none does.
+priv fn Session.glides_to(s: Session, tick: u64) -> Option<f32> {
+    for m in s.tempos { if m.at == tick && m.ramp { return .Some(m.bpm) } }
+    .None
+}
+
+/// Lets the tempo go at `bpm` from a tick on. A glide that came there has its end, `reached`, just before, so that it
+/// keeps its pace.
+priv fn push_tempo(mut marks: Vec<TempoMark>, at: u64, bpm: f32, reached: Option<f32>) {
+    let last = if marks.is_empty() { 0 } else { marks[marks.len() - 1].at }
+    if reached is .Some(end) && end != bpm && last + 1 < at { marks.push(TempoMark { at: at - 1, bpm: end, ramp: true }); marks.push(TempoMark { at, bpm }); return }
+    marks.push(TempoMark { at, bpm, ramp: reached == .Some(bpm) })
+}
+
 /// The tempo changes in order, without those that change nothing.
 priv fn Session.settle_tempos(mut s: Session, marks: Vec<TempoMark>) fails { BadEdit } {
     let own = marks.clone()
     own.sort_by { a, b => a.at.cmp(b.at) }
     let out: Vec<TempoMark> = []
     let now = s.bpm
-    for m in own {
+    for i in 0..own.len() {
+        let m = own[i]
         if m.at == 0 { s.bpm = m.bpm; now = m.bpm; continue }
-        if m.bpm == now { continue }
+        // One that a glide sets out from is kept.
+        if m.bpm == now && !(i + 1 < own.len() && own[i + 1].ramp) { continue }
         out.push(m)
         now = m.bpm
     }
@@ -193,6 +215,7 @@ priv fn Session.room_for(mut s: Session, at: u64, count: u64, these: Vec<u64>, r
     }
     let by = grid.bar_tick(at + count) - tick
     s.check_room(scope.tracks, by)?
+    if scope.all { next.cut_tempo(tick)? }
     next.cut_at(scope.tracks, tick)
     let laid = next.laid()
     let frame = next.frames_of(tick)
@@ -201,7 +224,19 @@ priv fn Session.room_for(mut s: Session, at: u64, count: u64, these: Vec<u64>, r
     for c in mut next.midi_clips { if scope.tracks.contains(c.track) && c.start >= tick { c.start += by } }
     next.each_lane(scope) { mut l => l.points = roomed(l.points, tick, by) }
     // Bars put before the first go at the tempo the song begins with.
-    if scope.all { let marks = [if m.at >= tick { TempoMark { at: m.at + by, bpm: m.bpm } } else { m } for m in next.tempos]; next.settle_tempos(marks)?; next.chords = chords_roomed(next.chords, tick, by); next.signature = grid.signature; next.signatures = grid.signatures }
+    if scope.all {
+        let marks: Vec<TempoMark> = []
+        if tick == 0 { marks.push(TempoMark { at: by, bpm: next.bpm }) }
+        for m in next.tempos {
+            // A glide that ends here still does, and the one behind the new bars sets out from there.
+            if m.at < tick || (m.at == tick && m.ramp) { marks.push(m) }
+            if m.at >= tick { marks.push(TempoMark { at: m.at + by, bpm: m.bpm, ramp: m.ramp && m.at > tick }) }
+        }
+        next.settle_tempos(marks)?
+        next.chords = chords_roomed(next.chords, tick, by)
+        next.signature = grid.signature
+        next.signatures = grid.signatures
+    }
     next.lay(laid, moved)
     s = next
 }
@@ -212,6 +247,7 @@ pub fn delete_bars(mut s: Session, from: u64, to: u64, these: Vec<u64>) fails { 
     let scope = s.scope(these)
     let next = s.clone()
     let (a, b) = (s.bar_tick(from), s.bar_tick(to))
+    if scope.all { next.cut_tempo(a)?; next.cut_tempo(b)? }
     next.empty_between(scope.tracks, a, b)
     let laid = next.laid()
     let frame = next.frames_of(b)
@@ -221,8 +257,8 @@ pub fn delete_bars(mut s: Session, from: u64, to: u64, these: Vec<u64>) fails { 
     next.each_lane(scope) { mut l => l.points = closed(l.points, a, b) }
     if scope.all {
         let marks = [m for m in next.tempos if m.at < a]
-        marks.push(TempoMark { at: a, bpm: next.tempo_at(b) })
-        for m in next.tempos { if m.at > b { marks.push(TempoMark { at: m.at - (b - a), bpm: m.bpm }) } }
+        push_tempo(mut marks, a, next.tempo_at(b), next.glides_to(a))
+        for m in next.tempos { if m.at > b { marks.push(TempoMark { at: m.at - (b - a), ..m }) } }
         next.settle_tempos(marks)?
         next.chords = chords_closed(next.chords, a, b)
         let bars = [m for m in next.signatures if m.bar < from]
@@ -263,14 +299,15 @@ pub fn copy_bars(mut s: Session, from: u64, to: u64, at: u64, insert: bool, leav
     if !fits && !scope.all { fail bad("The bars there have another time signature. Bars can only take theirs along on all tracks at once.") }
     // What goes there, as it is now.
     let piece = s.clone()
+    if scope.all { piece.cut_tempo(a)?; piece.cut_tempo(b)? }
     piece.cut_at(scope.tracks, a)
     piece.cut_at(scope.tracks, b)
     let (first, last) = (piece.frames_of(a), piece.frames_of(b))
     let audio = [c.clone() for c in piece.clips if scope.tracks.contains(c.track) && c.behind(first) && !c.behind(last)]
     let places = [piece.ticks_exact(c.start) - a.to_f64() + goal.to_f64() for c in audio]
     let notes = [c.clone() for c in piece.midi_clips if scope.tracks.contains(c.track) && c.start >= a && c.start < b]
-    let tempos: Vec<TempoMark> = [TempoMark { at: goal, bpm: s.tempo_at(a) }]
-    for m in s.tempos { if m.at > a && m.at < b { tempos.push(TempoMark { at: m.at - a + goal, bpm: m.bpm }) } }
+    let tempos: Vec<TempoMark> = []
+    for m in piece.tempos { if m.at > a && m.at < b { tempos.push(TempoMark { at: m.at - a + goal, ..m }) } }
     let lanes: Vec<Vec<AutoPoint>> = []
     piece.each_lane(scope) { mut l => l.points = if l.points.is_empty() { [] } else { lane_piece(l.points, a, b) } }
     piece.each_lane(scope) { mut l => lanes.push(l.points.clone()) }
@@ -279,12 +316,14 @@ pub fn copy_bars(mut s: Session, from: u64, to: u64, at: u64, insert: bool, leav
         if leave { next.empty_between(scope.tracks, a, b) }
         if fits { next.empty_between(scope.tracks, goal, goal + len) } else { delete_bars(mut next, at, at + count, these)?; next.room_for(at, count, these, run)? }
     }
+    if scope.all { next.cut_tempo(goal)?; next.cut_tempo(goal + len)? }
     let laid = next.laid()
     let then = next.tempo_at(goal + len)
     if scope.all {
         let marks = [m for m in next.tempos if m.at < goal]
+        push_tempo(mut marks, goal, piece.tempo_at(a), next.glides_to(goal))
         for m in tempos { marks.push(m) }
-        if goal + len < MAX_BARS * BAR_TICKS { marks.push(TempoMark { at: goal + len, bpm: then }) }
+        if goal + len < MAX_BARS * BAR_TICKS { push_tempo(mut marks, goal + len, then, piece.glides_to(b)) }
         for m in next.tempos { if m.at > goal + len { marks.push(m) } }
         next.settle_tempos(marks)?
         if leave && !insert { let left = next.bar_tick(from); let _ = next.put_chords(left, next.bar_tick(to), [ChordMark { at: left, name: "" }]) }

@@ -185,9 +185,10 @@ void daw_audio_play(void);
 void daw_audio_stop(void);
 void daw_audio_seek(uint64_t frame);
 // Where the tempo changes, in order, the first at frame 0: from `frame` on, `beat` beats into the music, it is `bpm`.
+// It gets to `to` by the next one, evenly in time; in the last, `to` is `bpm`.
 typedef struct {
     uint64_t frame;
-    double beat, bpm;
+    double beat, bpm, to;
 } DawTempo;
 // The time signatures, in order, the first at beat 0: from `beat` on, bars have `beats` beats of a `unit`th note. `beat`
 // counts quarter notes, as in `DawTempo`, and is where a bar begins.

@@ -51,7 +51,7 @@ void daw_app_take_right_clicks(uint64_t window);
 void daw_app_show_tips(void);
 void daw_app_lyric_open(const uint8_t *data, size_t len);
 int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
-// Makes a copy of a file of exactly `frames` frames at 48 kHz that lasts `stretch` times as long, sounds higher by
+// Makes a copy of a file of exactly `frames` frames at the engine's rate that lasts `stretch` times as long, sounds higher by
 // `semitones`, is `gain` times as loud and with `reversed` plays backwards, in the background, one at a time. Its name has no file until it is whole. The poll says once how it ended:
 // DAW_SHAPE_DONE, or a status below 0.
 // With `bends`, pairs of a frame of the original as it is played and one of the copy, from 0 to both ends, it is stretched

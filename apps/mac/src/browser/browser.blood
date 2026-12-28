@@ -64,8 +64,8 @@ priv const DEEPEST: u64 = 16
 /// How long the index may differ from its file while it grows, and how often the list is made anew meanwhile.
 priv const INDEX_MS: u64 = 15_000
 priv const LIST_MS: u64 = 500
-/// The longest preview, as `PREVIEW_SECONDS` in `sounds.c`.
-priv const TRIED_MOST: u64 = 60 * 48_000
+/// The longest preview in seconds, as `PREVIEW_SECONDS` in `sounds.c`.
+priv const TRIED_MOST: u64 = 60
 priv const HEARD_PEAKS: u64 = 30 * 48_000 / 512 + 1
 /// The pointer has to go this far before a press is a drag.
 priv const DRAG_FROM: f32 = 4.0
@@ -280,7 +280,7 @@ pub fn State.own_sounds(s: State) -> Vec<SoundFile> {
     for x in s.session.sources {
         if recording_of(x.file) != x.file || is_frozen_file(x.file) { continue }
         let f = SoundFile { at: x.file.clone() }
-        f.settle(SoundFacts { frames: x.frames }, .None)
+        f.settle(SoundFacts { frames: s.session.at_48k(x.frames) }, .None)
         out.push(f)
     }
     out
@@ -404,17 +404,17 @@ pub fn serve_browser(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
 @derive(Copy, Eq)
 pub struct SoundFit { stretch: f64 = 1.0, frames: u64 = 0, loops: bool = false }
 
-/// The tempo a loop counts as in a song, which may be half or twice its own, and how many frames of it make its beats.
-pub fn SoundFile.counted(f: SoundFile, here: f32) -> Option<(f32, u64)> {
+/// The tempo a loop counts as in a song, which may be half or twice its own, and how many frames of it make its beats at `rate`.
+pub fn SoundFile.counted(f: SoundFile, here: f32, rate: u32) -> Option<(f32, u64)> {
     if f.beats == 0 || !(f.bpm > 0.0) { return .None }
-    .Some((tempo_beside(f.bpm, here), std.f64.round(f.beats.to_f64() * 60.0 / f.bpm.to_f64() * SAMPLE_RATE).to_u64()))
+    .Some((tempo_beside(f.bpm, here), std.f64.round(f.beats.to_f64() * 60.0 / f.bpm.to_f64() * rate.to_f64()).to_u64()))
 }
 
-pub fn SoundFile.fit(f: SoundFile, here: f32) -> SoundFit {
-    let .Some((bpm, own)) = f.counted(here) else { return SoundFit {} }
+pub fn SoundFile.fit(f: SoundFile, here: f32, rate: u32) -> SoundFit {
+    let .Some((bpm, own)) = f.counted(here, rate) else { return SoundFit {} }
     let stretch = bpm.to_f64() / here.to_f64()
     let frames = std.f64.round(own.to_f64() * stretch).to_u64()
-    if frames == 0 || frames > TRIED_MOST { return SoundFit {} }
+    if frames == 0 || frames > TRIED_MOST * rate.to_u64() { return SoundFit {} }
     SoundFit { stretch: if (stretch - 1.0).abs() < 0.000_01 { 1.0 } else { stretch }, frames, loops: true }
 }
 
@@ -437,7 +437,7 @@ pub fn try_sound(mut s: State, item: SoundItem) needs { Audio } {
     if same { return }
     if s.engine.recording != 0 { return }
     let .Some((path, f)) = s.item_file(item) else { s.message = "${item.name()} is not there any more"; return }
-    let fit = f.fit(s.tempo_here())
+    let fit = f.fit(s.tempo_here(), s.session.rate)
     Audio.preview_level(gain_of(s.settings.preview_db))
     let status = Audio.app_try_sound(std.bytes.of_str(path), fit.stretch, fit.frames, if fit.loops { 1 } else { 0 })
     if status != 0 { s.message = "${item.name()} could not be played (status $status)"; return }
@@ -525,7 +525,7 @@ priv fn put_clip(mut s: State, item: SoundItem, onto: u64, at: u64) needs { Audi
     // What is in the project already needs no copy.
     let (source, frames) = if item is .Project { file } && s.session.source_named(file) is .Some(ix) { (ix, s.session.sources[ix].frames) } else if take_file(mut s, path, leaf(path)) is .Some(got) { got } else { return }
     if fresh { track = add_audio_track(mut s, "") }
-    let counted = f.counted(s.session.tempo_at(s.ticks_at(at)))
+    let counted = f.counted(s.session.tempo_at(s.ticks_at(at)), s.session.rate)
     let long = if counted is .Some((_, own)) { std.num.min(own, frames) } else { frames }
     let clip = Clip.of(track, at, source, 0, long)
     if counted is .Some((bpm, _)) { clip.warp = std.f32.clamp(bpm, WARP_MIN, WARP_MAX) }
@@ -579,7 +579,7 @@ priv fn put_plugin(mut s: State, bus: u64, id: str, name: str) needs { Audio, st
     let status = start_insert(bus, s.strip(bus).inserts[ix])
     change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
     mark_insert(mut s, bus, ix)
-    if slot == INSTRUMENT_SLOT { let _ = sync_instrument(s.session.tracks[bus], bus) }
+    if slot == INSTRUMENT_SLOT { let _ = sync_instrument(s.session.tracks[bus], bus, s.session.rate) }
     sync_autos(s, bus)
     s.message = "${s.strip(bus).name} has ${p.name} with $name"
 }

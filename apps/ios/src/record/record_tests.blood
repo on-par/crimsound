@@ -12,11 +12,11 @@ priv extern service Booth {
 priv fn step_app(mut a: App) needs { Engine } { run_player(mut a.player, true); run_record(mut a) }
 
 /// A new project in `dir`, whose takes are made there too.
-priv fn studio(dir: str) -> App needs { Engine, Booth } {
+priv fn studio(dir: str, rate: u32 = 48000) -> App needs { Engine, Booth } {
     let a = open_project(text_of("Example"))
     hear(mut a, STARTED, 0)
     a.player.started = Booth.started() != 0
-    hear(mut a, OPENED, 0, "Song\0${new_project_text()}")
+    hear(mut a, OPENED, 0, "Song\0${daw.write_project(daw.project_of(daw.Session { rate, ..daw.Session.new() }))}")
     hear(mut a, FOLDER, 0, dir)
     Booth.mic(0, std.bytes.of_str("$dir/audio"))
     a.record.click = false
@@ -71,6 +71,35 @@ test "a take lands where it was played, is heard again, and can be undone or rec
         update_record(mut a, .Undo)
         step_app(mut a)
         assert a.player.session.clips[0].takes.len() == 1 && a.record.undo is .None && a.player.note.contains("taken out")
+    }
+}
+
+test "a take in a project at another rate lands at its second, and is heard again where it was played" {
+    provide { std.sys.Host, Engine, Booth } {
+        for rate in [44100u32, 96000] {
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = "${tmp.path()}"
+            std.sys.Fs.create_dir("$dir/audio")?
+            let a = studio(dir, rate)
+            assert a.player.phase == .Ready && a.player.session.rate == rate
+            update_player(mut a.player, .Locate { at: 1.0 })
+            step_app(mut a)
+            press(mut a)
+            Booth.take(40, 9600, 0)
+            press(mut a)
+            let c = a.player.session.clips[0].clone()
+            assert c.start == rate.to_u64() && c.frames == 40 * 512 && a.player.at() >= 1.0
+            assert daw.read_project(a.files.text)?.rate == rate
+            update_player(mut a.player, .Locate { at: 1.0 })
+            update_player(mut a.player, .PlayOrStop)
+            step_app(mut a)
+            assert Booth.render(18) == 0.0 && Booth.render(2) > 0.05
+            update_player(mut a.player, .PlayOrStop)
+            step_app(mut a)
+        }
+        Engine.sources_clear()
+        assert Engine.set_rate(48000) == 0
     }
 }
 

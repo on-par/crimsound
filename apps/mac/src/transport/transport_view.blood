@@ -120,7 +120,7 @@ priv fn draw_lcd(s: State, mut v: ui.View<Msg>) {
     let well = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 1.0), bg: .Some(rgb(LCD)), border_w: 1.0, border: .Some(rgb(0x2a2e36)) })
     v.row("lcd", ui.Box { w: .Fixed { pt: 362.0 }, h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center, style: well }) { mut v =>
         if e.count_in != 0 { cell(mut v, "bars", "-${e.count_in}", "COUNT-IN", 84.0, 16.0) } else { cell(mut v, "bars", s.bar_text(e.position), "BAR  BEAT  DIV", 84.0, 16.0) }
-        cell(mut v, "time", time_text(e.position), "MIN  SEC", 76.0, 14.0)
+        cell(mut v, "time", s.time_text(e.position), "MIN  SEC", 76.0, 14.0)
         v.stack("tempo", fixed(48.0, 34.0)) { mut v =>
             cell_text(mut v, std.text.fmt_f32_fixed(s.tempo_here(), 1), "BPM", 48.0, 14.0)
             clear_button(mut v, "hit", "Tempo", .Transport(.Bpm { value: 120.0 }))
@@ -130,24 +130,32 @@ priv fn draw_lcd(s: State, mut v: ui.View<Msg>) {
             v.on_key(.Up, ui.Mods {}, .Transport(.Bpm { value: s.tempo_here() + 1.0 }))
             v.on_key(.Down, ui.Mods {}, .Transport(.Bpm { value: s.tempo_here() - 1.0 }))
         }
-        v.stack("format", fixed(40.0, 34.0)) { mut v =>
-            pair(mut v, "face", s.signature_here().format(), "48 kHz", 40.0)
-            v.col("hit", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) }) { mut v =>
-                v.describe(if s.menu_open(.Signature) { ui.EXPANDED } else { 0u8 }, "Time signature: ${s.signature_here().format()}")
-            }
-            tip(mut v, "Time signature at the playhead. Click to choose another one")
-            v.on_input { move ev =>
-                match ev.kind {
-                    .Down { button, .. } => if button == .Left { .Send(.Menu(.OpenMenu { kind: .Signature, at: ev.rect })) } else { .Pass }
-                    .Key { key, .. } => if !s.menu_open(.Signature) && (key == .Enter || key == .Space || key == .Down) { .Send(.Menu(.OpenMenu { kind: .Signature, at: ev.rect })) } else { .Pass }
-                    _ => .Pass
-                }
+        v.stack("format", fixed(48.0, 34.0)) { mut v =>
+            pair(mut v, "face", s.signature_here().format(), rate_text(s.session.rate), 48.0)
+            v.col("hits", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                reading_menu(s, mut v, "signature", .Signature, "Time signature: ${s.signature_here().format()}", "Time signature at the playhead. Click to choose another one")
+                reading_menu(s, mut v, "rate", .Rate, "Sample rate: ${rate_text(s.session.rate)}", if s.rate_fixed() is .Some(why) { why } else { "Sample rate of this project. Click to choose another one, as long as there is no audio in it" })
             }
         }
         v.stack("cpu", fixed(54.0, 34.0)) { mut v =>
             pair(mut v, "load", "${e.block} smp", "CPU ${std.text.fmt_f32_fixed(s.load * 100.0, 0)}%", 54.0)
             clear_button(mut v, "hit", "Diagnostics", .Panels(.ToggleHud))
             tip(mut v, s.with_key("Audio block size and processor load. Click for diagnostics", .Diagnostics))
+        }
+    }
+}
+
+/// One of two small readings, which opens a list.
+priv fn reading_menu(s: State, mut v: ui.View<Msg>, key: str, kind: MenuKind, said: str, note: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 17.0 }, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) }) { mut v =>
+        v.describe(if s.menu_open(kind) { ui.EXPANDED } else { 0u8 }, said)
+        tip(mut v, note)
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button, .. } => if button == .Left { .Send(.Menu(.OpenMenu { kind, at: ev.rect })) } else { .Pass }
+                .Key { key, .. } => if !s.menu_open(kind) && (key == .Enter || key == .Space || key == .Down) { .Send(.Menu(.OpenMenu { kind, at: ev.rect })) } else { .Pass }
+                _ => .Pass
+            }
         }
     }
 }
@@ -174,11 +182,11 @@ pub fn draw_status(s: State, mut v: ui.View<Msg>) {
         let ok = e.output_status == 0
         let small = v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left))
         v.rect("lamp", ui.Box { style: v.style(ui.Style { radius: 3.5, ..filled(if ok { GREEN } else { AMBER }) }), ..fixed(7.0, 7.0) })
-        let out = if ok { "Audio on, 48 kHz stereo" } else { "No output device (${e.output_status}), silent clock" }
+        let out = if ok { "Audio on, ${rate_text(s.session.rate)} stereo" } else { "No output device (${e.output_status}), silent clock" }
         let midi = if e.midi_sources > 0 { ", ${e.midi_sources} MIDI in" } else { "" }
         v.text_box("device", "$out$midi${if e.input_open != 0 { ", input live" } else if e.input_status != 0 { ", input off" } else { "" }}", .Fixed { pt: 252.0 }, .Fixed { pt: 14.0 }, small)
         v.text_box("message", s.message, .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, TEXT, .Left)))
-        let late = if e.latency == 0 { "No latency to compensate" } else { "PDC ${e.latency} samples, ${ms_text(e.latency.to_f32() / 48.0)}" }
+        let late = if e.latency == 0 { "No latency to compensate" } else { "PDC ${e.latency} samples, ${ms_text((s.session.seconds(e.latency.to_u64()) * 1000.0).to_f32())}" }
         v.text_box("latency", late, .Fixed { pt: 190.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Right)))
     }
 }

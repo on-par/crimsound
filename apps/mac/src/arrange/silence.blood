@@ -15,7 +15,7 @@ pub const SILENCE_MS_MIN: f32 = 100.0
 pub const SILENCE_MS_MAX: f32 = 3000.0
 
 /// What is kept before and after a sound, so that neither its attack nor its end is lost, and how long the cuts fade:
-/// 10 and 50 ms, 5 and 20 ms. The first two together are shorter than the shortest silence.
+/// 10 and 50 ms, 5 and 20 ms, in frames at 48 kHz. The first two together are shorter than the shortest silence.
 priv const KEPT_BEFORE: u64 = 480
 priv const KEPT_AFTER: u64 = 2400
 priv const CUT_IN: u64 = 240
@@ -27,7 +27,8 @@ pub struct Loud { from: u64, to: u64, peak: f32 }
 
 /// What stays of a clip from `start` to `end`: the stretches louder than `least`, with those between them that are shorter
 /// than `gap` frames. `parts` are in order.
-pub fn sounding(parts: Vec<Loud>, least: f32, gap: u64, start: u64, end: u64) -> Vec<(u64, u64)> {
+pub fn sounding(parts: Vec<Loud>, least: f32, gap: u64, start: u64, end: u64, rate: u32) -> Vec<(u64, u64)> {
+    let (before, after) = (frames_at(KEPT_BEFORE, rate.to_f32()), frames_at(KEPT_AFTER, rate.to_f32()))
     let out: Vec<(u64, u64)> = []
     for p in parts {
         if p.peak < least { continue }
@@ -37,7 +38,7 @@ pub fn sounding(parts: Vec<Loud>, least: f32, gap: u64, start: u64, end: u64) ->
     for i in 0..out.len() {
         // What is silent before the first sound and after the last has to be as long as any other.
         let (a, b) = out[i]
-        out[i] = (if i == 0 && a < start + gap { start } else { std.num.max(a.saturating_sub(KEPT_BEFORE), start) }, if i + 1 == out.len() && end < b + gap { end } else { std.num.min(b + KEPT_AFTER, end) })
+        out[i] = (if i == 0 && a < start + gap { start } else { std.num.max(a.saturating_sub(before), start) }, if i + 1 == out.len() && end < b + gap { end } else { std.num.min(b + after, end) })
     }
     out
 }
@@ -65,7 +66,7 @@ priv fn State.loudness_of(s: State, c: Clip) -> Vec<Loud> {
 /// What would stay of a clip.
 pub fn State.kept_of(s: State, ix: u64) -> Vec<(u64, u64)> {
     let c = s.session.clips[ix]
-    sounding(s.loudness_of(c), std.f32.pow(10.0, s.arrange.silence.db / 20.0), (s.arrange.silence.ms * 48.0).to_u64(), c.start, c.end())
+    sounding(s.loudness_of(c), std.f32.pow(10.0, s.arrange.silence.db / 20.0), (s.arrange.silence.ms * s.session.hz().to_f32() / 1000.0).to_u64(), c.start, c.end(), s.session.rate)
 }
 
 /// What would go of it.
@@ -94,7 +95,7 @@ pub fn strip_silence(mut s: State) needs { Audio } {
         if kept.is_empty() { silent = true; cuts -= 1; new.push(.Audio { ix }); continue }
         let c = s.session.clips[ix].clone()
         for i in 0..kept.len() {
-            let part = c.piece(kept[i].0, kept[i].1, CUT_IN, CUT_OUT)
+            let part = c.piece(kept[i].0, kept[i].1, s.session.as_long(CUT_IN), s.session.as_long(CUT_OUT))
             if i == 0 { s.session.clips[ix] = part; new.push(.Audio { ix }) } else { s.session.clips.push(part); new.push(.Audio { ix: s.session.clips.len() - 1 }) }
         }
         tracks.push(c.track)

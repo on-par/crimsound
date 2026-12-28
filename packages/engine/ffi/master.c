@@ -72,7 +72,7 @@ static void read_settings(uint32_t *words) {
 }
 
 uint32_t master_latency(void) {
-    uint32_t words[MAX_LIMITER_WORDS];
+    uint32_t words[MAX_LIMITER_WORDS] = {0}; // off, as long as the engine has not been told how many there are
     read_settings(words);
     return daw_limiter_latency(words, engine_rate());
 }

@@ -17,8 +17,6 @@ pub struct Markers {
     deaf: Vec<str> = []
 }
 
-/// The outline has the highest sample of every so many frames: a thousand to a second.
-priv const OUTLINE: u32 = 48
 /// How much of a recording is listened to at a time, so that the app goes on meanwhile: ten seconds.
 priv const AT_ONCE: u64 = 10_000
 /// How near the pointer has to be to a marker or a sound, in points.
@@ -61,13 +59,15 @@ pub fn poll_onsets(mut s: State) needs { Audio, std.sys.Stdio } {
     let .Some(job) = std.mem.take(mut s.arrange.markers.now) else { return }
     // Another project may have been opened.
     if job.source >= s.session.sources.len() || s.loaded[job.source].id < 0 { return }
-    let whole = (s.session.sources[job.source].frames + OUTLINE.to_u64() - 1) / OUTLINE.to_u64()
+    // The outline has the highest sample of every so many frames: a thousand to a second.
+    let step = s.look_step()
+    let whole = (s.session.sources[job.source].frames + step.to_u64() - 1) / step.to_u64()
     let from = job.outline.len()
     let count = std.num.min(whole - from, AT_ONCE)
     let more = Vec.filled<f32>(count, 0.0)
     let file = s.session.sources[job.source].file.clone()
     if count > 0 {
-        let status = Audio.source_outline(s.loaded[job.source].id, from * OUTLINE.to_u64(), OUTLINE, mut more.items.slice_mut(0, count))
+        let status = Audio.source_outline(s.loaded[job.source].id, from * step.to_u64(), step, mut more.items.slice_mut(0, count))
         if status != 0 {
             log("error", "markers.listen", "status=$status $file")
             s.arrange.markers.deaf.push(file)
@@ -76,13 +76,13 @@ pub fn poll_onsets(mut s: State) needs { Audio, std.sys.Stdio } {
     }
     for x in more { job.outline.push(x) }
     if job.outline.len() < whole { s.arrange.markers.now = .Some(job); return }
-    let rate = SAMPLE_RATE / OUTLINE.to_f64()
+    let rate = s.session.hz() / step.to_f64()
     let frames = s.session.sources[job.source].frames
-    let forwards = [x * OUTLINE.to_u64() for x in find_onsets(job.outline, rate)]
+    let forwards = [x * step.to_u64() for x in find_onsets(job.outline, rate)]
     let turned = [job.outline[job.outline.len() - 1 - k] for k in 0..job.outline.len()]
     // The outline ends with a stretch that may not be full, and backwards begins with it.
-    let short = whole * OUTLINE.to_u64() - frames
-    let backwards = [(x * OUTLINE.to_u64()).saturating_sub(short) for x in find_onsets(turned, rate)]
+    let short = whole * step.to_u64() - frames
+    let backwards = [(x * step.to_u64()).saturating_sub(short) for x in find_onsets(turned, rate)]
     s.arrange.markers.heard.push(Heard { file, forwards, backwards })
 }
 
@@ -127,7 +127,7 @@ pub fn State.pin_near(s: State, ix: u64, x: f32) -> Option<u64> {
 }
 
 /// As `x_of`, for a place that may lie before the song.
-pub fn State.x_at(s: State, frame: f64) -> f32 { ((frame - s.arrange.view_start.to_f64()) / SAMPLE_RATE * s.arrange.pps.to_f64()).to_f32() }
+pub fn State.x_at(s: State, frame: f64) -> f32 { ((frame - s.arrange.view_start.to_f64()) / s.session.hz() * s.arrange.pps.to_f64()).to_f32() }
 
 /// A press on the selected clip while its markers show. True if it was for one of them.
 pub fn press_marker(mut s: State, ix: u64, p: Pointer) -> bool needs { Audio, std.sys.Stdio } {

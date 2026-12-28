@@ -15,6 +15,8 @@ priv struct Acoustic {
 
 @repr(C) @derive(Copy)
 priv struct AcousticChannel {
+    air: AcousticMode = AcousticMode {}
+    middle: AcousticMode = AcousticMode {}
     wood: AcousticMode = AcousticMode {}
     edge: AcousticMode = AcousticMode {}
     low: f32 = 0.0
@@ -36,30 +38,34 @@ priv fn acoustic_pluck(mut rec: Recording, key: u32, strike: u32, order: u64) {
     let place = bipolar(scatter((order & 0xffff_ffff).to_u32() ^ (key << 16)))
     let treble = std.f32.clamp((key.to_f32() - 40.0) / 36.0, 0.0, 1.0)
     // A hard pull starts slightly sharp. The player's pitch bend still applies.
-    rec.scoop = -force * (0.065 + 0.035 * place)
-    rec.rings = 0.1 - 0.35 * treble
+    rec.scoop = -force * (0.032 + 0.016 * place)
+    rec.rings = 0.12 + 0.08 * treble
     rec.acoustic = Acoustic {
-        pick: 0.35 + 0.14 * place
-        contact: (force - 0.45) * 0.85 + 0.17 * place
-        sheen: 0.12 + 0.68 * force + 0.08 * place
-        pole: 0.075 + 0.13 * treble
+        pick: 0.48 + 0.09 * place
+        contact: (force - 0.62) * 0.48 + 0.11 * place
+        sheen: 0.10 + 0.88 * force + 0.06 * place
+        pole: 0.115 + 0.09 * treble
     }
 }
 
 @inline
 priv fn AcousticChannel.color(mut c: AcousticChannel, x: f32, pole: f32, tilt: f32, pick: f32, contact: f32) -> f32 {
     let string = tilted(mut c.low, pole, tilt, x)
-    let body = c.wood.ring(string, 0.0255, 0.24)
+    // Broad air and soundboard modes near 100 and 185 Hz. Pull back
+    // the boxy mids around 710 Hz without thinning the wound strings.
+    let air = c.air.ring(string, 0.0131, 0.38)
+    let body = c.wood.ring(string, 0.0242, 0.45)
+    let middle = c.middle.ring(string, 0.093, 0.85)
     let edge = c.edge.ring(x, pick, 0.65)
-    string + 0.038 * body + contact * edge
+    string + 0.105 * air + 0.10 * body - 0.24 * middle + contact * edge
 }
 
 priv fn acoustic_play(mut a: Acoustic, released: bool, n: u64, mut x: [f32; 16], mut y: [f32; 16]) {
-    // The pick leaves in tens of ms. Upper partials fade over half a second,
+    // The pick leaves in tens of ms. Upper partials fade over a second,
     // much faster once the hand touches the string again.
-    let loss: f32 = if released { 0.0014 } else { 0.000042 }
+    let loss: f32 = if released { 0.0014 } else { 0.000016 }
     for i in 0..n {
-        let tilt = 0.34 + a.sheen
+        let tilt = 0.82 + a.sheen
         x[i & 15] = a.channels[0].color(x[i & 15], a.pole, tilt, a.pick, a.contact)
         y[i & 15] = a.channels[1].color(y[i & 15], a.pole, tilt, a.pick, a.contact)
         a.contact -= 0.00055 * a.contact

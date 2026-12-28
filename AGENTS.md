@@ -48,6 +48,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/automation` | Lanes, recording them, what settings are called | |
 | `apps/mac/src/roll` | The piano roll | |
 | `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi_input.m` |
+| `apps/mac/src/surface` | Hardware that works the controls: learning, picking up, the mappings in the settings and their page, MMC. A control on the screen learns by a call of `learns` after it is drawn | `surface.c` |
 | `apps/mac/src/record` | Inputs, arming, monitoring, takes. `punch` says where a take begins and ends and what is kept of it | `input.m`, `monitor.c`, `mac_input.h`; the recorder is the engine's |
 | `apps/mac/src/synth` | The instrument's page in the rack | |
 | `apps/mac/src/sampler` | The sampler, a sound of your own on a MIDI track's keys: taking a file or a clip, its points, slices, and its page in the rack. `pads` and `pads_view` have the drum pads, which `Pads` in `packages/session` saves. `SampleSpan` in `packages/dsp` plays it, `Sampler` in `packages/session` is saved, and `State.sampler_under` in `arrange` says what a dropped file is for | |

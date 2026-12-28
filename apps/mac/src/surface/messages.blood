@@ -1,0 +1,36 @@
+/// Messages about controls of MIDI hardware that work CrimSound's own, and what they do.
+namespace daw
+
+pub enum SurfaceMsg {
+    /// Waits for something to be moved on the hardware, which then works `what`: with `selected` on whichever strip is selected.
+    Learn { what: Mapped, selected: bool }
+    StopLearning
+    /// Takes away a mapping, by its place in the settings, or has it follow the selection or its own strip.
+    Forget { ix: u64 }
+    Follow { ix: u64, selected: bool }
+    /// Whether MMC works the transport.
+    ToggleMachine
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn SurfaceMsg.aside(_m: SurfaceMsg) -> bool { true }
+
+pub fn update_surface(mut s: State, move m: SurfaceMsg) needs { Audio } {
+    match m {
+        .Learn { what, selected } => {
+            // The same once more is a change of mind.
+            if s.surface.learning == .Some(Learning { what, selected }) { stop_learning(mut s); return }
+            s.surface.learning = .Some(Learning { what, selected })
+            Audio.surface_learn(if what is .Control { .. } { LEARN_MOVES } else { LEARN_ANY })
+            s.message = "${if what is .Control { .. } { "Move a knob or a fader" } else { "Press a button or a key" }} on the hardware to work ${s.mapped_name(what, selected)}. Escape leaves it"
+        }
+        .StopLearning => { stop_learning(mut s); s.message = "Nothing was learned" }
+        .Forget { ix } => if ix < s.settings.midi_maps.len() {
+            s.message = "${source_text(s.settings.midi_maps[ix])} plays again"
+            s.settings.midi_maps = [s.settings.midi_maps[i].clone() for i in 0..s.settings.midi_maps.len() if i != ix]
+            maps_changed(mut s)
+        }
+        .Follow { ix, selected } => if ix < s.settings.midi_maps.len() { s.settings.midi_maps[ix].selected = selected; maps_changed(mut s) }
+        .ToggleMachine => s.settings.midi_machine = !s.settings.midi_machine
+    }
+}

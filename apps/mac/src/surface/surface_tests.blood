@@ -1,0 +1,208 @@
+/// Hardware that works the controls, from the bytes a device sends on. No device is needed: its name is put in its place.
+namespace daw
+
+priv extern service SurfaceBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+    /// What a device sends, and how many messages of it are played.
+    fn send(source: u32, host_time: u64, bytes: [u8]) -> u32 = "daw_surface_bytes"
+}
+
+/// Two audio tracks and a MIDI track, with a device called nano in place 3.
+priv fn with_nano() -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let s = State.new()
+    forget_history(mut s)
+    s.surface.names = Vec.filled<str>(MIDI_PLACES, "")
+    s.surface.names[3] = "nano"
+    let old = Vec.filled<SurfaceEvent>(1024, SurfaceEvent {})
+    let _ = Audio.surface_take(mut old.items.slice_mut(0, 1024))
+    s
+}
+
+/// What it does until the app has looked.
+priv fn nano_sends(mut s: State, bytes: Vec<u8>, place: u32 = 3) -> u32 needs { Audio, SurfaceBench, std.sys.Fs, std.sys.Stdio } {
+    let played = SurfaceBench.send(place, 0, bytes.view_of())
+    serve_surface(mut s)
+    played
+}
+
+priv fn volume(bus: u64) -> Mapped { .Control { bus, target: Target { kind: VOLUME } } }
+
+/// Learns CC 7 on channel 1 for the volume of a track, with the fader of the hardware at the bottom.
+priv fn learn_volume(mut s: State, selected: bool = false) needs { Audio, SurfaceBench, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Surface(.Learn { what: volume(0), selected }))
+    assert nano_sends(mut s, [0xb0, 7, 0]) == 0 && s.surface.learning.is_none() && s.settings.midi_maps.len() == 1
+}
+
+test "a control waits until the hardware passes it, then follows, and waits again once something else has moved it" {
+    let p = Pickup {}
+    assert !p.take(0, 0.1, 0.5) && !p.take(0, 0.4, 0.5)
+    // Past it in one go, as a fast hand does.
+    assert p.take(0, 0.7, 0.5)
+    p.held = .Some(0.7)
+    assert p.take(0, 0.9, 0.7)
+    p.held = .Some(0.9)
+    // The mouse has moved it since.
+    assert !p.take(0, 0.85, 0.2) && !p.take(0, 0.5, 0.2) && p.take(0, 0.19, 0.2)
+    // On another strip it stands elsewhere, but where the hardware is does not change.
+    p.held = .Some(0.19)
+    assert !p.take(1, 0.25, 0.8) && p.take(1, 0.81, 0.8)
+    // The first that is ever heard of it may be right there.
+    let q = Pickup {}
+    assert q.take(0, 0.505, 0.5)
+}
+
+test "a button works when it goes down, not when it comes up" {
+    let p = Pickup {}
+    assert p.press(SURFACE_CONTROL, 1.0) && !p.press(SURFACE_CONTROL, 1.0) && !p.press(SURFACE_CONTROL, 0.0) && p.press(SURFACE_CONTROL, 1.0)
+    assert p.press(SURFACE_KEY, 0.2) && p.press(SURFACE_KEY, 0.2)
+}
+
+test "a learned fader does not move the volume until it passes it, and is one step of undo" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        // Before that it is played like any controller.
+        assert nano_sends(mut s, [0xb0, 7, 90]) == 1
+        learn_volume(mut s)
+        let was = s.session.tracks[0].db
+        assert nano_sends(mut s, [0xb0, 7, 20]) == 0 && s.session.tracks[0].db == was && s.message.contains("turn up")
+        assert s.history.undo.is_empty() && s.history.open.is_none()
+        assert nano_sends(mut s, [0xb0, 7, 60, 0xb0, 7, 127]) == 0 && s.session.tracks[0].db == DB_TOP
+        assert nano_sends(mut s, [0xb0, 7, 64]) == 0 && (s.shown(0, Target { kind: VOLUME }) - 64.0 / 127.0).abs() < 0.001
+        update(mut s, .Mixer(.Release))
+        assert s.history.undo.len() == 1 && s.undo_label() == "Undo Volume"
+        // Another controller, another channel and another device play as before.
+        assert nano_sends(mut s, [0xb0, 8, 1, 0xb1, 7, 1]) == 2 && nano_sends(mut s, [0xb0, 7, 1], 4) == 1
+        update(mut s, .Undo)
+        assert s.session.tracks[0].db == was
+        // It is elsewhere again, so the fader has to find it.
+        assert nano_sends(mut s, [0xb0, 7, 60]) == 0 && s.session.tracks[0].db == was
+        update(mut s, .Surface(.Forget { ix: 0 }))
+        let _ = nano_sends(mut s, [])
+        assert nano_sends(mut s, [0xb0, 7, 90]) == 1
+    }
+}
+
+test "what the hardware moves is written as automation while the song plays in Touch" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        learn_volume(mut s)
+        s.session.tracks[0].auto_mode = .Touch
+        s.engine.playing = 1
+        s.surface.pickups[0].last = .Some(1.0)
+        hardware_moved(mut s, SurfaceEvent { source: 3, number: 7, value: 0.3 }, false)
+        assert s.session.tracks[0].lane_of(Target { kind: VOLUME }).is_some()
+        assert (s.session.tracks[0].height(Target { kind: VOLUME }) - 0.3).abs() < 0.001
+    }
+}
+
+test "a mapping for the selected track follows the selection, and one for a track that is not there does nothing" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        learn_volume(mut s, true)
+        select_track(mut s, 1)
+        let first = s.session.tracks[0].db
+        let _ = nano_sends(mut s, [0xb0, 7, 127])
+        assert s.session.tracks[1].db == DB_TOP && s.session.tracks[0].db == first
+        // The fader is at the top, and the volume of this track is not.
+        select_track(mut s, 0)
+        let _ = nano_sends(mut s, [0xb0, 7, 120])
+        assert s.session.tracks[0].db == first
+        update(mut s, .Surface(.Follow { ix: 0, selected: false }))
+        s.settings.midi_maps[0].bus = 40
+        let _ = nano_sends(mut s, [0xb0, 7, 0, 0xb0, 7, 127])
+        assert s.session.tracks[0].db == first
+        // A synth's setting on an audio track.
+        assert !s.reaches(0, Target.synth(CUTOFF_IX)) && s.reaches(2, Target.synth(CUTOFF_IX)) && !s.reaches(0, Target { kind: PLUGIN, param: 1 }) && !s.reaches(MASTER_BUS, Target { kind: PAN })
+    }
+}
+
+test "mappings survive a device that is unplugged and comes back in another place" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        learn_volume(mut s)
+        let kept = std.json.decode<Settings>(std.json.encode(s.settings))?
+        assert kept.midi_maps == s.settings.midi_maps
+        // Another device has its place now, and plays.
+        s.surface.names[3] = "keys"
+        s.surface.names[9] = "nano"
+        maps_changed(mut s)
+        let _ = nano_sends(mut s, [])
+        assert nano_sends(mut s, [0xb0, 7, 0]) == 1
+        assert nano_sends(mut s, [0xb0, 7, 0, 0xb0, 7, 127], 9) == 0 && s.session.tracks[0].db == DB_TOP
+    }
+}
+
+test "buttons and keys mute, solo, arm and work the transport, and the end of a key is always played" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        let ways: [Mapped; 4] = [.Mute { bus: 0 }, .Solo { bus: 1 }, .Arm { bus: 0 }, .Command { act: .Cycle }]
+        for i in 0..4u64 {
+            update(mut s, .Surface(.Learn { what: ways[i], selected: false }))
+            assert nano_sends(mut s, [0x90, 40 + i.to_u8(), 100]) == 0
+        }
+        assert s.settings.midi_maps.len() == 4 && !s.session.tracks[0].mute
+        assert nano_sends(mut s, [0x90, 40, 1, 0x80, 40, 0]) == 1 && s.session.tracks[0].mute
+        assert nano_sends(mut s, [0x90, 40, 1, 0x90, 40, 0]) == 1 && !s.session.tracks[0].mute
+        let _ = nano_sends(mut s, [0x90, 41, 9, 0x90, 42, 9, 0x90, 43, 9])
+        assert s.session.tracks[1].solo && s.session.tracks[0].arm && s.session.loop_on
+        // The same key for something else is that from now on.
+        update(mut s, .Surface(.Learn { what: .Mute { bus: 1 }, selected: false }))
+        let _ = nano_sends(mut s, [0x90, 40, 100])
+        assert s.settings.midi_maps.len() == 4
+        let _ = nano_sends(mut s, [0x90, 40, 100])
+        assert s.session.tracks[1].mute && !s.session.tracks[0].mute
+        // While a knob is learned, keys still play.
+        update(mut s, .Surface(.Learn { what: volume(0), selected: false }))
+        assert nano_sends(mut s, [0x90, 60, 100, 0x80, 60, 0]) == 2 && s.surface.learning.is_some()
+        update(mut s, .Surface(.StopLearning))
+        assert nano_sends(mut s, [0xb0, 9, 100]) == 1 && s.settings.midi_maps.len() == 4
+    }
+}
+
+test "bends have fourteen bits, and MMC comes through in pieces and among other messages" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        let room = Vec.filled<SurfaceEvent>(8, SurfaceEvent {})
+        Audio.surface_learn(LEARN_ANY)
+        assert SurfaceBench.send(5, 0, [0xe2u8, 1, 64, 0xc0, 5, 0xb0, 123, 0]) == 2
+        Audio.surface_learn(LEARN_NOTHING)
+        assert Audio.surface_take(mut room.items.slice_mut(0, 8)) == 1 && room[0].kind == SURFACE_BEND && room[0].channel == 2 && (room[0].value - 8193.0 / 16383.0).abs() < 0.00001
+        // Record, with a clock byte in it, over two packets. Then others of the system, which are no commands.
+        assert SurfaceBench.send(5, 0, [0xf0u8, 0x7f, 0xf8]) == 0 && SurfaceBench.send(5, 0, [0x7fu8, 6, 6, 0xf7, 0x90, 60, 1]) == 1
+        assert SurfaceBench.send(5, 0, [0xf0u8, 0x7f, 0x7f, 6, 0xf7, 0xf0, 0x7e, 0x7f, 6, 1, 0xf7, 0xf0, 0x7f, 0x7f, 6, 2, 0x90, 60, 1]) == 1
+        assert Audio.surface_take(mut room.items.slice_mut(0, 8)) == 1 && room[0].kind == SURFACE_MACHINE && room[0].number == 6
+        // Stop does nothing while nothing plays. Rewind goes to the beginning.
+        s.settings.midi_machine = false
+        s.arrange.view_start = 4800
+        assert nano_sends(mut s, [0xf0, 0x7f, 0x7f, 6, 5, 0xf7]) == 0 && s.arrange.view_start == 4800
+        s.settings.midi_machine = true
+        assert nano_sends(mut s, [0xf0, 0x7f, 0x7f, 6, 5, 0xf7]) == 0 && s.arrange.view_start == 0
+        assert SurfaceBench.send(64, 0, [0x90u8, 1, 1]) == 0
+    }
+}
+
+test "the list of a right click learns, stops and forgets" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        assert [r.text.clone() for r in s.learn_rows(volume(0))] == ["Learn MIDI", "Learn for the Selected Track", "All Mappings..."]
+        assert s.learn_rows(.Command { act: .Play }).len() == 2
+        learn_volume(mut s)
+        assert [r.text.clone() for r in s.learn_rows(volume(0))].contains("Forget CC 7 on channel 1") && s.learn_rows(volume(1)).len() == 3
+        assert s.mapped_name(volume(0), false) == "Track 1: Volume" && s.mapped_name(.Mute { bus: AUX_BUS }, false) == "Return 1: Mute" && s.mapped_name(volume(0), true) == "Selected track: Volume"
+        let ask = SurfaceMsg.Learn { what: volume(0), selected: false }
+        update(mut s, .Surface(ask))
+        assert s.learn_rows(volume(0))[0].text == "Stop Learning"
+        update(mut s, .Surface(.Learn { what: volume(0), selected: false }))
+        assert s.surface.learning.is_none()
+        // A setting that no version ever wrote.
+        assert MidiMap { device: "x", does: "dance" }.works(0).is_none() && MidiMap { device: "x", does: "command", act: "dance" }.works(0).is_none()
+        assert claims_for([MidiMap { device: "x", channel: 99, number: 999, does: "mute" }], "x") == Vec.filled<u64>(CLAIM_WORDS, 0)
+    }
+}

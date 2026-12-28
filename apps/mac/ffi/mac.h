@@ -23,6 +23,10 @@ typedef struct {
 OSStatus bend_file(const DawBend *job); // writes `to`, and leaves it there if it fails
 OSStatus shape_open(const char *path, ExtAudioFileRef *file, uint32_t *channels); // shape.c: reads as woven floats
 
+// surface.c, for midi_input.m, on CoreMIDI's thread. Whole messages of one device as they came: plays what is for no
+// control, and gives how many that were.
+uint32_t daw_surface_bytes(uint32_t source, uint64_t host_time, const uint8_t *bytes, size_t len);
+
 // output.c
 // output_watch reopens the device if it has changed, and if it is gone or has stopped calling us plays to the software
 // transport and tries again now and then.

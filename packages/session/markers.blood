@@ -23,6 +23,8 @@ pub const MAX_PINS: u64 = 4096
 pub const PIN_APART: u64 = 480
 /// How much slower or faster than its tempo the sound between two pins may get.
 pub const PIN_STRETCH: f64 = 4.0
+/// The most places in one glide of the tempo at which a clip over it is bent.
+priv const GLIDE_TURNS: u64 = 256
 /// Bends that differ by no more frames than this are the same, or rounding would have copies made again and again.
 priv const SAME_BEND: u64 = 2
 
@@ -64,7 +66,7 @@ priv fn bend_near(bends: Vec<Bend>, at: f64, copy: bool) -> u64 {
 
 pub fn bends_valid(bends: Vec<Bend>) -> bool {
     if bends.is_empty() { return true }
-    if bends.len() < 2 || bends.len() > MAX_PINS + MAX_TEMPOS + 2 || bends[0].from != 0 || bends[0].to != 0 { return false }
+    if bends.len() < 2 || bends.len() > MAX_PINS + MAX_TEMPOS * GLIDE_TURNS + 2 || bends[0].from != 0 || bends[0].to != 0 { return false }
     for i in 1..bends.len() { if bends[i].from <= bends[i - 1].from || bends[i].to <= bends[i - 1].to || bends[i].from > MAX_FRAMES || bends[i].to > MAX_FRAMES { return false } }
     true
 }
@@ -143,12 +145,12 @@ pub fn Session.fit(s: Session, c: Clip) -> Fit {
     let last = recorded_at(c, c.end())
     // The tick of the song at a frame of the recording is `base` more than the pins' scale has.
     let base = from - c.pin_tick(first)
-    let steady = s.tempo_mark(tick_below(from)) == s.tempo_mark(tick_below(base + c.pin_tick(last)))
+    let steady = s.steady(tick_below(from), tick_below(base + c.pin_tick(last)))
     if !can_pin(c) || (c.pins.is_empty() && steady) { return Fit { stretch: s.fitted(c) } }
     let whole = s.recorded_frames(c)
     let places: Vec<f64> = [p.at.to_f64() for p in c.pins if p.at > 0 && p.at < whole]
     let (low, high) = (base + c.pin_tick(0.0), base + c.pin_tick(whole.to_f64()))
-    for m in s.tempos { if m.at.to_f64() > low && m.at.to_f64() < high { places.push(c.pin_frame(m.at.to_f64() - base)) } }
+    for tick in s.tempo_turns(low, high) { places.push(c.pin_frame(tick - base)) }
     places.push(whole.to_f64())
     places.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let zero = frames_over(s.bpm, s.tempos.view_of(), low)
@@ -173,6 +175,21 @@ pub fn Session.fit(s: Session, c: Clip) -> Fit {
     Fit { stretch: std.num.clamp(std.f64.round(end.to_f64() / whole.to_f64() * UNSTRETCHED.to_f64()).to_u64(), STRETCH_MIN, STRETCH_MAX), bends }
 }
 
+/// The ticks between two at which the tempo is not what it was: its changes, and on the way of a glide as many places as it
+/// takes to come close to its curve. Those of a glide are the same whatever part of it is asked for.
+priv fn Session.tempo_turns(s: Session, low: f64, high: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    for m in s.tempos {
+        let step = std.num.max(PPQ / 4, (m.at - at + GLIDE_TURNS - 1) / GLIDE_TURNS)
+        let next = if m.ramp { at + step } else { m.at }
+        while next < m.at { if next.to_f64() > low && next.to_f64() < high { out.push(next.to_f64()) }; next += step }
+        if m.at.to_f64() > low && m.at.to_f64() < high { out.push(m.at.to_f64()) }
+        at = m.at
+    }
+    out
+}
+
 priv fn tick_below(x: f64) -> u64 { std.f64.floor(std.f64.max(x + 0.5, 0.0)).to_u64() }
 
 priv fn same_pins(a: Vec<Pin>, b: Vec<Pin>) -> bool {
@@ -190,13 +207,13 @@ pub fn Session.warp_in_place(mut s: Session, ix: u64) {
     if c.warp > 0.0 || !can_pin(c) { return }
     c.warp = std.f32.clamp(s.tempo_at(tick_below(s.ticks_exact(c.start))), WARP_MIN, WARP_MAX)
     let (from, to) = (s.ticks_exact(c.start), s.ticks_exact(c.end()))
-    let marks = [m.at.to_f64() for m in s.tempos if m.at.to_f64() > from && m.at.to_f64() < to]
+    let marks = s.tempo_turns(from, to)
     if !marks.is_empty() { marks.push(to) }
     for m in marks {
         let at = std.f64.round(recorded_at(c, std.f64.round(frames_over(s.bpm, s.tempos.view_of(), m)).to_u64())).to_u64()
         let n = c.pins.len()
         if c.pins.is_empty() { c.pins.push(Pin { at: std.f64.round(recorded_at(c, c.start)).to_u64(), tick: from }); n = 1 }
-        if at > c.pins[n - 1].at + PIN_APART && m > c.pins[n - 1].tick { c.pins.push(Pin { at, tick: m }) }
+        if at > c.pins[n - 1].at + PIN_APART && m > c.pins[n - 1].tick && n < MAX_PINS { c.pins.push(Pin { at, tick: m }) }
     }
     s.clips[ix] = c
 }

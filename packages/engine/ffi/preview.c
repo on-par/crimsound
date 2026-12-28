@@ -46,6 +46,7 @@ static uint32_t frames_to_bar(uint64_t pos, uint32_t n) {
 static void add_voice(float *l, float *r, uint32_t from, uint32_t to, float fall) {
     const Preview *p = voice.now;
     const float want = atomic_load_explicit(&level, memory_order_relaxed);
+    const float glide = share_at(0.004f);
     float out = 1;
     for (uint32_t i = from; i < to; i++) {
         if (voice.at >= p->frames) {
@@ -53,7 +54,7 @@ static void add_voice(float *l, float *r, uint32_t from, uint32_t to, float fall
             voice.at = 0;
         }
         if (out <= 0) return;
-        voice.gain += (want - voice.gain) * 0.004f;
+        voice.gain += (want - voice.gain) * glide;
         l[i] += p->stereo[2 * voice.at] * voice.gain * out;
         r[i] += p->stereo[2 * voice.at + 1] * voice.gain * out;
         voice.at++;

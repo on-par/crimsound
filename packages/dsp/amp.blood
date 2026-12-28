@@ -90,6 +90,13 @@ priv struct AmpFilters {
     tone_a: [f64; 3] = [0.0f64; 3]
     presence: Coefs = Coefs {}
     cab: [Coefs; 7] = [Coefs {}; 7]
+    /// What does not change with the settings, but with the rate: the pedal's lows, the bright switch and the transformer, then how
+    /// the supply gives way and recovers, and how the pick is followed up and down.
+    thin: f32 = 0.0
+    edge: f32 = 0.0
+    end: f32 = 0.0
+    load: [f32; 2] = [0.0f32; 2]
+    pick: [f32; 2] = [0.0f32; 2]
 }
 
 /// Gains that move with every frame: the pedal, the stages, the power stage, the level, the cabinet's share and the spring.
@@ -120,7 +127,7 @@ pub struct AmpState {
 
 /// What distorts runs at so many times the rate.
 priv const FAST: f32 = 4.0
-/// Settings move once per this many frames, and arrive after so many steps.
+/// Settings move once per this many frames at 48 kHz, and arrive after so many steps.
 priv const AMP_STEP: u64 = 32
 priv const AMP_STEPS: u32 = 300
 /// No more than this goes in: 18 dB over full scale.
@@ -343,7 +350,7 @@ priv fn AmpSet.nearer(a: AmpSet, b: AmpSet) -> AmpSet {
 priv fn pole(hz: f32, rate: f32) -> f32 { 1.0 - std.f32.exp(-std.f32.TAU * hz / (rate * FAST)) }
 
 priv fn AmpSet.filters(a: AmpSet, rate: f32) -> AmpFilters {
-    let f = AmpFilters { pedal_high: pole(a.drive_hz, rate), tight: pole(a.tight_hz, rate), presence: coefs(.HighShelf, 2800.0 / 4.0, a.presence_db, 0.6, rate) }
+    let f = AmpFilters { pedal_high: pole(a.drive_hz, rate), tight: pole(a.tight_hz, rate), presence: coefs(.HighShelf, 2800.0 / 4.0, a.presence_db, 0.6, rate), thin: share_at(0.0233, rate), edge: share_at(0.0482, rate), end: share_at(0.29, rate), load: [share_at(0.004, rate), share_at(0.0003, rate)], pick: [share_at(0.02, rate), share_at(0.00038, rate)] }
     for i in 0..3u64 {
         f.low[i] = pole(a.stages[i].low_hz, rate)
         f.high[i] = pole(a.stages[i].high_hz, rate)
@@ -384,27 +391,27 @@ priv fn AmpSet.gains(a: AmpSet) -> AmpGains { AmpGains { drive: a.drive, bright:
 
 /// Moves the gains by a frame.
 @inline
-priv fn AmpGains.ease(mut g: AmpGains, a: AmpSet) {
-    g.drive += (a.drive - g.drive) * 0.02
-    g.bright += (a.bright - g.bright) * 0.02
-    for i in 0..3u64 { g.stages[i] += (a.stages[i].gain - g.stages[i]) * 0.02 }
-    g.power += (a.power - g.power) * 0.02
-    g.level += (a.level - g.level) * 0.02
-    g.cab += (a.cab.share - g.cab) * 0.02
-    g.spring += (a.spring - g.spring) * 0.02
+priv fn AmpGains.ease(mut g: AmpGains, a: AmpSet, ease: f32) {
+    g.drive += (a.drive - g.drive) * ease
+    g.bright += (a.bright - g.bright) * ease
+    for i in 0..3u64 { g.stages[i] += (a.stages[i].gain - g.stages[i]) * ease }
+    g.power += (a.power - g.power) * ease
+    g.level += (a.level - g.level) * ease
+    g.cab += (a.cab.share - g.cab) * ease
+    g.spring += (a.spring - g.spring) * ease
 }
 
 /// One sample at four times the rate, from the pedal's input to the output transformer.
 @inline
 priv fn AmpSide.play(mut s: AmpSide, f: AmpFilters, g: AmpGains, stages: [TubeStage; 3], power: f32, input: f32) -> f32 {
     // The pedal adds what it clips to what it gets, without the lows, and takes the edge off both.
-    s.pedal_low += (input - s.pedal_low) * 0.0233
+    s.pedal_low += (input - s.pedal_low) * f.thin
     let clipped = s.pedal.bend((input - s.pedal_low) * g.drive) * 0.45
     s.pedal_high += (input + clipped - s.pedal_high) * f.pedal_high
     let x = if g.drive > 0.000001 { s.pedal_high } else { input }
     s.tight += (x - s.tight) * f.tight
     x -= s.tight
-    s.bright += (x - s.bright) * 0.0482
+    s.bright += (x - s.bright) * f.edge
     x += (x - s.bright) * g.bright
     for i in 0..3u64 {
         let y = s.tubes[i].bend(x * g.stages[i] + stages[i].bias) - f.rest[i]
@@ -422,7 +429,7 @@ priv fn AmpSide.play(mut s: AmpSide, f: AmpFilters, g: AmpGains, stages: [TubeSt
         }
     }
     let y = s.power.bend(filter(mut s.presence, f.presence, x) * power)
-    s.end += (y - s.end) * 0.29
+    s.end += (y - s.end) * f.end
     s.end
 }
 
@@ -439,7 +446,7 @@ priv fn AmpSide.run(mut s: AmpSide, f: AmpFilters, g: AmpGains, now: AmpSet, inp
     let w2 = s.play(f, g, now.stages, power, b0)
     let w3 = s.play(f, g, now.stages, power, b1)
     let heavy = w3.abs()
-    s.load += (heavy - s.load) * if heavy > s.load { 0.004 } else { 0.0003 }
+    s.load += (heavy - s.load) * if heavy > s.load { f.load[0] } else { f.load[1] }
     let (c1, c0) = halves_short(mut s.down2, w1, w0)
     let (d1, d0) = halves_short(mut s.down2, w3, w2)
     let (e1, e0) = halves_wide(mut s.down, (d0 + d1) * 0.5, (c0 + c1) * 0.5)
@@ -449,7 +456,7 @@ priv fn AmpSide.run(mut s: AmpSide, f: AmpFilters, g: AmpGains, now: AmpSet, inp
     // Follow the dry pick (1 ms attack, 55 ms release), even while switching voices.
     // Restore some of its dynamics after clipping. The floor lets quiet tails through.
     let pick = input.abs()
-    s.envelope += (pick - s.envelope) * if pick > s.envelope { 0.02 } else { 0.00038 }
+    s.envelope += (pick - s.envelope) * if pick > s.envelope { f.pick[0] } else { f.pick[1] }
     let touch = 1.0 - now.touch * 0.026 / (s.envelope + 0.026)
     (x + (y - x) * g.cab) * g.level * touch
 }
@@ -472,9 +479,10 @@ pub fn run_amp(mut s: AmpState, p: AmpParams, rate: f32, mut space: [f32], mut l
         loudest = std.f32.max(loudest, std.f32.max(l[i].abs(), r[i].abs()))
         twins = twins && l[i] == r[i]
     }
+    let rest = frames_at(AMP_REST.to_u64(), rate).to_u32()
     // Nothing goes in and nothing has come out for a while: it rests until something does.
     let hushed = loudest < AMP_HUSH
-    if hushed && s.warm && s.quiet >= AMP_REST { s = AmpState { mix: if p.on { 1.0 } else { 0.0 } } }
+    if hushed && s.warm && s.quiet >= rest { s = AmpState { mix: if p.on { 1.0 } else { 0.0 } } }
     if hushed && !s.warm && s.mix == (if p.on { 1.0 } else { 0.0 }) { return }
     let want = p.parts()
     if !s.warm {
@@ -493,22 +501,25 @@ pub fn run_amp(mut s: AmpState, p: AmpParams, rate: f32, mut space: [f32], mut l
         s.right = s.left
     }
     let on = if p.on { 1.0 } else { 0.0 }
-    let springs = space.len() >= SPACE_LEN
+    let springs = space.len() >= space_len(rate)
+    let coils = spring_set(rate)
+    let step = frames_at(AMP_STEP, rate)
+    let (ease, fade) = (share_at(0.02, rate), share_at(EASE, rate))
     let most: f32 = 0.0
     let differ: f32 = 0.0
     for i in 0..l.len() {
-        if i % AMP_STEP == 0 && s.moving > 0 {
+        if i % step == 0 && s.moving > 0 {
             s.moving -= 1
             s.now = if s.moving == 0 { s.want } else { s.now.nearer(s.want) }
             s.filters = s.now.filters(rate)
         }
-        s.gains.ease(s.now)
-        s.mix = approach(s.mix, on, EASE, 0.0001)
+        s.gains.ease(s.now, ease)
+        s.mix = approach(s.mix, on, fade, 0.0001)
         let x = s.left.run(s.filters, s.gains, s.now, amp_input(l[i]))
         let y = if s.apart { s.right.run(s.filters, s.gains, s.now, amp_input(r[i])) } else { x }
         differ = std.f32.max(differ, (x - y).abs())
         if springs && (s.want.spring > 0.0 || s.spring.at > 0) {
-            let wet = s.spring.shake(mut space, (x + y) * 0.5) * s.gains.spring
+            let wet = s.spring.shake(mut space, coils, (x + y) * 0.5) * s.gains.spring
             x += wet
             y += wet
         }
@@ -517,9 +528,9 @@ pub fn run_amp(mut s: AmpState, p: AmpParams, rate: f32, mut space: [f32], mut l
         r[i] = std.f32.lerp(r[i], y, s.mix)
     }
     if s.spring.at > 0 && s.want.spring == 0.0 && s.gains.spring < 0.000001 { s.spring = SpringState {} }
-    s.quiet = if most < AMP_QUIET { std.num.min(s.quiet + l.len().to_u32(), AMP_REST) } else { 0 }
-    s.alike = if twins && differ < 0.000003 { std.num.min(s.alike + l.len().to_u32(), AMP_REST) } else { 0 }
-    if s.alike >= AMP_REST { s.apart = false }
+    s.quiet = if most < AMP_QUIET { std.num.min(s.quiet + l.len().to_u32(), rest) } else { 0 }
+    s.alike = if twins && differ < 0.000003 { std.num.min(s.alike + l.len().to_u32(), rest) } else { 0 }
+    if s.alike >= rest { s.apart = false }
 }
 
 /// What is no number stays none: whoever calls this looks for it.
@@ -543,28 +554,45 @@ priv const SPRING_BACK: [u64; 2] = [1531, 1907]
 priv const SPRING_SPREAD: f32 = 0.6
 priv const SPRING_KEEP: [f32; 2] = [0.92, 0.9]
 
-priv fn SpringState.shake(mut s: SpringState, mut space: [f32], input: f32) -> f32 {
-    s.low += (input - s.low) * 0.035
-    s.high += (input - s.low - s.high) * 0.42
+/// What of it depends on the rate. The lines are `by` times as long.
+@derive(Copy)
+priv struct SpringSet { by: u64, steps: [[u64; 40]; 2], back: [u64; 2], low: f32, high: f32, loss: f32, out: f32 }
+
+priv fn spring_set(rate: f32) -> SpringSet {
+    let steps: [[u64; 40]; 2] = [[0u64; 40]; 2]
+    for k in 0..2u64 { for i in 0..SPRING_COILS { steps[k][i] = stretch_at(SPRING_STEPS[k], i, rate) } }
+    SpringSet {
+        by: room_at(rate)
+        steps
+        back: [frames_at(SPRING_BACK[0], rate), frames_at(SPRING_BACK[1], rate)]
+        low: share_at(0.035, rate), high: share_at(0.42, rate), loss: share_at(0.7, rate), out: share_at(0.4, rate)
+    }
+}
+
+priv fn SpringState.shake(mut s: SpringState, mut space: [f32], set: SpringSet, input: f32) -> f32 {
+    let (span, long, short) = (SPRING_SPAN * set.by, SPRING_LINE * set.by, SPRING_COIL * set.by)
+    s.low += (input - s.low) * set.low
+    s.high += (input - s.low - s.high) * set.high
     let sum: f32 = 0.0
     for k in 0..2u64 {
-        let base = SPRING_AT + k * SPRING_SPAN
-        let y = if SPRING_BACK[k] > s.at { 0.0 } else { space[base + ((s.at - SPRING_BACK[k]) & (SPRING_LINE - 1))] }
-        s.loss[k] += (y - s.loss[k]) * 0.7
+        let base = SPRING_AT * set.by + k * span
+        let y = if set.back[k] > s.at { 0.0 } else { space[base + ((s.at - set.back[k]) & (long - 1))] }
+        s.loss[k] += (y - s.loss[k]) * set.loss
         let x = s.high - s.loss[k] * SPRING_KEEP[k]
-        let coil = base + SPRING_LINE
-        for _ in 0..SPRING_COILS {
-            let old = if SPRING_STEPS[k] > s.at { 0.0 } else { space[coil + ((s.at - SPRING_STEPS[k]) & (SPRING_COIL - 1))] }
+        let coil = base + long
+        for i in 0..SPRING_COILS {
+            let step = set.steps[k][i]
+            let old = if step > s.at { 0.0 } else { space[coil + ((s.at - step) & (short - 1))] }
             let held = x - SPRING_SPREAD * old
-            space[coil + (s.at & (SPRING_COIL - 1))] = held
+            space[coil + (s.at & (short - 1))] = held
             x = SPRING_SPREAD * held + old
-            coil += SPRING_COIL
+            coil += short
         }
-        space[base + (s.at & (SPRING_LINE - 1))] = x
+        space[base + (s.at & (long - 1))] = x
         sum += y
     }
     s.at += 1
-    s.out += (sum - s.out) * 0.4
-    s.out2 += (s.out - s.out2) * 0.4
+    s.out += (sum - s.out) * set.out
+    s.out2 += (s.out - s.out2) * set.out
     s.out2 * 0.4
 }

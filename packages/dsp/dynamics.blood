@@ -7,7 +7,7 @@ namespace daw
 /// How far below the threshold a gate that is open lets the sound fall before it begins to close, in dB. Without that it
 /// would flutter on a sound that lies at its threshold.
 priv const GATE_SLACK: f32 = 4.0
-/// The share of its level that the detector keeps per frame, so that it does not fall between the two halves of a low
+/// The share of its level that the detector keeps per frame at 48 kHz, so that it does not fall between the two halves of a low
 /// note's wave: about 20 ms.
 priv const GATE_FALL: f32 = 0.999
 
@@ -27,10 +27,11 @@ priv fn run_gate(mut s: GateState, p: GateParams, side_hz: f32, rate: f32, key: 
     let attack = glide(p.attack_ms, rate)
     let release = glide(p.release_ms, rate)
     let hold = (p.hold_ms * rate / 1000.0).to_u32()
+    let fall = keep_at(GATE_FALL, rate)
     let c = s.side.begin(side_hz, rate)
     let most: f32 = 0.0
     for i in 0..l.len() {
-        s.level = std.f32.max(s.side.level(c, key, l, r, i), s.level * GATE_FALL)
+        s.level = std.f32.max(s.side.level(c, key, l, r, i), s.level * fall)
         if s.level > opens || !p.on {
             s.closed = false
             s.held = 0
@@ -75,10 +76,12 @@ priv fn run_ess(mut s: EssState, p: EssParams, rate: f32, mut l: [f32], mut r: [
     let attack = glide(ESS_ATTACK_MS, rate)
     let release = glide(ESS_RELEASE_MS, rate)
     let c = coefs(.HighPass, s.hz, 0.0, 0.70710678, rate)
+    let ease = share_at(0.002, rate)
+    let step = frames_at(EQ_STEP, rate)
     let listens = if p.on && p.listen { 1.0f32 } else { 0.0 }
     let most: f32 = 0.0
     for i in 0..l.len() {
-        if i % EQ_STEP == 0 && s.hz != p.hz {
+        if i % step == 0 && s.hz != p.hz {
             s.hz = toward(s.hz, p.hz, p.hz * 0.0005)
             c = coefs(.HighPass, s.hz, 0.0, 0.70710678, rate)
         }
@@ -90,7 +93,7 @@ priv fn run_ess(mut s: EssState, p: EssParams, rate: f32, mut l: [f32], mut r: [
         s.reduction += (s.held - s.reduction) * attack
         // A tail too small to hear ends, so that what follows is untouched.
         if s.held < 0.0001 && s.reduction < 0.0001 { s.held = 0.0; s.reduction = 0.0 }
-        s.heard = approach(s.heard, listens, 0.002, 0.0001)
+        s.heard = approach(s.heard, listens, ease, 0.0001)
         most = std.f32.max(most, s.reduction)
         let half = std.f32.exp(-0.5 * s.reduction * LN_PER_DB)
         let (off_l, off_r) = (a * (1.0 - half * half) + mid_l * (1.0 - half), b * (1.0 - half * half) + mid_r * (1.0 - half))

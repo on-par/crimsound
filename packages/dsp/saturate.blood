@@ -16,7 +16,7 @@ priv const SAT_DB: f32 = 36.0
 priv const SAT_BIAS: f32 = 0.45
 /// So little that no level is made of it: -100 dB.
 priv const SAT_HUSH: f32 = 0.0000000001
-/// Settings move by this share of the way per frame.
+/// Settings move by this share of the way per frame at 48 kHz.
 priv const SAT_EASE: f32 = 0.002
 /// How slowly the levels are followed that keep it as loud as it was: about 100 ms.
 priv const SAT_FOLLOW: f32 = 0.0002
@@ -112,22 +112,24 @@ priv fn run_sat(mut s: SatState, p: SatParams, rate: f32, mut l: [f32], mut r: [
     if !s.warm { s = SatState { warm: true, kind: p.kind, drive: p.drive, tone: p.tone, mix: p.mix, level: 1.0, ..SatState {} } }
     let share = if on && s.kind == p.kind { 1.0f32 } else { 0.0 }
     let set = s.settings(rate)
+    let step = frames_at(EQ_STEP, rate)
+    let (ease, follow, level) = (share_at(SAT_EASE, rate), share_at(SAT_FOLLOW, rate), share_at(0.05, rate))
     for i in 0..l.len() {
-        if i % EQ_STEP == 0 {
+        if i % step == 0 {
             if s.drive != p.drive || s.tone != p.tone {
                 s.drive = toward(s.drive, p.drive, 0.0005)
                 s.tone = toward(s.tone, p.tone, 0.0005)
                 set = s.settings(rate)
             }
         }
-        s.mix = approach(s.mix, p.mix, SAT_EASE, 0.0001)
-        s.share = approach(s.share, share, SAT_EASE, 0.001)
+        s.mix = approach(s.mix, p.mix, ease, 0.0001)
+        s.share = approach(s.share, share, ease, 0.001)
         let (x, before, after) = s.l.run(s.kind, set, s.level, s.mix, amp_input(l[i]))
         let (y, before_r, after_r) = s.r.run(s.kind, set, s.level, s.mix, amp_input(r[i]))
-        s.before += (before + before_r - s.before) * SAT_FOLLOW
-        s.after += (after + after_r - s.after) * SAT_FOLLOW
+        s.before += (before + before_r - s.before) * follow
+        s.after += (after + after_r - s.after) * follow
         // As long as nothing was heard both are 0, and it is as loud as it is.
-        s.level += (std.f32.sqrt((s.before + SAT_HUSH) / (s.after + SAT_HUSH)) - s.level) * 0.05
+        s.level += (std.f32.sqrt((s.before + SAT_HUSH) / (s.after + SAT_HUSH)) - s.level) * level
         l[i] = std.f32.lerp(l[i], x, s.share)
         r[i] = std.f32.lerp(r[i], y, s.share)
     }

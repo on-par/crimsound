@@ -6,13 +6,13 @@
 // it depends on where the blocks of the two happen to lie, which wanders when their clocks differ.
 #include "mac_input.h"
 
-#define SPARE 48.0         // frames of input to be left at the tightest moment, twice as many after each gap
+#define SPARE 48.0         // at any rate: frames of input to be left at the tightest moment, twice as many after each gap
 #define MOST_SPARE 1536.0
 #define WATCH 0.2          // seconds
 #define MOST_BEND 0.003    // of the speed, a twentieth of a semitone
 #define JUMP 0.01          // seconds the output may be off before the time is found anew
 #define STALLED 0.1        // seconds without input after which its time stamps say nothing
-#define FADE 256
+#define FADE (float)frames_at(256)
 
 static const Input *source;
 static bool running;

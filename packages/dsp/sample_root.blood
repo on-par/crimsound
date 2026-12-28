@@ -1,8 +1,8 @@
 /// The key a sound was recorded at, found by listening. Not for the audio thread.
 namespace daw
 
-/// How much of a sound is listened to: two seconds, which is past the attack of anything with a pitch.
-pub const ROOT_FRAMES: u64 = 96_000
+/// How much of a sound is listened to, in frames: two seconds, which is past the attack of anything with a pitch.
+pub fn root_frames(rate: f32) -> u64 { frames_at(96_000, rate) }
 priv const LISTEN: u64 = 256
 
 /// The key of a sound, with cents behind the point, or nothing if it has no pitch. `sound` is one channel.
@@ -10,7 +10,7 @@ pub fn find_root(sound: [f32], rate: f32) -> Option<f32> {
     // The tuner hears from 70 to 1200 Hz. What lies outside that is played to it two octaves lower or higher. The highest come
     // first, as it would take a multiple of their period for the period.
     let low: Vec<f32> = []
-    for i in 0..std.num.min(sound.len(), ROOT_FRAMES / 4) {
+    for i in 0..std.num.min(sound.len(), root_frames(rate) / 4) {
         let next = if i + 1 < sound.len() { sound[i + 1] } else { 0.0 }
         for k in 0..4u32 { low.push(sound[i] + (next - sound[i]) * k.to_f32() * 0.25) }
     }
@@ -24,17 +24,18 @@ pub fn find_root(sound: [f32], rate: f32) -> Option<f32> {
 /// The pitch that is heard most often, if it is heard for a good part of the time that there is sound.
 priv fn heard_root(sound: [f32], rate: f32) -> Option<f32> {
     let s = TuneState {}
-    let line = Vec.filled<f32>(TUNE_LEN, 0.0)
+    let line = Vec.filled<f32>(TUNE_LEN * room_at(rate), 0.0)
+    let listen = LISTEN * room_at(rate)
     let loudest: f32 = 0.0
     for x in sound { loudest = std.f32.max(loudest, x.abs()) }
     if !(loudest > 0.0001) || !std.f32.is_finite(loudest) { return .None }
-    let block = Vec.filled<f32>(LISTEN, 0.0)
+    let block = Vec.filled<f32>(listen, 0.0)
     let heard: Vec<f32> = []
     let sounding: u64 = 0
-    for n in 0..std.num.min(sound.len(), ROOT_FRAMES) / LISTEN {
+    for n in 0..std.num.min(sound.len(), root_frames(rate)) / listen {
         let peak: f32 = 0.0
-        for i in 0..LISTEN { block[i] = sound[n * LISTEN + i] / loudest * 0.5; peak = std.f32.max(peak, block[i].abs()) }
-        pitch_tap(mut s, mut line, block, block)
+        for i in 0..listen { block[i] = sound[n * listen + i] / loudest * 0.5; peak = std.f32.max(peak, block[i].abs()) }
+        pitch_tap(mut s, mut line, rate, block, block)
         if peak < 0.02 { continue }
         sounding += 1
         let p = pitch_heard(s, line, rate)

@@ -46,7 +46,7 @@ typedef struct {
 static Bus buses[DAW_BUSES];
 static Meter meters[DAW_BUSES];
 static uint32_t param_words;
-static uint64_t space_len, strip_bytes;
+static uint64_t strip_bytes;
 static void *nobodys; // rack state for `buses_greet`
 static _Atomic bool hush;
 // What is listened to in this chunk, before a bus's fader and after it.
@@ -89,7 +89,7 @@ void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t f
 
 // Gains reach a new target within a stretch of frames, but no faster than over `least`. That is RAMP
 // for controls. Automation comes in stretches of its own and is exact at the end of each: AT_ONCE.
-#define RAMP 64
+#define RAMP frames_at(64)
 #define AT_ONCE 1
 
 static float ramp_step(float *cur, float target, uint32_t n, uint32_t least) {
@@ -172,7 +172,7 @@ static void run_rack(const Plan *plan, uint32_t bus, const Clock *c, const Autos
             float value = daw_auto_value(DAW_AUTO_FX, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
             memcpy(&params[lane->param], &value, sizeof value);
         }
-        float reduction = daw_dsp_strip(b->state, params, engine_rate(), (float)now->tempo, space, space ? space_len : 0, l + from, to - from, r + from, to - from, seen ? heard : NULL, seen ? 2 * (to - from) : 0,
+        float reduction = daw_dsp_strip(b->state, params, engine_rate(), (float)now->tempo, space, space ? daw_dsp_space(engine_rate()) : 0, l + from, to - from, r + from, to - from, seen ? heard : NULL, seen ? 2 * (to - from) : 0,
                                        comp ? comp + 2 * from : NULL, comp ? 2 * (to - from) : 0, gate_key ? gate_key + 2 * from : NULL, gate_key ? 2 * (to - from) : 0);
         if (seen) scope_add(heard, heard + (to - from), to - from);
         if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
@@ -271,7 +271,7 @@ uint32_t buses_latency(uint32_t bus) {
     if (!atomic_load(&buses[bus].space)) return 0;
     uint32_t params[MAX_PARAM_WORDS];
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(buses[bus].params[i]);
-    return daw_dsp_latency(params);
+    return daw_dsp_latency(params, engine_rate());
 }
 
 uint32_t buses_through(uint32_t track) {
@@ -535,13 +535,12 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     if (click && now.rolling) engine_add_click(now.pos, fmaxf(master->cur_l, master->cur_r), mix_l, mix_r, n);
 }
 
-int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats) {
+int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes) {
     if (params_bytes > sizeof buses[0].params || params_bytes % 4 != 0) {
         daw_log("error", "buses.init", DAW_ERR_LIMIT, "rack settings do not fit MAX_PARAM_WORDS");
         return DAW_ERR_LIMIT;
     }
     param_words = (uint32_t)(params_bytes / 4);
-    space_len = space_floats;
     strip_bytes = state_bytes;
     nobodys = alloc_touched(state_bytes); // without it that happens a little later, no more
     for (int i = 0; i < DAW_BUSES; i++) {
@@ -563,6 +562,15 @@ void buses_free(void) {
         free(buses[i].state);
         buses[i].state = NULL;
         free(atomic_exchange(&buses[i].space, NULL));
+    }
+}
+
+void buses_respace(void) {
+    for (uint32_t b = 0; b < DAW_BUSES; b++) {
+        float *old = atomic_exchange(&buses[b].space, NULL);
+        if (!old) continue;
+        free(old);
+        daw_audio_prepare_space(b); // says so if there is no memory, and then the rack goes without
     }
 }
 
@@ -629,7 +637,7 @@ void daw_audio_set_fx(uint32_t bus, const void *params) {
 int32_t daw_audio_prepare_space(uint32_t bus) {
     if (!valid("fx.space", bus, DAW_BUSES)) return DAW_ERR_LIMIT;
     if (atomic_load(&buses[bus].space)) return 0;
-    float *fresh = alloc_touched(space_len * sizeof(float));
+    float *fresh = alloc_touched(daw_dsp_space(engine_rate()) * sizeof(float));
     if (!fresh) {
         daw_log("error", "fx.space", DAW_ERR_NO_MEMORY, "no room for the lines of the tuning, modulation, delay and reverb");
         return DAW_ERR_NO_MEMORY;

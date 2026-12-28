@@ -1,0 +1,221 @@
+/// The same music at other sample rates than 48 kHz: it lasts as long, sounds as high, and every setting does as much.
+namespace daw
+
+priv const OTHER_RATES: [f64; 3] = [44100.0, 88200.0, 96000.0]
+
+priv fn at_second(s: f64, rate: f64) -> u64 { std.f64.round(s * rate).to_u64() }
+
+/// What a rack makes of a sound that `play` gives by the second, on both sides, in blocks as the engine has them.
+priv fn rack_at(rate: f64, fx: FxParams, seconds: f64, play: |f64| -> f64) -> (Vec<f32>, Vec<f32>) {
+    let n = at_second(seconds, rate)
+    let l = [play(i.to_f64() / rate).to_f32() for i in 0..n]
+    let r = l.clone()
+    let space = Vec.filled<f32>(space_len(rate.to_f32()), 0.0)
+    let st = StripDsp {}
+    let unseen: Vec<f32> = []
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + 512, n)
+        assert std.f32.is_finite(dsp_strip(mut st, fx.at_tempo(120.0), rate.to_f32(), mut space, mut l[at..end], mut r[at..end], mut unseen))
+        at = end
+    }
+    (l, r)
+}
+
+/// How loud a stretch is, in dB, and how strong a frequency is in it.
+priv fn stretch_db(x: Vec<f32>, rate: f64, from: f64, to: f64) -> f64 {
+    let sum: f64 = 0.0
+    let (a, z) = (at_second(from, rate), at_second(to, rate))
+    for i in a..z { sum += x[i].to_f64() * x[i].to_f64() }
+    db_of(std.f64.sqrt(sum / (z - a).to_f64()))
+}
+
+priv fn partial_db(x: Vec<f32>, rate: f64, hz: f64, from: f64, to: f64) -> f64 {
+    let (re, im): (f64, f64) = (0.0, 0.0)
+    let (a, z) = (at_second(from, rate), at_second(to, rate))
+    for i in a..z {
+        let t = (i - a).to_f64() / (z - a).to_f64()
+        // A window, so that what does not go into the stretch a whole number of times stays in its place.
+        let y = x[i].to_f64() * (0.5 - 0.5 * std.f64.cos(std.f64.TAU * t))
+        let turn = std.f64.TAU * hz * i.to_f64() / rate
+        re += y * std.f64.cos(turn)
+        im += y * std.f64.sin(turn)
+    }
+    db_of(4.0 * std.f64.sqrt(re * re + im * im) / (z - a).to_f64())
+}
+
+/// Four strokes a second of a chord that reaches from a bass to 7 kHz, each louder than the last, then rest.
+priv fn strokes(t: f64) -> f64 {
+    if t < 0.5 || t >= 1.5 { return 0.0 }
+    let since = t - 0.5
+    let k = std.f64.floor(since * 4.0)
+    let u = since - k / 4.0
+    let up = std.num.min(u * 500.0, 1.0)
+    let x: f64 = 0.0
+    for hz in [110.0f64, 440.0, 1330.0, 3100.0, 7100.0] { x += std.f64.sin(std.f64.TAU * hz * u) / (1.0 + hz / 1500.0) }
+    x * up * std.f64.exp(-8.0 * u) * 0.04 * (k + 1.0)
+}
+
+/// Four clicks a second, which have something of everything up to 8 kHz. What rings on by itself, as a spring does, does so at
+/// frequencies that move a little with the rate, and a chord may meet one or miss it. None is at the edge of a tenth of a second.
+priv fn clicks_at(t: f64) -> f64 {
+    if t < 0.4 || t >= 1.4 { return 0.0 }
+    let u = (t - 0.53 - std.f64.round((t - 0.53) * 4.0) / 4.0) / 0.00006
+    if u.abs() > 10.0 { 0.0 } else { u * std.f64.exp(-0.5 * u * u) * 0.5 }
+}
+
+/// The most by which any tenth of a second is louder or softer than at 48 kHz, in dB, where there is something to hear.
+priv fn apart(fx: FxParams, rate: f64, floor: f64, play: |f64| -> f64) -> f64 {
+    let (l, r) = rack_at(48000.0, fx, 2.0, play)
+    let (a, b) = rack_at(rate, fx, 2.0, play)
+    let most: f64 = 0.0
+    for i in 4..20u64 {
+        let (from, to) = (i.to_f64() / 10.0, (i + 1).to_f64() / 10.0)
+        for (x, y) in [(l.clone(), a.clone()), (r.clone(), b.clone())] {
+            let was = stretch_db(x, 48000.0, from, to)
+            if was > floor { most = std.num.max(most, (stretch_db(y, rate, from, to) - was).abs()) }
+        }
+    }
+    most
+}
+
+priv fn units_named() -> Vec<(str, FxParams)> {
+    let none = FxParams {}
+    let all: Vec<(str, FxParams)> = [
+        ("eq", FxParams { eq: EqParams { on: true, low_db: 6.0, mid_db: -5.0, high_db: 4.0, ..EqParams {} }, cut: CutParams { slope: 2, ..CutParams {} }, ..none })
+        ("gate", FxParams { gate: GateParams { on: true, threshold_db: -30.0, range_db: 30.0, hold_ms: 20.0, release_ms: 60.0, ..GateParams {} }, ..none })
+        ("ess", FxParams { ess: EssParams { on: true, threshold_db: -40.0, ..EssParams {} }, ..none })
+        ("comp", FxParams { comp: CompParams { on: true, threshold_db: -30.0, ratio: 6.0, makeup_db: 6.0, ..CompParams {} }, ..none })
+        ("multi", FxParams { multi: MultiParams { on: true, low: BandParams { gain_db: 3.0, ..BandParams {} }, high: BandParams { threshold_db: -50.0, ratio: 5.0, gain_db: -2.0 }, ..MultiParams {} }, ..none })
+        ("stereo", FxParams { stereo: StereoParams { on: true, width: 1.5, mono_hz: 150.0 }, ..none })
+        ("delay", FxParams { delay: DelayParams { on: true, time_ms: 130.0, feedback: 0.5, ..DelayParams {} }, echo: EchoParams { split: true, right_ms: 210.0, ..EchoParams {} }, ..none })
+    ]
+    for kind in 0..SATS { all.push(("sat$kind", FxParams { sat: SatParams { on: true, kind, drive: 0.6, tone: 0.7, ..SatParams {} }, ..none })) }
+    for kind in 0..MODS { all.push(("mod$kind", FxParams { mod: ModParams { on: true, kind, depth: 0.6, feedback: 0.3, rate_hz: 1.0, ..ModParams {} }, ..none })) }
+    for voice in 0..5u32 { all.push(("amp$voice", FxParams { amp: AmpParams { on: true, voice, cab: voice, drive: 0.3, gain: 0.6, spring: 0.4, ..AmpParams {} }, ..none })) }
+    for kind in 0..REVERBS { all.push(("reverb$kind", FxParams { reverb: ReverbParams { on: true, mix: 0.5, ..ReverbParams {} }, room: RoomParams { kind, decay_s: 2.0, pre_ms: 30.0 }, ..none })) }
+    all
+}
+
+
+priv fn note_wave(t: f64, note: f64) -> f64 {
+    let turn = std.f64.TAU * 440.0 * std.f64.pow(2.0, (note - 69.0) / 12.0) * t
+    let x: f64 = 0.0
+    for k in 1..9u64 { x += std.f64.sin(turn * k.to_f64()) / k.to_f64() }
+    x * 0.2
+}
+
+test "at 48 kHz nothing is converted" {
+    for k in [0.0f32, 0.0003, 0.02, 0.42, 1.0] { assert share_at(k, 48000.0) == k && keep_at(k, 48000.0) == k }
+    for n in [1u64, 32, 1531, 96000] { assert frames_at(n, 48000.0) == n && stretch_at(n, 7, 48000.0) == n }
+    assert room_at(48000.0) == 1 && room_at(44100.0) == 1 && room_at(88200.0) == 2 && room_at(96000.0) == 2
+    // A second of a glide goes as far at any rate.
+    for rate in OTHER_RATES {
+        let left = std.f64.pow(1.0 - share_at(0.0003, rate.to_f32()).to_f64(), rate / 100.0)
+        assert (left / std.f64.pow(1.0 - 0.0003, 480.0) - 1.0).abs() < 0.002
+        let row: u64 = 0
+        for i in 0..40u64 { row += stretch_at(6, i, rate.to_f32()) }
+        assert row == frames_at(240, rate.to_f32())
+    }
+}
+
+test "every effect but the amp and the reverb does the same to a chord at every rate, to a quarter of a dB" {
+    for (name, fx) in units_named() {
+        if name.starts_with("amp") || name.starts_with("reverb") { continue }
+        for rate in OTHER_RATES { let d = apart(fx, rate, -60.0, strokes); assert d < 0.25 }
+    }
+}
+
+test "an amp and its springs sound the same at every rate, to three quarters of a dB" {
+    for (name, fx) in units_named() {
+        if !name.starts_with("amp") { continue }
+        for rate in OTHER_RATES { let d = apart(fx, rate, -70.0, clicks_at); assert d < 0.75 }
+    }
+}
+
+test "a reverb of every kind is as loud and rings as long at every rate, to two thirds of a dB" {
+    for (name, fx) in units_named() {
+        if !name.starts_with("reverb") { continue }
+        for rate in OTHER_RATES { let d = apart(fx, rate, -70.0, clicks_at); assert d < 0.67 }
+    }
+}
+
+test "an echo comes at its time, and a filter is where it is drawn" {
+    for rate in OTHER_RATES {
+        let echo = FxParams { delay: DelayParams { on: true, time_ms: 250.0, feedback: 0.0, mix: 1.0, filter_hz: 20000.0 }, ..FxParams {} }
+        let (x, _) = rack_at(rate, echo, 1.5, |t| if t >= 1.0 && t < 1.0005 { 0.5 } else { 0.0 })
+        let first = x.len()
+        for i in at_second(1.1, rate)..x.len() { if first == x.len() && x[i].abs() > 0.05 { first = i } }
+        assert (first.to_f64() / rate - 1.25).abs() < 0.0001
+        let eq = FxParams { eq: EqParams { on: true, low_db: 6.0, mid_db: -9.0, mid_hz: 800.0, high_db: 5.0, ..EqParams {} }, cut: CutParams { slope: 2, hz: 60.0 }, top: TopParams { slope: 1, hz: 9000.0 }, ..FxParams {} }
+        for hz in [40.0f64, 120.0, 800.0, 3000.0, 9000.0, 14000.0] {
+            let (y, _) = rack_at(rate, eq, 0.6, |t| std.f64.sin(std.f64.TAU * hz * t) * 0.1)
+            let heard = partial_db(y, rate, hz, 0.3, 0.6) + 20.0
+            assert (heard - eq.response_db(hz.to_f32(), rate.to_f32()).to_f64()).abs() < 0.1
+            // Towards half the rate the curves of digital filters differ by nature.
+            if hz <= 3000.0 { assert (heard - eq.response_db(hz.to_f32(), 48000.0).to_f64()).abs() < 0.1 }
+        }
+    }
+}
+
+test "the tuning finds and moves a note to within four cents at every rate, and is late by what it says" {
+    for rate in OTHER_RATES {
+        for (sung, wanted) in [(45.35f64, 45.0f64), (57.7, 58.0), (69.4, 69.0), (81.4, 81.0)] {
+            let tuned = FxParams { tune: TuneParams { on: true, speed_ms: 1.0, ..TuneParams {} }, ..FxParams {} }
+            let (y, _) = rack_at(rate, tuned, 1.0, |t| note_wave(t, sung))
+            let .Some(note) = find_root(y[at_second(0.4, rate)..y.len()], rate.to_f32()) else { assert false; continue }
+            assert (note.to_f64() - wanted).abs() < 0.04
+        }
+        let whole = FxParams { tune: TuneParams { on: true, amount: 0.0, ..TuneParams {} }, ..FxParams {} }
+        let (z, _) = rack_at(rate, whole, 0.3, |t| note_wave(t, 57.3))
+        let lag = rack_latency(whole.at_tempo(120.0), rate.to_f32()).to_u64()
+        assert lag.to_f64() / rate < 0.012
+        for i in at_second(0.1, rate)..z.len() { assert z[i] == note_wave((i - lag).to_f64() / rate, 57.3).to_f32() }
+    }
+}
+
+test "the limiter keeps the ceiling, takes as much and looks as far ahead at every rate" {
+    let p = LimiterParams { on: true, drive_db: 9.0, ceiling_db: -1.0, ..LimiterParams {} }
+    let at48: f64 = 0.0
+    for rate in [48000.0f64, 44100.0, 88200.0, 96000.0] {
+        for ms in [1.0f32, 5.0] {
+            let late = limiter_latency(LimiterParams { lookahead_ms: ms, ..p }, rate.to_f32()).to_f64() / rate * 1000.0
+            assert (late - ms.to_f64()).abs() < 0.36
+        }
+        let l = [(strokes(i.to_f64() / rate) * 3.0).to_f32() for i in 0..at_second(1.6, rate)]
+        let r = l.clone()
+        let s = LimiterState {}
+        let at: u64 = 0
+        while at < l.len() {
+            let end = std.num.min(at + 512, l.len())
+            let _ = run_limiter(mut s, p, rate.to_f32(), mut l[at..end], mut r[at..end])
+            at = end
+        }
+        assert peak_of(l, 0) < 0.8913
+        let loud = stretch_db(l, rate, 1.25, 1.45)
+        if rate == 48000.0 { at48 = loud } else { assert (loud - at48).abs() < 0.1 }
+    }
+}
+
+test "loudness and what is told of a mix are the same at every rate" {
+    let found: Vec<SoundReport> = []
+    for rate in [48000.0f64, 44100.0, 88200.0, 96000.0] {
+        let ear = SoundEar {}
+        let tap = LoudnessTap {}
+        let blocks: Vec<SoundBlock> = []
+        let n = at_second(0.1, rate)
+        for block in 0..20u64 {
+            let l = [note_wave((block * n + i).to_f64() / rate, 60.0).to_f32() for i in 0..n]
+            let loud = LoudnessBlock {}
+            assert loudness_tap(mut tap, rate.to_f32(), l.view_of(), l.view_of(), mut loud)
+            sound_tap(mut ear, rate.to_f32(), l.view_of(), l.view_of())
+            let b = SoundBlock {}
+            sound_take(mut ear, rate.to_f32(), loud, mut b)
+            blocks.push(b)
+        }
+        found.push(sound_report(blocks))
+        let (first, now) = (found[0].clone(), found[found.len() - 1].clone())
+        assert (now.integrated - first.integrated).abs() < 0.03 && (now.true_peak - first.true_peak).abs() < 0.05
+        for k in 0..SOUND_BANDS { if first.bands[k] > -40.0 { assert (now.bands[k] - first.bands[k]).abs() < 0.1 } }
+    }
+}

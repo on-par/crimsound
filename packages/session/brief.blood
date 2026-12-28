@@ -1,6 +1,6 @@
 /// What a person has written about a song for whoever helps with it, and locks: a track that only the person's own hand may
 /// change. Whoever changes a song for them, a model's plan or an AI program, tries it on a copy, and this says whether that
-/// copy touches a locked track.
+/// copy touches a locked track, or what is in a locked section.
 namespace daw
 
 /// The longest brief and rule, in bytes, and the most rules.
@@ -43,3 +43,63 @@ pub fn locked_touched(was: Session, next: Session) -> Option<str> {
 }
 
 pub fn lock_said(name: str) -> str { "A lock keeps ${std.json.encode(name.clone())} as it is, and this would change it. Leave that track alone, or say that it is locked." }
+
+/// All that is heard in a section, as if its bars were the only ones: notes, audio, automation and chords. How the tracks are set
+/// is no part of it. With `moved`, only the number of audio clips counts, as in `whole_track`. Nothing if it cannot be told.
+priv fn section_music(s: Session, x: Section, moved: bool) -> Option<str> {
+    let one = s.clone()
+    try {
+        delete_bars(mut one, x.to, MAX_BARS, [])?
+        if x.from > 0 { delete_bars(mut one, 0, x.from, [])? }
+    } catch { BadEdit { .. } => return .None }
+    // What lies behind the section now begins where it ends.
+    let len = s.bar_tick(x.to) - s.bar_tick(x.from)
+    let out = std.json.encode([c.clone() for c in one.chords if c.at < len])
+    let p = project_of(one)
+    for bus in one.buses() {
+        // Tracks and groups are who they are wherever they stand. A track that has nothing here is not told of.
+        let own = ""
+        for l in one.strip(bus).autos {
+            if l.points.is_empty() { continue }
+            own.push(" ${l.target.kind}.${l.target.slot}.${l.target.param}")
+            for q in l.points {
+                if q.at > len { break }
+                own.push(" ${q.at}:${q.value}:${q.curve}")
+                // The first of two there is what the section comes to, the second begins the next.
+                if q.at == len { break }
+            }
+        }
+        if bus < one.tracks.len() {
+            for c in p.clips { if c.track == bus { own.push(if moved { " audio" } else { let one_clip = c.clone(); one_clip.track = 0; one_clip.link = 0; std.json.encode(one_clip) }) } }
+            for c in one.midi_clips { if c.track == bus && !c.mute { for n in c.sounds() { if !n.mute { own.push(" ${n.start}-${n.end}:${n.pitch}:${n.velocity}:${n.channel}") } } } }
+        }
+        if own != "" { out.push("\n${if one.strip(bus).uid == 0 { "bus $bus" } else { "${one.strip(bus).uid}" }}$own") }
+    }
+    .Some(out)
+}
+
+/// The name of the first locked section that `next` no longer has, or has other music in, or nothing. It may lie elsewhere, as
+/// when bars are put in before it.
+pub fn locked_section_touched(was: Session, next: Session) -> Option<str> {
+    for x in was.sections {
+        if !x.locked { continue }
+        let same = false
+        for y in next.sections {
+            if !y.locked || y.name != x.name || y.to - y.from != x.to - x.from { continue }
+            let moved = x.from != y.from || was.bpm != next.bpm || was.tempos != next.tempos
+            let (a, b) = (section_music(was, x, moved), section_music(next, y, moved))
+            same = same || (a.is_some() && a == b)
+        }
+        if !same { return .Some(x.name.clone()) }
+    }
+    .None
+}
+
+/// Which lock a change would break, as a sentence, or nothing.
+pub fn lock_broken(was: Session, next: Session) -> Option<str> {
+    if locked_touched(was, next) is .Some(name) { return .Some(lock_said(name)) }
+    if locked_section_touched(was, next) is .Some(name) { return .Some(section_lock_said(name)) }
+    .None
+}
+
+pub fn section_lock_said(name: str) -> str { "A lock keeps the section ${std.json.encode(name.clone())} as it is, and this would change what is in it. Leave its bars alone, or say that it is locked." }

@@ -38,11 +38,12 @@ pub fn State.shut(s: State) -> Option<RemoteRefusal> {
     .None
 }
 
-/// Which locked track a wish would change, as a sentence, or nothing. A lock is against models and programs, not against the
+/// Which locked track or section a wish would change, as a sentence, or nothing. A lock is against models and programs, not against the
 /// person, whose remote control goes through the same door without a `work`.
 pub fn State.lock_refuses(s: State, wish: Wish) -> Option<str> {
     let locked = [i for i in 0..s.session.tracks.len() if s.session.tracks[i].locked]
-    if locked.is_empty() { return .None }
+    let places = [x.clone() for x in s.session.sections if x.locked]
+    if locked.is_empty() && places.is_empty() { return .None }
     let hit: Option<u64> = .None
     match wish {
         .Control { command } => {
@@ -51,20 +52,37 @@ pub fn State.lock_refuses(s: State, wish: Wish) -> Option<str> {
         }
         .Write { plan, bar } => {
             for i in locked { if plan_removes(plan, s.session.tracks[i].name) { return .Some(lock_said(s.session.tracks[i].name)) } }
-            if locked_touched(s.session, planned(s, plan, bar ?? s.bar_here())) is .Some(name) { return .Some(lock_said(name)) }
+            let gone = [i for i in 0..s.session.tracks.len() if plan_removes(plan, s.session.tracks[i].name)]
+            if lock_broken(s.session, planned(s, plan, bar ?? s.bar_here())) is .Some(why) { return .Some(why) }
+            if locked_section_touched(s.session, without_music(s.session, gone)) is .Some(name) { return .Some(section_lock_said(name)) }
         }
-        .Song { song, plan } => if !plan.is_empty() && locked_touched(s.session, planned(s, plan, song.from)) is .Some(name) { return .Some(lock_said(name)) }
-        .Session { next, .. } => if locked_touched(s.session, next) is .Some(name) { return .Some(lock_said(name)) }
-        .Setting { bus, .. } | .Effects { bus, .. } | .Sidechain { bus, .. } | .Lane { bus, .. } => if locked.contains(bus) { hit = .Some(bus) }
+        .Song { song, plan } => if !plan.is_empty() && lock_broken(s.session, planned(s, plan, song.from)) is .Some(why) { return .Some(why) }
+        .Session { next, .. } => if lock_broken(s.session, next) is .Some(why) { return .Some(why) }
+        .Setting { bus, .. } | .Effects { bus, .. } | .Sidechain { bus, .. } => if locked.contains(bus) { hit = .Some(bus) }
+        .Lane { bus, points, .. } => {
+            if locked.contains(bus) { hit = .Some(bus) }
+            for x in places { if !points.is_empty() && points[0].at < s.session.bar_tick(x.to) && points[points.len() - 1].at >= s.session.bar_tick(x.from) { return .Some(section_lock_said(x.name)) } }
+        }
         // A template only adds tracks, or takes the place of those of a song without locks.
         .Limiter { .. } | .Template { .. } => {}
-        .Tracks { edit } => for i in locked {
-            // Where it stands in the list is no part of it, but which group it is in is.
-            let goes = match edit { .Remove { these } | .Group { these, .. } | .Ungroup { these } => these.contains(i), .Move { these, to, whole } => these.contains(i) && !whole && to.group != s.session.tracks[i].group }
-            if goes { hit = .Some(i) }
+        .Tracks { edit } => {
+            if edit is .Remove { these } { if locked_section_touched(s.session, without_music(s.session, these)) is .Some(name) { return .Some(section_lock_said(name)) } }
+            for i in locked {
+                // Where it stands in the list is no part of it, but which group it is in is.
+                let goes = match edit { .Remove { these } | .Group { these, .. } | .Ungroup { these } => these.contains(i), .Move { these, to, whole } => these.contains(i) && !whole && to.group != s.session.tracks[i].group }
+                if goes { hit = .Some(i) }
+            }
         }
     }
     if hit is .Some(i) { .Some(lock_said(s.session.tracks[i].name)) } else { .None }
+}
+
+/// The session as it is without what these tracks play.
+priv fn without_music(s: Session, these: Vec<u64>) -> Session {
+    let out = s.clone()
+    out.clips = [c.clone() for c in s.clips if !these.contains(c.track)]
+    out.midi_clips = [c.clone() for c in s.midi_clips if !these.contains(c.track)]
+    out
 }
 
 /// Why a request in words would not be taken now, or nothing.

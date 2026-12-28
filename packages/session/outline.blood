@@ -23,9 +23,14 @@ pub struct Outline { title: str = "", key: str = "", tempo: f64 = 100.0, signatu
 pub const STEP_DONE: str = "done"
 
 /// A song that is being written from bar `from`, counted from 0. `steps` has for each of `Outline.steps` what became of
-/// it: nothing yet, `STEP_DONE`, or why it was skipped.
+/// it: nothing yet, `STEP_DONE`, or why it was skipped. `places` has where the sections lie once bars have been moved, and
+/// is empty as long as they follow each other as the outline says.
 @derive(Eq, std.Json)
-pub struct SongWork { asked: str = "", outline: Outline, from: u64 = 0, steps: Vec<str> = [] }
+pub struct SongWork { asked: str = "", outline: Outline, from: u64 = 0, steps: Vec<str> = [], places: Vec<SongPlace> = [] }
+
+/// The bars from `from` to before `to`, counted from 0. None are left of a section whose bars were deleted.
+@derive(Copy, Eq, std.Json)
+pub struct SongPlace { from: u64, to: u64 }
 
 /// One request to a provider, or for `Tracks` none: the outline says all of that.
 @derive(Copy, Eq)
@@ -66,15 +71,42 @@ pub fn SongWork.valid(w: SongWork) -> bool {
     let o = w.outline
     if o.sections.is_empty() || o.sections.len() > MOST_SECTIONS || o.tracks.len() > MOST_VOICES || w.steps.len() != o.steps().len() { return false }
     if !(o.tempo >= BPM_MIN.to_f64() && o.tempo <= BPM_MAX.to_f64()) || signature_named(o.signature).is_none() || w.from > MAX_BARS / 2 { return false }
+    if !w.places.is_empty() && w.places.len() != o.sections.len() { return false }
+    for p in w.places { if p.to < p.from || p.to > MAX_BARS { return false } }
     for x in o.sections { if x.bars == 0 || x.bars > MOST_SECTION_BARS || x.energy == 0 || x.energy > 5 { return false } }
     true
+}
+
+/// Where a section lies in the project.
+pub fn SongWork.place(w: SongWork, ix: u64) -> SongPlace {
+    if !w.places.is_empty() { return w.places[ix] }
+    let p = w.outline.place(ix)
+    SongPlace { from: w.from + p.0, to: w.from + p.1 }
+}
+
+/// All of the song, from its first section to its last.
+pub fn SongWork.span(w: SongWork) -> SongPlace {
+    let out = SongPlace { from: std.u64.MAX, to: 0 }
+    for i in 0..w.outline.sections.len() { let p = w.place(i); if p.to > p.from { out = SongPlace { from: std.num.min(out.from, p.from), to: std.num.max(out.to, p.to) } } }
+    if out.to == 0 { SongPlace { from: w.from, to: w.from } } else { out }
+}
+
+/// Says anew where the sections of the outline lie. One that has no bars left is not written any more.
+pub fn Session.outline_moved(mut s: Session, change: (SongPlace) -> SongPlace) {
+    let .Some(w) = s.song.clone() else { return }
+    let places = [change(w.place(i)) for i in 0..w.outline.sections.len()]
+    if w.places.is_empty() && places == [w.place(i) for i in 0..places.len()] { return }
+    for i in 0..places.len() { if places[i].to <= places[i].from && w.steps[i + 1] == "" { w.steps[i + 1] = "its bars were deleted" } }
+    w.places = places
+    w.from = w.span().from
+    s.song = .Some(w)
 }
 
 /// The song's parts by name: the first bar of each, from 0, and the one after its last.
 pub fn Session.song_places(s: Session) -> Vec<(str, u64, u64)> {
     let .Some(w) = s.song else { return [] }
     let out: Vec<(str, u64, u64)> = []
-    for i in 0..w.outline.sections.len() { let p = w.outline.place(i); out.push((w.outline.sections[i].name.clone(), w.from + p.0, w.from + p.1)) }
+    for i in 0..w.outline.sections.len() { let p = w.place(i); out.push((w.outline.sections[i].name.clone(), p.from, p.to)) }
     out
 }
 

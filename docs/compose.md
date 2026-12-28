@@ -35,7 +35,7 @@ The rules tell a model to set a tempo that the request names. In a long request 
 
 CrimSound offers a line, and adds it only when **Keep** is pressed: a rule after a request such as "from now on, no strings" or "never use a piano" (`lasting_wish`), and the request itself as the brief once a whole song has been written while the brief is empty.
 
-**A lock** on a track, in the menu of a right click, keeps it from everything but the person's own hand and remote control. `State.lock_refuses` in `door.blood` tries a plan or an edit on a copy of the session and compares the track; for one control it is enough which strip it is on. The reason goes back to the model, and `carry_out` refuses in any case. So a change of the chord track is refused while a locked part follows it, and so are bars that are inserted on all tracks. The rough mix leaves locked tracks alone. A locked track may still move in the list, and what it is heard through, a return, its group or the master, is not locked with it. Sections cannot be locked: there are none yet.
+**A lock** on a track, in the menu of a right click, keeps it from everything but the person's own hand and remote control. `State.lock_refuses` in `door.blood` tries a plan or an edit on a copy of the session and compares the track; for one control it is enough which strip it is on. The reason goes back to the model, and `carry_out` refuses in any case. So a change of the chord track is refused while a locked part follows it, and so are bars that are inserted on all tracks. The rough mix leaves locked tracks alone. A locked track may still move in the list, and what it is heard through, a return, its group or the master, is not locked with it. A section can be locked too, in the menu of a right click on it: then nothing may change what is in its bars, on any track: notes, audio, automation and chords. `locked_section_touched` cuts the section out of the song before and after a change and compares the two, so it may move when bars go in before it. The level and the effects of a track are no part of it.
 
 **The conversation** is in `conversation.json` beside `project.json`, 512 KB at most, the oldest exchanges going first. It is written when the project is saved, and after an exchange if nothing else is unsaved. Opening the project brings back the log, the turns and what the versions were, though none of those can be chosen any more. One that cannot be read is renamed to `conversation.json.damaged`, and the project opens without it. **Clear** in the log empties it, **New** only begins a new conversation. Neither touches the brief.
 
@@ -95,7 +95,7 @@ One answer cannot hold a song. So a request for one gets an outline first, and t
 
 1. `asks_whole_song` reads the person's words: "write a whole song about rain", "make me a slow ballad", "outline a waltz". Only what is certain counts. While a song has an outline, **Outline** beside the bar shows its page.
 2. The provider is asked with `outline_rules` for an `Outline`: title, key, tempo, time signature, up to 16 tracks with their sounds and what they are for, and the sections, each with its bars, energy from 1 to 5, purpose, tracks and chords. Nothing is written yet. On the page, sections get longer or shorter, louder or quieter, or go; words change the rest ("make the bridge shorter and call it Break").
-3. **Compose It**, or "compose it", begins. The song stands behind all music there is. The first step needs no provider: `tracks_plan` makes the tracks and sets the tempo, the signature, the key and the chord track from the outline.
+3. **Compose It**, or "compose it", begins. The song stands behind all music there is. The first step needs no provider: `tracks_plan` makes the tracks and sets the tempo, the signature, the key, the chord track and the sections on the timeline from the outline.
 4. Then `SongRun` asks for one section at a time, for the transitions, and for a rough mix. `step_request` has the outline, what the step is to write, and the project with what was written so far, so that a second verse can take up the first. `read_step` refuses a plan that writes outside the section's bars or on other tracks, and takes no tempo, chords or instruments from it, since the outline has settled them.
 5. It is done, or it rests: when somebody stops it, when it has used the minutes or requests of **Settings > Compose** (`compose_song_minutes`, 30, and `compose_song_requests`, 40), or when two steps in a row fail. **Go On** writes the rest.
 
@@ -103,7 +103,7 @@ An answer that cannot be used is asked for once more with the reason, and then t
 
 All of one stretch of writing is one step of undo. "Undo the bridge" takes back a single section, which Go On then writes anew.
 
-How far it is, is in `Session.song` (`SongWork`, project format 21): it is saved with the project and goes with undo, so a song goes on after the app was closed. `Session.song_places` is the one place that says where its sections are. They are the outline's own: inserting or cutting bars in the song does not move them.
+How far it is, is in `Session.song` (`SongWork`, project format 21): it is saved with the project and goes with undo, so a song goes on after the app was closed. `Session.song_places` is the one place that says where its sections are. They are the outline's own, and the edits of whole bars take them along (`Session.outline_moved`).
 
 ## Mixing
 
@@ -156,6 +156,8 @@ With `Settings.compose_speak` the app reads its answers out, if they were asked 
 `"ramp": true` in one of `tempos` lets the tempo glide there from the change before, or from the beginning.
 
 `"signature": "3/4"` sets the time signature from bar 1, and `"signatures": [{"bar": 9, "signature": "6/8"}]` changes it later. A bar of a part is as long as the signature makes it, and beats in `notes` are quarter notes from 0, so a bar of 6/8 has three. Steps of drums are sixteenths unless `grid` says how many share a bar. A part is written in the signature of its first bar: one that goes on past a change has to be two parts.
+
+`"sections": [{"name": "Chorus 1", "bar": 9, "bars": 8}]` names bars on the timeline, in place of the names they had. A part says `"section": "Chorus 1"` in place of `bar` to go into one, of the plan or of the project: it begins there and goes round until the section is full. With a `bar` too, or a `repeat`, it does what they say, but it may not leave the section. `Plan.at_sections` turns the names into bars, once, before anything else looks at the plan. A name that means no section, or several, makes the plan a bad one. `places_known` has the sections of the timeline and those of an outline that are not on it.
 
 ## How a part is played
 

@@ -11,7 +11,7 @@ BASE ?= origin/main
 build_eval = mkdir -p build && blood build compose_eval.main -o build/compose-eval
 recorded_evals = $(build_eval) && build/compose-eval recorded evals/compose
 
-.PHONY: setup check test modules test-ios-files test-heard verify verify-portable compare bench eval-compose build mcp test-gate test-vocals remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
+.PHONY: setup check test modules test-ios-files test-heard verify verify-portable compare bench eval-compose build checker mcp test-gate test-vocals test-plugins remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
 
 setup:
 	./scripts/setup.sh
@@ -41,9 +41,14 @@ test-gate:
 test-vocals:
 	@./apps/mac/scripts/test-vocals.sh
 
+# That a plugin that crashes or hangs is caught before the app loads it, and that a crash of the app says whose it was.
+# apps/mac/scripts/test-plugins.sh installed tries every plugin of this Mac.
+test-plugins:
+	@./apps/mac/scripts/test-plugins.sh
+
 # What must pass before a change is done. One after another: they share the store in .blood.
 verify:
-	@$(need_blood) && blood check && blood test && $(recorded_evals) && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && ./packages/listen/test.sh && ./apps/mac/scripts/test-gate.sh && ./apps/mac/scripts/test-vocals.sh && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client && blood build crimsound_mcp.main -o build/crimsound-mcp
+	@$(need_blood) && blood check && blood test && $(recorded_evals) && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && ./packages/listen/test.sh && ./apps/mac/scripts/test-gate.sh && ./apps/mac/scripts/test-vocals.sh && ./apps/mac/scripts/test-plugins.sh && ./apps/mac/scripts/build-checker.sh build/crimsound-plugin-check && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client && blood build crimsound_mcp.main -o build/crimsound-mcp
 
 # The part of verify that needs no Mac: what GitHub runs, on Linux, for every pull request.
 # It names the files of the tests: given a folder, Blood adds the apps' tests that use it, and those need the C code.
@@ -63,8 +68,12 @@ bench:
 eval-compose:
 	@$(need_blood) && $(if $(PROVIDER),$(build_eval) && python3 scripts/eval-compose.py $(PROVIDER) $(ARGS),$(recorded_evals))
 
-build:
+build: checker
 	@$(need_blood) && blood build daw.main -o build/crimsound
+
+# The program that tries plugins for the app, which looks for it beside itself.
+checker:
+	@./apps/mac/scripts/build-checker.sh build/crimsound-plugin-check
 
 # The helper that AI programs start to reach the app: see docs/mcp.md. The app looks for it beside itself.
 mcp:

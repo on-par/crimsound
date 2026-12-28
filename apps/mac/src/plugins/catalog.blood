@@ -1,0 +1,353 @@
+/// Which plugins there are and which of them may be used. Each is tried in a process of its own first, by
+/// the program in `apps/mac/checker`, and what came of it is kept in plugins.json in CrimSound's folder in Application Support until
+/// the plugin is another one. A plugin that crashed or hung there, or was at work when CrimSound crashed, is switched
+/// off until the user says otherwise.
+namespace daw
+
+/// What came of trying a plugin. `Blamed` was at work when CrimSound itself ended.
+@derive(Copy, Eq, std.Json)
+pub enum Verdict { Fine, Refused, Crashed, Hung, Blamed }
+
+/// What is known of the plugin or the bundle of plugins at a place.
+@derive(std.Json)
+pub struct Checked {
+    place: str
+    stamp: str
+    verdict: Verdict
+    /// Why it was refused.
+    status: i32 = 0
+    /// The user has it used all the same.
+    anyway: bool = false
+    plugins: Vec<PluginInfo> = []
+}
+
+/// `hidden` are the ids of plugins that the user does not want to be offered.
+@derive(std.Json)
+pub struct PluginBook { checked: Vec<Checked> = [], hidden: Vec<str> = [] }
+
+/// Something installed: an Audio Unit, whose `info` is complete, or a VST3 bundle, of which only the name is known.
+pub struct Installed { place: str, stamp: str, info: PluginInfo }
+
+pub struct Catalog {
+    book: PluginBook = PluginBook {}
+    /// What plugins.json holds.
+    text: str = ""
+    installed: Vec<Installed> = []
+    /// The places still to be tried, and those being tried, by ticket.
+    waiting: Vec<str> = []
+    trying: Vec<(u32, str)> = []
+    /// How many are tried this time.
+    batch: u64 = 0
+    /// The names of those that were at work when the last session ended.
+    blamed: Vec<str> = []
+    query: str = ""
+}
+
+priv const CHECK_CRASHED: i32 = 1
+priv const CHECK_HUNG: i32 = 2
+/// The places in `daw_plugin_text`.
+priv const FIELD_PLACE: u32 = 5
+priv const FIELD_STAMP: u32 = 6
+
+pub fn Checked.usable(c: Checked) -> bool { c.verdict == .Fine || c.anyway }
+
+/// What is known of a plugin as it is installed now.
+pub fn PluginBook.entry(b: PluginBook, i: Installed) -> Option<u64> {
+    for k in 0..b.checked.len() { if b.checked[k].place == i.place && b.checked[k].stamp == i.stamp { return .Some(k) } }
+    .None
+}
+
+@derive(std.Json)
+priv struct ReportPlugins { plugins: Vec<PluginInfo> }
+@derive(std.Json)
+priv struct ReportStatus { status: i32 }
+
+/// Takes in how trying a plugin ended. `text` is its report, which one that crashed has not finished.
+pub fn PluginBook.take(mut b: PluginBook, i: Installed, how: i32, text: str) {
+    let plugins: Vec<PluginInfo> = []
+    let status: Option<i32> = .None
+    for line in text.split("\n") {
+        try { plugins = std.json.decode<ReportPlugins>(line)?.plugins } catch { _ => { try { status = .Some(std.json.decode<ReportStatus>(line)?.status) } catch { _ => {} } } }
+    }
+    let verdict = if how == CHECK_HUNG { Verdict.Hung } else if how == CHECK_CRASHED || status.is_none() { Verdict.Crashed } else if status != .Some(0) { Verdict.Refused } else { Verdict.Fine }
+    let kept: Vec<Checked> = []
+    for c in b.checked {
+        if c.place != i.place { kept.push(c.clone()); continue }
+        // One that crashed before it told what is in it is still known by what an earlier version had.
+        if plugins.is_empty() { plugins = c.plugins.clone() }
+    }
+    if plugins.is_empty() && i.info.id != "" { plugins = [i.info.clone()] }
+    kept.push(Checked { place: i.place.clone(), stamp: i.stamp.clone(), verdict, status: status ?? 0, plugins })
+    b.checked = kept
+}
+
+/// Switches off what holds the plugin that was at work when CrimSound ended, and returns its name.
+pub fn PluginBook.blame(mut b: PluginBook, id: str) -> Option<str> {
+    let name: Option<str> = .None
+    for k in 0..b.checked.len() {
+        let here = false
+        for p in b.checked[k].plugins { if p.id == id { here = true; name = .Some(p.name.clone()) } }
+        if !here { continue }
+        b.checked[k].verdict = .Blamed
+        b.checked[k].anyway = false
+    }
+    name
+}
+
+/// The plugins that can be picked, by maker and name.
+pub fn PluginBook.offered(b: PluginBook, installed: Vec<Installed>) -> Vec<PluginInfo> {
+    let all: Vec<PluginInfo> = []
+    for i in installed {
+        let .Some(k) = b.entry(i) else { continue }
+        if !b.checked[k].usable() { continue }
+        for p in b.checked[k].plugins { if !b.hidden.contains(p.id) { all.push(p.clone()) } }
+    }
+    all.sort_by { x, y => x.sort_key().cmp(y.sort_key()) }
+    all
+}
+
+priv fn PluginInfo.sort_key(p: PluginInfo) -> str { in_lower("${p.maker}\t${p.name}\t${p.kind}") }
+
+/// One line of the list in the settings.
+pub struct PluginLine { place: str, info: PluginInfo, verdict: Option<Verdict>, status: i32 = 0, anyway: bool = false, hidden: bool = false }
+
+/// All that is installed, what is switched off first.
+pub fn PluginBook.lines(b: PluginBook, installed: Vec<Installed>, query: str) -> Vec<PluginLine> {
+    let all: Vec<PluginLine> = []
+    for i in installed {
+        if b.entry(i) is .Some(k) {
+            let c = b.checked[k]
+            for p in c.plugins { all.push(PluginLine { place: i.place.clone(), info: p.clone(), verdict: .Some(c.verdict), status: c.status, anyway: c.anyway, hidden: b.hidden.contains(p.id) }) }
+            // A bundle that never got to say what is in it.
+            if c.plugins.is_empty() { all.push(PluginLine { place: i.place.clone(), info: i.info.clone(), verdict: .Some(c.verdict), status: c.status, anyway: c.anyway }) }
+        } else { all.push(PluginLine { place: i.place.clone(), info: i.info.clone(), verdict: .None }) }
+    }
+    all = [l.clone() for l in all if l.info.matches(query)]
+    all.sort_by { x, y => if x.marked() != y.marked() { if x.marked() { std.Ordering.Less } else { .Greater } } else { x.info.sort_key().cmp(y.info.sort_key()) } }
+    all
+}
+
+/// True if it is one to look at: not fine, whether it is used or not.
+pub fn PluginLine.marked(l: PluginLine) -> bool { if l.verdict is .Some(v) { v != .Fine } else { false } }
+
+pub fn PluginLine.said(l: PluginLine) -> str {
+    let what = match l.verdict {
+        .None => return "Being checked"
+        .Some(.Fine) => return if l.hidden { "Hidden from the list of plugins" } else { "Ready" }
+        .Some(.Refused) => "Did not start (${l.status})"
+        .Some(.Crashed) => "Crashed when it was checked"
+        .Some(.Hung) => "Hung when it was checked"
+        .Some(.Blamed) => "Was at work when CrimSound crashed"
+    }
+    if l.anyway { "$what, and is used all the same" } else { "$what: switched off" }
+}
+
+// With the engine
+
+pub fn installed_plugins() -> Vec<Installed> needs { Audio } {
+    let all: Vec<Installed> = []
+    for i in 0..Audio.plugin_scan().to_u64() {
+        let role = plugin_text(i, 4)
+        let info = PluginInfo { id: plugin_text(i, 0), name: plugin_text(i, 1), maker: plugin_text(i, 2), kind: plugin_text(i, 3), plays: role != "effect", processes: role != "instrument" }
+        let place = plugin_text(i, FIELD_PLACE)
+        if place != "" { all.push(Installed { place, stamp: plugin_text(i, FIELD_STAMP), info }) }
+    }
+    all
+}
+
+/// Tells the engine where each plugin is and which it must not touch, and renews what is offered.
+priv fn tell_plugins(mut s: State) needs { Audio } {
+    Audio.plugin_know_none()
+    for i in s.catalog.installed {
+        let now = s.catalog.book.entry(i)
+        for k in 0..s.catalog.book.checked.len() {
+            let c = s.catalog.book.checked[k]
+            if c.place != i.place || (now.is_some() && now != .Some(k)) { continue }
+            let status = if now.is_none() { ERR_UNCHECKED } else if c.usable() { 0 } else { ERR_PLUGIN_OFF }
+            for p in c.plugins { Audio.plugin_know(std.bytes.of_str(p.id), std.bytes.of_str(if p.id.starts_with("vst3:") { i.place.clone() } else { "" }), status) }
+        }
+        if now.is_none() && i.info.id != "" { Audio.plugin_know(std.bytes.of_str(i.info.id), [], ERR_UNCHECKED) }
+    }
+    s.plugins = s.catalog.book.offered(s.catalog.installed)
+}
+
+priv fn book_path(s: State) -> str { "${s.support}/plugins.json" }
+
+/// At launch, before any project is opened: finds what is installed, takes over what is known of it, and what the last
+/// session left behind if it crashed.
+pub fn begin_plugins(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    begin_book(mut s)
+    if s.support != "" {
+        let status = Audio.plugin_note(std.bytes.of_str("${s.support}/At work"))
+        if status != 0 { log("warn", "plugins.note", "status=$status a crash will not say which plugin it was") }
+    }
+    find_plugins(mut s)
+}
+
+/// Reads what is known of the plugins, and what sessions that crashed have noted.
+pub fn begin_book(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.support == "" { return }
+    try {
+        if std.sys.Fs.exists(book_path(s))? {
+            s.catalog.text = std.sys.Fs.read_text(book_path(s))?
+            s.catalog.book = std.json.decode<PluginBook>(s.catalog.text)?
+        }
+    } catch { _ => log("warn", "plugins.read", "status=2 every plugin is checked again") }
+    read_notes(mut s)
+    keep_book(mut s)
+}
+
+/// Looks for plugins, and has those tried that are new or another version.
+pub fn find_plugins(mut s: State) needs { Audio } {
+    s.catalog.installed = installed_plugins()
+    let busy = [t.1.clone() for t in s.catalog.trying]
+    s.catalog.waiting = [i.place.clone() for i in s.catalog.installed if s.catalog.book.entry(i).is_none() && !busy.contains(i.place)]
+    s.catalog.batch = s.catalog.waiting.len() + busy.len()
+    tell_plugins(mut s)
+}
+
+priv fn keep_book(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.json.encode(s.catalog.book)
+    if s.support == "" || text == s.catalog.text { return }
+    try {
+        std.sys.Fs.make_dir_all(s.support)?
+        std.sys.Fs.write_atomic(book_path(s), std.bytes.of_str(text))?
+    } catch { e => log("warn", "plugins.write", "status=io $e") }
+    s.catalog.text = text
+}
+
+/// The id of the plugin in what a session noted: "loading ID" or "running ID".
+pub fn noted_plugin(text: str) -> str {
+    for how in ["loading ", "running "] { if text.starts_with(how) { return text[how.len()..text.len()].clone() } }
+    ""
+}
+
+/// What sessions noted that ended without meaning to. A note that is locked belongs to one that runs.
+priv fn read_notes(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let dir = "${s.support}/At work"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for e in std.sys.Fs.list(dir)? {
+            let path = "$dir/${e.name}"
+            let lock = Audio.app_lock(std.bytes.of_str(path))
+            if lock < 0 { continue }
+            let id = noted_plugin(try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => "", _ => ? })
+            if id != "" {
+                let name = s.catalog.book.blame(id)
+                log("warn", "plugins.blame", "status=2 plugin=$id was at work when CrimSound ended")
+                if name is .Some(n) { if !s.catalog.blamed.contains(n) { s.catalog.blamed.push(n) } }
+            }
+            std.sys.Fs.remove(path)?
+            Audio.app_unlock(lock)
+        }
+    } catch { e => log("warn", "plugins.notes", "status=io $e") }
+}
+
+/// What to say of plugins that were at work when CrimSound crashed, or nothing.
+pub fn State.blame_text(s: State) -> str {
+    if s.catalog.blamed.is_empty() { return "" }
+    let names = ""
+    for n in s.catalog.blamed { names = if names == "" { n.clone() } else { "$names, $n" } }
+    "$names was at work then, and is switched off. Settings > Plugins switches it on again."
+}
+
+/// Every tick: starts the next checks, the plugins that this session waits for first, and takes in those that are over.
+pub fn poll_plugins(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.catalog.waiting.is_empty() && s.catalog.trying.is_empty() { return }
+    let news = false
+    while true {
+        let got = next_checked()
+        let .Some((ticket, how, text)) = got else { break }
+        let place = ""
+        for t in s.catalog.trying { if t.0 == ticket { place = t.1.clone() } }
+        s.catalog.trying = [t.clone() for t in s.catalog.trying if t.0 != ticket]
+        for i in s.catalog.installed.clone() {
+            if i.place != place { continue }
+            s.catalog.book.take(i, how, text)
+            news = true
+            if how != 0 { log("warn", "plugins.check", "status=$how $place") }
+        }
+    }
+    let wanted = [x.insert.id.clone() for x in s.seats() if x.insert.status == ERR_UNCHECKED]
+    while !s.catalog.waiting.is_empty() {
+        let at: u64 = 0
+        for k in 0..s.catalog.waiting.len() { if wanted.contains(s.catalog.waiting[k]) { at = k; break } }
+        let place = s.catalog.waiting[at].clone()
+        let ticket = Audio.plugin_check(std.bytes.of_str(place))
+        if ticket == 0 { break }
+        s.catalog.waiting = [p.clone() for p in s.catalog.waiting if p != place]
+        // Without a process to try them in they stay unchecked, and are not used.
+        if ticket < 0 {
+            s.catalog.waiting.clear()
+            s.message = "New plugins cannot be checked, so they are not used"
+            break
+        }
+        s.catalog.trying.push((ticket.to_u32(), place))
+    }
+    if !news { return }
+    tell_plugins(mut s)
+    bring_inserts(mut s)
+    if s.catalog.waiting.is_empty() && s.catalog.trying.is_empty() {
+        keep_book(mut s)
+        let off: u64 = 0
+        for l in s.catalog.book.lines(s.catalog.installed, "") { if l.marked() && !l.anyway { off += 1 } }
+        s.message = "${s.plugins.len()} plugins checked${if off > 0 { ", $off switched off: see Settings > Plugins" } else { "" }}"
+    }
+}
+
+priv fn next_checked() -> Option<(u32, i32, str)> needs { Audio } {
+    let room: u64 = 65536
+    loop {
+        let bytes = Vec.filled<u8>(room, 0)
+        let ticket: u32 = 0
+        let how: i32 = 0
+        let n = Audio.plugin_checked(mut ticket, mut how, mut bytes.items.slice_mut(0, room)).to_u64()
+        if ticket == 0 { return .None }
+        if n <= room { return .Some((ticket, how, std.text.from_utf8_slice(bytes.view_of()[0..n]) ?? "")) }
+        room = n
+    }
+}
+
+/// Starts the inserts that could not be used until now: their plugin was being checked, switched off or not installed.
+pub fn bring_inserts(mut s: State) needs { Audio } {
+    for bus in s.buses() {
+        for ix in 0..s.strip(bus).inserts.len() {
+            let x = s.strip(bus).inserts[ix].clone()
+            if x.status != ERR_UNCHECKED && x.status != ERR_PLUGIN_OFF && x.status != ERR_NO_PLUGIN { continue }
+            let status = start_insert(bus, x)
+            // `watch_inserts` sees to the rest of one that runs.
+            change_strip(mut s, bus) { mut t => t.inserts[ix].status = if status == 0 { PLUGIN_LOADING } else { status } }
+        }
+    }
+}
+
+/// Uses a plugin that was switched off, or switches it off again. One of which nothing is known yet is tried again.
+pub fn use_plugin(mut s: State, place: str, on: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    for c in mut s.catalog.book.checked { if c.place == place { c.anyway = on } }
+    tell_plugins(mut s)
+    if on { bring_inserts(mut s) }
+    keep_book(mut s)
+}
+
+/// Offers a plugin in the lists, or no longer. Projects that use it still do.
+pub fn hide_plugin(mut s: State, id: str, on: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.catalog.book.hidden = [h.clone() for h in s.catalog.book.hidden if h != id]
+    if on { s.catalog.book.hidden.push(id.clone()) }
+    tell_plugins(mut s)
+    keep_book(mut s)
+}
+
+/// Looks for plugins again, and tries those anew that are switched off.
+pub fn scan_again(mut s: State) needs { Audio } {
+    s.catalog.book.checked = [c.clone() for c in s.catalog.book.checked if c.verdict == .Fine || c.anyway || c.verdict == .Blamed]
+    find_plugins(mut s)
+    // One may have been installed that the session misses.
+    bring_inserts(mut s)
+    if s.catalog.waiting.is_empty() { s.message = "${s.plugins.len()} plugins, and no new ones" }
+}
+
+/// Tries one anew that crashed before it said what is in it.
+pub fn check_again(mut s: State, place: str) needs { Audio } {
+    s.catalog.book.checked = [c.clone() for c in s.catalog.book.checked if c.place != place]
+    find_plugins(mut s)
+}

@@ -36,6 +36,8 @@ enum {
     DAW_ERR_CANCELLED = -20012,
     DAW_ERR_NO_ENCODER = -20013, // libmp3lame is not installed
     DAW_ERR_TOO_LONG = -20014,   // more than a WAV file can hold
+    DAW_ERR_PLUGIN_OFF = -20015, // it crashed or hung, and is not used until the user says so
+    DAW_ERR_UNCHECKED = -20016,  // a plugin that is still being tried in a process of its own
     DAW_ERR_NO_INPUT = -20030,   // the chosen input device is not connected, or there is none
     DAW_ERR_NO_CHANNEL = -20031, // a track listens to a channel that the device does not have
     DAW_ERR_INPUT_LOST = -20032, // the device went away or fell silent

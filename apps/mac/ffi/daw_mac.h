@@ -201,11 +201,29 @@ void daw_speech_hush(void);
 uint32_t daw_speech_saying(void);
 
 // Text fields of a catalog entry.
-// DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both".
-enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND, DAW_PLUGIN_ROLE };
+// DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both". DAW_PLUGIN_PLACE is an Audio Unit's id
+// or the path of a VST3 bundle, which has no id, maker or kind of its own yet: only loading it tells what is in it.
+// DAW_PLUGIN_STAMP is another one once the plugin is.
+enum { DAW_PLUGIN_ID, DAW_PLUGIN_NAME, DAW_PLUGIN_MAKER, DAW_PLUGIN_KIND, DAW_PLUGIN_ROLE, DAW_PLUGIN_PLACE, DAW_PLUGIN_STAMP };
 
-// Finds the installed Audio Unit and VST3 effects and instruments, and returns how many there are. Call it once.
+// Finds the installed Audio Unit effects and instruments and the VST3 bundles, and returns how many there are. It loads
+// none of them.
 uint32_t daw_plugin_scan(void);
+// Tries what is at a place in a process of its own (plugin_check.m), several at once. Returns a ticket, 0 if no more can be
+// tried now, or -1 if none can be: the checker is missing, or it was started too often since the launch.
+int32_t daw_plugin_check(const uint8_t *place, size_t len);
+// The next one that is over: how it ended, and its report, whose length is returned. If that is more than `cap`, ask
+// again with more room. `ticket` is 0 if none is over. A report has lines of JSON: {"plugins":[...]} once it is loaded,
+// and {"status":N} once all was tried.
+enum { DAW_CHECK_DONE, DAW_CHECK_CRASHED, DAW_CHECK_HUNG };
+int64_t daw_plugin_checked(uint32_t *ticket, int32_t *verdict, uint8_t *out, size_t cap);
+// What daw_plugin_insert has to know of a plugin: the bundle that it is in, if it is a VST3, and why it may not be used, or
+// 0. One it was never told of is looked for among the Audio Units.
+void daw_plugin_know(const uint8_t *id, size_t id_len, const uint8_t *path, size_t path_len, int32_t status);
+void daw_plugin_know_none(void);
+// Keeps a file in this folder that says, after a crash, which plugin was at work: "loading ID" or "running ID". It is
+// locked while the app runs, and goes when the app ends as it should.
+int32_t daw_plugin_note(const uint8_t *folder, size_t len);
 // Returns the text's length, having written it only if it fits in `cap`.
 int64_t daw_plugin_text(uint32_t ix, uint32_t field, uint8_t *out, size_t cap);
 // Puts a plugin into the slot. What is there runs on until the new one is ready, and stays if that

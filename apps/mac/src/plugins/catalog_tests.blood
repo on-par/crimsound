@@ -1,0 +1,113 @@
+namespace daw
+
+priv fn unit(move id: str, move name: str) -> Installed { Installed { place: id.clone(), stamp: "1", info: PluginInfo { id, name, maker: "Maker", kind: "AUv2 effect" } } }
+priv fn bundle(move name: str, move stamp: str) -> Installed { Installed { place: "/VST3/$name.vst3", stamp, info: PluginInfo { id: "", name, maker: "", kind: "VST3", plays: true } } }
+
+/// As `ffi/plugin_check.m` writes it.
+priv fn report_of(name: str) -> str { r#"{"plugins":[{"id":"vst3:NAME","name":"NAME","maker":"Zed","kind":"VST3 Fx","plays":false,"processes":true}]}"#.replace("NAME", name) }
+
+priv const PASSED: str = r#"{"status":0}"#
+
+test "what crashed, hung or did not start is known and not offered" {
+    let b = PluginBook {}
+    let all: Vec<Installed> = [unit("au:1", "One"), unit("au:2", "Two"), bundle("Echo", "1"), bundle("Bad", "1"), bundle("Slow", "1"), bundle("Locked", "1")]
+    assert b.offered(all).is_empty()
+    assert b.lines(all, "").len() == 6 && b.lines(all, "")[0].said() == "Being checked"
+    b.take(all[0], 0, "$PASSED\n")
+    b.take(all[1], 1, "")
+    b.take(all[2], 0, "${report_of("Echo")}\n$PASSED\n")
+    b.take(all[3], 1, "${report_of("Bad")}\n")
+    b.take(all[4], 2, "")
+    b.take(all[5], 0, "${report_of("Locked")}\n${r#"{"status":-20011}"#}\n")
+    assert [p.name.clone() for p in b.offered(all)] == ["One", "Echo"]
+    let lines = b.lines(all, "")
+    assert [l.info.name.clone() for l in lines] == ["Slow", "Two", "Bad", "Locked", "One", "Echo"]
+    assert lines[0].said() == "Hung when it was checked: switched off" && lines[1].said() == "Crashed when it was checked: switched off"
+    assert lines[3].said() == "Did not start (-20011): switched off" && lines[4].said() == "Ready"
+    // Of one that says nothing more, neither is it fine: it ended the process itself.
+    b.take(all[2], 0, "${report_of("Echo")}\n")
+    assert b.lines(all, "echo zed")[0].verdict == .Some(.Crashed)
+    // The book is written and read as it is.
+    assert std.json.encode(std.json.decode<PluginBook>(std.json.encode(b))?) == std.json.encode(b)
+}
+
+test "another version is checked anew, and one that crashes then is still known by name" {
+    let b = PluginBook {}
+    let old = bundle("Echo", "1")
+    b.take(old, 0, "${report_of("Echo")}\n$PASSED\n")
+    let new = bundle("Echo", "2")
+    let now: Vec<Installed> = [new.clone()]
+    assert b.entry(old).is_some() && b.entry(new).is_none() && b.offered(now).is_empty()
+    b.take(new, 1, "")
+    assert b.checked.len() == 1 && b.checked[0].plugins[0].id == "vst3:Echo" && b.checked[0].verdict == .Crashed
+}
+
+test "the plugin that was at work in a crash is switched off, also one that was used all the same" {
+    assert noted_plugin("running au:1") == "au:1" && noted_plugin("loading vst3:Echo") == "vst3:Echo" && noted_plugin("") == "" && noted_plugin("au:1") == ""
+    let b = PluginBook {}
+    let all: Vec<Installed> = [unit("au:1", "One")]
+    b.take(all[0], 1, "")
+    b.checked[0].anyway = true
+    assert b.offered(all).len() == 1 && b.lines(all, "")[0].said() == "Crashed when it was checked, and is used all the same"
+    assert b.blame("au:9").is_none() && b.blame("au:1") == .Some("One")
+    assert b.offered(all).is_empty() && b.lines(all, "")[0].said() == "Was at work when CrimSound crashed: switched off"
+}
+
+test "a session begins without the plugin that a crash left a note of, and keeps it so" {
+    provide { std.sys.Host, Audio } {
+        let dir = "build/catalog-test"
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+        std.sys.Fs.make_dir_all("$dir/At work")?
+        // Any that this Mac has.
+        let units = [i.clone() for i in installed_plugins() if i.info.id.starts_with("au:")]
+        assert units.len() > 1
+        let b = PluginBook {}
+        for i in units { b.take(i, 0, "$PASSED\n") }
+        std.sys.Fs.write_atomic("$dir/plugins.json", std.bytes.of_str(std.json.encode(b)))?
+        std.sys.Fs.write_atomic("$dir/At work/1", std.bytes.of_str("running ${units[0].info.id}"))?
+        std.sys.Fs.write_atomic("$dir/At work/2", std.bytes.of_str(""))?
+        let s = State.new()
+        s.support = dir.clone()
+        begin_book(mut s)
+        assert s.catalog.blamed == [units[0].info.name.clone()] && s.blame_text().starts_with("${units[0].info.name} was at work then")
+        assert std.sys.Fs.list("$dir/At work")?.is_empty()
+        find_plugins(mut s)
+        assert s.plugins.len() == units.len() - 1 && !s.catalog.waiting.contains(units[0].place)
+        // It keeps its slot, its name and its settings, and says why it is silent.
+        let x = Insert { slot: 1, id: units[0].info.id.clone(), name: units[0].info.name.clone(), state: "" }
+        x.status = start_insert(0, x)
+        assert x.status == ERR_PLUGIN_OFF && status_text(x.status) == "switched off"
+        change_strip(mut s, 0) { mut t => t.inserts = [x.clone()] }
+        bring_inserts(mut s)
+        assert s.strip(0).inserts[0].status == ERR_PLUGIN_OFF
+        use_plugin(mut s, units[0].place, true)
+        assert s.strip(0).inserts[0].status != ERR_PLUGIN_OFF && s.plugins.len() == units.len()
+        Audio.plugin_remove(0, 1)
+        hide_plugin(mut s, units[1].info.id, true)
+        let again = std.json.decode<PluginBook>(std.sys.Fs.read_text("$dir/plugins.json")?)?
+        assert again.offered(units).len() == units.len() - 1 && again.hidden == [units[1].info.id.clone()] && again.checked.len() == units.len()
+        // One that nobody has tried yet waits.
+        s.catalog.book.checked.clear()
+        find_plugins(mut s)
+        assert start_insert(0, x) == ERR_UNCHECKED && s.catalog.waiting.len() == s.catalog.installed.len() && s.plugins.is_empty()
+        Audio.plugin_know_none()
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "the page lists every plugin, and offers to use or to try again what is switched off" {
+    let s = State.new()
+    s.show_settings = true
+    s.settings_tab = .Plugins
+    s.catalog.installed = [unit("au:1", "One"), unit("au:2", "Two"), bundle("Slow", "1")]
+    s.catalog.book.take(s.catalog.installed[0].clone(), 0, PASSED)
+    s.catalog.book.take(s.catalog.installed[1].clone(), 1, "")
+    s.catalog.book.take(s.catalog.installed[2].clone(), 2, "")
+    let w = ui.Scene.open<Msg>(8192, 1200.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_settings_panel)
+    let list = ui.key("settings").child("center").child("middle").child("panel").child("page").child("Plugins").child("list")
+    assert w.rect_of(list.child("line0").child("check")).is_some() && w.rect_of(list.child("line1").child("use")).is_some()
+    assert w.rect_of(list.child("line2").child("show")).is_some() && w.rect_of(list.child("line3")).is_none()
+    assert Msg.Plugins(.ScanPlugins).aside() && Msg.Plugins(.UsePlugin { place: "au:2", on: true }).aside()
+}

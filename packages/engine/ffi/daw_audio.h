@@ -343,7 +343,7 @@ int32_t daw_audio_source_mono(int32_t id, uint64_t from, float *out, size_t coun
 // Writes what regions sound like together from `from` to `to` as a float WAV with one or two channels. The transport
 // goes on meanwhile. What was written of a file that failed is removed again.
 int32_t daw_audio_regions_write(const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count, uint64_t from, uint64_t to, uint32_t channels, const uint8_t *path, size_t path_len);
-// Copies any audio file that the system can read into a 48 kHz float WAV.
+// Copies any audio file that the system can read into a float WAV at the engine's rate.
 int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
 
 int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);

@@ -152,13 +152,16 @@ priv fn take_event(mut s: State, e: TakeEvent) {
 
 pub const OFFSET_MOST: f32 = 100.0
 
+/// The record offset in frames.
+pub fn State.record_late(s: State) -> i64 { (s.record.offset_ms * s.session.hz().to_f32() / 1000.0).round().to_i64() }
+
 /// `at` on the timeline, earlier by the record offset.
-priv fn State.earlier(s: State, at: u64) -> u64 { std.num.max(at.to_i64() - (s.record.offset_ms * 48.0).round().to_i64(), 0).to_u64() }
+priv fn State.earlier(s: State, at: u64) -> u64 { std.num.max(at.to_i64() - s.record_late(), 0).to_u64() }
 
 /// Where a recording that arrived at `start` goes, and how much of its beginning has no place there,
 /// because it would come before the timeline or before the loop `from` to `to` it was made in.
 pub fn State.placed(s: State, start: u64, from: u64, to: u64) -> (u64, u64) {
-    let place = (start.to_i64() - (s.record.offset_ms * 48.0).round().to_i64())
+    let place = start.to_i64() - s.record_late()
     let first = if to > from && start >= from && start < to { from.to_i64() } else { 0 }
     let skip = std.num.max(first - place, 0)
     ((place + skip).to_u64(), skip.to_u64())
@@ -169,7 +172,7 @@ pub fn State.placed(s: State, start: u64, from: u64, to: u64) -> (u64, u64) {
 @derive(Copy)
 priv struct Pass { lo: u64, hi: u64, place: u64, cut: bool = false }
 
-/// How much of a note that began before the punch has to be left for it to sound from there: 50 ms.
+/// How much of a note that began before the punch has to be left for it to sound from there: 50 ms, in frames at 48 kHz.
 priv const HELD_ON: u64 = 2400
 
 priv fn passes_of(span: EngineClip, from: u64, to: u64) -> Vec<Pass> {
@@ -199,7 +202,7 @@ priv fn State.played_in(s: State, p: Pass) -> MidiTake {
     let t = MidiTake {}
     for n in s.record.take_notes {
         let start = std.num.max(s.earlier(n.start), if n.start >= p.lo && p.place == p.lo { p.lo } else { 0 })
-        if p.cut && start < p.lo && (n.end == 0 || s.earlier(n.end) >= p.lo + HELD_ON) { start = p.lo }
+        if p.cut && start < p.lo && (n.end == 0 || s.earlier(n.end) >= p.lo + s.session.as_long(HELD_ON)) { start = p.lo }
         if start < p.lo || start >= p.hi { continue }
         let end = std.num.min(if n.end == 0 { p.hi } else { s.earlier(n.end) }, p.hi)
         let at = s.pass_tick(p, start)

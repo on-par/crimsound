@@ -6,8 +6,8 @@ namespace daw
 /// The most that is listened to at once.
 pub const CHECK_BARS: u64 = 128
 priv const LISTEN_SECONDS: u64 = 360
-priv const CHECK_FRAMES: u64 = LISTEN_SECONDS * 48000
-priv const BLOCK_FRAMES: u64 = 4800
+/// The engine tells what it hears ten times a second.
+priv const BLOCKS: u64 = 10
 /// The most tracks whose recordings are searched for a beat, which takes a moment each.
 priv const MOST_BEATS: u64 = 12
 
@@ -67,8 +67,9 @@ pub fn begin_check(mut s: State, strips: Vec<CheckStrip>, first: u64, last: Opti
     // Up to the bar in which the last clip ends, unless the person or the program knows better.
     let end = s.session.bar_after(s.session.ticks_at(song))
     let to = last ?? std.num.min(std.num.max(end, first), first + CHECK_BARS - 1)
-    if last.is_none() { while to > first && s.bar_start(to) - from > CHECK_FRAMES { to -= 1 } }
-    if to + 1 - first > CHECK_BARS || s.bar_start(to) - from > CHECK_FRAMES { return .Some("That is too much at once: at most $CHECK_BARS bars and ${LISTEN_SECONDS / 60} minutes.") }
+    let most = LISTEN_SECONDS * s.session.rate.to_u64()
+    if last.is_none() { while to > first && s.bar_start(to) - from > most { to -= 1 } }
+    if to + 1 - first > CHECK_BARS || s.bar_start(to) - from > most { return .Some("That is too much at once: at most $CHECK_BARS bars and ${LISTEN_SECONDS / 60} minutes.") }
     release(mut s)
     finish_passes(mut s)
     end_before(mut s)
@@ -77,7 +78,7 @@ pub fn begin_check(mut s: State, strips: Vec<CheckStrip>, first: u64, last: Opti
         let status = Audio.bounce_add(x.bus.to_u32(), std.bytes.of_str("-"))
         if status != 0 { Audio.bounce_clear(); return .Some("The engine cannot listen to so many tracks (status $status).") }
     }
-    let status = Audio.bounce_start(BounceSpec { from, to: s.bar_start(to), format: MEASURE, tail: TAIL_NONE, live_plugins: if s.export.settings.offline_plugins { 0 } else { 1 }, ..BounceSpec {} })
+    let status = Audio.bounce_start(BounceSpec { from, to: s.bar_start(to), format: MEASURE, rate: s.session.rate, tail: TAIL_NONE, live_plugins: if s.export.settings.offline_plugins { 0 } else { 1 }, ..BounceSpec {} })
     log(if status == 0 { "info" } else { "error" }, "check.start", "status=$status strips=${strips.len()} bars=$first-$to")
     if status != 0 { return .Some("The engine cannot render the mix now (status $status).") }
     s.export.status = BounceStatus { state: BOUNCE_RUNNING }
@@ -113,8 +114,8 @@ priv fn State.beats_said(s: State, c: MixCheck) -> str {
 }
 
 /// What the engine has of a strip of the last check.
-priv fn heard_blocks(strip: u64, frames: u64) -> Vec<SoundBlock> needs { Audio, std.sys.Stdio } {
-    let n = frames / BLOCK_FRAMES
+priv fn heard_blocks(s: State, strip: u64, frames: u64) -> Vec<SoundBlock> needs { Audio, std.sys.Stdio } {
+    let n = frames / (s.session.rate.to_u64() / BLOCKS)
     let blocks = Vec.filled<SoundBlock>(n, SoundBlock {})
     if Audio.bounce_blocks(strip.to_u32(), mut blocks.items.slice_mut(0, n)) != n { log("warn", "check.blocks", "status=2 strip $strip") }
     blocks
@@ -133,20 +134,21 @@ pub fn end_check(mut s: State, ended: BounceStatus) needs { Audio, std.sys.Stdio
         return
     }
     if c.title != "" {
-        c.heard = [sound_report(heard_blocks(k, ended.frames)) for k in 0..c.strips.len()]
+        c.heard = [sound_report(heard_blocks(s, k, ended.frames)) for k in 0..c.strips.len()]
         s.export.check = c
         return
     }
     let heard: Vec<HeardStrip> = []
     let bars: Vec<u64> = []
     for k in 0..c.strips.len() {
-        let blocks = heard_blocks(k, ended.frames)
+        let blocks = heard_blocks(s, k, ended.frames)
         let x = c.strips[k]
         let strip = s.strip(x.bus)
         heard.push(HeardStrip { name: if x.bus == MASTER_BUS { "Master" } else { "${strip.name}${if strip.mute { " (muted)" } else { "" }}" }, blocks, sum: x.sum })
     }
     // The middle of each block says which bar it belongs to.
-    if !heard.is_empty() { for i in 0..heard[0].blocks.len() { bars.push(s.session.bar_of(s.session.ticks_at(c.from + i * BLOCK_FRAMES + BLOCK_FRAMES / 2)) + 1) } }
+    let block = s.session.rate.to_u64() / BLOCKS
+    if !heard.is_empty() { for i in 0..heard[0].blocks.len() { bars.push(s.session.bar_of(s.session.ticks_at(c.from + i * block + block / 2)) + 1) } }
     let report = mix_report(heard, bars)
     c.said = "Bars ${c.first}-${c.last}, as they would be exported.\n${report.text}${s.beats_said(c)}"
     c.findings = [CheckFinding { bus: if f.strip is .Some(k) { .Some(c.strips[k].bus) } else { .None }, text: f.text.clone() } for f in report.findings]

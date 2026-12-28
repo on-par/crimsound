@@ -14,8 +14,10 @@ namespace daw
 /// that glide, version 23 names, colours and mutes for clips, and clips that are reversed or normalized, version 24
 /// MIDI effects, version 25 warp markers and a second way to stretch, version 26 frozen tracks, version 27
 /// punching in and pre-roll, version 28 markers and sections, version 29 samplers, version 30 drum pads, version 31
-/// MIDI tracks that play hardware, version 32 more than four effect plugins on a strip. Every field they added has a default, so older projects still load.
-pub const PROJECT_VERSION: u64 = 32
+/// MIDI tracks that play hardware, version 32 more than four effect plugins on a strip, version 33 other sample rates than
+/// 48 kHz. Every field they added has a default, so older projects still load.
+pub const PROJECT_VERSION: u64 = 33
+pub const RATE_VERSION: u64 = 33
 pub const SLOTS_VERSION: u64 = 32
 pub const OUT_VERSION: u64 = 31
 pub const PUNCH_VERSION: u64 = 27
@@ -140,6 +142,8 @@ priv fn RollFile.valid(r: RollFile) -> bool {
 @derive(std.Json)
 pub struct ProjectFile {
     version: u64
+    /// Frames per second, of all that is in frames and of the files in `audio/`.
+    rate: u32 = 48000
     bpm: f32
     tempos: Vec<TempoMark> = []
     key: Option<SongKey> = .None
@@ -193,18 +197,20 @@ pub struct ProjectFile {
 /// The longest pre-roll and post-roll.
 pub const MAX_ROLL_BARS: u64 = 16
 
+pub fn is_project_rate(rate: u32) -> bool { for x in PROJECT_RATES { if x == rate { return true } }; false }
+
 /// The file may have been edited by hand, so everything later used as an index, a file name or
 /// in frame arithmetic is checked before anyone gets to use it.
 pub fn ProjectFile.valid(p: ProjectFile) -> bool {
     if p.version == 0 || p.version > PROJECT_VERSION || p.auxes.len() > MAX_AUXES || p.groups.len() > MAX_GROUPS { return false }
-    if p.tracks.is_empty() || p.tracks.len() > MAX_TRACKS { return false }
+    if !is_project_rate(p.rate) || p.tracks.is_empty() || p.tracks.len() > MAX_TRACKS { return false }
     if p.loop_from > MAX_BARS || p.loop_to > MAX_BARS || !p.roll.valid() || !tempos_valid(p.tempos) || !chords_valid(p.chords) || !p.signature.valid() || !signatures_valid(p.signatures) || !markers_valid(p.markers) || !sections_valid(p.sections) { return false }
     if p.song is .Some(w) && !w.valid() { return false }
     if p.punch_from >= p.punch_to || p.punch_to > MAX_BARS || p.preroll > MAX_ROLL_BARS || p.postroll > MAX_ROLL_BARS { return false }
     for t in p.tracks { if t.frozen != "" && !is_frozen_file(t.frozen) { return false } }
     for t in p.tracks { if t.sampler is .Some(x) { if t.kind != "midi" || !x.valid() { return false } } }
     for t in p.tracks { if !t.out.valid() { return false } }
-    for t in p.tracks { if t.pads is .Some(x) { if t.kind != "midi" || !x.valid() { return false } } }
+    for t in p.tracks { if t.pads is .Some(x) { if t.kind != "midi" || !x.valid(p.rate) { return false } } }
     if p.reference is .Some(r) && (r.file == "" || r.file.contains("/") || r.shift.abs() > MAX_FRAMES.to_i64() || !std.f32.is_finite(r.lufs + r.peak_db)) { return false }
     if p.key is .Some(k) && (k.root > 11 || k.scale == 0 || k.scale >= SCALES) { return false }
     for c in p.clips {

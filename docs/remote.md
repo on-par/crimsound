@@ -36,7 +36,7 @@ Each is its length in four bytes, the highest first, and then one JSON object in
 |---|---|---|
 | `play`, `stop`, `undo` | | |
 | `record` | | Starts a take, or ends the one that runs |
-| `locate` | `frame`, or `bar` | `frame` at 48 kHz, `bar` from 0. Never both. The Mac knows where its bars begin |
+| `locate` | `frame`, or `bar` | `frame` at 48 kHz whatever the project's rate, as `position` in the meters is, so a device need not know that rate. `bar` from 0. Never both. The Mac knows where its bars begin |
 | `loop` | `on`, and `from` and `to` or neither | Whole bars from 0, `to` exclusive |
 | `tempo` | `bpm` | 40 to 240 |
 | `arm`, `mute`, `solo` | `track`, `on` | |

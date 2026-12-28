@@ -202,7 +202,7 @@ pub fn Player.recording(p: Player) -> bool { p.status.recording != 0 }
 pub fn Player.moves(p: Player) -> bool { p.phase == .Loading || (p.phase == .Ready && p.count(.Here) > 0) || p.playing() || p.recording() || p.bouncing is .Some(_) || p.left > 0.0 || p.right > 0.0 }
 
 /// Where the playhead is, in seconds.
-pub fn Player.at(p: Player) -> f64 { frames_s(p.status.position) }
+pub fn Player.at(p: Player) -> f64 { p.session.seconds(p.status.position) }
 
 pub fn update_player(mut p: Player, msg: PlayerMsg) { if p.phase == .Ready { p.wishes.push(msg) } }
 
@@ -283,7 +283,7 @@ priv fn Player.carry_out(mut p: Player, wish: PlayerMsg) needs { Engine } {
             else if Engine.play() != 0 { p.trouble = "There is no sound now. Another app or a call may be using it." }
         }
         .ToStart => Engine.seek(0)
-        .Locate { at } => Engine.seek((std.f64.max(at, 0.0) * daw.SAMPLE_RATE).to_u64())
+        .Locate { at } => Engine.seek((std.f64.max(at, 0.0) * p.session.hz()).to_u64())
         .Loop => {
             p.session.loop_on = !p.session.loop_on
             sync_loop(p.session)
@@ -305,6 +305,12 @@ priv fn Player.clear(mut p: Player) -> bool needs { Engine } {
     }
     Engine.stop()
     Engine.sources_clear()
+    let status = Engine.set_rate(p.session.rate)
+    if status != 0 {
+        p.phase = .Nothing
+        p.trouble = "The audio engine did not take the project's ${daw.rate_text(p.session.rate)} (status $status)."
+        return false
+    }
     Engine.seek(p.status.position)
     p.cleared = true
     true
@@ -399,13 +405,13 @@ priv fn Player.export_mix(mut p: Player) needs { Engine } {
     if p.bounce_to(path) { p.bouncing = .Some(0.0) } else { p.trouble = "The mix could not be written." }
 }
 
-/// With the project's own bit depth, tail and level. The engine stops playing for it.
+/// With the project's own bit depth, tail and level, and at its rate. The engine stops playing for it.
 priv fn Player.bounce_to(p: Player, path: str) -> bool needs { Engine } {
     let x = p.export
     Engine.bounce_clear()
     if Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str(path)) != 0 { return false }
     Engine.bounce_start(daw.BounceSpec {
-        from: 0, to: daw.last_frame(p.session), format: daw.WAV, bits: x.bits, dither: x.dithering()
+        from: 0, to: daw.last_frame(p.session), format: daw.WAV, rate: p.session.rate, bits: x.bits, dither: x.dithering()
         tail: x.tail, tail_seconds: x.tail_seconds, normalize: x.normalize, target_db: x.target_db, gap_seconds: daw.echo_gap(p.session), target_lufs: x.target_lufs
     }) == 0
 }

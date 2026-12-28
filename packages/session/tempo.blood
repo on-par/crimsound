@@ -6,14 +6,14 @@ namespace daw
 @derive(Copy, Eq, std.Json)
 pub struct TempoMark { at: u64, bpm: f32, ramp: bool = false }
 
-/// The length of a beat.
-pub fn beat_at_bpm(bpm: f32) -> f64 { SAMPLE_RATE * 60.0 / bpm.to_f64() }
+/// The length of a beat, in frames of which there are `rate` a second.
+pub fn beat_at_bpm(bpm: f32, rate: u32) -> f64 { rate.to_f64() * 60.0 / bpm.to_f64() }
 
 /// The frames that `ticks` last from where the tempo is `from`, on the way to `to` in `len` ticks. It changes evenly in
 /// time, so it is a straight line on the timeline, and its square changes evenly with the ticks.
-priv fn glide_frames(from: f32, to: f32, len: f64, ticks: f64) -> f64 {
-    if from == to { return ticks * beat_at_bpm(from) / PPQ.to_f64() }
-    ticks * SAMPLE_RATE * 120.0 / (from.to_f64() + glide_bpm(from, to, len, ticks)) / PPQ.to_f64()
+priv fn glide_frames(from: f32, to: f32, len: f64, ticks: f64, rate: u32) -> f64 {
+    if from == to { return ticks * beat_at_bpm(from, rate) / PPQ.to_f64() }
+    ticks * rate.to_f64() * 120.0 / (from.to_f64() + glide_bpm(from, to, len, ticks)) / PPQ.to_f64()
 }
 
 priv fn glide_bpm(from: f32, to: f32, len: f64, ticks: f64) -> f64 {
@@ -22,35 +22,35 @@ priv fn glide_bpm(from: f32, to: f32, len: f64, ticks: f64) -> f64 {
 }
 
 /// The frame at which a tick is. `bpm` is the tempo at first, `marks` are in order.
-pub fn frames_over(bpm: f32, marks: [TempoMark], ticks: f64) -> f64 {
+pub fn frames_over(bpm: f32, marks: [TempoMark], ticks: f64, rate: u32) -> f64 {
     let (at, frames, now) = (0.0f64, 0.0f64, bpm)
     for m in marks {
         let (len, to) = (m.at.to_f64() - at, if m.ramp { m.bpm } else { now })
-        if len >= ticks - at { return frames + glide_frames(now, to, len, ticks - at) }
-        frames += glide_frames(now, to, len, len)
+        if len >= ticks - at { return frames + glide_frames(now, to, len, ticks - at, rate) }
+        frames += glide_frames(now, to, len, len, rate)
         at = m.at.to_f64()
         now = m.bpm
     }
-    frames + (ticks - at) * beat_at_bpm(now) / PPQ.to_f64()
+    frames + (ticks - at) * beat_at_bpm(now, rate) / PPQ.to_f64()
 }
 
 /// The other way round.
-pub fn ticks_over(bpm: f32, marks: [TempoMark], frame: f64) -> f64 {
+pub fn ticks_over(bpm: f32, marks: [TempoMark], frame: f64, rate: u32) -> f64 {
     let (at, frames, now) = (0.0f64, 0.0f64, bpm)
     for m in marks {
         let (len, to) = (m.at.to_f64() - at, if m.ramp { m.bpm } else { now })
-        let all = glide_frames(now, to, len, len)
+        let all = glide_frames(now, to, len, len, rate)
         if all >= frame - frames {
             let gone = frame - frames
             // Half way in tempo between where it was and where it is now.
             let mean = now.to_f64() + (to.to_f64() - now.to_f64()) * gone / all / 2.0
-            return at + gone * mean / (SAMPLE_RATE * 60.0) * PPQ.to_f64()
+            return at + gone * mean / (rate.to_f64() * 60.0) * PPQ.to_f64()
         }
         frames += all
         at = m.at.to_f64()
         now = m.bpm
     }
-    at + (frame - frames) / beat_at_bpm(now) * PPQ.to_f64()
+    at + (frame - frames) / beat_at_bpm(now, rate) * PPQ.to_f64()
 }
 
 /// In order, no two in one place, none at the very beginning, and all with a tempo a project may have.
@@ -92,7 +92,7 @@ pub fn Session.steady(s: Session, from: u64, to: u64) -> bool {
 }
 
 /// The length of a beat at a tick.
-pub fn Session.beat_frames(s: Session, tick: u64) -> f64 { beat_at_bpm(s.tempo_at(tick)) }
+pub fn Session.beat_frames(s: Session, tick: u64) -> f64 { beat_at_bpm(s.tempo_at(tick), s.rate) }
 
 pub fn Session.fastest(s: Session) -> f32 {
     let bpm = s.bpm
@@ -122,8 +122,30 @@ pub fn Session.set_tempo(mut s: Session, tick: u64, bpm: f32) -> bool {
 /// Whether the tempo glides to the change at a tick. Nothing happens if there is none.
 pub fn Session.set_ramp(mut s: Session, tick: u64, on: bool) { for m in mut s.tempos { if m.at == tick { m.ramp = on } } }
 
-pub fn Session.ticks_exact(s: Session, frame: u64) -> f64 { ticks_over(s.bpm, s.tempos.view_of(), frame.to_f64()) }
+/// The frame at which a tick is, and the other way round, neither rounded.
+pub fn Session.frames_exact(s: Session, ticks: f64) -> f64 { frames_over(s.bpm, s.tempos.view_of(), ticks, s.rate) }
 
-pub fn Session.frames_of(s: Session, ticks: u64) -> u64 { std.f64.round(frames_over(s.bpm, s.tempos.view_of(), ticks.to_f64())).to_u64() }
+pub fn Session.ticks_exact(s: Session, frame: u64) -> f64 { ticks_over(s.bpm, s.tempos.view_of(), frame.to_f64(), s.rate) }
+
+pub fn Session.frames_of(s: Session, ticks: u64) -> u64 { std.f64.round(s.frames_exact(ticks.to_f64())).to_u64() }
 
 pub fn Session.ticks_at(s: Session, frame: u64) -> u64 { std.f64.round(s.ticks_exact(frame)).to_u64() }
+
+/// The frames of the project in a second.
+pub fn Session.hz(s: Session) -> f64 { s.rate.to_f64() }
+
+pub fn Session.seconds(s: Session, frames: u64) -> f64 { frames.to_f64() / s.hz() }
+
+pub fn Session.frames_in(s: Session, ms: f64) -> u64 { std.f64.round(ms * s.hz() / 1000.0).to_u64() }
+
+/// As many frames as last as long as so many do at 48 kHz, and how many of those last as long as so many here.
+pub fn Session.as_long(s: Session, frames: u64) -> u64 { at_rate(frames, SAMPLE_RATE.to_u32(), s.rate) }
+pub fn Session.at_48k(s: Session, frames: u64) -> u64 { at_rate(frames, s.rate, SAMPLE_RATE.to_u32()) }
+
+/// The frame at rate `to` that is heard when `frame` is at rate `from`, to the nearest.
+pub fn at_rate(frame: u64, from: u32, to: u32) -> u64 {
+    if from == to { return frame }
+    // Whole seconds by themselves, so that nothing gets too large.
+    let (a, b) = (from.to_u64(), to.to_u64())
+    frame / a * b + (frame % a * b + a / 2) / a
+}

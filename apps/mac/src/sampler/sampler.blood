@@ -1,8 +1,8 @@
 /// What a track's sampler plays, and how that is changed.
 namespace daw
 
-/// The longest sound a sampler takes: the engine keeps all of it in memory.
-pub const LONGEST_SOUND: u64 = 60 * 48_000
+/// The longest sound a sampler takes, in seconds: the engine keeps all of it in memory.
+pub const LONGEST_SOUND: u64 = 60
 
 pub fn change_sampler(mut s: State, track: u64, change: (mut Sampler) -> ()) needs { Audio } {
     let .Some(p) = s.session.tracks[track].sampler.clone() else { return }
@@ -23,7 +23,7 @@ pub fn play_own(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
     drop_others(mut s, track)
     if s.session.tracks[track].synth.wave != OWN_SOUND || s.session.tracks[track].synth.kit != 0 { s.session.tracks[track].synth = sampler_params() }
     sync_sound(s, track)
-    let status = sync_instrument(s.session.tracks[track], track)
+    let status = sync_instrument(s.session.tracks[track], track, s.session.rate)
     if status != 0 { s.message = "No memory for a synth (status $status)" }
 }
 
@@ -47,17 +47,17 @@ pub fn take_sound(mut s: State, track: u64, source: u64, from: u64, to: u64) -> 
     let frames = s.session.sources[source].frames
     let id = s.loaded[source].id
     if id < 0 { s.message = "$file has no readable audio"; return false }
-    if frames > LONGEST_SOUND { s.message = "A sampler takes files of up to a minute. Consolidate the clip, or export a part of it, to use less"; return false }
+    if frames > LONGEST_SOUND * s.session.rate.to_u64() { s.message = "A sampler takes files of up to a minute. Consolidate the clip, or export a part of it, to use less"; return false }
     let p = sampler_of(file, frames)
     p.to = std.num.min(to, frames)
     p.from = std.num.min(from, p.to)
     p.loop_from = p.from
     p.loop_to = p.to
-    let count = std.num.min(p.to - p.from, root_frames(SAMPLE_RATE.to_f32()))
+    let count = std.num.min(p.to - p.from, root_frames(s.session.hz().to_f32()))
     let part = Vec.filled<f32>(count, 0.0)
     let status = Audio.source_mono(id, p.from, mut part.items.slice_mut(0, count))
     if status != 0 { log("error", "sampler.listen", "status=$status $file") }
-    let root = if status == 0 { find_root(part, SAMPLE_RATE.to_f32()) } else { Option<f32>.None }
+    let root = if status == 0 { find_root(part, s.session.hz().to_f32()) } else { Option<f32>.None }
     p.root = root ?? 60.0
     s.session.tracks[track].sampler = .Some(p)
     play_own(mut s, track)
@@ -88,7 +88,7 @@ pub fn sample_clip(mut s: State, ix: u64, onto: Option<u64>) -> bool needs { Aud
     }
     // Asked before there is a track for nothing.
     if s.loaded[source].id < 0 { s.message = "The clip has no readable audio yet"; return false }
-    if s.session.sources[source].frames > LONGEST_SOUND { s.message = "Its recording is longer than the minute a sampler takes. Consolidate the clip first, which gives it a file of its own"; return false }
+    if s.session.sources[source].frames > LONGEST_SOUND * s.session.rate.to_u64() { s.message = "Its recording is longer than the minute a sampler takes. Consolidate the clip first, which gives it a file of its own"; return false }
     let track = onto ?? add_sampler_track(mut s) ?? return false
     if !take_sound(mut s, track, source, from, from + (runs[0].to - runs[0].from)) { return false }
     select_track(mut s, track)
@@ -126,24 +126,26 @@ priv fn drag_point(mut s: State, track: u64, begins: bool, x: f32) needs { Audio
 }
 
 /// The stretches a sound is looked at in for where notes begin: a thousand a second.
-priv const STRETCH: u32 = 48
+pub fn State.look_step(s: State) -> u32 { (s.session.rate + 500) / 1000 }
 
 /// Where notes begin in a part of a source.
 priv fn onsets_in(s: State, source: u64, from: u64, to: u64) -> Vec<u64> needs { Audio, std.sys.Stdio } {
-    let count = (to - from) / STRETCH.to_u64()
+    let step = s.look_step()
+    let count = (to - from) / step.to_u64()
     let outline = Vec.filled<f32>(count, 0.0)
     if count == 0 { return [] }
-    let status = Audio.source_outline(s.loaded[source].id, from, STRETCH, mut outline.items.slice_mut(0, count))
+    let status = Audio.source_outline(s.loaded[source].id, from, step, mut outline.items.slice_mut(0, count))
     if status != 0 { log("error", "sampler.onsets", "status=$status"); return [] }
-    [from + x * STRETCH.to_u64() for x in find_onsets(outline, SAMPLE_RATE / STRETCH.to_f64())]
+    [from + x * step.to_u64() for x in find_onsets(outline, s.session.hz() / step.to_f64())]
 }
 
 /// The beginnings of slices for sounds that begin at `onsets`: a slice begins 2 ms early, and the first with the sound.
-pub fn cuts_at(onsets: Vec<u64>, from: u64, to: u64) -> Vec<u64> {
+pub fn cuts_at(onsets: Vec<u64>, from: u64, to: u64, rate: u32) -> Vec<u64> {
+    let (early, least) = (rate.to_u64() / 500, rate.to_u64() / 40)
     let cuts: Vec<u64> = [from]
     for x in onsets {
-        let at = x.saturating_sub(96)
-        if at >= cuts[cuts.len() - 1] + 1200 && at + 1200 <= to && cuts.len() < MAX_SLICES { cuts.push(at) }
+        let at = x.saturating_sub(early)
+        if at >= cuts[cuts.len() - 1] + least && at + least <= to && cuts.len() < MAX_SLICES { cuts.push(at) }
     }
     cuts.push(to)
     cuts
@@ -154,8 +156,8 @@ priv fn slice_sound(mut s: State, track: u64, by: SliceBy) needs { Audio, std.sy
     let .Some(p) = s.session.tracks[track].sampler.clone() else { return }
     let cuts: Vec<u64> = match by {
         .Whole => []
-        .Onsets => cuts_at(onsets_in(s, source, p.from, p.to), p.from, p.to)
-        .Beats { each } => p.cut_evenly(beat_at_bpm(s.tempo_here()) / each)
+        .Onsets => cuts_at(onsets_in(s, source, p.from, p.to), p.from, p.to, s.session.rate)
+        .Beats { each } => p.cut_evenly(beat_at_bpm(s.tempo_here(), s.session.rate) / each)
     }
     let n = cuts.len().saturating_sub(1)
     if by != .Whole && n < 2 { s.message = "Nothing to cut was found in that sound"; return }

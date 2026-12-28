@@ -1,0 +1,54 @@
+/// The project's sample rate: the engine runs at it, every file in its `audio` folder has it, and what is counted in frames
+/// counts those. It is chosen while there is no audio yet, and stays.
+namespace daw
+
+/// The rate of a new project. The settings may have been edited by hand.
+pub fn Settings.new_rate(p: Settings) -> u32 { if is_project_rate(p.project_rate) { p.project_rate } else { SAMPLE_RATE.to_u32() } }
+
+/// A project without audio at the rate of new ones, which it is exported at, too.
+pub fn at_new_rate(p: ProjectFile, rate: u32) -> ProjectFile { ProjectFile { rate, export: ExportSettings { rate, ..p.export.clone() }, ..p.clone() } }
+
+/// Why the rate cannot be another one now, or nothing.
+pub fn State.rate_fixed(s: State) -> Option<str> {
+    if s.engine.recording != 0 { return .Some("Stop recording first") }
+    if !s.session.sources.is_empty() { return .Some("There is audio at ${rate_text(s.session.rate)} in this project, so it keeps that rate. Choose another one in a new project") }
+    .None
+}
+
+/// Gives a project without audio another rate. Clips, notes and automation keep their places in the music.
+pub fn choose_rate(mut s: State, rate: u32) needs { Audio, std.sys.Stdio } {
+    if !is_project_rate(rate) || rate == s.session.rate { return }
+    if s.rate_fixed() is .Some(why) { s.message = why; return }
+    let status = Audio.set_rate(rate)
+    if status != 0 { s.message = "The engine stays at ${rate_text(s.session.rate)} (status $status)"; return }
+    let was = s.session.rate
+    s.session.rate = rate
+    // An export at the project's rate stays one.
+    if s.export.settings.rate == was { s.export.settings.rate = rate }
+    // Where what is still being sung goes.
+    for j in mut s.arrange.vocals { for p in mut j.places { p.at = at_rate(p.at, was, rate); p.sings = at_rate(p.sings, was, rate) } }
+    s.arrange.view_start = at_rate(s.arrange.view_start, was, rate)
+    s.playhead = at_rate(s.playhead, was, rate)
+    Audio.seek(s.playhead)
+    sync_engine(s)
+    // It is no step to undo. A project on disk has to be saved for it.
+    rebase(mut s)
+    if s.project.seen != 0 { s.history.saved_id = std.u64.MAX }
+    s.message = "The project runs at ${rate_text(rate)}"
+}
+
+/// Tells the person if the engine could not take the rate of a project that was opened, as it then plays at another speed.
+pub fn tell_rate(mut s: State) needs { std.sys.Stdio } {
+    if s.rate_status == 0 { return }
+    log("error", "project.rate", "status=${s.rate_status} ${s.session.rate}")
+    let text = "The audio engine did not go to ${rate_text(s.session.rate)} (status ${s.rate_status}), so this project would sound wrong. Quit CrimSound and open the project again."
+    s.rate_status = 0
+    s.ask = .Some(.Notice { title: "The sample rate could not be set", text })
+}
+
+pub fn State.rate_rows(s: State) -> Vec<MenuRow> {
+    let off = s.rate_fixed().is_some()
+    [MenuRow { text: rate_text(hz), picked: hz == s.session.rate, msg: .Project(.SetRate { rate: hz }), off: off && hz != s.session.rate } for hz in PROJECT_RATES]
+}
+
+pub fn State.new_rate_rows(s: State) -> Vec<MenuRow> { [MenuRow { text: rate_text(hz), picked: hz == s.settings.new_rate(), msg: .Project(.NewRate { rate: hz }) } for hz in PROJECT_RATES] }

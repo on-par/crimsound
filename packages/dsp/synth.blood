@@ -249,31 +249,31 @@ priv const FADE: f32 = 240.0
 /// Plays a block, adding to `l` and `r`. `beat` is the transport's place at its start, below 0 while it
 /// stands still. False after silencing the synth because it had made audio that was not finite; then
 /// nothing is added.
-pub fn synth_render(mut st: SynthState, p: SynthParams, tempo: f64, beat: f64, events: [MidiEvent], bank: [u8], mut l: [f32], mut r: [f32]) -> bool { synth_render_own(mut st, p, OwnSound {}, [], tempo, beat, events, bank, mut l, mut r) }
+pub fn synth_render(mut st: SynthState, p: SynthParams, rate: f32, tempo: f64, beat: f64, events: [MidiEvent], bank: [u8], mut l: [f32], mut r: [f32]) -> bool { synth_render_own(mut st, p, OwnSound {}, [], rate, tempo, beat, events, bank, mut l, mut r) }
 
 /// The same with a sound of your own, whose samples `sound` has, for the wave `OWN_SOUND` and for `PADS`.
-pub fn synth_render_own(mut st: SynthState, p: SynthParams, own: OwnSound, sound: [f32], tempo: f64, beat: f64, events: [MidiEvent], bank: [u8], mut l: [f32], mut r: [f32]) -> bool {
+pub fn synth_render_own(mut st: SynthState, p: SynthParams, own: OwnSound, sound: [f32], rate: f32, tempo: f64, beat: f64, events: [MidiEvent], bank: [u8], mut l: [f32], mut r: [f32]) -> bool {
     let (none, neither): ([f32; 1], [f32; 1]) = ([0.0; 1], [0.0; 1])
-    synth_render_pads(mut st, p, own, sound, tempo, beat, events, bank, mut l, mut r, mut none[0..0], mut neither[0..0])
+    synth_render_pads(mut st, p, own, sound, rate, tempo, beat, events, bank, mut l, mut r, mut none[0..0], mut neither[0..0])
 }
 
 /// The same with what pads send to a return, added to `send_l` and `send_r` if those are as long as `l`.
-pub fn synth_render_pads(mut st: SynthState, p: SynthParams, own: OwnSound, sound: [f32], tempo: f64, beat: f64, events: [MidiEvent], bank: [u8], mut l: [f32], mut r: [f32], mut send_l: [f32], mut send_r: [f32]) -> bool {
+pub fn synth_render_pads(mut st: SynthState, p: SynthParams, own: OwnSound, sound: [f32], rate: f32, tempo: f64, beat: f64, events: [MidiEvent], bank: [u8], mut l: [f32], mut r: [f32], mut send_l: [f32], mut send_r: [f32]) -> bool {
     let n = l.len()
     let fit = if p.wave == OWN_SOUND || p.wave == PADS { own.within(sound.len()) } else { OwnSound {} }
     st.shot = p.wave == PADS || (p.wave == OWN_SOUND && fit.shot)
     let sends = p.wave == PADS && fit.sends && send_l.len() == n && send_r.len() == n
-    let time = Tempo { beat, per_frame: tempo / 60.0 / SAMPLE_RATE }
+    let time = Tempo { beat, per_frame: tempo / 60.0 / rate.to_f64() }
     let at: u64 = 0
     for e in events {
         let to = std.num.min(e.offset.to_u64(), n)
         if to > at {
-            run_voices(mut st, p, bank, fit, sound, time, at, to, mut l, mut r, sends, mut send_l, mut send_r)
+            run_voices(mut st, p, bank, fit, sound, rate, time, at, to, mut l, mut r, sends, mut send_l, mut send_r)
             at = to
         }
-        st.take(e, p, fit)
+        st.take(e, p, fit, rate)
     }
-    if at < n { run_voices(mut st, p, bank, fit, sound, time, at, n, mut l, mut r, sends, mut send_l, mut send_r) }
+    if at < n { run_voices(mut st, p, bank, fit, sound, rate, time, at, n, mut l, mut r, sends, mut send_l, mut send_r) }
     let sum: f32 = 0.0
     for i in 0..n { sum += l[i] + r[i] }
     if std.f32.is_finite(sum) { return true }
@@ -286,12 +286,12 @@ pub fn synth_render_pads(mut st: SynthState, p: SynthParams, own: OwnSound, soun
     false
 }
 
-priv fn SynthState.take(mut st: SynthState, e: MidiEvent, p: SynthParams, own: OwnSound) {
+priv fn SynthState.take(mut st: SynthState, e: MidiEvent, p: SynthParams, own: OwnSound, rate: f32) {
     let kind = e.status & 0xf0
     if kind == 0x90 && e.b > 0 && p.kit != 0 {
         // A drum rings until it is still, so its note's end means nothing.
         st.played = (st.played + 1) & 0x3fff_ffff_ffff_ffff
-        hit(mut st.drums, p.kit, p.drums, e.a.to_u32() & 127, e.b, st.played)
+        hit(mut st.drums, p.kit, p.drums, e.a.to_u32() & 127, e.b, st.played, rate)
     } else if kind == 0x90 && e.b > 0 {
         if p.wave == PADS && !st.choke(own, e.a.to_u32() & 127) { return }
         st.note_on(e.a.to_u32() & 127, e.b, p)
@@ -462,8 +462,8 @@ priv fn bipolar(x: u32) -> f32 { x.to_f32() / 2147483648.0 - 1.0 }
 @derive(Copy)
 priv struct Rates { attack: f32, decay: f32, sustain: f32, release: f32 }
 
-priv fn Rates.of(e: Envelope) -> Rates {
-    Rates { attack: glide(e.attack_ms / ATTACK_SPAN), decay: glide(e.decay_ms / FALL_SPAN), sustain: e.sustain, release: glide(e.release_ms / FALL_SPAN) }
+priv fn Rates.of(e: Envelope, rate: f32) -> Rates {
+    Rates { attack: glide(e.attack_ms / ATTACK_SPAN, rate), decay: glide(e.decay_ms / FALL_SPAN, rate), sustain: e.sustain, release: glide(e.release_ms / FALL_SPAN, rate) }
 }
 
 @inline
@@ -499,12 +499,12 @@ priv struct Tempo { beat: f64, per_frame: f64 }
 /// What every voice shares for one stretch of a block. The envelopes are not smoothed: their levels
 /// only ever move at their own pace, so new times or sustain cannot make them jump.
 @derive(Copy)
-priv struct Patch { wave: u32, wave2: u32, amp: Rates, filter: Rates, to: Glides }
+priv struct Patch { rate: f32, wave: u32, wave2: u32, amp: Rates, filter: Rates, to: Glides }
 
 /// The first filter's damping. Full resonance stays just short of ringing by itself.
 pub fn resonant(resonance: f32) -> f32 { 1.85 * (1.0 - resonance) + 0.08 }
 
-priv fn Patch.of(p: SynthParams, bend: f32, wheel: f32) -> Patch {
+priv fn Patch.of(p: SynthParams, bend: f32, wheel: f32, rate: f32) -> Patch {
     let unison = std.num.clamp(p.unison.to_u64(), 1, MAX_UNISON)
     let tune: [f32; 7] = [1.0; 7]
     let left: [f32; 7] = [0.0; 7]
@@ -529,7 +529,7 @@ priv fn Patch.of(p: SynthParams, bend: f32, wheel: f32) -> Patch {
         lfo_pitch: p.lfo_pitch, lfo_octaves: p.lfo_octaves, lfo_amp: p.lfo_amp, by_wheel: p.lfo_wheel, wheel, bend
         tune, left, right
     }
-    Patch { wave: p.wave, wave2: p.wave2, amp: Rates.of(p.amp), filter: Rates.of(p.filter), to }
+    Patch { rate, wave: p.wave, wave2: p.wave2, amp: Rates.of(p.amp, rate), filter: Rates.of(p.filter, rate), to }
 }
 
 /// Covers `share` of the way to `to`, and all of what cannot be heard any more.
@@ -579,7 +579,7 @@ pub fn lfo_at(shape: u32, phase: f32, cycle: u32) -> f32 {
 
 /// Moves the LFO on by `frames`, to `beat`. While the transport runs, a synced one takes its place in
 /// the cycle from it, so that a passage always sounds the same.
-priv fn SynthState.move_lfo(mut st: SynthState, p: SynthParams, beat: f64, per_frame: f64, frames: f32) {
+priv fn SynthState.move_lfo(mut st: SynthState, p: SynthParams, beat: f64, per_frame: f64, frames: f32, rate: f32) {
     let beats = division_beats(p.lfo_sync)
     if beats > 0.0 && beat >= 0.0 {
         let cycles = beat / beats
@@ -587,7 +587,7 @@ priv fn SynthState.move_lfo(mut st: SynthState, p: SynthParams, beat: f64, per_f
         st.phase = (cycles - whole).to_f32()
         st.cycle = std.f64.min(whole, 4294967295.0).to_u32()
     } else {
-        let step = if beats > 0.0 { (per_frame / beats).to_f32() * frames } else { p.lfo_hz * frames / SAMPLE_RATE.to_f32() }
+        let step = if beats > 0.0 { (per_frame / beats).to_f32() * frames } else { p.lfo_hz * frames / rate }
         let next = st.phase + step
         if next >= 1.0 { st.cycle = (st.cycle + 1) & 0xffff }
         st.phase = std.f32.fract(next)
@@ -667,8 +667,8 @@ priv fn Pole.run(mut s: Pole, g: Gains, x: f32) -> f32 {
 }
 
 /// Adds frames `from..to` of every sounding voice.
-priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound, sound: [f32], time: Tempo, from: u64, to: u64, mut l: [f32], mut r: [f32], sends: bool, mut send_l: [f32], mut send_r: [f32]) {
-    let patch = Patch.of(p, st.bend, st.wheel)
+priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound, sound: [f32], rate: f32, time: Tempo, from: u64, to: u64, mut l: [f32], mut r: [f32], sends: bool, mut send_l: [f32], mut send_r: [f32]) {
+    let patch = Patch.of(p, st.bend, st.wheel, rate)
     let sounds = false
     for i in 0..SLOTS { if st.voices[i].amp.stage != IDLE { sounds = true } }
     // Nothing has to glide in silence.
@@ -677,7 +677,7 @@ priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound
     while at < to {
         let end = if sounds { std.num.min(at + STEP, to) } else { to }
         let frames = (end - at).to_f32()
-        st.move_lfo(p, if time.beat < 0.0 { -1.0 } else { time.beat + time.per_frame * end.to_f64() }, time.per_frame, frames)
+        st.move_lfo(p, if time.beat < 0.0 { -1.0 } else { time.beat + time.per_frame * end.to_f64() }, time.per_frame, frames, rate)
         if sounds {
             let was = st.now
             // About 10 ms, whatever the length of the step.
@@ -721,7 +721,7 @@ priv fn add_wave(wave: u32, phase: f32, dt: f32, width: f32, was: f32, now: f32,
 }
 
 priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], own: OwnSound, sound: [f32], s: Step, from: u64, to: u64, mut l: [f32], mut r: [f32], sends: bool, mut send_l: [f32], mut send_r: [f32]) {
-    let rate = SAMPLE_RATE.to_f32()
+    let rate = p.rate
     let n = to - from
     let g = s.now
     v.force = slew(v.force, v.velocity, s.frames / FADE)
@@ -732,9 +732,9 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], own: OwnSound, sound: [f32
     let one = s.was.first != 0.0 || g.first != 0.0
     let two = s.was.second != 0.0 || g.second != 0.0
     if p.wave == VIOLIN && one {
-        play_violin(mut v, s, dt, n, mut x, mut y)
+        play_violin(mut v, s, dt, rate, n, mut x, mut y)
     } else if p.wave == FLUTE && one {
-        play_flute(mut v, dt, s, n, mut x, mut y)
+        play_flute(mut v, dt, s, rate, n, mut x, mut y)
     } else if p.wave == OWN_SOUND && one {
         // At full velocity and 0 dB it is as loud as it was recorded.
         let (span, speed) = own.for_key(v.pitch, pitch, sound.len() / own.channels)
@@ -755,11 +755,11 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], own: OwnSound, sound: [f32
             v.sample = recording(bank, p.wave, v.pitch, v.strike)
             if p.wave == ACOUSTIC_GUITAR { acoustic_pluck(mut v.sample, v.pitch, v.strike, v.order) }
             if v.sample.wave == ELECTRIC_PICKUP {
-                v.sample.electric = electric_string(v.order, v.strike, v.pitch)
+                v.sample.electric = electric_string(v.order, v.strike, v.pitch, rate)
                 electric_double(mut v.sample, v.order)
             }
         }
-        let players = if p.wave == BOWED_SECTION { section_step(mut v, s) } else { s }
+        let players = if p.wave == BOWED_SECTION { section_step(mut v, s, rate) } else { s }
         let heard = play_recording(mut v.sample, bank, players, n, mut x, mut y)
         if v.sample.wave == ELECTRIC_PICKUP { sound_electric(mut v.sample.electric, v.amp.stage == RELEASE, n, mut x, mut y) }
         if p.wave == ACOUSTIC_GUITAR { acoustic_play(mut v.sample.acoustic, v.amp.stage == RELEASE, n, mut x, mut y) }

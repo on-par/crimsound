@@ -470,7 +470,7 @@ int32_t daw_audio_source_measure(int32_t id, uint64_t from, uint64_t frames, flo
         add_source(&sources[id], from + done, g, true, l, r, n);
         most = fmaxf(most, fmaxf(clips_abs_peak(l, n), clips_abs_peak(r, n)));
         LoudnessBlock block;
-        if (loudness && daw_loudness_tap(tap, l, n, r, n, &block)) daw_loudness_add(stats, &block);
+        if (loudness && daw_loudness_tap(tap, DAW_SAMPLE_RATE, l, n, r, n, &block)) daw_loudness_add(stats, &block);
         done += n;
     }
     Loudness read = {.integrated = -120};

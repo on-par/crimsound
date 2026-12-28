@@ -115,10 +115,10 @@ static int32_t keep(File *f, const float *stereo, uint32_t n) {
             r[i] = stereo[2 * (done + i) + 1];
         }
         LoudnessBlock block;
-        if (f->ear) daw_sound_tap(f->ear, l, m, r, m);
-        if (daw_loudness_tap(f->tap, l, m, r, m, &block)) {
+        if (f->ear) daw_sound_tap(f->ear, DAW_SAMPLE_RATE, l, m, r, m);
+        if (daw_loudness_tap(f->tap, DAW_SAMPLE_RATE, l, m, r, m, &block)) {
             daw_loudness_add(f->stats, &block);
-            if (f->ear && f->block_count < most_blocks()) daw_sound_take(f->ear, &block, f->blocks + f->block_count++ * master_block_bytes());
+            if (f->ear && f->block_count < most_blocks()) daw_sound_take(f->ear, DAW_SAMPLE_RATE, &block, f->blocks + f->block_count++ * master_block_bytes());
         }
         done += m;
     }
@@ -271,7 +271,7 @@ static int32_t limit_mix(float drive_db, uint64_t frames, bool write, Loudness *
     memset(f->stats, 0, master_stats_bytes());
     rewind(f->raw);
     int32_t st = 0;
-    const uint64_t late = daw_limiter_to_latency();
+    const uint64_t late = daw_limiter_to_latency(DAW_SAMPLE_RATE);
     for (uint64_t done = 0; st == 0 && done < frames + late;) {
         if (atomic_load(&cancelled)) st = DAW_ERR_CANCELLED;
         float stereo[2 * CHUNK] = {0}, l[CHUNK], r[CHUNK];
@@ -280,15 +280,15 @@ static int32_t limit_mix(float drive_db, uint64_t frames, bool write, Loudness *
         else n = frames + late - done < CHUNK ? (size_t)(frames + late - done) : CHUNK;
         if (st != 0) break;
         for (size_t i = 0; i < n; i++) l[i] = stereo[2 * i], r[i] = stereo[2 * i + 1];
-        daw_limiter_to(limiter, drive_db, spec.target_db, l, n, r, n);
+        daw_limiter_to(limiter, drive_db, spec.target_db, DAW_SAMPLE_RATE, l, n, r, n);
         size_t from = done < late ? (late - done < n ? (size_t)(late - done) : n) : 0;
         for (size_t i = 0; i < n; i++) stereo[2 * i] = l[i], stereo[2 * i + 1] = r[i];
         LoudnessBlock block;
-        if (from < n && daw_loudness_tap(f->tap, l + from, n - from, r + from, n - from, &block)) daw_loudness_add(f->stats, &block);
+        if (from < n && daw_loudness_tap(f->tap, DAW_SAMPLE_RATE, l + from, n - from, r + from, n - from, &block)) daw_loudness_add(f->stats, &block);
         if (write && from < n) st = sink_write(f->sink, stereo + 2 * from, (uint32_t)(n - from));
         done += n;
     }
-    daw_loudness_end(f->tap, f->stats);
+    daw_loudness_end(f->tap, f->stats, DAW_SAMPLE_RATE);
     daw_loudness_read(f->stats, out);
     free(limiter);
     return st;
@@ -379,7 +379,7 @@ static void *work(void *ctx) {
     int32_t st = render_range(&frames);
     pool_end_offline();
     float gain = 0;
-    for (uint32_t i = 0; i < file_count; i++) daw_loudness_end(files[i]->tap, files[i]->stats);
+    for (uint32_t i = 0; i < file_count; i++) daw_loudness_end(files[i]->tap, files[i]->stats, DAW_SAMPLE_RATE);
     Loudness l;
     daw_loudness_read(files[0]->stats, &l);
     if (st == 0 && spec.normalize == DAW_NORMALIZE_LOUDNESS) {

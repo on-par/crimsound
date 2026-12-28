@@ -118,8 +118,8 @@ pub struct AmpState {
     spring: SpringState = SpringState {}
 }
 
-/// Four times the engine's rate.
-priv const FAST_RATE: f32 = 192000.0
+/// What distorts runs at so many times the rate.
+priv const FAST: f32 = 4.0
 /// Settings move once per this many frames, and arrive after so many steps.
 priv const AMP_STEP: u64 = 32
 priv const AMP_STEPS: u32 = 300
@@ -292,22 +292,22 @@ pub fn AmpParams.voiced(p: AmpParams, voice: u32) -> AmpParams { AmpParams { voi
 
 /// What the tone controls, the presence and the cabinet do together to `n` frequencies from 20 Hz to 20 kHz, in dB. For
 /// the UI, which draws it: this allocates.
-pub fn AmpParams.response(p: AmpParams, n: u64) -> Vec<f32> {
+pub fn AmpParams.response(p: AmpParams, n: u64, rate: f32) -> Vec<f32> {
     let set = p.parts()
-    let f = set.filters()
+    let f = set.filters(rate)
     let out = Vec.with_capacity<f32>(n)
     for i in 0..n {
         let hz = 20.0 * std.f32.pow(1000.0, i.to_f32() / (n - 1).to_f32())
-        let db = f.tone_db(hz) + raised_db(f.presence, hz / 4.0)
-        if set.cab.share > 0.0 { for k in 0..7u64 { db += raised_db(f.cab[k], hz) } }
+        let db = f.tone_db(hz, rate) + raised_db(f.presence, hz / 4.0, rate)
+        if set.cab.share > 0.0 { for k in 0..7u64 { db += raised_db(f.cab[k], hz, rate) } }
         out.push(db)
     }
     out
 }
 
 /// The tone controls' part of it.
-priv fn AmpFilters.tone_db(f: AmpFilters, hz: f32) -> f32 {
-    let w = std.f64.TAU * hz.to_f64() / FAST_RATE.to_f64()
+priv fn AmpFilters.tone_db(f: AmpFilters, hz: f32, rate: f32) -> f32 {
+    let w = std.f64.TAU * hz.to_f64() / (rate * FAST).to_f64()
     let over = (0.0f64, 0.0f64)
     let under = (1.0f64, 0.0f64)
     for k in 0..4u64 {
@@ -340,27 +340,27 @@ priv fn AmpSet.nearer(a: AmpSet, b: AmpSet) -> AmpSet {
 }
 
 /// The share of a one-pole low-pass at four times the rate.
-priv fn pole(hz: f32) -> f32 { 1.0 - std.f32.exp(-std.f32.TAU * hz / FAST_RATE) }
+priv fn pole(hz: f32, rate: f32) -> f32 { 1.0 - std.f32.exp(-std.f32.TAU * hz / (rate * FAST)) }
 
-priv fn AmpSet.filters(a: AmpSet) -> AmpFilters {
-    let f = AmpFilters { pedal_high: pole(a.drive_hz), tight: pole(a.tight_hz), presence: coefs(.HighShelf, 2800.0 / 4.0, a.presence_db, 0.6) }
+priv fn AmpSet.filters(a: AmpSet, rate: f32) -> AmpFilters {
+    let f = AmpFilters { pedal_high: pole(a.drive_hz, rate), tight: pole(a.tight_hz, rate), presence: coefs(.HighShelf, 2800.0 / 4.0, a.presence_db, 0.6, rate) }
     for i in 0..3u64 {
-        f.low[i] = pole(a.stages[i].low_hz)
-        f.high[i] = pole(a.stages[i].high_hz)
+        f.low[i] = pole(a.stages[i].low_hz, rate)
+        f.high[i] = pole(a.stages[i].high_hz, rate)
         f.rest[i] = tube_rest(a.stages[i].bias)
     }
-    a.set_tone(mut f)
-    f.cab[0] = coefs(.HighPass, a.cab.low.hz, 0.0, a.cab.low.q)
-    for i in 0..4u64 { f.cab[i + 1] = coefs(.Peak, a.cab.bumps[i].hz, a.cab.bumps[i].db, a.cab.bumps[i].q) }
-    f.cab[5] = coefs(.LowPass, a.cab.top_hz, 0.0, a.cab.top_q)
-    f.cab[6] = coefs(.LowPass, a.cab.end_hz, 0.0, 0.70710678)
+    a.set_tone(mut f, rate)
+    f.cab[0] = coefs(.HighPass, a.cab.low.hz, 0.0, a.cab.low.q, rate)
+    for i in 0..4u64 { f.cab[i + 1] = coefs(.Peak, a.cab.bumps[i].hz, a.cab.bumps[i].db, a.cab.bumps[i].q, rate) }
+    f.cab[5] = coefs(.LowPass, a.cab.top_hz, 0.0, a.cab.top_q, rate)
+    f.cab[6] = coefs(.LowPass, a.cab.end_hz, 0.0, 0.70710678, rate)
     f
 }
 
 /// The passive network of three pots behind most guitar amps, in which each control moves what the others do (Yeh and Smith,
 /// "Discretization of the '59 Fender Bassman Tone Stack", 2006), made digital with the bilinear transform. It has slow
 /// poles for so high a rate, hence the double precision.
-priv fn AmpSet.set_tone(a: AmpSet, mut f: AmpFilters) {
+priv fn AmpSet.set_tone(a: AmpSet, mut f: AmpFilters, rate: f32) {
     let (l, m, t) = (a.bass.to_f64(), a.mid.to_f64(), a.treble.to_f64())
     let (r1, r2, r3, r4) = (a.tone.treble.to_f64(), a.tone.bass.to_f64(), a.tone.mid.to_f64(), a.tone.slope.to_f64())
     let (c1, c2, c3) = (a.tone.c1.to_f64(), a.tone.c2.to_f64(), a.tone.c3.to_f64())
@@ -371,7 +371,7 @@ priv fn AmpSet.set_tone(a: AmpSet, mut f: AmpFilters) {
     let d1 = c1 * r1 + c1 * r3 + c2 * r3 + c2 * r4 + c3 * r4 + m * c3 * r3 + l * r2 * (c1 + c2)
     let d2 = m * (c13 * r1 * r3 - c23 * r3 * r4 + r3 * r3 * (c13 + c23)) + l * m * r2 * r3 * (c13 + c23) - m * m * r3 * r3 * (c13 + c23) + l * (c12 * r2 * r4 + c12 * r1 * r2 + r2 * r4 * (c13 + c23)) + r1 * r4 * (c12 + c13) + r3 * r4 * (c12 + c13 + c23) + c12 * r1 * r3
     let d3 = c123 * (l * m * r2 * r3 * (r1 + r4) + (m - m * m) * r3 * r3 * (r1 + r4) + (1.0 - m) * r1 * r3 * r4 + l * r1 * r2 * r4)
-    let c = 2.0 * FAST_RATE.to_f64()
+    let c = 2.0 * (rate * FAST).to_f64()
     let (x1, x2, x3) = (n1 * c, n2 * c * c, n3 * c * c * c)
     let (y1, y2, y3) = (d1 * c, d2 * c * c, d3 * c * c * c)
     let over = 1.0 / (1.0 + y1 + y2 + y3)
@@ -461,7 +461,7 @@ priv fn AmpSet.fresh(a: AmpSet) -> AmpSide {
     s
 }
 
-pub fn run_amp(mut s: AmpState, p: AmpParams, mut space: [f32], mut l: [f32], mut r: [f32]) {
+pub fn run_amp(mut s: AmpState, p: AmpParams, rate: f32, mut space: [f32], mut l: [f32], mut r: [f32]) {
     if !p.on && s.mix < 0.0001 {
         if s.warm { s = AmpState {} }
         return
@@ -481,7 +481,7 @@ pub fn run_amp(mut s: AmpState, p: AmpParams, mut space: [f32], mut l: [f32], mu
         s.warm = true
         s.want = want
         s.now = want
-        s.filters = want.filters()
+        s.filters = want.filters(rate)
         s.gains = want.gains()
         s.left = want.fresh()
     } else if s.want != want {
@@ -500,7 +500,7 @@ pub fn run_amp(mut s: AmpState, p: AmpParams, mut space: [f32], mut l: [f32], mu
         if i % AMP_STEP == 0 && s.moving > 0 {
             s.moving -= 1
             s.now = if s.moving == 0 { s.want } else { s.now.nearer(s.want) }
-            s.filters = s.now.filters()
+            s.filters = s.now.filters(rate)
         }
         s.gains.ease(s.now)
         s.mix = approach(s.mix, on, EASE, 0.0001)

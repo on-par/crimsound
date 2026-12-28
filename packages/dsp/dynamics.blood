@@ -16,7 +16,7 @@ priv const GATE_FALL: f32 = 0.999
 @repr(C) @derive(Copy)
 pub struct GateState { level: f32 = 0.0, shut: f32 = 0.0, held: u32 = 0, closed: bool = false, most: f32 = 0.0, side: Side = Side {} }
 
-priv fn run_gate(mut s: GateState, p: GateParams, side_hz: f32, key: [f32], mut l: [f32], mut r: [f32]) {
+priv fn run_gate(mut s: GateState, p: GateParams, side_hz: f32, rate: f32, key: [f32], mut l: [f32], mut r: [f32]) {
     if !p.on && s.shut == 0.0 {
         s = GateState {}
         return
@@ -24,10 +24,10 @@ priv fn run_gate(mut s: GateState, p: GateParams, side_hz: f32, key: [f32], mut 
     let opens = std.f32.exp(p.threshold_db * LN_PER_DB)
     let closes = std.f32.exp((p.threshold_db - GATE_SLACK) * LN_PER_DB)
     let floor = 1.0 - std.f32.exp(-p.range_db * LN_PER_DB)
-    let attack = glide(p.attack_ms)
-    let release = glide(p.release_ms)
-    let hold = (p.hold_ms * SAMPLE_RATE.to_f32() / 1000.0).to_u32()
-    let c = s.side.begin(side_hz)
+    let attack = glide(p.attack_ms, rate)
+    let release = glide(p.release_ms, rate)
+    let hold = (p.hold_ms * rate / 1000.0).to_u32()
+    let c = s.side.begin(side_hz, rate)
     let most: f32 = 0.0
     for i in 0..l.len() {
         s.level = std.f32.max(s.side.level(c, key, l, r, i), s.level * GATE_FALL)
@@ -65,22 +65,22 @@ priv fn highs(mut s: Svf, c: Coefs, x: f32) -> (f32, f32) {
 
 /// Turns down what lies above its frequency while that is louder than the threshold, by as much as it is louder, but no more than
 /// the amount. What is taken away is so much of the highs and of the band between that a high shelf is left.
-priv fn run_ess(mut s: EssState, p: EssParams, mut l: [f32], mut r: [f32]) {
+priv fn run_ess(mut s: EssState, p: EssParams, rate: f32, mut l: [f32], mut r: [f32]) {
     if !p.on && s.reduction < 0.01 && s.heard < 0.0005 {
         s = EssState {}
         return
     }
     if s.hz == 0.0 { s.hz = p.hz }
     let quiet = std.f32.exp(p.threshold_db * LN_PER_DB)
-    let attack = glide(ESS_ATTACK_MS)
-    let release = glide(ESS_RELEASE_MS)
-    let c = coefs(.HighPass, s.hz, 0.0, 0.70710678)
+    let attack = glide(ESS_ATTACK_MS, rate)
+    let release = glide(ESS_RELEASE_MS, rate)
+    let c = coefs(.HighPass, s.hz, 0.0, 0.70710678, rate)
     let listens = if p.on && p.listen { 1.0f32 } else { 0.0 }
     let most: f32 = 0.0
     for i in 0..l.len() {
         if i % EQ_STEP == 0 && s.hz != p.hz {
             s.hz = toward(s.hz, p.hz, p.hz * 0.0005)
-            c = coefs(.HighPass, s.hz, 0.0, 0.70710678)
+            c = coefs(.HighPass, s.hz, 0.0, 0.70710678, rate)
         }
         let (a, mid_l) = highs(mut s.l, c, l[i])
         let (b, mid_r) = highs(mut s.r, c, r[i])
@@ -101,8 +101,8 @@ priv fn run_ess(mut s: EssState, p: EssParams, mut l: [f32], mut r: [f32]) {
 }
 
 /// What it does to a frequency while it takes `reduction` dB away, in dB. For the UI, which draws it.
-pub fn EssParams.response_db(p: EssParams, hz: f32, reduction: f32) -> f32 {
-    let c = coefs(.HighPass, p.hz, 0.0, 0.70710678)
+pub fn EssParams.response_db(p: EssParams, hz: f32, reduction: f32, rate: f32) -> f32 {
+    let c = coefs(.HighPass, p.hz, 0.0, 0.70710678, rate)
     let half = std.f32.exp(-0.5 * reduction * LN_PER_DB)
-    raised_db(Coefs { m0: half * half, m1: c.m1 * (half * half - half), m2: 1.0 - half * half, ..c }, hz)
+    raised_db(Coefs { m0: half * half, m1: c.m1 * (half * half - half), m2: 1.0 - half * half, ..c }, hz, rate)
 }

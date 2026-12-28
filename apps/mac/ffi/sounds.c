@@ -117,7 +117,7 @@ static void look_at(const char *path, bool listen) {
     if (!st) st = hear(path, &facts, peaks, peaks ? mono : NULL, room, &heard);
     if (peaks && heard) {
         uint32_t root = 0, scale = 0;
-        if (daw_sound_key(mono, heard, &root, &scale)) facts.root = (int32_t)root, facts.scale = scale;
+        if (daw_sound_key(mono, heard, DAW_SAMPLE_RATE, &root, &scale)) facts.root = (int32_t)root, facts.scale = scale;
         look.count = (heard + DAW_PEAK_FRAMES - 1) / DAW_PEAK_FRAMES;
     } else look.count = 0;
     free(mono);

@@ -61,15 +61,15 @@ pub struct LimiterState {
     at: u64 = 0
 }
 
-priv fn window_of(p: LimiterParams) -> u64 { std.f32.clamp(std.f32.round(p.lookahead_ms * SAMPLE_RATE.to_f32() / 1000.0), 48.0, 240.0).to_u64() }
+priv fn window_of(p: LimiterParams, rate: f32) -> u64 { std.f32.clamp(std.f32.round(p.lookahead_ms * rate / 1000.0), 48.0, 240.0).to_u64() }
 
 /// How many frames the limiter delays the master bus by.
-pub fn limiter_latency(p: LimiterParams) -> u32 { if p.on { (window_of(p) + PEAK_LAG - 1).to_u32() } else { 0 } }
+pub fn limiter_latency(p: LimiterParams, rate: f32) -> u32 { if p.on { (window_of(p, rate) + PEAK_LAG - 1).to_u32() } else { 0 } }
 
 /// Limits a block in place and returns the most gain reduction, in dB. Returns NaN after silencing the
 /// block and starting afresh if the audio was not finite. Switching on or off crossfades with the dry
 /// signal over a few milliseconds.
-pub fn run_limiter(mut s: LimiterState, p: LimiterParams, mut l: [f32], mut r: [f32]) -> f32 {
+pub fn run_limiter(mut s: LimiterState, p: LimiterParams, rate: f32, mut l: [f32], mut r: [f32]) -> f32 {
     if !p.on && s.wet < 0.0001 {
         if s.at != 0 { s = LimiterState {} }
         return 0.0
@@ -77,8 +77,8 @@ pub fn run_limiter(mut s: LimiterState, p: LimiterParams, mut l: [f32], mut r: [
     let ceiling = std.f32.pow(10.0, p.ceiling_db / 20.0)
     let target = ceiling * MARGIN
     let drive = std.f32.pow(10.0, p.drive_db / 20.0)
-    let release = glide(p.release_ms)
-    let window = window_of(p)
+    let release = glide(p.release_ms, rate)
+    let window = window_of(p, rate)
     if s.at == 0 {
         s.at = LEN
         s.first = LEN
@@ -153,8 +153,8 @@ priv fn LimiterState.resize(mut s: LimiterState, window: u64) {
 priv fn loud_limiter(drive_db: f32, ceiling_db: f32) -> LimiterParams { LimiterParams { on: true, drive_db, ceiling_db, release_ms: 150.0, lookahead_ms: LOOKAHEAD_MS.max } }
 
 /// Limits from the first frame on, with a gain that is not held to `DRIVE_DB`.
-pub fn limit_to(mut s: LimiterState, drive_db: f32, ceiling_db: f32, mut l: [f32], mut r: [f32]) {
+pub fn limit_to(mut s: LimiterState, drive_db: f32, ceiling_db: f32, rate: f32, mut l: [f32], mut r: [f32]) {
     if s.at == 0 { s.wet = 1.0 }
-    let _ = run_limiter(mut s, loud_limiter(drive_db, ceiling_db), mut l, mut r)
+    let _ = run_limiter(mut s, loud_limiter(drive_db, ceiling_db), rate, mut l, mut r)
 }
-pub fn limit_to_latency() -> u32 { limiter_latency(loud_limiter(0.0, 0.0)) }
+pub fn limit_to_latency(rate: f32) -> u32 { limiter_latency(loud_limiter(0.0, 0.0), rate) }

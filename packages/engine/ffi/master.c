@@ -74,7 +74,7 @@ static void read_settings(uint32_t *words) {
 uint32_t master_latency(void) {
     uint32_t words[MAX_LIMITER_WORDS];
     read_settings(words);
-    return daw_limiter_latency(words);
+    return daw_limiter_latency(words, DAW_SAMPLE_RATE);
 }
 
 void daw_audio_set_limiter(const void *params) {
@@ -98,7 +98,7 @@ void master_limit(const PluginTime *now, float *l, float *r, uint32_t n) {
             float value = daw_auto_value(DAW_AUTO_LIMITER, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
             memcpy(&words[lane->param], &value, sizeof value);
         }
-        float cut = daw_limiter(limiter, words, l + from, to - from, r + from, to - from);
+        float cut = daw_limiter(limiter, words, DAW_SAMPLE_RATE, l + from, to - from, r + from, to - from);
         if (isnan(cut)) atomic_fetch_add_explicit(&faults, 1, memory_order_relaxed);
         else db = fmaxf(db, cut);
     }
@@ -109,7 +109,7 @@ void master_limit(const PluginTime *now, float *l, float *r, uint32_t n) {
 // Audio thread.
 void master_listen(const float *l, const float *r, uint32_t n) {
     LoudnessBlock block;
-    if (!daw_loudness_tap(tap, l, n, r, n, &block)) return;
+    if (!daw_loudness_tap(tap, DAW_SAMPLE_RATE, l, n, r, n, &block)) return;
     uint32_t at = atomic_load_explicit(&head, memory_order_relaxed);
     if (at - atomic_load_explicit(&tail, memory_order_acquire) == RING) {
         atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
@@ -195,10 +195,10 @@ static int32_t measure_file(const char *path, Loudness *out) {
         if (st != noErr || n == 0) break;
         for (uint32_t i = 0; i < n; i++) l[i] = samples[i * channels], r[i] = samples[i * channels + channels - 1];
         LoudnessBlock block;
-        if (daw_loudness_tap(ear, l, n, r, n, &block)) daw_loudness_add(all, &block);
+        if (daw_loudness_tap(ear, DAW_SAMPLE_RATE, l, n, r, n, &block)) daw_loudness_add(all, &block);
     }
     if (st == noErr) {
-        daw_loudness_end(ear, all);
+        daw_loudness_end(ear, all, DAW_SAMPLE_RATE);
         daw_loudness_read(all, out);
     }
     free(ear);

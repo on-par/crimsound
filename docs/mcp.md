@@ -74,7 +74,7 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 | `edit_clips` | Moves, copies, splits, trims, repeats, mutes and deletes clips, and sets an audio clip's gain and fades |
 | `edit_bars` | Copies, moves, inserts and deletes whole bars, on all tracks or some |
 | `edit_tracks` | Adds, renames, moves, removes, colours and groups tracks, and adds a return |
-| `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, tempo, time signature, key and chord track, tracks to remove |
+| `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, [how they are played](compose.md#how-a-part-is-played), tempo, time signature, key and chord track, transitions, tracks to remove |
 | `set_chords` | The key of the song, and chords on its chord track. Parts that [follow the chords](compose.md#key-and-chords) play the new ones at once |
 | `set_mixer` | Level, pan, mute, solo |
 | `list_settings`, `set_setting` | Effects, what a compressor or a gate listens to, sends, the built-in instrument, a kit's drums, the master's limiter |

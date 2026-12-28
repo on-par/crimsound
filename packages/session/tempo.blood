@@ -1,38 +1,56 @@
 /// The tempo map: how musical time, in ticks, lies on the clock, in frames. A project has the tempo it begins with and
-/// marks where another one takes over at once.
+/// marks where another one takes over, at once or by gliding there from the mark before.
 namespace daw
 
-/// From tick `at` on the music goes at `bpm`.
+/// From tick `at` on the music goes at `bpm`. With `ramp` the tempo glides there, all the way from the mark before or the beginning.
 @derive(Copy, Eq, std.Json)
-pub struct TempoMark { at: u64, bpm: f32 }
+pub struct TempoMark { at: u64, bpm: f32, ramp: bool = false }
 
 /// The length of a beat.
 pub fn beat_at_bpm(bpm: f32) -> f64 { SAMPLE_RATE * 60.0 / bpm.to_f64() }
 
+/// The frames that `ticks` last from where the tempo is `from`, on the way to `to` in `len` ticks. It changes evenly in
+/// time, so it is a straight line on the timeline, and its square changes evenly with the ticks.
+priv fn glide_frames(from: f32, to: f32, len: f64, ticks: f64) -> f64 {
+    if from == to { return ticks * beat_at_bpm(from) / PPQ.to_f64() }
+    ticks * SAMPLE_RATE * 120.0 / (from.to_f64() + glide_bpm(from, to, len, ticks)) / PPQ.to_f64()
+}
+
+priv fn glide_bpm(from: f32, to: f32, len: f64, ticks: f64) -> f64 {
+    let (a, b) = (from.to_f64(), to.to_f64())
+    std.f64.sqrt(a * a + (b * b - a * a) * ticks / len)
+}
+
 /// The frame at which a tick is. `bpm` is the tempo at first, `marks` are in order.
 pub fn frames_over(bpm: f32, marks: [TempoMark], ticks: f64) -> f64 {
-    let (at, frames, beat) = (0.0f64, 0.0f64, beat_at_bpm(bpm))
+    let (at, frames, now) = (0.0f64, 0.0f64, bpm)
     for m in marks {
-        let next = m.at.to_f64()
-        if next >= ticks { break }
-        frames += (next - at) * beat / PPQ.to_f64()
-        at = next
-        beat = beat_at_bpm(m.bpm)
+        let (len, to) = (m.at.to_f64() - at, if m.ramp { m.bpm } else { now })
+        if len >= ticks - at { return frames + glide_frames(now, to, len, ticks - at) }
+        frames += glide_frames(now, to, len, len)
+        at = m.at.to_f64()
+        now = m.bpm
     }
-    frames + (ticks - at) * beat / PPQ.to_f64()
+    frames + (ticks - at) * beat_at_bpm(now) / PPQ.to_f64()
 }
 
 /// The other way round.
 pub fn ticks_over(bpm: f32, marks: [TempoMark], frame: f64) -> f64 {
-    let (at, frames, beat) = (0.0f64, 0.0f64, beat_at_bpm(bpm))
+    let (at, frames, now) = (0.0f64, 0.0f64, bpm)
     for m in marks {
-        let next = frames + (m.at.to_f64() - at) * beat / PPQ.to_f64()
-        if next >= frame { break }
-        frames = next
+        let (len, to) = (m.at.to_f64() - at, if m.ramp { m.bpm } else { now })
+        let all = glide_frames(now, to, len, len)
+        if all >= frame - frames {
+            let gone = frame - frames
+            // Half way in tempo between where it was and where it is now.
+            let mean = now.to_f64() + (to.to_f64() - now.to_f64()) * gone / all / 2.0
+            return at + gone * mean / (SAMPLE_RATE * 60.0) * PPQ.to_f64()
+        }
+        frames += all
         at = m.at.to_f64()
-        beat = beat_at_bpm(m.bpm)
+        now = m.bpm
     }
-    at + (frame - frames) / beat * PPQ.to_f64()
+    at + (frame - frames) / beat_at_bpm(now) * PPQ.to_f64()
 }
 
 /// In order, no two in one place, none at the very beginning, and all with a tempo a project may have.
@@ -46,7 +64,7 @@ pub fn tempos_valid(marks: Vec<TempoMark>) -> bool {
     true
 }
 
-/// The mark whose tempo counts at a tick, or nothing where it is still the one the project begins with.
+/// The last mark up to a tick, or nothing where it is still the one the project begins with.
 pub fn Session.tempo_mark(s: Session, tick: u64) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0..s.tempos.len() { if s.tempos[i].at <= tick { found = .Some(i) } }
@@ -59,7 +77,19 @@ pub fn Session.tempos_at(s: Session, tick: u64) -> bool {
     false
 }
 
-pub fn Session.tempo_at(s: Session, tick: u64) -> f32 { if s.tempo_mark(tick) is .Some(i) { s.tempos[i].bpm } else { s.bpm } }
+pub fn Session.tempo_at(s: Session, tick: u64) -> f32 {
+    let mark = s.tempo_mark(tick)
+    let (at, now) = if mark is .Some(i) { (s.tempos[i].at, s.tempos[i].bpm) } else { (0u64, s.bpm) }
+    let next = if mark is .Some(i) { i + 1 } else { 0 }
+    if next == s.tempos.len() || !s.tempos[next].ramp { return now }
+    glide_bpm(now, s.tempos[next].bpm, (s.tempos[next].at - at).to_f64(), (tick - at).to_f64()).to_f32()
+}
+
+/// Whether one tempo holds from a tick to another.
+pub fn Session.steady(s: Session, from: u64, to: u64) -> bool {
+    let next = if s.tempo_mark(from) is .Some(i) { i + 1 } else { 0 }
+    s.tempo_mark(from) == s.tempo_mark(to) && (next == s.tempos.len() || !s.tempos[next].ramp || s.tempos[next].bpm == s.tempo_at(from))
+}
 
 /// The length of a beat at a tick.
 pub fn Session.beat_frames(s: Session, tick: u64) -> f64 { beat_at_bpm(s.tempo_at(tick)) }
@@ -76,16 +106,21 @@ pub fn Session.slowest(s: Session) -> f32 {
     bpm
 }
 
-/// Lets the music go at `bpm` from a tick on. False if there are too many changes already.
+/// Lets the music go at `bpm` from a tick on. Amid a glide, it glides there and on from there. False if there are too many changes already.
 pub fn Session.set_tempo(mut s: Session, tick: u64, bpm: f32) -> bool {
     let to = std.f32.clamp(bpm, BPM_MIN, BPM_MAX)
     if tick == 0 { s.bpm = to; return true }
     for m in mut s.tempos { if m.at == tick { m.bpm = to; return true } }
     if s.tempos.len() >= MAX_TEMPOS { return false }
-    s.tempos.push(TempoMark { at: tick, bpm: to })
+    let next = if s.tempo_mark(tick) is .Some(i) { i + 1 } else { 0 }
+    let ramp = next < s.tempos.len() && s.tempos[next].ramp
+    s.tempos.push(TempoMark { at: tick, bpm: to, ramp })
     s.tempos.sort_by { a, b => a.at.cmp(b.at) }
     true
 }
+
+/// Whether the tempo glides to the change at a tick. Nothing happens if there is none.
+pub fn Session.set_ramp(mut s: Session, tick: u64, on: bool) { for m in mut s.tempos { if m.at == tick { m.ramp = on } } }
 
 pub fn Session.ticks_exact(s: Session, frame: u64) -> f64 { ticks_over(s.bpm, s.tempos.view_of(), frame.to_f64()) }
 

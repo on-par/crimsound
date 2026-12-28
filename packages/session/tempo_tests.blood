@@ -35,3 +35,101 @@ test "tempo changes are saved, and refused where they cannot be right" {
     assert !tempos_valid([TempoMark { at: 9, bpm: 100.0 }, TempoMark { at: 9, bpm: 90.0 }])
     assert !tempos_valid([TempoMark { at: 9, bpm: 1000.0 }])
 }
+
+/// Four bars from 80 to 160, and then as fast.
+priv fn faster() -> Session {
+    let s = Session.new()
+    s.bpm = 80.0
+    assert s.set_tempo(4 * BAR_TICKS, 160.0)
+    s.set_ramp(4 * BAR_TICKS, true)
+    s
+}
+
+test "a glide lasts as long as its mean tempo would, and is even in time" {
+    let s = faster()
+    // 16 beats at 120.
+    assert s.frames_of(4 * BAR_TICKS) == 384_000 && s.frames_of(5 * BAR_TICKS) == 384_000 + 72_000
+    // Half the time has gone at 120 BPM, after as many beats as 4 s at a mean of 100 have.
+    assert (s.ticks_exact(192_000) - 4.0 * 100.0 / 60.0 * PPQ.to_f64()).abs() < 0.000_001
+    assert (s.tempo_at(6400) - 120.0).abs() < 0.001 && s.tempo_at(0) == 80.0 && s.tempo_at(4 * BAR_TICKS) == 160.0
+    for t in 0..2000u64 { assert s.ticks_at(s.frames_of(t * 11)) == t * 11 }
+    assert !s.steady(0, 960) && s.steady(4 * BAR_TICKS, 9 * BAR_TICKS)
+}
+
+test "a change amid a glide lies on its line" {
+    let s = faster()
+    let whole = [s.frames_of(k * 480) for k in 0..40u64]
+    assert s.set_tempo(6400, 120.0) && s.tempos[0].ramp
+    for k in 0..40u64 { assert s.frames_of(k * 480).to_i64() - whole[k].to_i64() <= 1 && whole[k].to_i64() - s.frames_of(k * 480).to_i64() <= 1 }
+}
+
+test "glides are saved with a version of their own" {
+    let s = faster()
+    let p = project_of(s)
+    assert p.version == GLIDE_VERSION && session_of(read_project(write_project(p))?).tempos == s.tempos
+    s.set_ramp(4 * BAR_TICKS, false)
+    assert project_of(s).version < 16
+}
+
+test "a warped clip under a glide has both its ends right" {
+    let s = faster()
+    // Recorded at 80, sixteen beats long.
+    let c = Clip { warp: 80.0, ..Clip.of(0, 0, 0, 0, 576_000) }
+    assert (s.fitted(c).to_f64() / UNSTRETCHED.to_f64() - 384_000.0 / 576_000.0).abs() < 0.0001
+}
+
+/// 120 until bar 3, then gliding down to 60 at bar 7.
+priv fn slowing() -> Session {
+    let s = Session.new()
+    assert s.set_tempo(2 * BAR_TICKS, 120.0) && s.set_tempo(6 * BAR_TICKS, 60.0)
+    s.set_ramp(6 * BAR_TICKS, true)
+    s
+}
+
+priv fn as_fast(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+test "bars put into a glide wait at the tempo it has reached" {
+    let s = slowing()
+    let mid = s.tempo_at(4 * BAR_TICKS)
+    let t = s.clone()
+    insert_bars(mut t, 4, 2, [])?
+    for bar in 0..5u64 { assert as_fast(t.tempo_at(bar * BAR_TICKS), s.tempo_at(bar * BAR_TICKS)) }
+    assert as_fast(t.tempo_at(5 * BAR_TICKS), mid) && as_fast(t.tempo_at(6 * BAR_TICKS), mid)
+    for bar in 4..10u64 { assert as_fast(t.tempo_at((bar + 2) * BAR_TICKS), s.tempo_at(bar * BAR_TICKS)) }
+    // Taken out again, all is as it was.
+    delete_bars(mut t, 4, 6, [])?
+    for half in 0..20u64 { assert as_fast(t.tempo_at(half * BAR_TICKS / 2), s.tempo_at(half * BAR_TICKS / 2)) }
+    // At the place where it ends, and before a song that begins with one.
+    t = s.clone()
+    insert_bars(mut t, 6, 1, [])?
+    assert t.tempos == s.tempos
+    t = s.clone()
+    delete_bars(mut t, 0, 2, [])?
+    assert t.tempos == [TempoMark { at: 4 * BAR_TICKS, bpm: 60.0, ramp: true }]
+    insert_bars(mut t, 0, 1, [])?
+    assert t.tempos == [TempoMark { at: BAR_TICKS, bpm: 120.0 }, TempoMark { at: 5 * BAR_TICKS, bpm: 60.0, ramp: true }]
+}
+
+test "a glide into bars that are taken away keeps its pace, and what is behind them its tempo" {
+    let s = slowing()
+    assert s.set_tempo(8 * BAR_TICKS, 90.0)
+    let t = s.clone()
+    delete_bars(mut t, 4, 8, [])?
+    for half in 0..8u64 { assert as_fast(t.tempo_at(half * BAR_TICKS / 2), s.tempo_at(half * BAR_TICKS / 2)) }
+    assert t.tempo_at(4 * BAR_TICKS) == 90.0 && t.tempo_at(9 * BAR_TICKS) == 90.0
+    // One that sets out from the beginning of the song too.
+    delete_bars(mut s, 0, 2, [])?
+    t = s.clone()
+    delete_bars(mut t, 2, 6, [])?
+    for half in 0..4u64 { assert as_fast(t.tempo_at(half * BAR_TICKS / 2), s.tempo_at(half * BAR_TICKS / 2)) }
+    assert t.tempo_at(2 * BAR_TICKS) == 90.0
+}
+
+test "copied bars bring their part of a glide" {
+    let s = slowing()
+    let t = s.clone()
+    copy_bars(mut t, 3, 5, 10, false, false, [])?
+    for half in 0..4u64 { assert as_fast(t.tempo_at(10 * BAR_TICKS + half * BAR_TICKS / 2), s.tempo_at(3 * BAR_TICKS + half * BAR_TICKS / 2)) }
+    for bar in 0..10u64 { assert as_fast(t.tempo_at(bar * BAR_TICKS), s.tempo_at(bar * BAR_TICKS)) }
+    assert t.tempo_at(12 * BAR_TICKS) == 60.0
+}

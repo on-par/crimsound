@@ -31,11 +31,31 @@ priv fn MidiPart.move_to(mut p: MidiPart, channel: u32) {
     for e in mut p.controls { e.channel = channel }
 }
 
-/// The tempo at `from`, and its changes after it as far as `to`.
+/// The most steps that a glide is written in.
+priv const GLIDE_STEPS: u64 = 128
+
+/// The tempo at `from`, and its changes after it as far as `to`. A file knows no glides, so one goes in sixteenths, or in
+/// longer steps if it is long, each as fast as the glide is in it on average: what follows comes when it should.
 priv fn tempos_from(s: Session, from: u64, to: u64) -> Vec<TempoMark> {
-    let out = [TempoMark { at: 0, bpm: s.tempo_at(from) }]
-    for m in s.tempos { if m.at > from && m.at < to { out.push(TempoMark { at: m.at - from, bpm: m.bpm }) } }
-    out
+    let out: Vec<TempoMark> = []
+    let at = from
+    loop {
+        let next: Option<TempoMark> = .None
+        for m in s.tempos { if m.at > at { next = .Some(m); break } }
+        let step: Option<u64> = if next is .Some(m) { if m.ramp && m.bpm != s.tempo_at(at) { .Some(std.num.max(PPQ / 4, (m.at - at + GLIDE_STEPS - 1) / GLIDE_STEPS)) } else { .None } } else { .None }
+        if step is .Some(by) && next is .Some(m) {
+            let t = at
+            while t < m.at && (t < to || t == from) {
+                let end = std.num.min(t + by, m.at)
+                let frames = frames_over(s.bpm, s.tempos.view_of(), end.to_f64()) - frames_over(s.bpm, s.tempos.view_of(), t.to_f64())
+                out.push(TempoMark { at: t - from, bpm: ((end - t).to_f64() / PPQ.to_f64() * SAMPLE_RATE * 60.0 / frames).to_f32() })
+                t = end
+            }
+        } else { out.push(TempoMark { at: at - from, bpm: s.tempo_at(at) }) }
+        let .Some(m) = next else { return out }
+        if m.at >= to { return out }
+        at = m.at
+    }
 }
 
 /// The time signature at `from`, and its changes after it as far as `to`.
@@ -162,6 +182,8 @@ pub fn add_midi(mut s: Session, song: MidiSong, at: u64, taking: MidiTaking) -> 
     }
     number_tracks(mut s)
     if taking.tempos {
+        // A glide that goes on here gets as far as it would have.
+        if at > 1 && !s.steady(at - 1, at) && !s.tempos_at(at) { let _ = s.set_tempo(at - 1, s.tempo_at(at - 1)) }
         s.tempos = [m for m in s.tempos if m.at < at]
         let _ = s.set_tempo(at, song.first_bpm())
         for m in song.tempos { if m.at > 0 && at + m.at < most { let _ = s.set_tempo(at + m.at, m.bpm) } }

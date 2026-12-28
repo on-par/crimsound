@@ -12,7 +12,9 @@ void daw_log(const char *level, const char *op, int32_t status, const char *deta
 
 // The same line from a thread that may not: it is queued, and written by the next daw_audio_poll.
 // Each thread has a queue of its own. The texts must be literals.
-typedef enum { NOTE_RENDER, NOTE_INPUT, NOTE_THREADS } NoteThread;
+// NOTE_RENDER is for whichever thread works on a block: its helpers get one each.
+#define POOL_MOST 12 // threads for one block, the one that renders included
+typedef enum { NOTE_RENDER, NOTE_INPUT, NOTE_HELPERS, NOTE_THREADS = NOTE_HELPERS + POOL_MOST - 1 } NoteThread;
 void daw_note(NoteThread thread, const char *level, const char *op, int32_t status, const char *detail);
 
 // diag.c: the counters behind the diagnostics panel. Any thread may add to one.
@@ -24,6 +26,7 @@ void diag_free(void);
 // Around each of the device's blocks: until its end, allocations on this thread are counted.
 void diag_begin_render(void);
 void diag_end_render(uint64_t ns, float load);
+void diag_helper(uint32_t ix, bool on); // on a thread that helps with them, which must not allocate either
 
 // Zeroed memory whose pages are all there already, for state the audio thread will write.
 void *alloc_touched(size_t bytes);
@@ -134,6 +137,21 @@ static inline PluginTime time_behind(const Clock *c, uint32_t lag, const Autos *
     double beat, tempo = tempo_at(then.pos, &beat);
     return (PluginTime){then.pos, then.rolling, c->offline, tempo, beat, signature_at(beat), autos};
 }
+
+// pool.m: several threads for the work of a block
+typedef struct Pool Pool;
+typedef void PoolJob(void *ctx, uint32_t i);
+// Audio thread: does jobs 0 to `count`, which must not depend on each other, and returns once all are done. With NULL it
+// does them itself, one after the other.
+void pool_run(Pool *p, PoolJob *job, void *ctx, uint32_t count);
+Pool *pool_now(bool offline);                    // the one for this block, or NULL if it is not worth it
+void pool_end_block(uint64_t ns, double block_ns); // how long the block took, and how long it lasts
+uint32_t pool_here(void);                        // which of its threads this is, 0 for the one that renders
+void pool_begin_offline(void);                   // around a bounce, on its thread
+void pool_end_offline(void);
+void pool_stop(void);                            // once nothing renders any more
+// Main thread, when a device was opened: its workgroup (an os_workgroup_t), or NULL, and how long its blocks last.
+void pool_set_group(void *workgroup, double block_seconds);
 
 // buses.c: strips, sends and meters
 int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
@@ -249,7 +267,10 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time);
 void midi_begin_offline(uint32_t n); // instead of the two above: live events are ignored
 void midi_reset(void);         // to silence, while nothing renders
 void midi_begin_chunk(uint32_t from);
-void midi_render(uint32_t track, const PluginTime *now, bool muted, float *l, float *r, uint32_t n);
+// In two steps: what the track's instrument is to be sent, one track after the other, since live players share a list, and
+// then its sound, which may be worked out beside that of other tracks.
+void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n);
+void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint32_t n);
 // Between these two a take collects what is played live.
 void midi_begin_take(void);
 void midi_end_take(void);
@@ -264,6 +285,7 @@ void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool releas
 
 // engine.c
 #define CHUNK 512
+void engine_flush_denormals(void); // on a thread that only ever renders
 // tempo.c: the tempo at a frame, and the beat it is on. Real-time safe.
 double tempo_at(uint64_t frame, double *beat);
 // The bar that a beat is in: where it begins, and its signature. Real-time safe.

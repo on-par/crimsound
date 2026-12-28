@@ -250,9 +250,11 @@ The master plays to the device chosen under **Output** in its mixer strip, in th
 
 **Settings > Audio > Buffer size** says how many samples the output device takes at a time, from 32 to 2048 as far as it can, and how much later you hear what you play. A small buffer answers sooner, a large one leaves more time for plugins: if it crackles, choose a larger one. **The device's own** leaves it as it is.
 
+**Cores for the mix** below it says how many of the Mac's cores work out the tracks beside each other. **Automatic** takes the fast ones, and small songs stay on one. An export then takes all cores, and it is the same to the last bit however many there are.
+
 When the output device goes away, changes its settings or another one becomes the default, CrimSound opens the right one again by itself. Until that works the transport goes on silently. The Mac does not go to sleep on its own during playback, recording or export; if it is put to sleep, playback stops and a take up to that point is kept.
 
-Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, and the longest gap between two frames of the interface. Overloads, late files, allocations, lost input and lost events should all stay at 0.
+Click the CPU reading to open **Diagnostics**: the longest audio callback, overloads the device reported, places a long file was not read in time, allocations on the audio thread, input blocks that were lost (silence takes their place in the take, so the rest stays in time), lost MIDI events, the longest gap between two frames of the interface, and how busy each thread that works on the mix is now. Overloads, late files, allocations, lost input and lost events should all stay at 0.
 
 Drag along the strip above the ruler to set the loop, and the ruler itself to move the playhead. Drag an edge of the loop to move only that edge, or its middle to move all of it. With Shift held, a drag draws a new loop, also over the old one. Recording follows the loop. Each round of a MIDI recording is a take of the whole clip, and the last one plays; **Take 2/3** above the timeline chooses the next. **Loop rec: Merge** adds every round to the clip instead.
 
@@ -340,7 +342,7 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. A tempo jumps, it does not glide. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is.
 
-The project format is at version 19. A project says the lowest version that has all it holds: 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 24. A project says the lowest version that has all it holds: 24 with a frozen track, 23 with warp markers or a clip that is stretched the second way, 22 with a clip that has a name, a colour or a mute, or is reversed or normalized, 21 with the outline of a song, 20 with a part that is played with a feel of its own, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Time signatures
 
@@ -360,12 +362,14 @@ It finds pitches from 70 to 1200 Hz, and leaves chords, breath and consonants as
 
 ## Compose
 
-Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker", "add a bass under it" or "change bar 2 to G minor". It sets the key and the [chord track](#key-and-chords) of the song, and pads, basses and arpeggios follow them. **Settings > Compose** chooses who composes:
+Say or type what you want to hear, and it is written as MIDI notes on tracks: "four bars of mellow chords in D minor with a slow hip hop beat", then "make that darker", "add a bass under it" or "change bar 2 to G minor". It sets the key and the [chord track](#key-and-chords) of the song, and pads, basses and arpeggios follow them. Say how it is to be played, too: "laid back", "from quiet to loud", "with ghost notes and a fill every four bars", "bend into the high notes", "open the filter over eight bars", "a riser into the chorus". It knows the beats and basses of rock, pop, funk, hip hop, trap, house, techno, disco, drum and bass, reggae, bossa, jazz swing, country and ballads. **Settings > Compose** chooses who composes:
 
 - a program that you have installed and signed in to, which uses your own plan: **Claude Code**, **Codex**, **OpenCode** or **GitHub Copilot**. The page says whether you are signed in, where the program can tell. Until you choose, the first that is ready is used.
 - a service with your own key: **OpenRouter**, **OpenAI**, **Anthropic**, or any address that speaks OpenAI's chat format, such as Ollama on this Mac. Keys are kept in your login keychain.
 - a program of your own, described in a file. You see all that it runs before it does.
 - **No model**: simple phrases only, such as "play Am F C G on strings", "a house beat for 8 bars" or "tempo 96".
+
+**A whole song.** Ask for one, as in "write a whole song: a sad indie ballad in A minor, about three minutes", and you get an outline first: its sections with their length, energy, instruments and chords. Change it on the page or in words, then press **Compose It**. It is written section by section, each fitting what is there, then the transitions and a rough mix. **Stop** keeps what is written, and **Go On** writes the rest, also after the project was closed. "Undo the bridge" takes back that section alone. This takes ten or more requests to whoever composes: **Settings > Compose** limits the requests and minutes.
 
 "Play", "stop", "undo", "loop bars 3 to 6", "mute the bass" and the like are done at once, whoever composes.
 

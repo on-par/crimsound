@@ -1,0 +1,242 @@
+namespace daw
+
+priv fn plays(plan: str) -> Session fails { BadPlan } {
+    let s = Session.new()
+    let _ = plan_session(mut s, read_plan(plan)?, 0)
+    s
+}
+
+priv fn part(more: str) -> str { "{\"key\": \"A minor\", \"parts\": [{\"bar\": 1, $more}]}" }
+
+/// The notes of the first clip.
+priv fn notes_of_plan(more: str) -> Vec<Note> fails { BadPlan } { plays(part(more))?.midi_clips[0].notes.clone() }
+
+priv fn refused(more: str) -> str { try { let _ = read_plan(part(more))?; "" } catch { BadPlan { why } => why } }
+
+/// Whether all is in its bars, at a velocity there is, and no two notes of a pitch overlap.
+priv fn sound_notes(notes: Vec<Note>, bars: u64) -> bool {
+    for i in 0..notes.len() {
+        let n = notes[i]
+        if n.len == 0 || n.start + n.len > bars * BAR_TICKS || n.velocity < 1 || n.velocity > 127 { return false }
+        for k in i + 1..notes.len() { if notes[k].pitch == n.pitch && notes[k].start < n.start + n.len && notes[k].start + notes[k].len > n.start { return false } }
+    }
+    !notes.is_empty()
+}
+
+priv fn in_a_minor(notes: Vec<Note>) -> bool {
+    for n in notes { if !(SongKey { root: 9, scale: 2 }).has(n.pitch) { return false } }
+    true
+}
+
+/// The mean velocity of the notes in a bar from 0.
+priv fn loudness(notes: Vec<Note>, bar: u64) -> f64 {
+    let (sum, n) = (0.0f64, 0.0f64)
+    for x in notes { if x.start / BAR_TICKS == bar { sum += x.velocity.to_f64(); n += 1.0 } }
+    if n == 0.0 { 0.0 } else { sum / n }
+}
+
+priv const KEYS: str = r#""track": "Keys", "instrument": "Grand Piano", "bars": 4, "repeat": 2, "chords": "Am | F | C G | Em""#
+priv const BEAT: str = r#""track": "Drums", "instrument": "Studio Kit", "bars": 1, "repeat": 8, "drums": [{"hit": "kick", "steps": "x.......x.x....."}, {"hit": "snare", "steps": "....x.......x..."}, {"hit": "closed hat", "steps": "x.x.x.x.x.x.x.x."}]"#
+
+test "whatever a part is played with, it stays in its bars and its scale, and a seed gives the same again" {
+    let ways = [r#""feel": "laid back", "amount": 1"#, r#""feel": "pushed", "amount": 1"#, r#""feel": "tight""#, r#""feel": "loose", "amount": 1"#
+        r#""dynamics": "ppp < fff""#, r#""accents": "X..o""#, r#""vary": 1"#, r#""articulation": "staccato""#, r#""articulation": "legato, pedal""#
+        r#""feel": "loose", "amount": 1, "dynamics": "ff > pp", "accents": "Xo", "vary": 1, "articulation": "legato", "swing": 1"#]
+    for style in ["sustained", "pulse", "strum", "arp-fast", "funk", "ballad"] { for way in ways {
+        let more = "$KEYS, \"style\": \"$style\", $way"
+        let notes = notes_of_plan(more)?
+        assert sound_notes(notes, 8) && in_a_minor(notes)
+        assert notes == notes_of_plan(more)?
+    } }
+    for way in ways { assert sound_notes(notes_of_plan("$BEAT, $way, \"fill\": \"every 4\"")?, 8) }
+    let one = notes_of_plan("$KEYS, \"feel\": \"loose\"")?
+    assert one != notes_of_plan("$KEYS, \"feel\": \"loose\", \"seed\": 2")?
+}
+
+test "a part that says nothing of how it is played is written as it always was" {
+    let c = plays(part(BEAT))?.midi_clips[0].clone()
+    assert c.loop_len == BAR_TICKS && c.controls.is_empty() && c.notes.len() == 13
+    for n in c.notes { assert n.start % (PPQ / 4) == 0 && n.velocity == 92 }
+    assert !read_plan(part(BEAT))?.parts[0].is_touched()
+}
+
+test "a feel leans back or forward, and loose wanders" {
+    let plain = notes_of_plan("$KEYS, \"style\": \"quarters\", \"feel\": \"tight\", \"amount\": 0")?
+    let sums: Vec<i64> = []
+    for feel in ["laid back", "pushed"] {
+        let sum: i64 = 0
+        for n in notes_of_plan("\"track\": \"Lead\", \"bars\": 4, \"notes\": \"A4 1 1; C5 2 1; E5 5 1; A4 9 1; G4 14 1\", \"feel\": \"$feel\", \"amount\": 1")? { sum += n.start.to_i64() }
+        sums.push(sum - (1 + 2 + 5 + 9 + 14) * PPQ.to_i64())
+    }
+    assert !plain.is_empty() && sums[0] > 5 * 40 && sums[1] < -5 * 30
+}
+
+test "no feel takes a note out of its bar, so that a bar can be written anew without a rest of it" {
+    for feel in FEELS.split(", ") {
+        let notes = notes_of_plan("$KEYS, \"style\": \"quarters\", \"feel\": \"$feel\", \"amount\": 1")?
+        for b in 0..8u64 { assert [n for n in notes if n.start / BAR_TICKS == b].len() == [n for n in notes_of_plan("$KEYS, \"style\": \"quarters\", \"accents\": \".\"")? if n.start / BAR_TICKS == b].len() }
+    }
+}
+
+test "dynamics grow over the whole part, rounds and all, and accents fall where they are written" {
+    let notes = notes_of_plan("$KEYS, \"style\": \"quarters\", \"dynamics\": \"p < f\"")?
+    for b in 1..8u64 { assert loudness(notes, b) > loudness(notes, b - 1) }
+    assert loudness(notes, 0) < 56.0 && loudness(notes, 7) > 94.0
+    let there = notes_of_plan("$KEYS, \"style\": \"quarters\", \"dynamics\": \"p < f > p\"")?
+    assert loudness(there, 3) > loudness(there, 0) + 30.0 && loudness(there, 4) > loudness(there, 7) + 30.0
+    let accents = notes_of_plan("$KEYS, \"style\": \"quarters\", \"accents\": \"..X.\"")?
+    for n in accents { assert (n.velocity > 100) == (n.start % BAR_TICKS == 2 * PPQ) }
+}
+
+/// The hits of a bar as text.
+priv fn bar_text(notes: Vec<Note>, bar: u64) -> str {
+    let out = ""
+    for n in notes { if n.start / BAR_TICKS == bar { out.push("${n.start % BAR_TICKS}:${n.pitch} ") } }
+    out
+}
+
+test "bars vary but for the first, and fills come where they are asked for" {
+    let plain = notes_of_plan("$BEAT, \"accents\": \".\"")?
+    let varied = notes_of_plan("$BEAT, \"vary\": 0.5")?
+    assert bar_text(varied, 0) == bar_text(plain, 0)
+    let other: u64 = 0
+    for b in 1..8u64 { if bar_text(varied, b) != bar_text(plain, b) { other += 1 } }
+    assert other >= 4
+    let fills = notes_of_plan("$BEAT, \"fill\": \"every 4\"")?
+    for b in 0..8u64 {
+        let toms = false
+        for n in fills { if n.start / BAR_TICKS == b && (n.pitch == LOW_TOM || n.pitch == HIGH_TOM || n.pitch == MID_TOM || (n.pitch == SNARE && n.start % BAR_TICKS != PPQ && n.start % BAR_TICKS != 3 * PPQ)) { toms = true } }
+        assert toms == (b == 3 || b == 7)
+    }
+    // A crash after the fill in the middle, and none behind the part.
+    let crashes = [n.start for n in fills if n.pitch == CRASH]
+    assert crashes == [4 * BAR_TICKS]
+}
+
+test "marks bend, slide and shake a note, and all is at rest where it ends" {
+    let c = plays(part(r#""track": "Lead", "instrument": "Solo Lead", "bars": 2, "notes": "A4 0 1 90 bend; C5 1 1 90 slide; E5 2 2 90 vibrato; D5 4 1 staccato; A4 5 2 90 fall vibrato""#))?.midi_clips[0].clone()
+    assert c.notes.len() == 5 && c.notes[3].len < PPQ / 2 && sound_notes(c.notes, 2)
+    let (bends, wheels) = ([e for e in c.controls if e.status == PITCH_BEND], [e for e in c.controls if e.a == CC_WHEEL && e.status == CONTROL_CHANGE])
+    assert bends.len() == 21 && wheels.len() == 10
+    // The first begins two semitones below and arrives, and the slide comes from A, more than that below.
+    assert bends[0].at == 0 && bends[0].b == 0 && bends[6].a == 0 && bends[6].b == 64 && bends[7].at == PPQ && bends[7].b == 0
+    assert bends[20].b == 64 && wheels[9].b == 0 && wheels[4].b == 0
+    // A chord cannot bend, since all of it would.
+    assert plays(part(r#""track": "Lead", "bars": 1, "notes": "A4+C5 0 1 90 bend""#))?.midi_clips[0].controls.is_empty()
+    let pedal = plays(part("$KEYS, \"articulation\": \"pedal\""))?.midi_clips[0].clone()
+    // Five chords in four bars, twice, down and up.
+    assert pedal.controls.len() == 20 && pedal.controls[0].a == CC_PEDAL && pedal.controls[0].b == 127 && pedal.controls[19].b == 0
+}
+
+test "every genre has a beat, chords and a bass of its own, in the bars and in the chord" {
+    for name in GENRES.split(", ") {
+        let g = genre_of(name) ?? fail BadPlan { why: name.clone() }
+        assert g.name == name && g.comp.len() == 16 && g.bass.len() == 16 && instrument_said(g.kit).is_some()
+        let drums = notes_of_plan("\"track\": \"Drums\", \"beat\": \"$name\", \"bars\": 2, \"fill\": \"end\", \"feel\": \"loose\"")?
+        assert sound_notes(drums, 2) && drums.len() > 10
+        for style in [name.clone(), "bass-$name"] {
+            let notes = notes_of_plan("\"track\": \"Keys\", \"bars\": 4, \"chords\": \"Am | F | C G | Em\", \"style\": \"$style\"")?
+            assert sound_notes(notes, 4)
+            for n in notes {
+                let chord = harmony_of(["Am", "F", if n.start % BAR_TICKS < 2 * PPQ { "C" } else { "G" }, "Em"][n.start / BAR_TICKS]) ?? fail BadPlan { why: name.clone() }
+                assert chord.plays(n.pitch)
+            }
+        }
+        // A bass is low, and the genre's name in it does not make chords low.
+        assert notes_of_plan("\"track\": \"K\", \"bars\": 1, \"chords\": \"Am\", \"style\": \"bass-$name\"")?[0].pitch < 50 && notes_of_plan("\"track\": \"K\", \"bars\": 1, \"chords\": \"Am\", \"style\": \"$name\"")?[0].pitch >= 50
+    }
+    // A line of the plan's own takes the place of the genre's.
+    let own = notes_of_plan(r#""track": "Drums", "beat": "house", "bars": 1, "drums": [{"hit": "kick", "steps": "x"}]"#)?
+    assert [n for n in own if n.pitch == KICK].len() == 16 && [n for n in own if n.pitch == CLAP].len() == 2
+}
+
+test "a part that follows the chords and has a feel changes only the bars whose chord does" {
+    let s = plays(r#"{"key": "A minor", "chords": [{"bar": 1, "chords": "Am | F | C | G"}], "parts": [
+        {"track": "Keys", "instrument": "Grand Piano", "bar": 1, "bars": 4, "follow": "chords", "style": "pulse", "feel": "pushed", "amount": 1, "dynamics": "p < f", "vary": 0.4}]}"#)?
+    let was = s.midi_clips[0].notes.clone()
+    assert sound_notes(was, 4) && in_a_minor(was) && strangers(s.midi_clips[0]).is_empty()
+    s.set_chord(BAR_TICKS, "Dm")
+    assert refollow(mut s) == [3]
+    let now = s.midi_clips[0].notes.clone()
+    assert sound_notes(now, 4) && strangers(s.midi_clips[0]).is_empty()
+    assert [n for n in was if n.start < BAR_TICKS || n.start >= 2 * BAR_TICKS] == [n for n in now if n.start < BAR_TICKS || n.start >= 2 * BAR_TICKS]
+    assert was != now
+    let back = project_of(s)
+    assert back.version == TOUCH_VERSION && back.valid()
+}
+
+priv fn lane_points(t: Track, at: Target) -> Vec<AutoPoint> { if t.lane_of(at) is .Some(i) { t.autos[i].points.clone() } else { [] } }
+
+test "settings move over a part, and are back for what comes after" {
+    let s = plays(r#"{"parts": [
+        {"track": "Pad", "instrument": "Warm Pad", "bar": 1, "bars": 8, "chords": "Am", "cutoff": 1000, "automation": [{"setting": "cutoff", "points": "0 400; 32 8000"}, {"setting": "Reverb Mix", "points": "0 0; 16 .5"}]},
+        {"track": "Pad", "bar": 9, "bars": 4, "chords": "F", "automation": [{"setting": "volume", "points": "0 0; 16 -60"}]}]}"#)?
+    let t = s.tracks[3].clone()
+    let cutoff = lane_points(t, Target.synth(CUTOFF_IX))
+    assert (CUTOFF_HZ.at(auto_at(cutoff.view_of(), 0, 0)) - 400.0).abs() < 1.0 && CUTOFF_HZ.at(auto_at(cutoff.view_of(), 8 * BAR_TICKS, 1)) > 7900.0
+    assert (CUTOFF_HZ.at(auto_at(cutoff.view_of(), 8 * BAR_TICKS + 1, 0)) - 1000.0).abs() < 2.0
+    assert t.fx.reverb.on
+    // A fade at the end of the song stays down.
+    let volume = lane_points(t, Target { kind: VOLUME })
+    assert auto_at(volume.view_of(), 12 * BAR_TICKS + PPQ, 0) < 0.001 && auto_at(volume.view_of(), 0, 0) > 0.8
+    let kept = plays(r#"{"parts": [{"track": "Pad", "bar": 1, "bars": 4, "chords": "Am"}, {"track": "Pad", "mode": "keep", "bar": 1, "bars": 4, "automation": [{"setting": "send reverb", "points": "0 -30; 16 -6"}]}]}"#)?
+    assert kept.midi_clips.len() == 1 && kept.tracks[3].lane_of(Target { kind: SEND, param: 1 }).is_some()
+}
+
+test "transitions lead into their bar" {
+    let s = plays(r#"{"key": "A minor", "parts": [{"track": "Drums", "beat": "house", "bar": 1, "bars": 1, "repeat": 8}],
+        "transitions": [{"kind": "riser", "bar": 5, "bars": 2}, {"kind": "reverse cymbal", "bar": 5}, {"kind": "drum drop", "bar": 5}]}"#)?
+    let heard = [false; 8]
+    let marks: Vec<str> = []
+    for c in s.midi_clips {
+        for x in c.sounds() { if c.track == 3 { heard[x.start / BAR_TICKS] = true } }
+        if c.track > 3 { marks.push("${s.tracks[c.track].name} ${c.start / BAR_TICKS} ${c.end() / BAR_TICKS} ${c.notes[0].pitch % 12}") }
+    }
+    assert heard[2] && !heard[3] && heard[4] && marks == ["Riser 2 4 9", "Reverse Cymbal 3 4 9"]
+    let riser = s.tracks[4].clone()
+    assert riser.autos.len() == 2 && riser.synth.noise > 0.0
+    for bad in [r#"{"kind": "airhorn", "bar": 5}"#, r#"{"kind": "riser", "bar": 1}"#, r#"{"kind": "riser", "bar": 3, "bars": 4}"#] { assert try { let _ = read_plan("{\"transitions\": [$bad]}")?; false } catch { BadPlan { .. } => true } }
+}
+
+test "how a part is played is refused with a reason if it means nothing" {
+    let bad = [(r#""feel": "drunk""#, "laid back"), (r#""feel": "tight", "amount": 2"#, "amount"), (r#""dynamics": "p > f""#, "dynamics"), (r#""dynamics": "loud""#, "dynamics"), (r#""accents": "abc""#, "accents")
+        (r#""articulation": "bend""#, "single notes"), (r#""articulation": "wobbly""#, "staccato"), (r#""vary": 3"#, "vary"), (r#""beat": "polka""#, "bossa"), (r#""fill": "every 4""#, "drums"), (r#""fill": "often""#, "every 4")
+        (r#""automation": [{"setting": "warmth", "points": "0 1"}]"#, "warmth"), (r#""automation": [{"setting": "cutoff", "points": "0 5"}]"#, "goes from"), (r#""automation": [{"setting": "cutoff", "points": "4 500; 0 600"}]"#, "in order")
+        (r#""automation": [{"setting": "cutoff", "points": "99 500"}]"#, "in order"), (r#""automation": [{"setting": "volume", "points": ""}]"#, "needs")]
+    for (more, says) in bad { assert refused("\"track\": \"Keys\", \"chords\": \"Am\", $more").contains(says) }
+}
+
+test "parts are played in the bars of any signature" {
+    let feel = r#""feel": "loose", "amount": 1, "vary": 1, "accents": "Xoo", "articulation": "pedal", "seed": 3"#
+    for name in ["3/4", "6/8", "7/8", "5/4"] {
+        let bar = (signature_named(name) ?? fail BadPlan { why: name.clone() }).bar_ticks()
+        let s = plays("{\"signature\": \"$name\", \"key\": \"C major\", \"chords\": [{\"bar\": 1, \"chords\": \"C | Am | F | G\"}], \"parts\": [{\"track\": \"Drums\", \"beat\": \"funk\", \"bar\": 1, \"bars\": 1, \"repeat\": 4, \"fill\": \"end\", $feel}, {\"track\": \"Keys\", \"instrument\": \"Grand Piano\", \"bar\": 1, \"bars\": 4, \"follow\": \"chords\", \"style\": \"pop\", $feel}, {\"track\": \"Bass\", \"bar\": 1, \"bars\": 4, \"follow\": \"chords\", \"style\": \"bass-rock\"}]}")?
+        for c in s.midi_clips {
+            assert c.len == 4 * bar
+            for n in c.notes { assert n.start + n.len <= 4 * bar && n.velocity >= 1 && n.velocity <= 127 }
+        }
+        // The pedal comes up with every bar.
+        let ups: Vec<u64> = [e.at + 1 for e in s.midi_clips[1].controls if e.status == CONTROL_CHANGE && e.a == CC_PEDAL && e.b == 0]
+        assert ups == [bar, 2 * bar, 3 * bar, 4 * bar]
+        // Each bar of the bass begins with its chord's root, however long the bar is.
+        for (k, root) in [(0u64, 0u32), (1, 9), (2, 5), (3, 7)] {
+            let struck = false
+            for n in s.midi_clips[2].notes { if n.start == k * bar && n.pitch % 12 == root { struck = true } }
+            assert struck
+        }
+    }
+}
+
+test "a fill, a drum drop and a riser are as long as the bars before them" {
+    let s = plays(r#"{"signature": "6/8", "signatures": [{"bar": 5, "signature": "3/4"}], "parts": [{"track": "Drums", "bar": 1, "bars": 1, "repeat": 4, "fill": "end", "drums": [{"hit": "closed hat", "steps": "x.x.x."}]}, {"track": "Drums", "beat": "pop", "bar": 5, "bars": 4}], "transitions": [{"kind": "riser", "bar": 5, "bars": 1.5}, {"kind": "drum drop", "bar": 7}]}"#)?
+    let bar = PPQ * 3
+    let toms = false
+    for n in s.midi_clips[0].notes {
+        // One beat of three eighths is the fill, and what comes before it stays.
+        if n.pitch != CLOSED_HAT { toms = true; assert n.start >= 3 * bar + bar / 2 }
+    }
+    assert toms
+    let riser: Vec<(u64, u64)> = [(c.start, c.end()) for c in s.midi_clips if s.tracks[c.track].name == "Riser"]
+    assert riser == [(2 * bar + bar / 2, 4 * bar)]
+    for c in s.midi_clips { if c.track == 3 { for x in c.sounds() { assert x.start < 5 * bar || x.start >= 6 * bar } } }
+}

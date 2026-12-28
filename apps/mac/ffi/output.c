@@ -12,6 +12,7 @@
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/HostTime.h>
 #include <dispatch/dispatch.h>
+#include <os/workgroup.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -323,6 +324,16 @@ static OSStatus set_up(AudioDeviceID to, int32_t left) {
     return st;
 }
 
+// The pool's helpers work beside the thread that serves the device.
+static void share_group(double block_seconds) {
+    os_workgroup_t group = NULL;
+    UInt32 size = sizeof group;
+    OSStatus st = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_OSWorkgroup, kAudioUnitScope_Global, 0, &group, &size);
+    if (st != noErr) daw_log("info", "output.group", st, "the device has no workgroup to share");
+    pool_set_group(st == noErr ? group : NULL, block_seconds);
+    if (st == noErr && group) os_release(group);
+}
+
 static uint32_t index_of(AudioDeviceID of) {
     uint32_t i = 0;
     while (i < found_count && found[i].device != of) i++;
@@ -347,6 +358,7 @@ static void open_device(const char *why) {
     OSStatus st = pick_device(&to, &left);
     if (st == noErr) st = set_up(to, left);
     if (st == noErr) {
+        share_group(rate > 0 ? buffer / rate : 0);
         start_timer();
         opened_calls = atomic_load(&device_calls);
         st = AudioOutputUnitStart(unit);

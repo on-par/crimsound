@@ -38,7 +38,9 @@ pub fn dsp_strip(mut st: StripDsp, rack: RackParams, rate: f32, mut space: [f32]
 pub fn dsp_strip_keyed(mut st: StripDsp, rack: RackParams, rate: f32, mut space: [f32], mut l: [f32], mut r: [f32], mut scope: [f32], comp_key: [f32], gate_key: [f32]) -> f32 {
     let p = rack.fx
     let eq = p.eq
-    if space.len() >= SPACE_LEN { run_tune(mut st.tune, p.tune, rate, mut space[TUNE_AT..SPRING_AT], mut l, mut r) }
+    let by = room_at(rate)
+    let spacious = space.len() >= space_len(rate)
+    if spacious { run_tune(mut st.tune, p.tune, rate, mut space[TUNE_AT * by..SPRING_AT * by], mut l, mut r) }
     // The amp stands for what was recorded, so all that a mixer does to a recording comes after it.
     run_amp(mut st.amp, p.amp, rate, mut space, mut l, mut r)
     run_gate(mut st.gate, p.gate, p.side.gate_hz, rate, gate_key, mut l, mut r)
@@ -63,8 +65,8 @@ pub fn dsp_strip_keyed(mut st: StripDsp, rack: RackParams, rate: f32, mut space:
     let reduction = run_comp(mut st.comp, p.comp, p.side.comp_hz, rate, comp_key, mut l, mut r)
     run_multi(mut st.multi, p.multi, rate, mut l, mut r)
     run_sat(mut st.sat, p.sat, rate, mut l, mut r)
-    if space.len() >= SPACE_LEN {
-        run_mod(mut st.mod, rack, rate, mut space[MOD_AT..SPACE_LEN], mut l, mut r)
+    if spacious {
+        run_mod(mut st.mod, rack, rate, mut space[MOD_AT * by..SPACE_LEN * by], mut l, mut r)
         run_delay(mut st.delay, rack, rate, mut space, mut l, mut r)
         run_reverb(mut st.reverb, p.reverb, p.room, rate, mut space, mut l, mut r)
     }
@@ -97,7 +99,7 @@ pub struct Band { hz: f32 = 0.0, db: f32 = 0.0, q: f32 = 0.0, l: Svf = Svf {}, r
 @repr(C) @derive(Copy)
 priv struct Coefs { a1: f32 = 0.0, a2: f32 = 0.0, a3: f32 = 0.0, m0: f32 = 0.0, m1: f32 = 0.0, m2: f32 = 0.0 }
 
-/// Settings move once per this many frames.
+/// Settings move once per this many frames at 48 kHz.
 priv const EQ_STEP: u64 = 32
 /// Share of the distance covered per step: about 10 ms.
 priv const EQ_GLIDE: f32 = 0.065
@@ -169,8 +171,9 @@ priv fn run_band(mut s: Band, shape: Shape, hz: f32, db: f32, q: f32, rate: f32,
         s.q = q
     }
     let c = coefs(shape, s.hz, s.db, s.q, rate)
+    let step = frames_at(EQ_STEP, rate)
     for i in 0..l.len() {
-        if i % EQ_STEP == 0 && (s.hz != hz || s.db != db || s.q != q) {
+        if i % step == 0 && (s.hz != hz || s.db != db || s.q != q) {
             s.hz = toward(s.hz, hz, hz * 0.0005)
             s.db = toward(s.db, db, 0.002)
             s.q = toward(s.q, q, 0.0005)
@@ -193,13 +196,15 @@ priv fn run_cut(mut s: Band, shape: Shape, hz: f32, on: bool, q: f32, rate: f32,
     }
     let wet = if on { 1.0 } else { 0.0 }
     let c = coefs(shape, s.hz, 0.0, s.q, rate)
+    let step = frames_at(EQ_STEP, rate)
+    let ease = share_at(0.002, rate)
     for i in 0..l.len() {
-        if i % EQ_STEP == 0 && (s.hz != hz || s.q != q) {
+        if i % step == 0 && (s.hz != hz || s.q != q) {
             s.hz = toward(s.hz, hz, hz * 0.0005)
             s.q = toward(s.q, q, 0.0005)
             c = coefs(shape, s.hz, 0.0, s.q, rate)
         }
-        s.db = if (wet - s.db).abs() < 0.0001 { wet } else { s.db + (wet - s.db) * 0.002 }
+        s.db = if (wet - s.db).abs() < 0.0001 { wet } else { s.db + (wet - s.db) * ease }
         l[i] = std.f32.lerp(l[i], filter(mut s.l, c, l[i]), s.db)
         r[i] = std.f32.lerp(r[i], filter(mut s.r, c, r[i]), s.db)
     }
@@ -262,6 +267,7 @@ priv fn run_comp(mut s: CompState, p: CompParams, side_hz: f32, rate: f32, key: 
     let attack = glide(p.attack_ms, rate)
     let release = glide(if p.on { p.release_ms } else { 20.0 }, rate)
     let makeup = if p.on { p.makeup_db } else { 0.0 }
+    let ease = share_at(0.002, rate)
     let c = s.side.begin(side_hz, rate)
     let most: f32 = 0.0
     for i in 0..l.len() {
@@ -269,7 +275,7 @@ priv fn run_comp(mut s: CompState, p: CompParams, side_hz: f32, rate: f32, key: 
         let wanted = if p.on && level > quiet { p.reduction_at(std.f32.ln(level) * DB_PER_LN) } else { 0.0 }
         s.held = std.f32.max(wanted, s.held + (wanted - s.held) * release)
         s.reduction += (s.held - s.reduction) * attack
-        s.makeup += (makeup - s.makeup) * 0.002
+        s.makeup += (makeup - s.makeup) * ease
         most = std.f32.max(most, s.reduction)
         let gain = std.f32.exp((s.makeup - s.reduction) * LN_PER_DB)
         l[i] *= gain

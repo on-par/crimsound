@@ -7,7 +7,8 @@
 /// thread.
 namespace daw
 
-/// Powers of two, so positions wrap with a mask. The delay holds 5.4 seconds.
+/// Powers of two, so positions wrap with a mask. The delay holds 5.4 seconds. All lengths and places here are so up to 48 kHz. Above,
+/// all are twice as large, see `room_at`.
 priv const DELAY_LEN: u64 = 262144
 priv const PRE_LEN: u64 = 16384
 priv const TANK: u64 = (DELAY_LEN + PRE_LEN) * 2
@@ -24,8 +25,9 @@ pub const SPRING_AT: u64 = TUNE_AT + TUNE_LEN
 pub const MOD_AT: u64 = SPRING_AT + SPRING_LEN
 /// Floats of `space` a strip needs.
 pub const SPACE_LEN: u64 = MOD_AT + MOD_LEN
+pub fn space_len(rate: f32) -> u64 { SPACE_LEN * room_at(rate) }
 
-/// Per-sample glide for mix, feedback and damping: about 10 ms.
+/// Per-sample glide for mix, feedback and damping at 48 kHz: about 10 ms.
 priv const EASE: f32 = 0.002
 
 /// `time` is in frames, and 0 before first use.
@@ -43,18 +45,18 @@ pub struct DelayState {
 
 /// The frame written `back` frames ago on one side.
 @inline
-priv fn echo(s: DelayState, space: [f32], back: u64, side: u64) -> f32 {
-    if back > s.filled { 0.0 } else { space[((s.at + DELAY_LEN - back) & (DELAY_LEN - 1)) * 2 + side] }
+priv fn echo(s: DelayState, space: [f32], ring: u64, back: u64, side: u64) -> f32 {
+    if back > s.filled { 0.0 } else { space[((s.at + ring - back) & (ring - 1)) * 2 + side] }
 }
 
 /// What one side hears of the line, `time` frames ago.
 @inline
-priv fn tap(s: DelayState, space: [f32], time: f64, side: u64) -> f32 {
+priv fn tap(s: DelayState, space: [f32], ring: u64, time: f64, side: u64) -> f32 {
     let back = time.to_u64()
-    std.f32.lerp(echo(s, space, back, side), echo(s, space, back + 1, side), (time - back.to_f64()).to_f32())
+    std.f32.lerp(echo(s, space, ring, back, side), echo(s, space, ring, back + 1, side), (time - back.to_f64()).to_f32())
 }
 
-priv fn frames_of_ms(ms: f32, rate: f32) -> f64 { std.f64.clamp(ms.to_f64() * rate.to_f64() / 1000.0, 1.0, (DELAY_LEN - 2).to_f64()) }
+priv fn frames_of_ms(ms: f32, rate: f32) -> f64 { std.f64.clamp(ms.to_f64() * rate.to_f64() / 1000.0, 1.0, (DELAY_LEN * room_at(rate) - 2).to_f64()) }
 
 /// Changing a time glides the read position, which bends the pitch like a tape echo.
 priv fn run_delay(mut s: DelayState, rack: RackParams, rate: f32, mut space: [f32], mut l: [f32], mut r: [f32]) {
@@ -72,23 +74,26 @@ priv fn run_delay(mut s: DelayState, rack: RackParams, rate: f32, mut space: [f3
     }
     let mix = if p.on { p.mix } else { 0.0 }
     let tone = 1.0 - std.f32.exp(-std.f32.TAU * p.filter_hz / rate)
+    let ring = DELAY_LEN * room_at(rate)
+    let ease = share_at(EASE, rate)
+    let wind = if rate == SAMPLE_RATE.to_f32() { 0.0002 } else { 0.0002 / per_48k(rate).to_f64() }
     for i in 0..l.len() {
-        s.time += (time - s.time) * 0.0002
-        s.time_r += (time_r - s.time_r) * 0.0002
-        s.mix += (mix - s.mix) * EASE
-        s.feedback += (p.feedback - s.feedback) * EASE
-        s.low_l += (tap(s, space, s.time, 0) - s.low_l) * tone
-        s.low_r += (tap(s, space, s.time_r, 1) - s.low_r) * tone
+        s.time += (time - s.time) * wind
+        s.time_r += (time_r - s.time_r) * wind
+        s.mix += (mix - s.mix) * ease
+        s.feedback += (p.feedback - s.feedback) * ease
+        s.low_l += (tap(s, space, ring, s.time, 0) - s.low_l) * tone
+        s.low_r += (tap(s, space, ring, s.time_r, 1) - s.low_r) * tone
         space[s.at * 2] = l[i] + s.low_l * s.feedback
         space[s.at * 2 + 1] = r[i] + s.low_r * s.feedback
-        s.at = (s.at + 1) & (DELAY_LEN - 1)
-        s.filled = std.num.min(s.filled + 1, DELAY_LEN - 1)
+        s.at = (s.at + 1) & (ring - 1)
+        s.filled = std.num.min(s.filled + 1, ring - 1)
         l[i] = std.f32.lerp(l[i], s.low_l, s.mix)
         r[i] = std.f32.lerp(r[i], s.low_r, s.mix)
     }
 }
 
-/// The room is Freeverb: its line lengths, scaled from 44.1 to 48 kHz. The right side's are `SPREAD` longer.
+/// The room is Freeverb: its line lengths at 48 kHz, like all that follow. The right side's are `SPREAD` longer.
 priv const COMBS: [u64; 8] = [1215, 1293, 1390, 1476, 1548, 1623, 1695, 1760]
 priv const ALLPASSES: [u64; 4] = [605, 480, 371, 245]
 priv const SPREAD: u64 = 25
@@ -132,6 +137,18 @@ priv const EVEN: f32 = 0.35355339
 priv const WANDER: f32 = 6.0
 priv const WANDER_STEP: f32 = 0.00009
 
+/// What of the reverb depends on the rate. `by` is how many times as long the lines are, `turn` how many frames there are to one
+/// at 48 kHz.
+@derive(Copy)
+priv struct ReverbSet { rate: f32, by: u64, turn: f32, spread: u64, blur: [u64; 8], stretch: u64, wander: f32, wander_step: f32 }
+
+priv fn reverb_set(kind: u32, rate: f32) -> ReverbSet {
+    let blur: [u64; 8] = [0u64; 8]
+    for a in 0..8u64 { blur[a] = frames_at(match kind { HALL => HALL_BLUR[a], CHAMBER => CHAMBER_BLUR[a], CATHEDRAL => CATHEDRAL_BLUR[a], PLATE => PLATE_BLUR[a], _ => ALLPASSES[a & 3] }, rate) }
+    let turn = per_48k(rate)
+    ReverbSet { rate, by: room_at(rate), turn, spread: frames_at(SPREAD, rate), blur, stretch: frames_at(STRETCH, rate), wander: WANDER * turn, wander_step: WANDER_STEP / turn }
+}
+
 /// All zero is silence. `kind` is what is sounding, which a change of type first fades out.
 @repr(C) @derive(Copy)
 pub struct ReverbState {
@@ -166,13 +183,15 @@ priv fn run_reverb(mut s: ReverbState, p: ReverbParams, room: RoomParams, rate: 
     if s.at > 0 && s.kind != room.kind && s.mix < 0.001 { s = ReverbState {} }
     if s.at == 0 { s.kind = room.kind }
     // From half to one and a half times as long.
-    let scale = 0.5 + p.size
+    let scale = (0.5 + p.size) * per_48k(rate)
+    let set = reverb_set(s.kind, rate)
+    let (ease, wind) = (share_at(EASE, rate), share_at(0.0003, rate))
     let lens: [f32; 8] = [0.0f32; 8]
     let keep: [f32; 8] = [0.0f32; 8]
     for i in 0..8u64 {
         let base = match s.kind { HALL => HALL_LINES[i], PLATE => PLATE_LINES[i], CHAMBER => CHAMBER_LINES[i], CATHEDRAL => CATHEDRAL_LINES[i], SPRING => SPRING_LINES[i], _ => COMBS[i] }
         lens[i] = std.f32.round(base.to_f32() * scale)
-        keep[i] = kept(match s.kind { ROOM => ROOM_ROUND * scale, SPRING => lens[i] + CHIRP_ROUND, _ => lens[i] }, room.decay_s, rate)
+        keep[i] = kept(match s.kind { ROOM => ROOM_ROUND * scale, SPRING => lens[i] + CHIRP_ROUND * set.turn, _ => lens[i] }, room.decay_s, rate)
     }
     let pre = std.f32.round(room.pre_ms * rate / 1000.0)
     if s.at == 0 {
@@ -184,21 +203,21 @@ priv fn run_reverb(mut s: ReverbState, p: ReverbParams, room: RoomParams, rate: 
     }
     let mix = if p.on && s.kind == room.kind { p.mix } else { 0.0 }
     for i in 0..l.len() {
-        s.mix += (mix - s.mix) * EASE
-        s.damping += (p.damping - s.damping) * EASE
-        s.pre = approach(s.pre, pre, 0.0003, 0.01)
+        s.mix += (mix - s.mix) * ease
+        s.damping += (p.damping - s.damping) * ease
+        s.pre = approach(s.pre, pre, wind, 0.01)
         for k in 0..8u64 {
-            s.lens[k] = approach(s.lens[k], lens[k], 0.0003, 0.01)
-            s.keep[k] += (keep[k] - s.keep[k]) * EASE
+            s.lens[k] = approach(s.lens[k], lens[k], wind, 0.01)
+            s.keep[k] += (keep[k] - s.keep[k]) * ease
         }
-        let at = (s.at & (PRE_LEN - 1)) * 2
-        space[DELAY_LEN * 2 + at] = l[i]
-        space[DELAY_LEN * 2 + at + 1] = r[i]
-        let (x, y) = if s.pre == 0.0 { (l[i], r[i]) } else { (s.late(space, 0), s.late(space, 1)) }
+        let at = (s.at & (PRE_LEN * set.by - 1)) * 2
+        space[DELAY_LEN * 2 * set.by + at] = l[i]
+        space[DELAY_LEN * 2 * set.by + at + 1] = r[i]
+        let (x, y) = if s.pre == 0.0 { (l[i], r[i]) } else { (s.late(space, set.by, 0), s.late(space, set.by, 1)) }
         let (a, b) = if s.kind == ROOM {
             let sent = (x + y) * WET_GAIN
-            (s.side(mut space, 0, sent), s.side(mut space, 1, sent))
-        } else if s.kind == SPRING { s.spring(mut space, x, y) } else { s.weave(mut space, x, y) }
+            (s.side(mut space, set, 0, sent), s.side(mut space, set, 1, sent))
+        } else if s.kind == SPRING { s.spring(mut space, set, x, y) } else { s.weave(mut space, set, x, y) }
         l[i] = std.f32.lerp(l[i], a, s.mix)
         r[i] = std.f32.lerp(r[i], b, s.mix)
         s.at += 1
@@ -207,10 +226,10 @@ priv fn run_reverb(mut s: ReverbState, p: ReverbParams, room: RoomParams, rate: 
 
 /// The input as long ago as the pre-delay.
 @inline
-priv fn ReverbState.late(s: ReverbState, space: [f32], side: u64) -> f32 {
+priv fn ReverbState.late(s: ReverbState, space: [f32], by: u64, side: u64) -> f32 {
     let back = s.pre.to_u64()
-    let one = if back > s.at { 0.0 } else { space[DELAY_LEN * 2 + ((s.at - back) & (PRE_LEN - 1)) * 2 + side] }
-    let two = if back + 1 > s.at { 0.0 } else { space[DELAY_LEN * 2 + ((s.at - back - 1) & (PRE_LEN - 1)) * 2 + side] }
+    let one = if back > s.at { 0.0 } else { space[DELAY_LEN * 2 * by + ((s.at - back) & (PRE_LEN * by - 1)) * 2 + side] }
+    let two = if back + 1 > s.at { 0.0 } else { space[DELAY_LEN * 2 * by + ((s.at - back - 1) & (PRE_LEN * by - 1)) * 2 + side] }
     std.f32.lerp(one, two, s.pre - back.to_f32())
 }
 
@@ -244,39 +263,40 @@ priv fn ReverbState.blur(s: ReverbState, mut space: [f32], line: u64, len: u64, 
 }
 
 /// The room, one frame of one side: eight damped combs in parallel, then four allpasses in series.
-priv fn ReverbState.side(mut s: ReverbState, mut space: [f32], side: u64, x: f32) -> f32 {
-    let base = TANK + side * LINE_LEN * LINES_PER_SIDE
-    let spread = side * SPREAD
-    let damp = 0.6 * s.damping
+priv fn ReverbState.side(mut s: ReverbState, mut space: [f32], set: ReverbSet, side: u64, x: f32) -> f32 {
+    let len = LINE_LEN * set.by
+    let base = TANK * set.by + side * len * LINES_PER_SIDE
+    let spread = side * set.spread
+    let damp = keep_at(0.6 * s.damping, set.rate)
     let out: f32 = 0.0
     for c in 0..8u64 {
-        let line = base + c * LINE_LEN
-        let y = s.read_part(space, line, LINE_LEN, s.lens[c] + spread.to_f32())
+        let line = base + c * len
+        let y = s.read_part(space, line, len, s.lens[c] + spread.to_f32())
         let ix = side * 8 + c
         s.low[ix] = y + (s.low[ix] - y) * damp
-        space[line + (s.at & (LINE_LEN - 1))] = x + s.low[ix] * s.keep[c]
+        space[line + (s.at & (len - 1))] = x + s.low[ix] * s.keep[c]
         out += y
     }
-    for a in 0..4u64 { out = s.blur(mut space, base + (8 + a) * LINE_LEN, LINE_LEN, ALLPASSES[a] + spread, 0.5, out) }
+    for a in 0..4u64 { out = s.blur(mut space, base + (8 + a) * len, len, set.blur[a] + spread, 0.5, out) }
     out
 }
 
 /// The hall, plate, chamber and cathedral, one frame of both sides: a blurred input goes round in eight lines, which
 /// swap their sound each round without loss. Each line loses by its own length, so all fall alike.
-priv fn ReverbState.weave(mut s: ReverbState, mut space: [f32], l: f32, r: f32) -> (f32, f32) {
+priv fn ReverbState.weave(mut s: ReverbState, mut space: [f32], set: ReverbSet, l: f32, r: f32) -> (f32, f32) {
+    let (tank, long, short) = (TANK * set.by, LONG_LEN * set.by, SHORT_LEN * set.by)
     let sent: [f32; 2] = [l * WOVEN_GAIN, r * WOVEN_GAIN]
     for a in 0..8u64 {
-        let back = match s.kind { HALL => HALL_BLUR[a], CHAMBER => CHAMBER_BLUR[a], CATHEDRAL => CATHEDRAL_BLUR[a], _ => PLATE_BLUR[a] }
-        sent[a / 4] = s.blur(mut space, TANK + LONG_LEN * 8 + a * SHORT_LEN, SHORT_LEN, back, 0.62, sent[a / 4])
+        sent[a / 4] = s.blur(mut space, tank + long * 8 + a * short, short, set.blur[a], 0.62, sent[a / 4])
     }
-    s.cos -= s.sin * WANDER_STEP
-    s.sin += s.cos * WANDER_STEP
-    let damp = 0.6 * s.damping
+    s.cos -= s.sin * set.wander_step
+    s.sin += s.cos * set.wander_step
+    let damp = keep_at(0.6 * s.damping, set.rate)
     let heard: [f32; 8] = [0.0f32; 8]
     let turn: [f32; 8] = [0.0f32; 8]
     for i in 0..8u64 {
         let wave = if i % 4 < 2 { s.sin } else { s.cos }
-        let y = s.read_part(space, TANK + i * LONG_LEN, LONG_LEN, s.lens[i] + (if i % 2 == 0 { wave } else { -wave }) * WANDER)
+        let y = s.read_part(space, tank + i * long, long, s.lens[i] + (if i % 2 == 0 { wave } else { -wave }) * set.wander)
         s.low[i] = y + (s.low[i] - y) * damp
         heard[i] = y
         turn[i] = s.low[i] * s.keep[i] * EVEN
@@ -290,24 +310,25 @@ priv fn ReverbState.weave(mut s: ReverbState, mut space: [f32], l: f32, r: f32) 
             turn[i + step] = a - b
         }
     }
-    for i in 0..8u64 { space[TANK + i * LONG_LEN + (s.at & (LONG_LEN - 1))] = turn[i] + sent[i % 2] }
+    for i in 0..8u64 { space[tank + i * long + (s.at & (long - 1))] = turn[i] + sent[i % 2] }
     (heard[0] - heard[2] + heard[4] - heard[6], heard[1] - heard[3] + heard[5] - heard[7])
 }
 
 /// The spring tank, one frame of both sides. Both are sent down every spring, as a tank has one driver.
-priv fn ReverbState.spring(mut s: ReverbState, mut space: [f32], l: f32, r: f32) -> (f32, f32) {
+priv fn ReverbState.spring(mut s: ReverbState, mut space: [f32], set: ReverbSet, l: f32, r: f32) -> (f32, f32) {
+    let (tank, long, stage) = (TANK * set.by, LONG_LEN * set.by, STAGE_LEN * set.by)
     let sent = (l + r) * SPRING_GAIN
-    let tone = SPRING_TONE * (1.0 - 0.6 * s.damping)
+    let tone = share_at(SPRING_TONE * (1.0 - 0.6 * s.damping), set.rate)
     let heard: [f32; 4] = [0.0f32; 4]
-    for i in 0..4u64 { heard[i] = s.read_part(space, TANK + i * LONG_LEN, LONG_LEN, s.lens[i]) }
+    for i in 0..4u64 { heard[i] = s.read_part(space, tank + i * long, long, s.lens[i]) }
     for i in 0..4u64 {
         let other = heard[i ^ 1] * PASSED
         let x = sent + (heard[i] * KEPT + if i % 2 == 0 { other } else { -other }) * s.keep[i]
         s.low[i] += (x - s.low[i]) * tone
         s.low[i + 4] += (s.low[i] - s.low[i + 4]) * tone
         x = s.low[i + 4]
-        for k in 0..STAGES { x = s.blur(mut space, TANK + LONG_LEN * 4 + (i * STAGES + k) * STAGE_LEN, STAGE_LEN, STRETCH, CHIRP, x) }
-        space[TANK + i * LONG_LEN + (s.at & (LONG_LEN - 1))] = x
+        for k in 0..STAGES { x = s.blur(mut space, tank + long * 4 + (i * STAGES + k) * stage, stage, set.stretch, CHIRP, x) }
+        space[tank + i * long + (s.at & (long - 1))] = x
     }
     (heard[0] - heard[1], heard[2] - heard[3])
 }

@@ -162,7 +162,7 @@ typedef struct {
 // (with the floats its delay and reverb lines take), of a synth and of the limiter, and the two
 // halves of the loudness meter.
 typedef struct {
-    uint64_t strip, strip_params, space_floats;
+    uint64_t strip, strip_params;
     uint64_t synth, synth_params;
     uint64_t note_fx, note_fx_params; // a track's MIDI effects
     uint64_t limiter, limiter_params;

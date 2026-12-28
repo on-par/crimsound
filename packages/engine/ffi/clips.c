@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 #define MAX_SOURCES 4096
-#define SPLICE 256 // frames over which one state of a track gives way to the next
+#define SPLICE frames_at(256) // frames over which one state of a track gives way to the next
 // Longer files are streamed. Ten seconds of stereo take 3.7 MB, not much more than what is read ahead of
 // a stream anyway, so nothing is gained by streaming less, and drum hits and loops never touch the disk.
 #define MOST_IN_MEMORY (10ull * engine_rate())
@@ -97,6 +97,7 @@ static void add_source(const Source *s, uint64_t at, const float *g, bool offlin
 // Entering, a region that is already under way fades in; one that begins here keeps its attack.
 static void mix(const Regions *list, uint64_t pos, Splice splice, bool offline, float *l, float *r, uint32_t n) {
     if (!list) return;
+    const float over = (float)(n < SPLICE ? n : SPLICE);
     for (uint64_t i = first_at(list, pos); i < list->count && list->regions[i].start < pos + n; i++) { // by start
         const DawRegion *k = &list->regions[i];
         if (pos >= k->end) continue;
@@ -108,7 +109,7 @@ static void mix(const Regions *list, uint64_t pos, Splice splice, bool offline, 
         for (uint32_t m = 0; m < k->count; m++) apply_ramp(&list->ramps[k->first + m], from, g, count);
         if (splice == LEAVE || (splice == ENTER && k->start < pos))
             for (uint32_t f = 0; f < count; f++) {
-                float t = fminf(1, (float)(skip + f + 1) / (n < SPLICE ? (float)n : SPLICE));
+                float t = fminf(1, (float)(skip + f + 1) / over);
                 g[f] *= splice == ENTER ? t : 1 - t;
             }
         add_source(s, k->src + (from - k->start), g, offline, l + skip, r + skip, count);

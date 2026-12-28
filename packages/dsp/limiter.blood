@@ -32,7 +32,7 @@ pub fn LimiterParams.clamped(p: LimiterParams) -> LimiterParams {
     }
 }
 
-/// A power of two above the longest lookahead and what `peak_between` looks back.
+/// A power of two above the longest lookahead, 480 frames at 96 kHz, and what `peak_between` looks back.
 priv const LEN: u64 = 512
 priv const MASK: u64 = LEN - 1
 /// Cuts are averaged as whole numbers, so that the running sum never drifts.
@@ -61,7 +61,7 @@ pub struct LimiterState {
     at: u64 = 0
 }
 
-priv fn window_of(p: LimiterParams, rate: f32) -> u64 { std.f32.clamp(std.f32.round(p.lookahead_ms * rate / 1000.0), 48.0, 240.0).to_u64() }
+priv fn window_of(p: LimiterParams, rate: f32) -> u64 { std.f32.clamp(std.f32.round(p.lookahead_ms * rate / 1000.0), std.f32.round(LOOKAHEAD_MS.min * rate / 1000.0), std.f32.round(LOOKAHEAD_MS.max * rate / 1000.0)).to_u64() }
 
 /// How many frames the limiter delays the master bus by.
 pub fn limiter_latency(p: LimiterParams, rate: f32) -> u32 { if p.on { (window_of(p, rate) + PEAK_LAG - 1).to_u32() } else { 0 } }
@@ -88,11 +88,12 @@ pub fn run_limiter(mut s: LimiterState, p: LimiterParams, rate: f32, mut l: [f32
     if s.window != window { s.resize(window) }
     let delay = window + PEAK_LAG - 1
     let wet = if p.on { 1.0 } else { 0.0 }
+    let (ease, open) = (share_at(0.002, rate), share_at(0.005, rate))
     let least: f32 = 1.0
     let sum: f32 = 0.0
     for i in 0..l.len() {
-        s.drive += (drive - s.drive) * 0.002
-        s.wet += (wet - s.wet) * 0.005
+        s.drive += (drive - s.drive) * ease
+        s.wet += (wet - s.wet) * open
         s.left[s.at & MASK] = l[i] * s.drive
         s.right[s.at & MASK] = r[i] * s.drive
         let peak = std.f32.max(peak_between(s.left, s.at), peak_between(s.right, s.at))

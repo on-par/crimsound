@@ -377,7 +377,7 @@ int32_t daw_audio_prepare(const DawSizes *sizes) {
     }
     diag_init();
     int32_t st = midi_init(sizes);
-    if (st == 0) st = buses_init(sizes->strip, sizes->strip_params, sizes->space_floats);
+    if (st == 0) st = buses_init(sizes->strip, sizes->strip_params);
     if (st == 0) st = master_init(sizes);
     if (st == 0) plan_update();
     return st;
@@ -400,7 +400,10 @@ int32_t daw_audio_set_rate(uint32_t wanted) {
         return st;
     }
     atomic_store(&rate, (int32_t)wanted);
+    buses_respace();
     bounce_silence(false);
+    plan_update(); // racks and plugins delay another number of frames now
+    delays_reset();
     memset(&live, 0, sizeof live);
     atomic_store(&position, 0);
     atomic_store(&heard, 0);

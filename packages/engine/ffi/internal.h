@@ -2,6 +2,7 @@
 // is at the end.
 #pragma once
 #include "daw_audio.h"
+#include <math.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -32,7 +33,7 @@ void diag_helper(uint32_t ix, bool on); // on a thread that helps with them, whi
 void *alloc_touched(size_t bytes);
 
 // packages/dsp/dsp.blood, called on the audio thread. Whatever is in packages/dsp takes the rate its audio is at as `rate`, in frames per
-// second. `space` may be NULL with `space_len` 0.
+// second. `space` may be NULL with `space_len` 0, else it has at least daw_dsp_space(rate) floats.
 // So may `scope`, which else takes 2 * `l_len` floats: the audio before the EQ, then after it, in mono. And so may the keys, else as many
 // interleaved floats: what the compressor and the gate listen to instead of the audio itself.
 float daw_dsp_strip(void *state, const void *params, float rate, float tempo, float *space, size_t space_len,
@@ -43,7 +44,9 @@ void daw_dsp_pitch(const void *state, float *pitch, float *note);
 // The most that the gate, the de-esser and the four bands' compressor took away in the last call of daw_dsp_strip, in dB. On the audio thread.
 void daw_dsp_dynamics(const void *state, float *gate, float *ess, float *bands, size_t count);
 // packages/dsp/tune.blood: the delay a rack's settings cause, if it has its `space`.
-uint32_t daw_dsp_latency(const void *params);
+uint32_t daw_dsp_latency(const void *params, float rate);
+// How many floats the lines of a strip take.
+uint64_t daw_dsp_space(float rate);
 
 // One MIDI message, `offset` frames into the chunk being rendered.
 typedef struct {
@@ -134,6 +137,10 @@ static inline uint64_t ns_of_frames(uint64_t frames) {
     return frames / rate * 1000000000 + frames % rate * 1000000000 / rate;
 }
 
+// As many frames as last as long as so many do at 48 kHz, and the share of its way that a glide goes per frame where that is `k` there.
+static inline uint32_t frames_at(uint32_t frames) { return (uint32_t)(((uint64_t)frames * (uint32_t)engine_rate() + DAW_SAMPLE_RATE / 2) / DAW_SAMPLE_RATE); }
+static inline float share_at(float k) { return engine_rate() == DAW_SAMPLE_RATE ? k : 1 - powf(1 - k, (float)DAW_SAMPLE_RATE / (float)engine_rate()); }
+
 double tempo_at(uint64_t frame, double *beat); // below
 DawSignature signature_at(double beat);        // below
 
@@ -168,7 +175,9 @@ void pool_stop(void);                            // once nothing renders any mor
 void pool_set_group(void *workgroup, double block_seconds);
 
 // buses.c: strips, sends and meters
-int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes, uint64_t space_floats);
+int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes);
+// Gives each rack that has lines of audio those that the engine's rate takes. Only while nothing renders.
+void buses_respace(void);
 void buses_free(void);           // once nothing renders any more
 void buses_reset(void);          // to silence, while nothing renders
 void buses_greet(void);          // on a thread that is about to render for the first time

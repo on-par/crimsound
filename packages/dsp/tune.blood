@@ -1,16 +1,18 @@
 /// Pitch correction for one voice at a time: it follows the pitch of what a strip carries and moves it towards
 /// the notes of a scale.
 ///
-/// The pitch is found with YIN (de Cheveigné and Kawahara, 2002), coarsely at a quarter of the sample rate and then
+/// The pitch is found with YIN (de Cheveigné and Kawahara, 2002), coarsely at 11 or 12 kHz and then
 /// exactly around what that finds. To shift, the audio is read faster or slower than it is written, and whenever the reading
 /// place has gone too far from where it should be, it jumps by whole periods, which a voice does not notice. The sound is
-/// late by `TUNE_LAG` for that. It keeps its audio at the end of the strip's `space`. Like all that `dsp_strip` calls, this
+/// late by `tune_lag` for that. It keeps its audio at the end of the strip's `space`. Like all that `dsp_strip` calls, this
 /// runs on the audio thread.
 namespace daw
 
+// All that is in frames here is so up to 48 kHz. Above, it is twice as many.
+
 /// How late the audio comes out, in frames: half of the longest period and room for a crossfade.
-pub const TUNE_LAG: u32 = 512
-priv const LAG: f32 = 512.0
+priv const TUNE_LAG: u64 = 512
+pub fn tune_lag(rate: f32) -> u32 { (TUNE_LAG * room_at(rate)).to_u32() }
 /// The audio as it came, interleaved, and after it one side of it at a quarter of the rate. Powers of two.
 priv const TUNE_RING: u64 = 4096
 priv const COARSE_RING: u64 = 1024
@@ -18,9 +20,9 @@ pub const TUNE_LEN: u64 = TUNE_RING * 2 + COARSE_RING
 priv const COARSER: u64 = 4
 /// The pitch is looked for once per this many frames.
 priv const HOP: u64 = 256
-/// The coarse search: what it compares, and the shortest and longest period, in its own frames: 1200 to 70 Hz.
+/// The coarse search: what it compares, and the shortest and longest period, the latter in its own frames: 1200 to 70 Hz, or 64 at 44.1 kHz.
 priv const COARSE_WINDOW: u64 = 256
-priv const COARSE_MIN: u64 = 10
+priv const COARSE_TOP_HZ: f32 = 1200.0
 priv const COARSE_MAX: u64 = 172
 priv const COARSE_ALL: u64 = 430
 /// The exact search looks this far to either side, and compares this much.
@@ -88,8 +90,8 @@ pub fn TuneParams.note_for(p: TuneParams, pitch: f32, held: f32) -> f32 {
 
 /// One side of nothing in particular: both sides' sum, `back` frames before the last one written.
 @inline
-priv fn tune_sum(s: TuneState, line: [f32], back: u64) -> f32 {
-    let at = ((s.at + TUNE_RING - 1 - back) & (TUNE_RING - 1)) * 2
+priv fn tune_sum(s: TuneState, line: [f32], ring: u64, back: u64) -> f32 {
+    let at = ((s.at + ring - 1 - back) & (ring - 1)) * 2
     line[at] + line[at + 1]
 }
 
@@ -100,13 +102,16 @@ priv fn lowest(before: f32, here: f32, after: f32) -> f32 {
 }
 
 /// The period of what was written last, in frames, or 0 if it has none.
-priv fn find_period(s: TuneState, line: [f32]) -> f32 {
-    if s.at < COARSE_ALL * COARSER { return 0.0 }
+priv fn find_period(s: TuneState, line: [f32], rate: f32) -> f32 {
+    let by = room_at(rate)
+    let (ring, coarser, coarse_ring) = (TUNE_RING * by, COARSER * by, COARSE_RING * by)
+    let shortest = std.f32.round(rate / coarser.to_f32() / COARSE_TOP_HZ).to_u64()
+    if s.at < COARSE_ALL * coarser { return 0.0 }
     let x: [f32; 430] = [0.0f32; 430]
-    let last = s.at / COARSER + COARSE_RING - 1
+    let last = s.at / coarser + coarse_ring - 1
     let power: f32 = 0.0
     // The newest is first.
-    for i in 0..COARSE_ALL { x[i] = line[TUNE_RING * 2 + ((last - i) & (COARSE_RING - 1))] }
+    for i in 0..COARSE_ALL { x[i] = line[ring * 2 + ((last - i) & (coarse_ring - 1))] }
     for v in x { power += v * v }
     power /= COARSE_ALL.to_f32()
     // Also what is no number stays out, which must not reach the arithmetic below.
@@ -124,30 +129,32 @@ priv fn find_period(s: TuneState, line: [f32]) -> f32 {
         sum += d
         off[k] = if sum > 0.0 { d * k.to_f32() / sum } else { 1.0 }
         if found > 0 && off[k] >= off[found] { break }
-        if k >= COARSE_MIN && k <= COARSE_MAX && (found > 0 || off[k] < PITCH_DOUBT) { found = k }
+        if k >= shortest && k <= COARSE_MAX && (found > 0 || off[k] < PITCH_DOUBT) { found = k }
     }
     // It must have been seen to rise again, or the lowest point may lie further on.
     if found == 0 || off[found + 1] < off[found] { return 0.0 }
-    let rough = (found.to_f32() + lowest(off[found - 1], off[found], off[found + 1])) * COARSER.to_f32()
-    let from = std.f32.round(rough).to_u64() - FINE_REACH
-    let near: [f32; 9] = [0.0f32; 9]
+    let rough = (found.to_f32() + lowest(off[found - 1], off[found], off[found + 1])) * coarser.to_f32()
+    let reach = FINE_REACH * by
+    let from = std.f32.round(rough).to_u64() - reach
+    let near: [f32; 17] = [0.0f32; 17]
     let best: u64 = 0
-    for k in 0..9u64 {
+    for k in 0..=2 * reach {
         let d: f32 = 0.0
+        // As many differences at any rate, which are then further apart.
         for i in 0..FINE_WINDOW {
-            let e = tune_sum(s, line, i) - tune_sum(s, line, i + from + k)
+            let e = tune_sum(s, line, ring, i * by) - tune_sum(s, line, ring, i * by + from + k)
             d += e * e
         }
         near[k] = d
         if d < near[best] { best = k }
     }
-    if best == 0 || best == 8 { return rough }
+    if best == 0 || best == 2 * reach { return rough }
     (from + best).to_f32() + lowest(near[best - 1], near[best], near[best + 1])
 }
 
 /// Looks for the pitch and decides how far to shift.
 priv fn follow_pitch(mut s: TuneState, p: TuneParams, rate: f32, line: [f32]) {
-    let period = find_period(s, line)
+    let period = find_period(s, line, rate)
     if period > 0.0 {
         s.period = period
         s.pitch = pitch_of_period(period, rate)
@@ -165,41 +172,45 @@ priv fn follow_pitch(mut s: TuneState, p: TuneParams, rate: f32, line: [f32]) {
 
 /// One side of what was written `back` frames before the last one, between frames on a cubic.
 @inline
-priv fn tune_read(s: TuneState, line: [f32], back: f32, side: u64) -> f32 {
+priv fn tune_read(s: TuneState, line: [f32], ring: u64, back: f32, side: u64) -> f32 {
     let whole = back.to_u64()
     let part = back - whole.to_f32()
     if whole + 3 > s.at { return 0.0 }
-    let at = s.at + TUNE_RING - 1 - whole
-    let x = line[(at & (TUNE_RING - 1)) * 2 + side]
+    let at = s.at + ring - 1 - whole
+    let x = line[(at & (ring - 1)) * 2 + side]
     if part == 0.0 { return x }
-    let y = line[((at - 1) & (TUNE_RING - 1)) * 2 + side]
-    let before = line[((at + 1) & (TUNE_RING - 1)) * 2 + side]
-    let after = line[((at - 2) & (TUNE_RING - 1)) * 2 + side]
+    let y = line[((at - 1) & (ring - 1)) * 2 + side]
+    let before = line[((at + 1) & (ring - 1)) * 2 + side]
+    let after = line[((at - 2) & (ring - 1)) * 2 + side]
     x + 0.5 * part * (y - before + part * (2.0 * before - 5.0 * x + 4.0 * y - after + part * (3.0 * (x - y) + after - before)))
 }
 
 /// Writes a frame down for `find_period`.
 @inline
-priv fn take_in(mut s: TuneState, mut line: [f32], x: f32, y: f32) {
-    let at = (s.at & (TUNE_RING - 1)) * 2
+priv fn take_in(mut s: TuneState, mut line: [f32], by: u64, gentle: f32, x: f32, y: f32) {
+    let (ring, coarser) = (TUNE_RING * by, COARSER * by)
+    let at = (s.at & (ring - 1)) * 2
     line[at] = x
     line[at + 1] = y
     // Two gentle low-passes at about 1.5 kHz keep hiss and what lies above the coarse rate out of the search.
-    s.low_a += (x + y - s.low_a) * 0.18
-    s.low_b += (s.low_a - s.low_b) * 0.18
+    s.low_a += (x + y - s.low_a) * gentle
+    s.low_b += (s.low_a - s.low_b) * gentle
     s.at += 1
-    if s.at % COARSER == 0 { line[TUNE_RING * 2 + ((s.at / COARSER - 1) & (COARSE_RING - 1))] = s.low_b }
+    if s.at % coarser == 0 { line[ring * 2 + ((s.at / coarser - 1) & (COARSE_RING * by - 1))] = s.low_b }
 }
 
-/// Only listens, for `pitch_heard`. `line` holds `TUNE_LEN` floats of its own.
-pub fn pitch_tap(mut s: TuneState, mut line: [f32], l: [f32], r: [f32]) { for i in 0..l.len() { take_in(mut s, mut line, l[i], r[i]) } }
+/// Share of the way per frame of the two low-passes before the coarse search, at 48 kHz.
+priv const GENTLE: f32 = 0.18
+
+/// Only listens, for `pitch_heard`. `line` holds `TUNE_LEN` floats of its own, times `room_at`.
+pub fn pitch_tap(mut s: TuneState, mut line: [f32], rate: f32, l: [f32], r: [f32]) { let (by, gentle) = (room_at(rate), share_at(GENTLE, rate)); for i in 0..l.len() { take_in(mut s, mut line, by, gentle, l[i], r[i]) } }
 
 /// The note that sounded last, or 0 if there was no single one.
-pub fn pitch_heard(s: TuneState, line: [f32], rate: f32) -> f32 { let period = find_period(s, line); if period > 0.0 { pitch_of_period(period, rate) } else { 0.0 } }
+pub fn pitch_heard(s: TuneState, line: [f32], rate: f32) -> f32 { let period = find_period(s, line, rate); if period > 0.0 { pitch_of_period(period, rate) } else { 0.0 } }
 
 priv fn pitch_of_period(period: f32, rate: f32) -> f32 { 69.0 + 12.0 * std.f32.log2(rate / period / 440.0) }
 
-/// Tunes a block in place. `line` holds `TUNE_LEN` floats of its own.
+/// Tunes a block in place. `line` holds `TUNE_LEN` floats of its own, times `room_at`.
 ///
 /// Switching it on fades the sound out and, once there is audio as late as it should be, in again. A project that starts
 /// with it on does so within what the engine leaves out for being late.
@@ -208,43 +219,49 @@ pub fn run_tune(mut s: TuneState, p: TuneParams, rate: f32, mut line: [f32], mut
         s = TuneState {}
         return
     }
-    if s.at == 0 { s.back = LAG }
-    let step: f32 = if p.on { 1.0 / LAG } else { -1.0 / LAG }
+    let by = room_at(rate)
+    let times = by.to_f32()
+    let ring = TUNE_RING * by
+    let hop = HOP * by
+    let gentle = share_at(GENTLE, rate)
+    let lag = tune_lag(rate).to_f32()
+    if s.at == 0 { s.back = lag }
+    let step: f32 = if p.on { 1.0 / lag } else { -1.0 / lag }
     let speed = glide(p.speed_ms, rate)
     for i in 0..l.len() {
-        take_in(mut s, mut line, l[i], r[i])
-        if s.at % HOP == 0 { follow_pitch(mut s, p, rate, line) }
+        take_in(mut s, mut line, by, gentle, l[i], r[i])
+        if s.at % hop == 0 { follow_pitch(mut s, p, rate, line) }
         s.shift = approach(s.shift, s.want, speed, 0.0001)
         let slip = if s.shift == 0.0 { 0.0 } else { 1.0 - std.f32.exp(s.shift * 0.057762265) }
         s.back += slip
         if s.fade <= 0.0 && s.period > 0.0 {
-            let periods = std.f32.round((s.back - LAG) / s.period)
+            let periods = std.f32.round((s.back - lag) / s.period)
             // Half a period either way, and a little more, so that it does not jump to and fro.
-            if periods != 0.0 && (s.back - LAG).abs() > 0.55 * s.period {
+            if periods != 0.0 && (s.back - lag).abs() > 0.55 * s.period {
                 s.back_old = s.back
                 s.back -= periods * s.period
-                s.fade_len = std.f32.clamp(s.period * 0.5, 32.0, 128.0)
+                s.fade_len = std.f32.clamp(s.period * 0.5, 32.0 * times, 128.0 * times)
                 s.fade = s.fade_len
             }
         }
-        s.back = std.f32.clamp(s.back, 2.0, (TUNE_RING - 8).to_f32())
-        let (a, b) = (tune_read(s, line, s.back, 0), tune_read(s, line, s.back, 1))
+        s.back = std.f32.clamp(s.back, 2.0, (ring - 8).to_f32())
+        let (a, b) = (tune_read(s, line, ring, s.back, 0), tune_read(s, line, ring, s.back, 1))
         if s.fade > 0.0 {
-            s.back_old = std.f32.clamp(s.back_old + slip, 2.0, (TUNE_RING - 8).to_f32())
+            s.back_old = std.f32.clamp(s.back_old + slip, 2.0, (ring - 8).to_f32())
             let gone = s.fade / s.fade_len
-            a = std.f32.lerp(a, tune_read(s, line, s.back_old, 0), gone)
-            b = std.f32.lerp(b, tune_read(s, line, s.back_old, 1), gone)
+            a = std.f32.lerp(a, tune_read(s, line, ring, s.back_old, 0), gone)
+            b = std.f32.lerp(b, tune_read(s, line, ring, s.back_old, 1), gone)
             s.fade -= 1.0
         }
         s.mix = std.f32.clamp(s.mix + step, 0.0, 1.0)
-        let open = s.mix * std.f32.clamp((s.at.to_f32() - LAG) / 64.0, 0.0, 1.0)
+        let open = s.mix * std.f32.clamp((s.at.to_f32() - lag) / (64.0 * times), 0.0, 1.0)
         l[i] = l[i] * (1.0 - s.mix) + a * open
         r[i] = r[i] * (1.0 - s.mix) + b * open
     }
 }
 
 /// How late a rack's sound is, in frames. The engine has everything beside it wait as long.
-pub fn rack_latency(p: RackParams) -> u32 { if p.fx.tune.on { TUNE_LAG } else { 0 } }
+pub fn rack_latency(p: RackParams, rate: f32) -> u32 { if p.fx.tune.on { tune_lag(rate) } else { 0 } }
 
 // Finding the key
 

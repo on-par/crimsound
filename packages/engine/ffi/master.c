@@ -21,7 +21,7 @@ static struct {
     _Atomic float gain;
     float blend, level; // audio thread only: how much of it is heard, and how loud
 } reference = {.gain = 1};
-#define COMPARE_GLIDE 0.004f // about 5 ms
+#define COMPARE_GLIDE 0.004f // at 48 kHz: about 5 ms
 
 static struct {
     pthread_t worker;
@@ -158,11 +158,12 @@ void master_compare(const Clock *c, float *l, float *r, uint32_t n) {
     bool on = atomic_load_explicit(&reference.on, memory_order_relaxed);
     if (!on && reference.blend == 0) return;
     float gain = atomic_load_explicit(&reference.gain, memory_order_relaxed), other_l[CHUNK] = {0}, other_r[CHUNK] = {0};
+    const float glide = share_at(COMPARE_GLIDE);
     if (reference.blend == 0) reference.level = gain;
     clips_mix(DAW_REFERENCE, c->pos, c->rolling, false, other_l, other_r, n);
     for (uint32_t i = 0; i < n; i++) {
-        reference.blend += ((on ? 1 : 0) - reference.blend) * COMPARE_GLIDE;
-        reference.level += (gain - reference.level) * COMPARE_GLIDE;
+        reference.blend += ((on ? 1 : 0) - reference.blend) * glide;
+        reference.level += (gain - reference.level) * glide;
         l[i] += (other_l[i] * reference.level - l[i]) * reference.blend;
         r[i] += (other_r[i] * reference.level - r[i]) * reference.blend;
     }

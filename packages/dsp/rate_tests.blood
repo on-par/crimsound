@@ -1,0 +1,99 @@
+/// The same music at other sample rates than 48 kHz: it lasts as long, sounds as high, and every setting does as much.
+namespace daw
+
+priv const OTHER_RATES: [f64; 3] = [44100.0, 88200.0, 96000.0]
+
+priv fn at_second(s: f64, rate: f64) -> u64 { std.f64.round(s * rate).to_u64() }
+
+/// What a rack makes of a sound that `play` gives by the second, on both sides, in blocks as the engine has them.
+priv fn rack_at(rate: f64, fx: FxParams, seconds: f64, play: |f64| -> f64) -> (Vec<f32>, Vec<f32>) {
+    let n = at_second(seconds, rate)
+    let l = [play(i.to_f64() / rate).to_f32() for i in 0..n]
+    let r = l.clone()
+    let space = Vec.filled<f32>(space_len(rate.to_f32()), 0.0)
+    let st = StripDsp {}
+    let unseen: Vec<f32> = []
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + 512, n)
+        assert std.f32.is_finite(dsp_strip(mut st, fx.at_tempo(120.0), rate.to_f32(), mut space, mut l[at..end], mut r[at..end], mut unseen))
+        at = end
+    }
+    (l, r)
+}
+
+/// How loud a stretch is, in dB, and how strong a frequency is in it.
+priv fn stretch_db(x: Vec<f32>, rate: f64, from: f64, to: f64) -> f64 {
+    let sum: f64 = 0.0
+    let (a, z) = (at_second(from, rate), at_second(to, rate))
+    for i in a..z { sum += x[i].to_f64() * x[i].to_f64() }
+    db_of(std.f64.sqrt(sum / (z - a).to_f64()))
+}
+
+priv fn partial_db(x: Vec<f32>, rate: f64, hz: f64, from: f64, to: f64) -> f64 {
+    let (re, im): (f64, f64) = (0.0, 0.0)
+    let (a, z) = (at_second(from, rate), at_second(to, rate))
+    for i in a..z {
+        let t = (i - a).to_f64() / (z - a).to_f64()
+        // A window, so that what does not go into the stretch a whole number of times stays in its place.
+        let y = x[i].to_f64() * (0.5 - 0.5 * std.f64.cos(std.f64.TAU * t))
+        let turn = std.f64.TAU * hz * i.to_f64() / rate
+        re += y * std.f64.cos(turn)
+        im += y * std.f64.sin(turn)
+    }
+    db_of(4.0 * std.f64.sqrt(re * re + im * im) / (z - a).to_f64())
+}
+
+/// Four strokes a second of a chord that reaches from a bass to 7 kHz, each louder than the last, then rest.
+priv fn strokes(t: f64) -> f64 {
+    if t < 0.5 || t >= 1.5 { return 0.0 }
+    let since = t - 0.5
+    let k = std.f64.floor(since * 4.0)
+    let u = since - k / 4.0
+    let up = std.num.min(u * 500.0, 1.0)
+    let x: f64 = 0.0
+    for hz in [110.0f64, 440.0, 1330.0, 3100.0, 7100.0] { x += std.f64.sin(std.f64.TAU * hz * u) / (1.0 + hz / 1500.0) }
+    x * up * std.f64.exp(-8.0 * u) * 0.04 * (k + 1.0)
+}
+
+/// The most by which any tenth of a second is louder or softer than at 48 kHz, in dB, where there is something to hear.
+priv fn apart(fx: FxParams, rate: f64, floor: f64) -> f64 {
+    let (l, r) = rack_at(48000.0, fx, 2.0, strokes)
+    let (a, b) = rack_at(rate, fx, 2.0, strokes)
+    let most: f64 = 0.0
+    for i in 4..20u64 {
+        let (from, to) = (i.to_f64() / 10.0, (i + 1).to_f64() / 10.0)
+        for (x, y) in [(l, a), (r, b)] {
+            let was = stretch_db(x, 48000.0, from, to)
+            if was > floor { most = std.num.max(most, (stretch_db(y, rate, from, to) - was).abs()) }
+        }
+    }
+    most
+}
+
+priv fn units_named() -> Vec<(str, FxParams)> {
+    let none = FxParams {}
+    let all: Vec<(str, FxParams)> = [
+        ("eq", FxParams { eq: EqParams { on: true, low_db: 6.0, mid_db: -5.0, high_db: 4.0, ..EqParams {} }, cut: CutParams { slope: 2, ..CutParams {} }, ..none })
+        ("gate", FxParams { gate: GateParams { on: true, threshold_db: -30.0, range_db: 30.0, hold_ms: 20.0, release_ms: 60.0, ..GateParams {} }, ..none })
+        ("ess", FxParams { ess: EssParams { on: true, threshold_db: -40.0, ..EssParams {} }, ..none })
+        ("comp", FxParams { comp: CompParams { on: true, threshold_db: -30.0, ratio: 6.0, makeup_db: 6.0, ..CompParams {} }, ..none })
+        ("multi", FxParams { multi: MultiParams { on: true, low: BandParams { gain_db: 3.0, ..BandParams {} }, high: BandParams { threshold_db: -50.0, ratio: 5.0, gain_db: -2.0 }, ..MultiParams {} }, ..none })
+        ("stereo", FxParams { stereo: StereoParams { on: true, width: 1.5, mono_hz: 150.0 }, ..none })
+        ("delay", FxParams { delay: DelayParams { on: true, time_ms: 130.0, feedback: 0.5, ..DelayParams {} }, echo: EchoParams { split: true, right_ms: 210.0, ..EchoParams {} }, ..none })
+    ]
+    for kind in 0..SATS { all.push(("sat$kind", FxParams { sat: SatParams { on: true, kind, drive: 0.6, tone: 0.7, ..SatParams {} }, ..none })) }
+    for kind in 0..MODS { all.push(("mod$kind", FxParams { mod: ModParams { on: true, kind, depth: 0.6, feedback: 0.3, rate_hz: 1.0, ..ModParams {} }, ..none })) }
+    for voice in 0..5u32 { all.push(("amp$voice", FxParams { amp: AmpParams { on: true, voice, cab: voice, drive: 0.3, gain: 0.6, spring: 0.4, ..AmpParams {} }, ..none })) }
+    for kind in 0..REVERBS { all.push(("reverb$kind", FxParams { reverb: ReverbParams { on: true, mix: 0.5, ..ReverbParams {} }, room: RoomParams { kind, decay_s: 2.0, pre_ms: 30.0 }, ..none })) }
+    all
+}
+
+test "probe" {
+    provide { std.sys.Host } {
+        for (name, fx) in units_named() {
+            for rate in OTHER_RATES { dbg("$name $rate ${apart(fx, rate, -60.0)}") }
+        }
+    }
+    assert false
+}

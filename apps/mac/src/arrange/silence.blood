@@ -1,0 +1,107 @@
+/// Strip Silence: cutting out of clips what stays below a level for longer than a time. While its bar is open, the timeline
+/// shows what would go.
+namespace daw
+
+pub struct Silence {
+    open: bool = false
+    /// What is softer counts as silence, and how long it has to last, in ms.
+    db: f32 = -45.0
+    ms: f32 = 300.0
+}
+
+pub const SILENCE_DB_MIN: f32 = -80.0
+pub const SILENCE_DB_MAX: f32 = -6.0
+pub const SILENCE_MS_MIN: f32 = 100.0
+pub const SILENCE_MS_MAX: f32 = 3000.0
+
+/// What is kept before and after a sound, so that neither its attack nor its end is lost, and how long the cuts fade:
+/// 10 and 50 ms, 5 and 20 ms. The first two together are shorter than the shortest silence.
+priv const KEPT_BEFORE: u64 = 480
+priv const KEPT_AFTER: u64 = 2400
+priv const CUT_IN: u64 = 240
+priv const CUT_OUT: u64 = 960
+
+/// How loud a stretch of a clip gets.
+@derive(Copy)
+pub struct Loud { from: u64, to: u64, peak: f32 }
+
+/// What stays of a clip from `start` to `end`: the stretches louder than `least`, with those between them that are shorter
+/// than `gap` frames. `parts` are in order.
+pub fn sounding(parts: Vec<Loud>, least: f32, gap: u64, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for p in parts {
+        if p.peak < least { continue }
+        let n = out.len()
+        if n > 0 && p.from < out[n - 1].1 + gap { out[n - 1].1 = p.to } else { out.push((p.from, p.to)) }
+    }
+    for i in 0..out.len() {
+        // What is silent before the first sound and after the last has to be as long as any other.
+        let (a, b) = out[i]
+        out[i] = (if i == 0 && a < start + gap { start } else { std.num.max(a.saturating_sub(KEPT_BEFORE), start) }, if i + 1 == out.len() && end < b + gap { end } else { std.num.min(b + KEPT_AFTER, end) })
+    }
+    out
+}
+
+/// A clip in the steps of its waveform's picture, at its takes' gains. Its own gain counts too, as it is what one hears.
+priv fn State.loudness_of(s: State, c: Clip) -> Vec<Loud> {
+    let out: Vec<Loud> = []
+    for r in c.runs() {
+        let t = c.takes[r.take]
+        let wave = s.loaded[t.source].wave
+        let gain = gain_of_clip(c.gain_db, t.gain_db)
+        let at = r.from
+        while at < r.to {
+            let bin = (t.src + at - t.at) / PEAK_FRAMES
+            let to = std.num.min(at + (bin + 1) * PEAK_FRAMES - (t.src + at - t.at), r.to)
+            let peak: f32 = 0.0
+            if bin < wave.bins() { for k in 0..wave.channels { peak = std.f32.max(peak, wave.all[bin * wave.channels + k]) } }
+            out.push(Loud { from: c.time_of(at), to: c.time_of(to), peak: peak * gain })
+            at = to
+        }
+    }
+    out
+}
+
+/// What would stay of a clip.
+pub fn State.kept_of(s: State, ix: u64) -> Vec<(u64, u64)> {
+    let c = s.session.clips[ix]
+    sounding(s.loudness_of(c), std.f32.pow(10.0, s.arrange.silence.db / 20.0), (s.arrange.silence.ms * 48.0).to_u64(), c.start, c.end())
+}
+
+/// What would go of it.
+pub fn State.stripped_of(s: State, ix: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = s.session.clips[ix].start
+    for (from, to) in s.kept_of(ix) {
+        if from > at { out.push((at, from)) }
+        at = to
+    }
+    if at < s.session.clips[ix].end() { out.push((at, s.session.clips[ix].end())) }
+    out
+}
+
+/// Leaves the parts of the selected audio clips that sound, as clips of their own.
+pub fn strip_silence(mut s: State) needs { Audio } {
+    let clips = [ix for ix in s.picked_audio() if s.loaded[s.session.clips[ix].takes[0].source].id >= 0]
+    let new: Vec<ClipRef> = []
+    let tracks: Vec<u64> = []
+    let cuts: u64 = 0
+    let silent = false
+    for ix in clips {
+        let kept = s.kept_of(ix)
+        cuts += s.stripped_of(ix).len()
+        // A clip that is all silence stays: one can delete it.
+        if kept.is_empty() { silent = true; cuts -= 1; new.push(.Audio { ix }); continue }
+        let c = s.session.clips[ix].clone()
+        for i in 0..kept.len() {
+            let part = c.piece(kept[i].0, kept[i].1, CUT_IN, CUT_OUT)
+            if i == 0 { s.session.clips[ix] = part; new.push(.Audio { ix }) } else { s.session.clips.push(part); new.push(.Audio { ix: s.session.clips.len() - 1 }) }
+        }
+        tracks.push(c.track)
+    }
+    if cuts == 0 { s.message = if clips.is_empty() { "Select an audio clip to strip its silence" } else if silent { "All of the clip is that soft: lower the threshold" } else { "Nothing in the clip is that soft for that long" }; return }
+    select_clips(mut s, new)
+    for t in tracks { sync_regions(s, t) }
+    s.arrange.silence.open = false
+    s.message = "Silence stripped: ${new.len()} clip${if new.len() == 1 { " is" } else { "s are" }} left"
+}

@@ -42,7 +42,7 @@ priv fn meeting(at: u64, left: Run, right: Run, left_end: u64, right_start: u64)
 }
 
 /// A clip's runs on the timeline, crossfaded where one take follows another.
-priv fn Clip.pieces(c: Clip) -> Vec<Piece> {
+pub fn clip_pieces(c: Clip) -> Vec<Piece> {
     let runs = c.runs()
     let out: Vec<Piece> = []
     let ramps: Vec<EngineRamp> = []
@@ -95,7 +95,7 @@ priv fn runs_on(a: Part, b: Part) -> bool {
 
 /// True if `b` still lies behind `a` as when they were cut from one clip.
 priv fn follows(a: Clip, b: Clip) -> bool {
-    a.link > 0 && a.link == b.link && a.start + b.offset == b.start + a.offset && a.start < b.start && b.start <= a.end()
+    a.link > 0 && a.link == b.link && a.reversed == b.reversed && a.start + b.offset == b.start + a.offset && a.start < b.start && b.start <= a.end()
 }
 
 priv fn same_takes(a: Clip, b: Clip) -> bool {
@@ -134,10 +134,10 @@ priv fn cut_pieces(pieces: Vec<Piece>, c: Clip) -> Vec<Piece> {
     out
 }
 
-/// The clips of a track by start, of those that start together the longest first, and joined to
+/// The clips of a track that are not muted by start, of those that start together the longest first, and joined to
 /// spans. Nothing is faded yet but what their comps need.
 priv fn track_spans(s: Session, track: u64) -> Vec<Span> {
-    let order = [i for i in 0..s.clips.len() if s.clips[i].track == track && s.clips[i].frames > 0]
+    let order = [i for i in 0..s.clips.len() if s.clips[i].track == track && s.clips[i].frames > 0 && !s.clips[i].mute]
     order.sort_by { a, b =>
         let x = s.clips[a]
         let y = s.clips[b]
@@ -169,7 +169,7 @@ priv fn span_of(s: Session, clips: Vec<u64>) -> Span {
         }
         let alone = n == k + 1
         if !alone { whole.gain_db = 0.0 }
-        let pieces = whole.pieces()
+        let pieces = clip_pieces(whole)
         for i in k..n {
             let c = s.clips[clips[i]]
             let part = Part { clip: clips[i], start: c.start, end: c.end(), pieces: if alone { std.mem.take(mut pieces) } else { cut_pieces(pieces, c) } }
@@ -325,12 +325,12 @@ pub fn crossings_of(s: Session, track: u64) -> Vec<Crossing> {
 pub fn flat_clips(s: Session, ix: u64) -> Option<Vec<Clip>> {
     let c = s.clips[ix]
     let link = if c.link > 0 { c.link } else { s.fresh_link() }
-    let alone = c.pieces()
+    let alone = clip_pieces(c)
     for n in track_spans(s, c.track) {
         for p in n.parts {
             // The clips around it have to sound the same without it, too.
             if p.start > c.end() || p.end < c.start || !related(c, s.clips[p.clip]) { continue }
-            if p.clip == ix || same_takes(c, s.clips[p.clip]) { if !same_pieces(p.pieces, s.clips[p.clip].pieces()) { return .None } }
+            if p.clip == ix || same_takes(c, s.clips[p.clip]) { if !same_pieces(p.pieces, clip_pieces(s.clips[p.clip])) { return .None } }
         }
     }
     // Neither can they keep the edge of a scrap that is shorter than the fade it needs.

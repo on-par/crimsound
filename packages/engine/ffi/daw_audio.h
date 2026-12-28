@@ -315,6 +315,12 @@ int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t c
 // Writes a bin per DAW_PEAK_FRAMES frames, which is an absolute peak for each channel in turn, and
 // returns how many bins were written. `cap` counts the floats.
 uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap);
+// Measures `frames` frames of a source from `from` on, times `gain`, together with those of the calls since `first` was
+// set: the highest sample, and with `loudness` its integrated loudness in LUFS, -120 if there is none. It takes a while.
+int32_t daw_audio_source_measure(int32_t id, uint64_t from, uint64_t frames, float gain, uint32_t first, uint32_t loudness, float *peak, float *lufs);
+// Writes what regions sound like together from `from` to `to` as a float WAV with one or two channels. The transport
+// goes on meanwhile. What was written of a file that failed is removed again.
+int32_t daw_audio_regions_write(const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count, uint64_t from, uint64_t to, uint32_t channels, const uint8_t *path, size_t path_len);
 // Copies any audio file that the system can read into a 48 kHz float WAV.
 int32_t daw_audio_file_copy(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);
 

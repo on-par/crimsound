@@ -15,7 +15,7 @@ pub struct Shaping {
 }
 
 /// The selected audio clips.
-priv fn State.picked_audio(s: State) -> Vec<u64> { [i for i in 0..s.session.clips.len() if s.picked().contains(.Audio { ix: i })] }
+pub fn State.picked_audio(s: State) -> Vec<u64> { [i for i in 0..s.session.clips.len() if s.picked().contains(.Audio { ix: i })] }
 
 /// Gives sources that shaping has added their place among what the engine has.
 pub fn fill_loaded(mut s: State) { while s.loaded.len() < s.session.sources.len() { s.loaded.push(Loaded { id: -1, wave: Peaks {} }) } }
@@ -77,7 +77,7 @@ pub fn toggle_warp(mut s: State) needs { Audio } {
 
 priv fn fit_clip(mut s: State, ix: u64) {
     let c = s.session.clips[ix]
-    let shape = Shape { stretch: s.session.fitted(c), pitch: c.pitch }
+    let shape = Shape { stretch: s.session.fitted(c), ..c.shape() }
     s.session.reshape(ix, shape)
 }
 
@@ -123,8 +123,8 @@ pub fn set_pitch(mut s: State, by: bool, semitones: i32) needs { Audio } {
     for ix in clips {
         let c = s.session.clips[ix]
         let to = std.num.clamp(if by { c.pitch + semitones } else { semitones }, -PITCH_MOST, PITCH_MOST)
-        let (stretch, track) = (c.stretch, c.track)
-        s.session.reshape(ix, Shape { stretch, pitch: to })
+        let (shape, track) = (c.shape(), c.track)
+        s.session.reshape(ix, Shape { pitch: to, ..shape })
         tracks.push(track)
     }
     heard_again(mut s, tracks)
@@ -191,7 +191,7 @@ pub fn poll_shapes(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let status = Audio.shape_poll()
     if status == SHAPE_RUNNING { return }
     if std.mem.take(mut s.arrange.shaping.now) is .Some(ix) {
-        if status == SHAPE_DONE { load_shape(mut s, ix) } else { s.message = "The clip could not be warped or transposed (status $status)" }
+        if status == SHAPE_DONE { load_shape(mut s, ix) } else { s.message = "The clip could not be worked out (status $status)" }
     }
     if s.engine.recording != 0 || s.export.running() || s.history.open.is_some() { return }
     let .Some(ix) = s.next_shape() else { return }
@@ -204,10 +204,10 @@ pub fn poll_shapes(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         return
     }
     if there { load_shape(mut s, ix); return }
-    let started = Audio.shape_start(std.bytes.of_str(s.audio_path(c.file)), std.bytes.of_str(path), s.session.sources[ix].frames, c.shape.stretch.to_f64() / UNSTRETCHED.to_f64(), c.shape.pitch.to_f64())
+    let started = Audio.shape_start(std.bytes.of_str(s.audio_path(c.file)), std.bytes.of_str(path), s.session.sources[ix].frames, c.shape.stretch.to_f64() / UNSTRETCHED.to_f64(), c.shape.pitch.to_f64(), std.f64.pow(10.0, c.shape.level.to_f64() / 20000.0), flag(c.shape.reversed))
     if started == 0 { s.arrange.shaping.now = .Some(ix) } else {
         log("error", "shape.start", "status=$started $name")
-        s.message = "The clip could not be warped or transposed (status $started)"
+        s.message = "The clip could not be worked out (status $started)"
     }
 }
 

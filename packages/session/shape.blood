@@ -1,4 +1,4 @@
-/// Clips that follow the tempo, or are transposed: warping and pitch shifting.
+/// Clips that follow the tempo, are transposed, played backwards or normalized.
 ///
 /// Such a clip plays a copy of its file that lasts as long and sounds as high as it should. The copy's name says what it was
 /// made from and how, so that it can be made again, and whoever only plays a project needs to know nothing of this.
@@ -15,26 +15,41 @@ pub const PITCH_MOST: i32 = 24
 pub const WARP_MIN: f32 = 20.0
 pub const WARP_MAX: f32 = 480.0
 
-/// How much longer than its recording something lasts, in millionths, and by how many semitones it is higher.
-@derive(Copy, Eq)
-pub struct Shape { stretch: u64 = UNSTRETCHED, pitch: i32 = 0 }
+/// The most that normalizing adds or takes away, in thousandths of a decibel.
+pub const LEVEL_MOST: i32 = 96_000
 
-pub fn Shape.plain(x: Shape) -> bool { x.stretch == UNSTRETCHED && x.pitch == 0 }
+/// How much longer than its recording something lasts, in millionths, by how many semitones it is higher, by how many
+/// thousandths of a decibel it is louder, and whether it plays backwards.
+@derive(Copy, Eq)
+pub struct Shape { stretch: u64 = UNSTRETCHED, pitch: i32 = 0, level: i32 = 0, reversed: bool = false }
+
+pub fn Shape.plain(x: Shape) -> bool { x == (Shape {}) }
 
 /// A copy: the recording, and how it was shaped.
 pub struct Copied { file: str, shape: Shape }
 
 /// The name of a recording's copy.
-pub fn shaped_name(file: str, shape: Shape) -> str { if shape.plain() { file.clone() } else { "$file~${shape.stretch}~${shape.pitch}.wav" } }
+pub fn shaped_name(file: str, shape: Shape) -> str {
+    if shape.plain() { return file.clone() }
+    "$file~${shape.stretch}~${shape.pitch}${if shape.level != 0 { "~g${shape.level}" } else { "" }}${if shape.reversed { "~r" } else { "" }}.wav"
+}
 
 /// What a file is a copy of, or nothing if it is a recording.
 pub fn copied_from(name: str) -> Option<Copied> {
     try {
         let rest = std.text.strip_suffix(name, ".wav")?
+        let reversed = rest.ends_with("~r")
+        if reversed { rest = rest[0..rest.len() - 2].clone() }
+        let level: i32 = 0
+        let g = std.text.rfind(rest, "~")?
+        if rest[g + 1..rest.len()].starts_with("g") {
+            level = std.text.parse_i64(rest[g + 2..rest.len()].clone())?.to_i32()
+            rest = rest[0..g].clone()
+        }
         let b = std.text.rfind(rest, "~")?
         let a = std.text.rfind(rest[0..b].clone(), "~")?
-        let shape = Shape { stretch: std.text.parse_u64(rest[a + 1..b].clone())?, pitch: std.text.parse_i64(rest[b + 1..rest.len()].clone())?.to_i32() }
-        if a == 0 || shape.stretch < STRETCH_MIN || shape.stretch > STRETCH_MAX || shape.pitch.abs() > PITCH_MOST { return .None }
+        let shape = Shape { stretch: std.text.parse_u64(rest[a + 1..b].clone())?, pitch: std.text.parse_i64(rest[b + 1..rest.len()].clone())?.to_i32(), level, reversed }
+        if a == 0 || shape.stretch < STRETCH_MIN || shape.stretch > STRETCH_MAX || shape.pitch.abs() > PITCH_MOST || shape.level.abs() > LEVEL_MOST { return .None }
         .Some(Copied { file: rest[0..a].clone(), shape })
     } catch { _ => .None }
 }
@@ -42,7 +57,7 @@ pub fn copied_from(name: str) -> Option<Copied> {
 /// The recording that a file is, or is a copy of.
 pub fn recording_of(name: str) -> str { if copied_from(name) is .Some(c) { c.file.clone() } else { name.clone() } }
 
-pub fn Clip.shape(c: Clip) -> Shape { Shape { stretch: c.stretch, pitch: c.pitch } }
+pub fn Clip.shape(c: Clip) -> Shape { Shape { stretch: c.stretch, pitch: c.pitch, level: c.level, reversed: c.reversed } }
 
 /// Whether two clips are shaped alike, so that takes of one can go into the other.
 pub fn Clip.shaped_as(c: Clip, o: Clip) -> bool { c.shape() == o.shape() && c.warp == o.warp }
@@ -91,8 +106,14 @@ pub fn Session.reshape(mut s: Session, ix: u64, shape: Shape) {
     c.fade_out = scaled(c.fade_out, by)
     c.in_skip = std.num.min(scaled(c.in_skip, by), c.fade_in)
     c.out_skip = std.num.min(scaled(c.out_skip, by), c.fade_out)
+    if c.reversed != shape.reversed {
+        for t in mut c.takes { t.src = s.sources[t.source].frames - t.src - t.frames }
+        c.mirror()
+    }
     c.stretch = shape.stretch
     c.pitch = shape.pitch
+    c.level = shape.level
+    c.reversed = shape.reversed
     s.clips[ix] = c
 }
 
@@ -115,7 +136,7 @@ pub fn Session.refit(mut s: Session) -> Vec<u64> {
         let c = s.clips[ix]
         if c.warp <= 0.0 { continue }
         let track = c.track
-        let shape = Shape { stretch: s.fitted(c), pitch: c.pitch }
+        let shape = Shape { stretch: s.fitted(c), ..c.shape() }
         if shape == c.shape() { continue }
         s.reshape(ix, shape)
         if !touched.contains(track) { touched.push(track) }
@@ -146,7 +167,7 @@ pub fn Session.follow_tempo(mut s: Session, bpm: f32, tempos: Vec<TempoMark>) ->
         let ix = warped[k]
         let ticks = ticks_over(bpm, tempos.view_of(), s.clips[ix].start.to_f64())
         s.clips[ix].start = std.f64.round(frames_over(s.bpm, s.tempos.view_of(), ticks)).to_u64()
-        s.reshape(ix, Shape { stretch: s.fitted(s.clips[ix]), pitch: s.clips[ix].pitch })
+        s.reshape(ix, Shape { stretch: s.fitted(s.clips[ix]), ..s.clips[ix].shape() })
         if behind[k] is .Some(a) {
             let (offset, start) = (s.clips[a].offset, s.clips[a].start)
             if s.clips[a].stretch == s.clips[ix].stretch { s.clips[ix].start = start + s.clips[ix].offset - offset }

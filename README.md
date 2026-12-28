@@ -290,6 +290,7 @@ In the piano roll, **Draw** adds a note of the last used length where you click 
 - **Grid** goes from 1/1 to 1/64, with triplets and dotted values, or follows the zoom. Shift moves and draws without it.
 - **Quantize** moves the starts of the selected notes, or of all if none is selected, to the grid. The Grid panel has its strength and swing; 100% swing is a triplet's feel.
 - **Scale Lock** keeps drawn and moved notes to a scale and darkens the rows outside it. With **Key of the song** in its list it takes the song's key, and goes with it. The grid, quantizing and the scale are saved with the project.
+- **Feel** changes the selected notes, or all if none is selected. **Humanize** moves them a little off the grid and varies how hard they are struck, another way at each click. **Legato** makes each note last until the next one. **Strum** plays the notes of a chord one after the other, the low or the high ones first. **Groove** lays a swing of an MPC, a laid back or a pushed feel over them, as strongly as **Amount** says. **Take from here** keeps the timing and velocities of a clip as a groove, and **Taken** lays it on another, until the app is closed.
 - **Fit to chords** moves the selected notes, or all if none is selected, to the nearest note of the [chord track](#key-and-chords), and between the beats also to one of the key.
 - The lane below shows velocities, the pedal, mod wheel, pitch bend or pressure. Drag across velocities to draw a ramp; drag one of several selected notes to change them together, or with Option to draw a ramp over the selected ones alone. In the other lanes click or drag to add points on the grid, drag a point to move it, double-click it to delete it, and drag with Option to rub points out.
 - Scroll with the wheel or two fingers, zoom in time with Command and in pitch with Option held. **View** has the same as buttons, and **Fit clip**.
@@ -310,6 +311,15 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 **Record offset** in the inspector shifts new recordings, MIDI and audio, by up to 100 ms, for gear that arrives late. It is one setting for the whole project.
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
+
+**MIDI Effects** on the same page change notes on their way to the instrument, a plugin's too, played live and from clips alike. The notes in the clips stay as they are. They work in this order:
+
+- **Chord** adds up to four notes to each, and **Scale** moves notes to the nearest of the song's key.
+- **Arpeggio** plays what is held one note at a time: up, down, up and down, at random, or as it was played, from 1/1 to 1/32, over up to four octaves. **Gate** is how much of a step a note lasts. **Hold** goes on without the keys, until you press others or the song stops.
+- **Repeat** strikes all that is held at every step. It waits while the arpeggiator is on.
+- **Velocity** brings velocities nearer to **Centre** or further from it, at -100 % all are the same, and **Random** scatters them.
+
+The bars can be automated. **Apply** writes what is heard into the track's clips, loops written out, and switches the effects off. It takes the settings as they stand: automation of the effects is not written.
 
 CrimSound Poly16 has up to 32 voices (16 unless you change it), two oscillators with unison, a sub-oscillator and noise, a low, band or high-pass filter, two envelopes and an LFO. **Presets** has 26 pitched sounds to start from, in families: **Guitars**, **Bass**, **Pianos & Keys**, **Orchestral** and **Synths**, and four kits under **Drums**; **Osc + Filter** and **Env + LFO** have the settings. The LFO runs freely or in time with the song (**Sync**), and **Wheel** is how much of its depth the mod wheel controls: at 100 % it is silent until the wheel is up.
 

@@ -839,7 +839,7 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
 }
 
 // Between what the track plays and its instrument. All of a chunk has the settings from where it begins.
-static void run_note_fx(MidiTrack *t, const PluginTime *now, Batch *out, bool let_go, uint32_t n) {
+static void run_note_fx(MidiTrack *t, const PluginTime *now, Batch *out, bool rests, uint32_t n) {
     uint32_t params[MAX_FX_WORDS];
     for (uint32_t i = 0; i < fx_words; i++) params[i] = GET(t->fx_params[i]);
     const Autos *a = now->autos && now->autos->kinds & 1u << DAW_AUTO_NOTES ? now->autos : NULL;
@@ -852,7 +852,7 @@ static void run_note_fx(MidiTrack *t, const PluginTime *now, Batch *out, bool le
     before_fx.count = out->count;
     memcpy(before_fx.events, out->events, out->count * sizeof *out->events);
     double per_beat = DAW_SAMPLE_RATE * 60.0 / now->tempo;
-    out->count = (uint32_t)daw_note_fx(t->fx, params, GET(t->fx_scale), now->rolling ? now->beat : -1, per_beat, let_go, before_fx.events, before_fx.count, out->events, MAX_EVENTS, n);
+    out->count = (uint32_t)daw_note_fx(t->fx, params, GET(t->fx_scale), now->rolling ? now->beat : -1, per_beat, rests, before_fx.events, before_fx.count, out->events, MAX_EVENTS, n);
     in_order(out);
 }
 
@@ -886,10 +886,10 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n)
     }
 
     bool playing = now->rolling && !muted, jumped = playing && (!t->playing || t->next != now->pos);
-    bool let_go = t->playing && (!playing || jumped);
+    bool rests = t->playing && (!playing || jumped);
     const Notes *list = playing ? atomic_load_explicit(&t->notes, memory_order_acquire) : NULL;
     uint64_t serial = list ? list->serial : 0;
-    if (let_go) {
+    if (rests) {
         memset(t->clip, 0, sizeof t->clip);
         t->first_end = NONE;
         t->sweep = true;
@@ -924,7 +924,7 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n)
     t->note_from = list && t->note_at < list->count && list->notes[t->note_at].start < t->next ? list->notes[t->note_at].start : t->next;
     t->control_from = list && t->control_at < list->control_count && list->controls[t->control_at].frame < t->next ? list->controls[t->control_at].frame : t->next;
     in_order(out);
-    run_note_fx(t, now, out, let_go, n);
+    run_note_fx(t, now, out, rests, n);
     t->sounds = instrument;
 }
 

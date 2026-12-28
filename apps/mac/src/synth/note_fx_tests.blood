@@ -1,0 +1,79 @@
+namespace daw
+
+priv extern service FxBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// A chord of three in a clip that is selected.
+priv fn one_chord() -> State {
+    let s = State.new()
+    s.session.tracks = [new_track(.Midi, 1, 2)]
+    let notes: Vec<Note> = [Note { start: 0, len: PPQ, pitch: p, velocity: 80 } for p in [60u32, 64, 67]]
+    s.session.midi_clips = [MidiClip { track: 0, start: 0, len: BAR_TICKS, notes }]
+    s.session.midi_clips[0].tidy()
+    s.arrange.selected = .Some(.Midi { ix: 0 })
+    s
+}
+
+test "what the effects play is written as one step, and undo brings the notes and the effects back" {
+    provide { std.sys.Host, Audio, FxBench } {
+        assert FxBench.prepare(engine_sizes()) == 0
+        let s = one_chord()
+        let before = s.session.midi_clips[0].notes.clone()
+        forget_history(mut s)
+        update(mut s, .Synth(.WriteNoteFx { track: 0 }))
+        assert s.session.midi_clips[0].notes == before
+        let fx = NoteFx { arp: ArpFx { on: true } }
+        update(mut s, .Synth(.NoteFx { track: 0, fx }))
+        assert s.session.tracks[0].note_fx == fx && s.session.midi_clips[0].notes == before
+        update(mut s, .Synth(.WriteNoteFx { track: 0 }))
+        assert !s.session.tracks[0].note_fx.any() && [n.pitch for n in s.session.midi_clips[0].notes] == [60, 64, 67, 60]
+        assert s.undo_label() == "Undo Write MIDI Effects"
+        update(mut s, .Undo)
+        assert s.session.tracks[0].note_fx == fx && s.session.midi_clips[0].notes == before
+        // Without a clip there is nowhere to write to, and the effects stay on.
+        s.session.midi_clips = []
+        update(mut s, .Synth(.WriteNoteFx { track: 0 }))
+        assert s.session.tracks[0].note_fx == fx
+    }
+}
+
+test "the piano roll strums, takes a groove and lays it on another clip" {
+    provide { std.sys.Host, Audio, FxBench } {
+        assert FxBench.prepare(engine_sizes()) == 0
+        let s = one_chord()
+        forget_history(mut s)
+        update(mut s, .Roll(.Feel { how: .Strum { ticks: 24 } }))
+        assert [(n.start, n.pitch) for n in s.session.midi_clips[0].notes] == [(0, 60), (24, 64), (48, 67)]
+        assert s.undo_label() == "Undo Strum"
+        update(mut s, .Undo)
+        assert s.session.midi_clips[0].notes[2].start == 0
+        for i in 0..3u64 { s.session.midi_clips[0].notes[i].start = 30 }
+        update(mut s, .Roll(.TakeGroove))
+        assert s.roll.feel.taken is .Some(g)
+        for i in 0..3u64 { s.session.midi_clips[0].notes[i].start = 0 }
+        update(mut s, .Roll(.Feel { how: .Groove { groove: g, amount: 1.0 } }))
+        for n in s.session.midi_clips[0].notes { assert n.start == 30 }
+        let seed = s.roll.feel.seed
+        update(mut s, .Roll(.Feel { how: .Humanize { amount: 0.5, seed } }))
+        assert s.roll.feel.seed == seed + 1
+    }
+}
+
+priv fn draw_fx_page(s: State, mut v: ui.View<Msg>) { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_instrument(s, 0, 100.0, 100.0, mut v) } }
+
+priv fn fx_pieces(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_fx_page)
+    w.node_count()
+}
+
+test "a synth and a kit both have the page of MIDI effects" {
+    let s = one_chord()
+    let presets = fx_pieces(s)
+    s.synth_page = .Effects
+    let synth = fx_pieces(s)
+    s.session.tracks[0].synth.kit = 1
+    assert synth != presets && fx_pieces(s) > 30 && page_for(s.session.tracks[0].synth, .Effects) == .Effects
+}

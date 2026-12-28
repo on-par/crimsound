@@ -16,6 +16,8 @@ pub struct Record {
     live: Vec<LiveTake> = []
     take_notes: Vec<TakeNote> = []
     take_controls: Vec<TakeControl> = []
+    /// What that take keeps, if not all of it.
+    punch: Option<Punch> = .None
     /// How much earlier than they arrived recordings are put on the timeline, notes and audio alike.
     offset_ms: f32 = 0.0
     /// Recording notes over a loop adds every pass to the clip, instead of making each a take.
@@ -231,6 +233,7 @@ pub fn set_monitor(mut s: State, track: u64, monitor: Monitor) needs { Audio } {
 /// Arms or disarms one track and leaves the others, except that only one MIDI track is armed at a time:
 /// live MIDI goes to one.
 pub fn arm_track(mut s: State, track: u64, on: bool) needs { Audio } {
+    if on && refuse_frozen(mut s, track) { return }
     let midi = s.session.tracks[track].is_midi()
     if on && midi { for t in mut s.session.tracks { if t.is_midi() { t.arm = false } } }
     s.session.tracks[track].arm = on
@@ -293,8 +296,16 @@ pub fn start_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
         s.record.live.push(LiveTake { track, file, wave: Peaks { channels: if t.stereo { 2 } else { 1 } } })
     }
     end_before(mut s)
+    let here = s.engine.position
+    let (at, punch) = s.take_plan()
+    s.record.punch = punch
+    if at != here { Audio.seek(at) }
+    if !s.punch_fits_loop() { Audio.set_loop(0, 0, 0) }
     let status = Audio.record_start(if midi.is_some() { 1 } else { 0 })
+    sync_loop(s)
     if status != 0 {
+        if at != here { Audio.seek(here) }
+        s.record.punch = .None
         s.record.live.clear()
         s.message = s.input_problem(status)
         return
@@ -323,11 +334,12 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Stdio } {
     s.arrange.held.clear()
     let why = s.engine.take_status
     let live = std.mem.take(mut s.record.live)
-    if s.engine.count_in != 0 {
+    if s.engine.count_in != 0 || s.stopped_early() {
+        let begun = s.engine.count_in == 0
         Audio.record_cancel()
         s.record.take_notes.clear()
         s.record.take_controls.clear()
-        s.message = if why != 0 { "${s.take_problem(why)}, nothing was recorded" } else { "Count-in cancelled, nothing was recorded" }
+        s.message = if why != 0 { "${s.take_problem(why)}, nothing was recorded" } else if begun { "Stopped before the punch, nothing was recorded" } else { "Count-in cancelled, nothing was recorded" }
         return
     }
     let (from, to) = (s.engine.cycle_from, s.engine.cycle_to)
@@ -342,7 +354,7 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Stdio } {
         if why == 0 && status != 0 { why = status }
         if got.id < 0 { continue }
         let source = add_source(mut s, live[i].file.clone(), got)
-        let (ix, n) = place_take(mut s, live[i].track, source, got, from, to)
+        let .Some((ix, n)) = place_take(mut s, live[i].track, source, got, from, to) else { continue }
         last = .Some(ix)
         kept += 1
         passes = std.num.max(passes, n)
@@ -360,22 +372,34 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Stdio } {
     if why != 0 && why != ERR_EMPTY_TAKE { s.message = "${s.take_problem(why)}. What was recorded until then is kept" }
 }
 
-/// Puts a recorded file on its track. Returns the clip it is in, and how many passes it had.
-priv fn place_take(mut s: State, track: u64, source: u64, got: EngineClip, from: u64, to: u64) -> (u64, u64) needs { Audio, std.sys.Stdio } {
+/// Puts a recorded file on its track, as far as the punch keeps it. Returns the clip it is in, and how many passes it had.
+priv fn place_take(mut s: State, track: u64, source: u64, got: EngineClip, from: u64, to: u64) -> Option<(u64, u64)> needs { Audio, std.sys.Stdio } {
     let (place, skip) = s.placed(got.start, from, to)
     let looped = to > from && place < to && got.frames > skip + to - place
     let done = if looped { skip + to - place } else { got.frames }
-    let ix = record_pass(mut s, track, source, skip, place, done - std.num.min(skip, done))
-    let passes: u64 = 1
+    let last = lay_pass(mut s, track, source, std.num.min(skip, done), done, place, true)
+    let passes: u64 = if last.is_some() { 1 } else { 0 }
     while done < got.frames {
         let n = std.num.min(to - from, got.frames - done)
         // Stopping just after the loop's end is no take.
         if n < SAMPLE_RATE.to_u64() / 10 { break }
-        ix = record_pass(mut s, track, source, done, from, n)
+        if lay_pass(mut s, track, source, done, done + n, from, false) is .Some(ix) {
+            last = .Some(ix)
+            passes += 1
+        }
         done += n
-        passes += 1
     }
+    let .Some(ix) = last else { return .None }
     if s.session.clips[ix].takes.len() > 1 { s.session.tracks[track].show_takes = true }
     sync_regions(s, track)
-    (ix, passes)
+    .Some((ix, passes))
+}
+
+/// Puts frames `lo` to `hi` of a recorded file at `place`. What the punch leaves out of them stays within reach.
+priv fn lay_pass(mut s: State, track: u64, source: u64, lo: u64, hi: u64, place: u64, first: bool) -> Option<u64> needs { std.sys.Stdio } {
+    let .Some(punch) = s.record.punch else { return .Some(record_pass(mut s, track, source, lo, place, hi - lo)) }
+    let (from, to) = punch.keeps(place, hi - lo, first)?
+    let ix = record_pass(mut s, track, source, lo + from - place, from, to - from)
+    s.session.clips[ix].reach(from, lo, hi)
+    .Some(ix)
 }

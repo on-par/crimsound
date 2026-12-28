@@ -20,7 +20,9 @@ typedef struct {
     uint64_t frames;
     double rate;  // how much faster it goes
     float cents, gain;
-    bool reversed;
+    bool reversed, sharp;
+    uint64_t *bends, *anchors; // of one allocation
+    size_t bend_count, anchor_count;
 } Job;
 
 typedef struct {
@@ -123,7 +125,7 @@ static OSStatus open_unit(AudioUnit *unit, Input *in, const Job *job) {
     return st;
 }
 
-static OSStatus open_file(const char *path, ExtAudioFileRef *file, uint32_t *channels) {
+OSStatus shape_open(const char *path, ExtAudioFileRef *file, uint32_t *channels) {
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
     AudioStreamBasicDescription src = {0};
     UInt32 size = sizeof src;
@@ -155,7 +157,7 @@ static OSStatus shape_file(const Job *job) {
     bool plain = job->rate == 1 && job->cents == 0;
     AudioUnit unit = NULL;
     ExtAudioFileRef out = NULL;
-    OSStatus st = open_file(job->from, &in.file, &in.channels);
+    OSStatus st = shape_open(job->from, &in.file, &in.channels);
     AudioStreamBasicDescription fmt = format(in.channels, false);
     float *planes = calloc(HOP * 2, sizeof *planes), *woven = calloc(HOP * 2, sizeof *woven);
     in.room = calloc(HOP * 2, sizeof *in.room);
@@ -214,11 +216,40 @@ static OSStatus shape_file(const Job *job) {
     return st;
 }
 
-int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t frames, double stretch, double semitones, double gain, uint32_t reversed) {
+// Bends first, and then transposes what came of it.
+static OSStatus run(const Job *job) {
+    if (!job->bend_count) return shape_file(job);
+    Job rest = *job;
+    if (snprintf(rest.from, sizeof rest.from, "%s.bent", job->to) >= (int)sizeof rest.from) return DAW_ERR_LIMIT;
+    DawBend bend = {.from = job->from, .to = rest.from, .bends = job->bends, .bend_count = job->bend_count, .anchors = job->anchors, .anchor_count = job->anchor_count, .gain = job->gain, .reversed = job->reversed, .sharp = job->sharp};
+    OSStatus st = bend_file(&bend);
+    rest.rate = rest.gain = 1;
+    rest.reversed = false;
+    if (!st && job->cents != 0) st = shape_file(&rest);
+    else if (!st && rename(rest.from, job->to)) st = kAudioFileUnspecifiedError;
+    (void)unlink(rest.from);
+    return st;
+}
+
+int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t frames, double stretch, double semitones, double gain, uint32_t reversed, const uint64_t *bends, size_t bend_count, const uint64_t *anchors, size_t anchor_count, uint32_t sharp) {
     if (atomic_load(&state) != DAW_SHAPE_IDLE) return DAW_ERR_BUSY;
     if (!from_len || !to_len || from_len >= PATH_MAX || to_len + 6 >= PATH_MAX || !frames || !(stretch > 0)) return DAW_ERR_LIMIT;
+    if (bend_count % 2 || (bend_count && bend_count < 4)) return DAW_ERR_LIMIT;
+    for (size_t i = 0; i < bend_count; i++) if (i < 2 ? bends[i] != 0 : bends[i] <= bends[i - 2]) return DAW_ERR_LIMIT;
+    if (bend_count && bends[bend_count - 1] != frames) return DAW_ERR_LIMIT;
     Job *job = calloc(1, sizeof *job);
-    if (!job) return DAW_ERR_NO_MEMORY;
+    uint64_t *lists = malloc((bend_count + anchor_count + 1) * sizeof *lists);
+    if (!job || !lists) {
+        free(job), free(lists);
+        return DAW_ERR_NO_MEMORY;
+    }
+    job->bends = lists;
+    job->anchors = lists + bend_count;
+    job->bend_count = bend_count / 2;
+    job->anchor_count = anchor_count;
+    if (bend_count) memcpy(job->bends, bends, bend_count * sizeof *bends);
+    if (anchor_count) memcpy(job->anchors, anchors, anchor_count * sizeof *anchors);
+    job->sharp = sharp != 0;
     memcpy(job->from, from, from_len);
     memcpy(job->to, to, to_len);
     snprintf(job->part, sizeof job->part, "%s.part", job->to);
@@ -229,8 +260,8 @@ int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to,
     job->reversed = reversed != 0;
     atomic_store(&state, DAW_SHAPE_RUNNING);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        int32_t st = shape_file(job);
-        free(job);
+        int32_t st = run(job);
+        free(job->bends), free(job);
         atomic_store(&state, st ? (st < 0 ? st : -st) : DAW_SHAPE_DONE);
     });
     return 0;

@@ -17,12 +17,21 @@ pub enum Drag {
     Clip { clip: ClipRef, grip: Grip, from: u64, from_x: f32, moved: bool, copy: bool }
     /// Pressed on empty lane space, at a frame and a height below the first track's top.
     Clear { from: u64, from_x: f32, from_y: f32 }
+    /// A warp marker of an audio clip, which would go to frame `to`.
+    Pin { clip: u64, pin: u64, from_x: f32, to: u64, moved: bool }
     /// Swiping a frame over clips from there.
     Swipe { from: u64, from_y: f32, to: u64, to_y: f32 }
     /// The header of a track, or with `whole` that of its group; `to` is where it would go.
     Head { track: u64, whole: bool, from_y: f32, to: Option<Drop> }
     /// The chord struck at tick `from`, which would go to `to`.
     Chord { from: u64, to: u64, from_x: f32, moved: bool, copy: bool }
+    /// The marker at tick `from`, which would go to `to`.
+    Marker { from: u64, to: u64, from_x: f32, moved: bool }
+    /// A section, which would go before bar `at`, and one edge of it, which would go there.
+    Section { from: u64, to: u64, from_x: f32, at: Option<u64>, copy: bool }
+    SectionEdge { from: u64, to: u64, left: bool, from_x: f32, at: u64 }
+    /// Selecting bars from `bar` on, which get a name then if it `names` them.
+    Bars { bar: u64, from_x: f32, names: bool, moved: bool }
     /// Swiping over a take, from a frame of the clip's content.
     Comp { clip: u64, take: u64, from: u64, from_x: f32, moved: bool }
     /// The change between two takes that begins segment `ix`.
@@ -48,8 +57,8 @@ pub enum Drag {
     MoveControl { ix: u64, from_x: f32, from_y: f32, moved: bool }
     DrawControl { at: u64, value: f32 }
     EraseControl { x: f32 }
-    /// The loop, which was at bars `from` to `to` when it was taken hold of at tick `at`.
-    Loop { grip: LoopGrip, at: f64, from_x: f32, from: u64, to: u64, moved: bool }
+    /// The loop, or the `punch`, which was at bars `from` to `to` when it was taken hold of at tick `at`.
+    Loop { grip: LoopGrip, at: f64, from_x: f32, from: u64, to: u64, moved: bool, punch: bool }
     /// The change of tempo at a tick, 0 for the first tempo, in a lane that shows tempos from `low` to `high`.
     Tempo { at: u64, from_x: f32, from_y: f32, sideways: bool, upright: bool, low: f32, high: f32 }
     /// The playhead, on the ruler.
@@ -61,13 +70,17 @@ pub enum Drag {
 pub fn shift_drag(mut s: State, roll: bool, by: f32) {
     s.drag = match s.drag {
         .Clip { clip, grip, from, from_x, moved, copy } if !roll => .Clip { clip, grip, from, from_x: from_x - by, moved, copy }
+        .Marker { from, to, from_x, moved } if !roll => .Marker { from, to, from_x: from_x - by, moved }
+        .Section { from, to, from_x, at, copy } if !roll => .Section { from, to, from_x: from_x - by, at, copy }
+        .SectionEdge { from, to, left, from_x, at } if !roll => .SectionEdge { from, to, left, from_x: from_x - by, at }
+        .Bars { bar, from_x, names, moved } if !roll => .Bars { bar, from_x: from_x - by, names, moved }
         .Tempo { at, from_x, from_y, sideways, upright, low, high } if !roll => .Tempo { at, from_x: from_x - by, from_y, sideways, upright, low, high }
         .Clear { from, from_x, from_y } if !roll => .Clear { from, from_x: from_x - by, from_y }
         .Comp { clip, take, from, from_x, moved } if !roll => .Comp { clip, take, from, from_x: from_x - by, moved }
         .MovePoint { ix, from_x, from_y, sideways, upright, copy, add } if !roll => .MovePoint { ix, from_x: from_x - by, from_y, sideways, upright, copy, add }
         .Bend { ix, from, press, moved } if !roll => .Bend { ix, from, press: Pointer { x: press.x - by, ..press }, moved }
         .Lasso { press, x, y, moved } if !roll => .Lasso { press: Pointer { x: press.x - by, ..press }, x, y, moved }
-        .Loop { grip, at, from_x, from, to, moved } if !roll => .Loop { grip, at, from_x: from_x - by, from, to, moved }
+        .Loop { grip, at, from_x, from, to, moved, punch } if !roll => .Loop { grip, at, from_x: from_x - by, from, to, moved, punch }
         .MoveNotes { ix, grab, from_x, from_y, moved, copy } if roll => .MoveNotes { ix, grab, from_x: from_x - by, from_y, moved, copy }
         .SizeNotes { ix, left, from_x, moved } if roll => .SizeNotes { ix, left, from_x: from_x - by, moved }
         .DrawVelocity { from_x, x, value, away, chosen } if roll => .DrawVelocity { from_x: from_x - by, x: x - by, value, away, chosen }
@@ -152,9 +165,12 @@ pub fn State.placed(s: State, start: u64, from: u64, to: u64) -> (u64, u64) {
 }
 
 /// One time through the loop, or a whole take without one: frames `lo` to `hi` of what was played, which
-/// belong at `place`.
+/// belong at `place`. With `cut` it goes on from what was played before it and is not kept.
 @derive(Copy)
-priv struct Pass { lo: u64, hi: u64, place: u64 }
+priv struct Pass { lo: u64, hi: u64, place: u64, cut: bool = false }
+
+/// How much of a note that began before the punch has to be left for it to sound from there: 50 ms.
+priv const HELD_ON: u64 = 2400
 
 priv fn passes_of(span: EngineClip, from: u64, to: u64) -> Vec<Pass> {
     let end = span.start + span.frames
@@ -168,6 +184,13 @@ priv fn passes_of(span: EngineClip, from: u64, to: u64) -> Vec<Pass> {
     out
 }
 
+/// What the punch keeps of a pass.
+priv fn State.punched(s: State, p: Pass, first: bool) -> Option<Pass> {
+    let .Some(punch) = s.record.punch else { return .Some(p) }
+    let .Some((from, to)) = punch.keeps(p.place, p.hi - p.lo, first) else { return .None }
+    .Some(Pass { lo: p.lo + from - p.place, hi: p.lo + to - p.place, place: from, cut: from > p.place })
+}
+
 priv fn State.pass_tick(s: State, p: Pass, frame: u64) -> u64 { s.ticks_at(p.place + frame - p.lo) }
 
 /// What was played in a pass, in ticks on the timeline. Keys and pedals still down at its end are let go
@@ -176,6 +199,7 @@ priv fn State.played_in(s: State, p: Pass) -> MidiTake {
     let t = MidiTake {}
     for n in s.record.take_notes {
         let start = std.num.max(s.earlier(n.start), if n.start >= p.lo && p.place == p.lo { p.lo } else { 0 })
+        if p.cut && start < p.lo && (n.end == 0 || s.earlier(n.end) >= p.lo + HELD_ON) { start = p.lo }
         if start < p.lo || start >= p.hi { continue }
         let end = std.num.min(if n.end == 0 { p.hi } else { s.earlier(n.end) }, p.hi)
         let at = s.pass_tick(p, start)
@@ -204,7 +228,7 @@ pub fn State.live_notes(s: State) -> Vec<Sound> {
     let e = s.engine
     let span = EngineClip { start: e.rec_start, frames: std.num.max(e.rec_frames, 1) }
     let all = passes_of(span, e.cycle_from, e.cycle_to)
-    let p = all[all.len() - 1]
+    let .Some(p) = s.punched(all[all.len() - 1], all.len() == 1) else { return [] }
     let out: Vec<Sound> = []
     for n in s.record.take_notes {
         let end = std.num.min(if n.end == 0 { p.hi } else { n.end }, p.hi)
@@ -243,7 +267,9 @@ pub fn finish_midi_take(mut s: State, track: u64, span: EngineClip) needs { Audi
     let cycles = cycle_to > cycle_from && span.start < cycle_to
     let passes: Vec<Pass> = []
     let played: Vec<MidiTake> = []
-    for p in passes_of(span, cycle_from, cycle_to) {
+    let all = passes_of(span, cycle_from, cycle_to)
+    for i in 0..all.len() {
+        let .Some(p) = s.punched(all[i], i == 0) else { continue }
         let t = s.played_in(p)
         // What was only held on from an earlier pass is nothing new.
         let new = !t.notes.is_empty()
@@ -253,14 +279,18 @@ pub fn finish_midi_take(mut s: State, track: u64, span: EngineClip) needs { Audi
             played.push(t)
         }
     }
+    let earlier = if !passes.is_empty() && passes[0].cut && !cycles { s.played_in(Pass { lo: span.start, hi: passes[0].lo, place: span.start }) } else { MidiTake {} }
     s.record.take_notes.clear()
     s.record.take_controls.clear()
     if played.is_empty() {
         s.message = "Nothing was played"
         return
     }
-    let from = s.ticks_at(if cycles { std.num.min(cycle_from, span.start) } else { span.start })
-    let last = if cycles { s.ticks_at(cycle_to) } else { from + 1 }
+    let kept = passes[0]
+    // Where the takes end: with the punch, or with the loop.
+    let closes: Option<u64> = if s.record.punch is .Some(q) && q.to != std.u64.MAX { .Some(s.ticks_at(if cycles { q.to } else { kept.place + kept.hi - kept.lo })) } else if cycles { .Some(s.ticks_at(cycle_to)) } else { .None }
+    let from = s.ticks_at(if s.record.punch.is_some() { kept.place } else if cycles { std.num.min(cycle_from, span.start) } else { span.start })
+    let last = closes ?? from + 1
     let count: u64 = 0
     for t in played {
         count += t.notes.len()
@@ -274,7 +304,9 @@ pub fn finish_midi_take(mut s: State, track: u64, span: EngineClip) needs { Audi
     }
     if into is .None {
         let bar = s.session.bar_place(from)
-        s.session.midi_clips.push(MidiClip { track, start: bar.start, len: bar.end() - bar.start })
+        let fresh = MidiClip { track, start: bar.start, len: bar.end() - bar.start }
+        if kept.cut && !cycles { fresh.keep_before(earlier, s.ticks_at(span.start)) }
+        s.session.midi_clips.push(fresh)
     }
     let ix = into ?? s.session.midi_clips.len() - 1
     let c = s.session.midi_clips[ix].clone()
@@ -287,7 +319,7 @@ pub fn finish_midi_take(mut s: State, track: u64, span: EngineClip) needs { Audi
         let added: u64 = 0
         for i in 0..played.len() {
             let t = base.clone()
-            t.clear_between(s.ticks_at(passes[i].place), s.ticks_at(cycle_to))
+            t.clear_between(s.ticks_at(passes[i].place), closes ?? last)
             t.merge(played[i])
             if c.add_take(MidiTake { notes: t.notes.clone(), controls: t.controls.clone() }) { added += 1 }
         }
@@ -296,11 +328,24 @@ pub fn finish_midi_take(mut s: State, track: u64, span: EngineClip) needs { Audi
             log("warn", "take.add", "status=$ERR_LIMIT a clip holds at most $MAX_TAKES takes: ${played.len() - added} passes were left out")
             s.message = "A clip holds at most $MAX_TAKES takes: ${played.len() - added} passes were left out"
         }
+    } else if closes is .Some(end) && !cycles && into.is_some() {
+        let t = MidiClip { takes: [], take: 0, ..c.clone() }
+        t.clear_between(from, end)
+        t.merge(played[0])
+        if c.add_take(MidiTake { notes: t.notes.clone(), controls: t.controls.clone() }) { s.message = "Recorded $count note(s), take ${c.take + 1} of ${c.take_count()} plays" } else { s.message = "A clip holds at most $MAX_TAKES takes: nothing was added" }
     } else { for t in played { c.merge(t) } }
     s.session.midi_clips[ix] = c
     select_clip(mut s, .None)
     select_clip(mut s, .Some(.Midi { ix }))
     sync_clip(s, ix)
+}
+
+/// Puts what was played from tick `began` to the clip's start before what is heard, so that its left edge can be dragged out.
+priv fn MidiClip.keep_before(mut c: MidiClip, t: MidiTake, began: u64) {
+    c.offset = c.start.saturating_sub(began)
+    for n in t.notes { if n.start < c.start && n.start >= began { c.notes.push(Note { start: n.start - began, ..n }) } }
+    for e in t.controls { if e.at < c.start && e.at >= began { c.controls.push(Control { at: e.at - began, ..e }) } }
+    c.tidy()
 }
 
 /// Empties a stretch of the timeline, but for what sounds or is set from before.

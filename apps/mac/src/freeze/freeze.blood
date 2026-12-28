@@ -1,0 +1,333 @@
+/// Freezing tracks and bouncing them in place. Both render a track before its fader, as an export renders the mix, and both
+/// take their turn: the engine renders one thing at a time.
+///
+/// The session says which tracks are frozen and which file that needs, see `packages/session/frozen.blood`. Here those files are
+/// made where they are missing, one after the other, and plugins are let go of while a file plays.
+namespace daw
+
+/// An insert's `status` while its track plays a file.
+pub const PLUGIN_RESTS: i32 = 2
+
+/// What becomes of what was bounced in place.
+@derive(Copy, Eq)
+pub enum Leftover { Keep, Mute, Remove }
+
+/// What Bounce in Place is asked to do. `whole` is the track instead of the selected clips.
+@derive(Copy)
+pub struct BouncePlan { track: u64 = 0, whole: bool = true, effects: bool = true, then: Leftover = .Mute }
+
+/// What is being rendered.
+pub enum FreezeJob {
+    Track { file: str }
+    /// The clips by their places, and where the first begins.
+    Bounce { plan: BouncePlan, clips: Vec<ClipRef>, from: u64, file: str }
+}
+
+pub struct Freeze {
+    job: Option<FreezeJob> = .None
+    /// What the panel says of what is being done.
+    title: str = ""
+    /// Files that could not be made. They are not tried again.
+    failed: Vec<str> = []
+    panel: Option<BouncePlan> = .None
+    /// For the next time.
+    last: BouncePlan = BouncePlan {}
+}
+
+/// Asks about unfreezing a track before it is changed. False if it is not frozen.
+pub fn refuse_frozen(mut s: State, bus: u64) -> bool {
+    if s.strip(bus).frozen == "" { return false }
+    s.ask = .Some(.Frozen { uid: s.strip(bus).uid, name: s.strip(bus).name.clone() })
+    true
+}
+
+/// The frozen tracks with what they sound like.
+pub fn State.frozen_now(s: State) -> Vec<(u64, str)> { [(s.session.tracks[i].uid, s.session.frozen_name(i)) for i in 0..s.session.tracks.len() if s.session.tracks[i].frozen != ""] }
+
+priv fn State.changed_frozen(s: State, was: Vec<(u64, str)>) -> Option<u64> {
+    for (uid, name) in s.frozen_now() { for w in was { if w.0 == uid && w.1 != name { return s.session.bus_of(uid) } } }
+    .None
+}
+
+/// After a change by hand. One that a frozen track would not play is taken back, and the person asked about unfreezing it.
+pub fn guard_frozen(mut s: State, was: Vec<(u64, str)>) needs { Audio, std.sys.Stdio } {
+    let .Some(track) = s.changed_frozen(was) else { return }
+    let text = s.history.now.clone()
+    try { let _ = restore(mut s, text)? } catch { std.json.Bad { .. } => { log("error", "freeze.guard", "status=json the change stays"); return } }
+    s.history.open = .None
+    s.history.label = ""
+    s.touch = .None
+    s.touch2 = .None
+    sync_engine(s)
+    // What the change had made a step of already cannot be taken back here: then the file is made again.
+    if s.changed_frozen(was).is_none() { let _ = refuse_frozen(mut s, track) }
+}
+
+/// Why a track's plugins would be missing from what is rendered, or nothing.
+priv fn State.silent_plugin(s: State, track: u64) -> Option<str> {
+    for x in s.session.tracks[track].inserts { if x.status != 0 && x.status != PLUGIN_LOADING && x.status != PLUGIN_RESTS && !x.bypass { return .Some("${x.name} does not run on ${s.session.tracks[track].name}, and would be missing") } }
+    .None
+}
+
+/// Freezes the tracks that are selected, or unfreezes them if the one named is frozen.
+pub fn toggle_freeze(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    if track >= s.session.tracks.len() { return }
+    let these = s.with_chosen(track)
+    if s.engine.recording != 0 { s.message = "Stop recording before freezing tracks"; return }
+    if s.session.tracks[track].frozen != "" { unfreeze(mut s, these); return }
+    let name = s.session.tracks[track].name.clone()
+    these = [i for i in these if s.session.tracks[i].frozen == "" && s.session.track_end(i) > 0]
+    if these.is_empty() { s.message = "There is nothing on $name to freeze"; return }
+    for i in these { if s.silent_plugin(i) is .Some(why) { s.message = why; return } }
+    if s.loads_plugins() { s.message = "A plugin is still loading. Try again in a moment"; return }
+    if !ready(mut s) { return }
+    // What renders is the one engine there is.
+    Audio.stop()
+    for i in these {
+        s.session.tracks[i].arm = false
+        s.session.tracks[i].frozen = s.session.frozen_name(i)
+    }
+    s.freeze.failed.clear()
+    sync_live(s)
+    let _ = sync_inputs(s)
+    s.message = if these.len() == 1 { "Freezing $name" } else { "Freezing ${these.len()} tracks" }
+}
+
+pub fn unfreeze(mut s: State, tracks: Vec<u64>) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before unfreezing tracks"; return }
+    let n: u64 = 0
+    let name = ""
+    for i in tracks {
+        if i >= s.session.tracks.len() || s.session.tracks[i].frozen == "" { continue }
+        s.session.tracks[i].frozen = ""
+        name = s.session.tracks[i].name.clone()
+        n += 1
+    }
+    settle_frozen(mut s)
+    if n > 0 { s.message = if n == 1 { "$name is no longer frozen" } else { "$n tracks are no longer frozen" } }
+}
+
+priv fn State.has_audio(s: State, file: str) -> bool { if s.session.source_named(file) is .Some(ix) { s.loaded[ix].id >= 0 } else { false } }
+
+/// Has every track play what it should: its file, with its plugins let go of, or itself, with its plugins started again.
+pub fn settle_frozen(mut s: State) needs { Audio, std.sys.Stdio } {
+    for i in 0..s.session.tracks.len() {
+        let want = s.session.tracks[i].frozen.clone()
+        if want != "" && !s.has_audio(want) { want = "" }
+        let gone = false
+        for k in 0..s.session.tracks[i].inserts.len() {
+            let x = s.session.tracks[i].inserts[k].clone()
+            if want != "" && x.status != PLUGIN_RESTS {
+                Audio.plugin_remove(i.to_u32(), x.slot.to_u32())
+                s.session.tracks[i].inserts[k].status = PLUGIN_RESTS
+                s.session.tracks[i].inserts[k].editing = false
+                gone = true
+            } else if want == "" && x.status == PLUGIN_RESTS { s.session.tracks[i].inserts[k].status = start_insert(i, x); gone = true }
+        }
+        if !gone && s.session.tracks[i].rested == want { continue }
+        s.session.tracks[i].rested = want
+        let unused = Track { name: "" }
+        sync_whole_strip(s, unused, i)
+        sync_track_clips(s, i)
+        sync_autos(s, i)
+        sync_keys(s)
+    }
+}
+
+/// Reads a file of the project that has just been made, or gives a source without audio its own.
+priv fn read_made(mut s: State, file: str) -> Option<u64> needs { Audio, std.sys.Stdio } {
+    let got = EngineClip {}
+    let status = Audio.source_load(std.bytes.of_str(s.audio_path(file)), mut got)
+    if status != 0 || got.id < 0 { log("error", "freeze.read", "status=$status $file"); return .None }
+    let .Some(ix) = s.session.source_named(file) else { return .Some(add_source(mut s, file.clone(), got)) }
+    s.loaded[ix] = loaded_of(got)
+    s.session.sources[ix].frames = got.frames
+    .Some(ix)
+}
+
+/// The next track whose file is still to be made or read.
+pub fn State.next_frozen(s: State) -> Option<u64> {
+    for i in 0..s.session.tracks.len() { let t = s.session.tracks[i]; if t.frozen != "" && !t.rests() && !s.freeze.failed.contains(t.frozen) { return .Some(i) } }
+    .None
+}
+
+/// Whether nothing else needs the engine, or would change what is rendered.
+priv fn State.can_render(s: State) -> bool {
+    s.engine.playing == 0 && s.engine.recording == 0 && s.engine.mouse_down == 0 && !s.export.running() && s.export.waits_ms == 0 && s.history.open.is_none() && s.ask.is_none() && s.drag is .Nothing && !s.writes_autos() && !s.loads_plugins() && !s.shapes_wait()
+}
+
+/// Reads and makes the files that frozen tracks need, one at a time.
+pub fn poll_frozen(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.export.running() { return }
+    settle_frozen(mut s)
+    let .Some(track) = s.next_frozen() else { return }
+    let file = s.session.tracks[track].frozen.clone()
+    if (std.sys.Fs.exists(s.audio_path(file)) ?? false) && read_made(mut s, file).is_some() { settle_frozen(mut s); return }
+    if !s.can_render() { return }
+    if s.silent_plugin(track) is .Some(why) { s.freeze.failed.push(file); s.message = why; return }
+    let title = "Freezing ${s.session.tracks[track].name}"
+    if !render_track(mut s, track, 0, s.session.track_end(track), file, title) { s.freeze.failed.push(file); return }
+    s.freeze.job = .Some(.Track { file })
+}
+
+/// Begins to render a track before its fader into a file of the project.
+priv fn render_track(mut s: State, track: u64, from: u64, to: u64, file: str, title: str) -> bool needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    release(mut s)
+    end_before(mut s)
+    try { std.sys.Fs.make_dir_all("${s.project.dir}/audio")? } catch { e => log("error", "freeze.start", "status=io $e") }
+    Audio.bounce_clear()
+    let status = Audio.bounce_add(track.to_u32() | BEFORE_FADER, std.bytes.of_str(s.audio_path(file)))
+    if status == 0 { status = Audio.bounce_start(BounceSpec { from, to, format: WAV, bits: 32, tail: TAIL_AUTO, gap_seconds: echo_gap(s.session), live_plugins: if s.export.settings.offline_plugins { 0 } else { 1 } }) }
+    log(if status == 0 { "info" } else { "error" }, "freeze.start", "status=$status from=$from to=$to $file")
+    if status != 0 { Audio.bounce_clear(); s.message = export_failure(status); return false }
+    s.export.status = BounceStatus { state: BOUNCE_RUNNING }
+    s.freeze.title = title.clone()
+    true
+}
+
+/// Once `now` says that the engine is done with what was rendered here.
+pub fn end_freeze(mut s: State, now: BounceStatus) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(job) = std.mem.take(mut s.freeze.job) else { return }
+    let done = now.state == BOUNCE_DONE
+    match job {
+        .Track { file } => {
+            if done && read_made(mut s, file).is_some() {
+                settle_frozen(mut s)
+                for t in s.session.tracks { if t.frozen == file { s.message = "${t.name} is frozen" } }
+            } else if now.state == BOUNCE_CANCELLED {
+                // Those that wait are let go of, too.
+                for t in mut s.session.tracks { if t.frozen != "" && !t.rests() { t.frozen = "" } }
+                s.message = "Freezing was cancelled"
+                s.history.label = "Cancel Freezing"
+                commit(mut s)
+            } else {
+                s.freeze.failed.push(file)
+                s.message = "The track could not be frozen: ${export_failure(now.status)}"
+            }
+        }
+        .Bounce { plan, clips, from, file } => {
+            // The engine had been told of the clips alone.
+            put_plugins_back(mut s, plan.track)
+            if done { place_bounce(mut s, plan, clips, from, file) } else { s.message = if now.state == BOUNCE_CANCELLED { "Bouncing was cancelled, nothing has changed" } else { export_failure(now.status) } }
+        }
+    }
+}
+
+// Bounce in Place
+
+/// The selected clips, if all of them are on one track.
+priv fn State.clips_apart(s: State) -> Option<(u64, Vec<ClipRef>)> {
+    let all = s.picked()
+    if all.is_empty() { return .None }
+    let track = s.track_of(all[0])
+    for c in all { if s.track_of(c) != track { return .None } }
+    .Some((track, all))
+}
+
+/// Asks how. For a track, or for the selected clips.
+pub fn open_bounce(mut s: State, track: Option<u64>) {
+    let last = s.freeze.last
+    if track is .Some(i) { s.freeze.panel = .Some(BouncePlan { track: i, whole: true, ..last }); return }
+    if s.picked().is_empty() { s.freeze.panel = .Some(BouncePlan { track: s.selected_track, whole: true, ..last }); return }
+    let .Some((i, _)) = s.clips_apart() else { s.message = "Select clips of one track to bounce them in place"; return }
+    s.freeze.panel = .Some(BouncePlan { track: i, whole: false, ..last })
+}
+
+pub fn start_bounce(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(plan) = std.mem.take(mut s.freeze.panel) else { return }
+    s.freeze.last = plan
+    if plan.track >= s.session.tracks.len() { return }
+    let name = s.session.tracks[plan.track].name.clone()
+    let clips: Vec<ClipRef> = []
+    if plan.whole {
+        for ix in 0..s.session.clips.len() { if s.session.clips[ix].track == plan.track && !s.session.clips[ix].mute { clips.push(.Audio { ix }) } }
+        for ix in 0..s.session.midi_clips.len() { if s.session.midi_clips[ix].track == plan.track && !s.session.midi_clips[ix].mute { clips.push(.Midi { ix }) } }
+    } else if s.clips_apart() is .Some((_, all)) { clips = all }
+    if s.engine.recording != 0 { s.message = "Stop recording first"; return }
+    if clips.is_empty() { s.message = "There is nothing on $name to bounce"; return }
+    if s.session.tracks.len() >= MAX_TRACKS { s.message = "$MAX_TRACKS tracks is the limit"; return }
+    if s.session.tracks[plan.track].frozen != "" {
+        if !plan.whole || !plan.effects { let _ = refuse_frozen(mut s, plan.track); return }
+        if !s.session.tracks[plan.track].rests() { s.message = "$name is still being frozen. Try again in a moment"; return }
+    }
+    if s.loads_plugins() { s.message = "A plugin is still loading. Try again in a moment"; return }
+    if s.shapes_wait() { s.message = "Clips are still being warped. Try again in a moment"; return }
+    if s.silent_plugin(plan.track) is .Some(why) { s.message = why; return }
+    if !ready(mut s) { return }
+    let from = std.u64.MAX
+    let to: u64 = 0
+    for c in clips {
+        let (a, b) = match c { .Audio { ix } => (s.session.clips[ix].start, s.session.clips[ix].end()), .Midi { ix } => (s.frames_of(s.session.midi_clips[ix].start), s.frames_of(s.session.midi_clips[ix].end())) }
+        from = std.num.min(from, a)
+        to = std.num.max(to, b)
+    }
+    let file = new_file_name(s, "$name bounce.wav")
+    set_apart(mut s, plan, clips)
+    if !render_track(mut s, plan.track, from, to, file, "Bouncing $name") { put_plugins_back(mut s, plan.track); return }
+    s.freeze.job = .Some(.Bounce { plan, clips, from, file })
+}
+
+/// Tells the engine of a track what is to be bounced and nothing else. The session stays as it is.
+priv fn set_apart(mut s: State, plan: BouncePlan, clips: Vec<ClipRef>) needs { Audio, std.sys.Stdio } {
+    let i = plan.track
+    let audio = [c.mute for c in s.session.clips]
+    let midi = [c.mute for c in s.session.midi_clips]
+    for ix in 0..audio.len() { if s.session.clips[ix].track == i { s.session.clips[ix].mute = !clips.contains(.Audio { ix }) } }
+    for ix in 0..midi.len() { if s.session.midi_clips[ix].track == i { s.session.midi_clips[ix].mute = !clips.contains(.Midi { ix }) } }
+    sync_track_clips(s, i)
+    for ix in 0..audio.len() { s.session.clips[ix].mute = audio[ix] }
+    for ix in 0..midi.len() { s.session.midi_clips[ix].mute = midi[ix] }
+    if plan.effects { return }
+    let t = s.session.tracks[i].clone()
+    s.session.tracks[i].fx = FxParams {}
+    s.session.tracks[i].comp_key = SideKey {}
+    s.session.tracks[i].gate_key = SideKey {}
+    s.session.tracks[i].autos = [a.clone() for a in t.autos if a.target.kind == SYNTH || (a.target.kind == PLUGIN && a.target.slot.to_u64() == INSTRUMENT_SLOT)]
+    let unused = Track { name: "" }
+    sync_whole_strip(s, unused, i)
+    sync_autos(s, i)
+    sync_keys(s)
+    for x in t.inserts { if x.slot != INSTRUMENT_SLOT { Audio.plugin_set_bypass(i.to_u32(), x.slot.to_u32(), 1) } }
+    s.session.tracks[i] = t
+}
+
+priv fn put_plugins_back(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    let unused = Track { name: "" }
+    sync_whole_strip(s, unused, track)
+    sync_track_clips(s, track)
+    sync_autos(s, track)
+    sync_keys(s)
+    for x in s.session.tracks[track].inserts { Audio.plugin_set_bypass(track.to_u32(), x.slot.to_u32(), flag(x.bypass)) }
+}
+
+/// Puts what was bounced on a track of its own right after the old one, with the same place in the mix.
+priv fn place_bounce(mut s: State, plan: BouncePlan, clips: Vec<ClipRef>, from: u64, file: str) needs { Audio, std.sys.Stdio } {
+    let .Some(source) = read_made(mut s, file) else { s.message = "The bounced file could not be read"; return }
+    let old = s.session.tracks[plan.track].clone()
+    if !ready(mut s) { return }
+    let track = insert_audio_track(mut s, "${old.name} bounce", plan.track)
+    s.session.tracks[track].db = old.db
+    s.session.tracks[track].pan = old.pan
+    s.session.tracks[track].sends = old.sends.clone()
+    s.session.tracks[track].solo = old.solo
+    s.session.tracks[track].direct = old.direct
+    s.session.tracks[track].auto_mode = old.auto_mode
+    s.session.tracks[track].autos = [a.clone() for a in old.autos if a.target.kind == VOLUME || a.target.kind == PAN || a.target.kind == SEND]
+    s.session.clips.push(Clip.of(track, from, source, 0, s.session.sources[source].frames))
+    match plan.then {
+        .Keep => {}
+        .Mute => if plan.whole { s.session.tracks[plan.track].mute = true } else {
+            for c in clips { match c { .Audio { ix } => s.session.clips[ix].mute = true, .Midi { ix } => s.session.midi_clips[ix].mute = true } }
+        }
+        .Remove => if plan.whole { reorder(mut s, [i for i in 0..s.session.tracks.len() if i != plan.track], Track { name: "" }); track -= 1 } else {
+            s.session.clips = [s.session.clips[ix].clone() for ix in 0..s.session.clips.len() if !clips.contains(.Audio { ix })]
+            s.session.midi_clips = [s.session.midi_clips[ix].clone() for ix in 0..s.session.midi_clips.len() if !clips.contains(.Midi { ix })]
+        }
+    }
+    select_clip(mut s, .None)
+    sync_engine(s)
+    select_track(mut s, track)
+    s.message = "Bounced ${old.name} to a track of its own"
+    s.history.label = "Bounce in Place"
+    commit(mut s)
+}

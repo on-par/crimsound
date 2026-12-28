@@ -1,0 +1,63 @@
+namespace daw
+
+/// Sixteen bars: an intro, two verses and two choruses.
+priv fn sectioned() -> Session {
+    let s = Session.new()
+    for (name, from, to) in [("Intro", 0u64, 2u64), ("Verse 1", 2, 6), ("Chorus 1", 6, 10), ("Verse 2", 10, 12), ("Chorus 2", 12, 16)] { assert s.set_section(from, to, name) }
+    assert s.set_marker(6 * BAR_TICKS + PPQ, "Lift")
+    s
+}
+
+priv fn acts_of(text: str, here: u64 = 0) -> Vec<PhraseAct> { read_acts(text, places_known(sectioned()), here) }
+
+/// What a plan is refused for, by its sections.
+priv fn section_no(s: Session, text: str) -> str { try { let _ = read_plan(text)?.at_sections(s)?; "" } catch { BadPlan { why } => why } }
+
+test "sections are looped and gone to without a model" {
+    assert acts_of("Loop the chorus.") == [.LoopBars { from: 6, to: 10 }] && acts_of("loop chorus 2") == [.LoopBars { from: 12, to: 16 }] && acts_of("go to verse 2") == [.GoTo { bar: 10 }]
+    assert acts_of("Go to verse two") == [.GoTo { bar: 10 }] && acts_of("jump to the second chorus") == [.GoTo { bar: 12 }] && acts_of("jump back to the intro") == [.GoTo { bar: 0 }]
+    assert acts_of("play from the last chorus") == [.GoTo { bar: 12 }, .Play] && acts_of("loop the intro and play") == [.LoopBars { from: 0, to: 2 }, .Play]
+    // Where there are several, the one the playhead is in, or else the next, and past them all the first.
+    assert acts_of("loop the chorus", 9) == [.LoopBars { from: 6, to: 10 }] && acts_of("loop the chorus", 10) == [.LoopBars { from: 12, to: 16 }] && acts_of("loop the chorus", 20) == [.LoopBars { from: 6, to: 10 }]
+    // What has no section, or says more, is for a model. Bars are still bars.
+    for no in ["loop the bridge", "play the chorus an octave higher", "loop the chorus with more drums", "write a chorus", "third verse"] { assert acts_of(no).is_empty() }
+    assert acts_of("loop bars 1 to 4") == [.LoopBars { from: 0, to: 4 }] && acts_of("go to the start") == [.GoTo { bar: 0 }] && read_acts("loop the chorus").is_empty()
+}
+
+test "a part goes into a section by its name, and fills it" {
+    let s = sectioned()
+    let plan = read_plan(r#"{"sections": [{"name": "Bridge", "bar": 17, "bars": 6}], "parts": [
+        {"track": "Keys", "section": "the second chorus", "bars": 2, "chords": "C | G"}, {"track": "Bass", "section": "bridge", "bars": 2, "chords": "Am | F", "style": "bass-root"}
+        {"track": "Drums", "section": "Chorus 2", "bar": 15, "bars": 1, "beat": "pop"}, {"track": "Keys", "section": "Intro", "mode": "clear"}]}"#.replace("}\n        {", "},\n        {"))?
+    let p = plan.at_sections(s)?
+    assert [(x.bar, x.bars, x.repeat) for x in p.parts] == [(13.0, 2.0, 2.0), (17.0, 2.0, 3.0), (15.0, 1.0, 1.0), (1.0, 2.0, 1.0)]
+    let _ = plan_session(mut s, plan, 0)
+    assert s.sections.len() == 6 && s.sections[5] == Section { from: 16, to: 22, name: "Bridge" }
+    let places = [(s.tracks[c.track].name.clone(), s.bar_of(c.start), s.bar_after(c.end())) for c in s.midi_clips]
+    assert places == [("Keys", 12, 16), ("Bass", 16, 22), ("Drums", 14, 15)]
+}
+
+test "a part for a section that is not there, or too long for it, is refused with a reason" {
+    let s = sectioned()
+    assert section_no(s, r#"{"parts": [{"track": "Keys", "section": "Bridge", "chords": "C"}]}"#).contains("Intro, Verse 1")
+    assert section_no(s, r#"{"parts": [{"track": "Keys", "section": "chorus", "chords": "C"}]}"#).contains("no one section")
+    assert section_no(s, r#"{"parts": [{"track": "Keys", "section": "Intro", "bars": 4, "chords": "C"}]}"#).contains("only 2 bars")
+    assert section_no(s, r#"{"parts": [{"track": "Keys", "section": "Intro", "bar": 3, "bars": 1, "chords": "C"}]}"#).contains("bars 1-2")
+    assert section_no(Session.new(), r#"{"parts": [{"track": "Keys", "section": "Intro", "chords": "C"}]}"#).contains("no sections")
+    for bad in [r#"{"sections": [{"name": " ", "bar": 1, "bars": 4}]}"#, r#"{"sections": [{"name": "Intro", "bar": 0, "bars": 4}]}"#, r#"{"sections": [{"name": "Intro", "bar": 1, "bars": 0}]}"#] { assert section_no(s, bad) != "" }
+    // A version may have sections of its own.
+    assert section_no(s, r#"{"versions": [{"sections": [{"name": "Bridge", "bar": 17, "bars": 4}], "parts": [{"track": "Keys", "section": "Bridge", "chords": "C"}]}]}"#) == ""
+}
+
+test "a model is told the sections and markers, and what has become of them" {
+    let s = sectioned()
+    assert places_told(s) == "Sections: \"Intro\" bars 1-2, \"Verse 1\" bars 3-6, \"Chorus 1\" bars 7-10, \"Verse 2\" bars 11-12, \"Chorus 2\" bars 13-16.\nMarkers: \"Lift\" at ${place_said(s, 6 * BAR_TICKS + PPQ)}.\n"
+    assert describe_project(s, Now { playing: false, recording: false, at: 0 }).contains(places_told(s)) && compose_request(s, Here { bar: 0 }, [], "more").contains(places_told(s)) && places_told(Session.new()) == ""
+    let was = look_of(s)
+    assert s.set_section(16, 20, "Outro")
+    let told = changes_between(was, look_of(s))
+    assert told.len() == 1 && told[0].contains("\"Outro\" bars 17-20")
+    s.sections.clear()
+    s.markers.clear()
+    assert changes_between(was, look_of(s)) == ["There are no sections and markers any more."]
+}

@@ -1,0 +1,240 @@
+/// Templates in files: saving a track, a strip's settings or the project as one, and using them. They belong to the
+/// person, not to a project, and lie in `Templates/Tracks`, `Strips` and `Projects` in CrimSound's own folder. What is
+/// in them, `packages/session/template.blood` knows.
+namespace daw
+
+/// The names of the templates there are, as last seen, and the name being typed for a new one.
+pub struct Templates {
+    tracks: Vec<str> = []
+    strips: Vec<str> = []
+    projects: Vec<str> = []
+    looked_ms: u64 = 0
+    panel: Option<Naming> = .None
+    /// Why the last one could not be used, or nothing.
+    trouble: str = ""
+}
+
+/// What is to be saved, and the name typed so far. A project has no `bus`.
+pub struct Naming { kind: TemplateKind, bus: u64, text: str }
+
+/// How long a file that was put into the folder by hand may go unseen.
+priv const TEMPLATES_MS: u64 = 5000
+
+priv fn State.template_dir(s: State, kind: TemplateKind) -> str { "${s.support}/Templates/${match kind { .Track => "Tracks", .Strip => "Strips", .Project => "Projects" }}" }
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = try { [e.name[0..e.name.len() - 5].clone() for e in std.sys.Fs.list(dir)? if e.kind != .Dir && !e.hidden && e.name.ends_with(".json")] } catch { std.sys.IoError { .. } => [] }
+    names.sort()
+    names
+}
+
+/// Reads the folders again.
+pub fn find_templates(mut s: State) needs { std.sys.Fs } {
+    s.templates.looked_ms = s.engine.now_ms
+    if s.support == "" { return }
+    s.templates.tracks = names_in(s.template_dir(.Track))
+    s.templates.strips = names_in(s.template_dir(.Strip))
+    s.templates.projects = names_in(s.template_dir(.Project))
+}
+
+/// The same now and then.
+pub fn watch_templates(mut s: State) needs { std.sys.Fs } { if s.engine.now_ms >= s.templates.looked_ms + TEMPLATES_MS { find_templates(mut s) } }
+
+/// The names to choose from. The built-in projects come last.
+pub fn State.templates_of(s: State, kind: TemplateKind) -> Vec<str> {
+    match kind {
+        .Track => s.templates.tracks.clone()
+        .Strip => s.templates.strips.clone()
+        .Project => {
+            let out = s.templates.projects.clone()
+            for b in BUILT_IN { if !has_name(s.templates.projects, b) { out.push(b.clone()) } }
+            out
+        }
+    }
+}
+
+priv fn has_name(names: Vec<str>, name: str) -> bool {
+    for n in names { if same_name(n, name) { return true } }
+    false
+}
+
+/// A template with a name that somebody said, a project before a track.
+pub fn State.template_called(s: State, name: str) -> Option<(TemplateKind, str)> {
+    let said = name.replace("&", "and")
+    for kind in [TemplateKind.Project, .Track] { for n in s.templates_of(kind) { if same_name(n.replace("&", "and"), said) { return .Some((kind, n.clone())) } } }
+    .None
+}
+
+/// The strips whose settings can be loaded, as a list.
+pub fn State.strip_template_rows(s: State, bus: u64) -> Vec<MenuRow> {
+    let rows = [MenuRow { text: n.clone(), picked: false, msg: .Templates(.LoadStrip { bus, name: n.clone() }) } for n in s.templates.strips]
+    if rows.is_empty() { rows.push(MenuRow { text: "None saved yet", picked: false, msg: .Menu(.CloseMenu), off: true }) }
+    rows
+}
+
+/// Whether the strip can be given other effects.
+pub fn State.takes_rack(s: State, bus: u64) -> bool { s.engine.recording == 0 && s.strip(bus).frozen == "" }
+
+// Saving
+
+priv fn ask_name(mut s: State, kind: TemplateKind, bus: u64) needs { std.sys.Fs } {
+    if kind != .Project && !s.buses().contains(bus) { return }
+    find_templates(mut s)
+    let text = if kind != .Project { s.strip(bus).name.clone() } else if s.project.untitled { "" } else { s.project_name() }
+    s.templates.panel = .Some(Naming { kind, bus, text })
+}
+
+/// Whether one of that name is there, which saving replaces.
+pub fn State.replaces_template(s: State, p: Naming) -> bool {
+    has_name(match p.kind { .Track => s.templates.tracks, .Strip => s.templates.strips, .Project => s.templates.projects }, template_name(p.text))
+}
+
+priv fn save_template(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = s.templates.panel.clone() else { return }
+    let name = template_name(p.text)
+    if name == "" || (p.kind != .Project && !s.buses().contains(p.bus)) { return }
+    if s.support == "" { s.message = "There is no folder for templates"; return }
+    // With the plugins as they are now.
+    if !ready(mut s) { return }
+    s.templates.panel = .None
+    let file = match p.kind {
+        .Track => project_of(s.session.track_template(p.bus))
+        .Strip => project_of(s.session.strip_template(p.bus))
+        .Project => project_template(project_file(s))
+    }
+    if !file.valid() {
+        log("error", "template.save", "status=$ERR_LIMIT $name")
+        notice(mut s, "$name was not saved", TOO_FAR)
+        return
+    }
+    let dir = s.template_dir(p.kind)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/$name.json", std.bytes.of_str(write_project(file)))?
+        log("info", "template.save", "status=0 $dir/$name.json")
+        s.message = match p.kind { .Track => "Saved the track template $name", .Strip => "Saved the strip settings $name", .Project => "Saved the project template $name" }
+    } catch { e => {
+        log("error", "template.save", "status=io $e $dir/$name.json")
+        notice(mut s, "$name was not saved", "Its file in ${home_text(s, dir)} could not be written.")
+    } }
+    find_templates(mut s)
+}
+
+priv fn show_templates(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.support == "" { return }
+    let dir = s.template_dir(.Project)
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => log("warn", "template.folder", "status=io $e $dir") }
+    Audio.app_reveal(std.bytes.of_str(dir))
+}
+
+// Using
+
+/// What a template's file holds, or why it cannot be used.
+priv fn read_template(s: State, kind: TemplateKind, name: str) -> Result<ProjectFile, str> needs { std.sys.Fs, std.sys.Stdio } {
+    if kind == .Project && !has_name(s.templates.projects, name) {
+        if built_in(name) is .Some((session, export)) {
+            let fresh = State.new()
+            fresh.session = session.clone()
+            fresh.export.settings = export.clone()
+            return .Ok(project_file(fresh))
+        }
+    }
+    let path = "${s.template_dir(kind)}/$name.json"
+    try { .Ok(read_project(std.sys.Fs.read_text(path)?)?) } catch {
+        std.sys.IoError { kind: why, .. } => { log("error", "template.load", "status=io $why $path"); .Err("Its file could not be read.") }
+        std.Malformed { .. } => { log("error", "template.load", "status=malformed $path"); .Err("Its file contradicts itself or is not text.") }
+        std.json.Bad { .. } => { log("error", "template.load", "status=json $path"); .Err("Its file is damaged.") }
+        Newer { version } => { log("error", "template.load", "status=newer version=$version $path"); .Err("It was saved by a newer CrimSound, in version $version of the format. This one reads up to version $PROJECT_VERSION.") }
+    }
+}
+
+/// Says why a template could not be used.
+priv fn tell_trouble(mut s: State, name: str) { if s.templates.trouble != "" { let why = s.templates.trouble.clone(); notice(mut s, "$name was not loaded", why) } }
+
+priv fn add_tracks_of(mut s: State, name: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.templates.trouble = ""
+    match read_template(s, .Track, name) {
+        .Ok(p) => put_template(mut s, session_of(p), name, false)
+        .Err(why) => s.templates.trouble = why.clone()
+    }
+}
+
+priv fn use_template(mut s: State, name: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.templates.trouble = ""
+    let .Some((kind, own)) = s.template_called(name) else { s.templates.trouble = "There is no template called $name."; return }
+    match read_template(s, kind, own) {
+        .Ok(p) => put_template(mut s, session_of(if kind == .Project { project_template(p) } else { p.clone() }), own, kind == .Project)
+        .Err(why) => s.templates.trouble = why.clone()
+    }
+}
+
+/// Puts a template's strips behind those of the song, or in the place of its tracks if it is a project and nothing has been
+/// done to the song.
+priv fn put_template(mut s: State, t: Session, name: str, whole: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !ready(mut s) { s.templates.trouble = "Stop recording first."; return }
+    let next = s.session.clone()
+    let added = match if whole { next.add_project(t) } else { next.add_template(t) } { .Ok(a) => a.clone(), .Err(why) => { s.templates.trouble = "$why."; return } }
+    if s.selected_track >= next.tracks.len() || added.tracks.contains(s.selected_track) { select_track(mut s, 0) }
+    s.arrange.beside.clear()
+    if s.focus < AUX_BUS { s.focus = s.selected_track }
+    put_session(mut s, next, if whole { "Use Template" } else { "New Track from Template" })
+    for bus in added.buses() { start_strip(mut s, bus) }
+    if added.groups.len() == 1 && !whole { select_group(mut s, added.groups[0]) } else if !added.tracks.is_empty() { select_track(mut s, added.tracks[0]) }
+    let n = added.tracks.len()
+    let lost = if added.lost > 0 { ", but there is no room for ${added.lost} more return(s)" } else { "" }
+    s.message = "Added ${if n == 1 { s.session.tracks[added.tracks[0]].name.clone() } else { "$n tracks" }} from $name$lost${silent_text(s, added.buses())}"
+}
+
+/// Starts the plugins of a strip that is new to the engine. One that is not installed keeps its slot, which says so.
+priv fn start_strip(mut s: State, bus: u64) needs { Audio, std.sys.Stdio } {
+    for ix in 0..s.strip(bus).inserts.len() {
+        let status = start_insert(bus, s.strip(bus).inserts[ix])
+        change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
+        mark_insert(mut s, bus, ix)
+    }
+    sync_whole_strip(s, Track { name: "" }, bus)
+    sync_autos(s, bus)
+}
+
+/// How many plugins of these strips did not start.
+priv fn silent_text(s: State, buses: Vec<u64>) -> str {
+    let n: u64 = 0
+    for bus in buses { for x in s.strip(bus).inserts { if x.status != 0 && x.status != PLUGIN_LOADING { n += 1 } } }
+    if n == 0 { "" } else { ". $n plugin(s) did not start" }
+}
+
+/// Gives a strip the rack and the plugins of saved settings. A plugin instrument stays, and so does what the strip listens to.
+priv fn load_strip(mut s: State, bus: u64, name: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.templates.trouble = ""
+    if !s.buses().contains(bus) { return }
+    if !s.takes_rack(bus) { s.templates.trouble = if s.engine.recording != 0 { "Stop recording first." } else { "${s.strip(bus).name} is frozen. Unfreeze it first." }; return }
+    let from = match read_template(s, .Strip, name) { .Ok(p) => session_of(p).tracks[0].clone(), .Err(why) => { s.templates.trouble = why.clone(); return } }
+    if !ready(mut s) { return }
+    for slot in 0..INSERTS {
+        if s.strip(bus).insert_in(slot).is_none() { continue }
+        Audio.plugin_remove(bus.to_u32(), slot.to_u32())
+        drop_insert(mut s, bus, slot)
+        drop_lanes(mut s, bus, slot)
+    }
+    let effects = [x.clone() for x in from.inserts if x.slot < INSERTS]
+    change_strip(mut s, bus) { mut t => { t.fx = from.fx; for x in effects { t.inserts.push(x.clone()) } } }
+    for ix in 0..s.strip(bus).inserts.len() {
+        if s.strip(bus).inserts[ix].slot == INSTRUMENT_SLOT { continue }
+        let status = start_insert(bus, s.strip(bus).inserts[ix])
+        change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
+        mark_insert(mut s, bus, ix)
+    }
+    sync_whole_strip(s, Track { name: "" }, bus)
+    sync_autos(s, bus)
+    s.message = "${s.strip(bus).name} has the strip settings $name${silent_text(s, [bus])}"
+}
+
+/// A new project from a template. If that cannot be read, the one that is open stays.
+pub fn start_from_template(mut s: State, name: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let p = match read_template(s, .Project, name) { .Ok(p) => project_template(p), .Err(why) => {
+        notice(mut s, "$name was not opened", "$why The project you had open is still open.")
+        return
+    } }
+    let _ = take_project(mut s, p, fresh_place(mut s))
+    settle_in(mut s, 0, "New project from $name")
+}

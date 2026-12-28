@@ -1,0 +1,98 @@
+/// The lane above the ruler: markers in its upper part, sections below.
+namespace daw
+
+/// Where the name being typed is, for the keyboard to go there.
+pub fn place_field_id() -> ui.Id { ui.key("root").child("panels").child("body").child("work").child("arrange").child("places").child("lane").child("place").child("name") }
+
+pub fn draw_places(s: State, mut v: ui.View<Msg>) {
+    v.row("places", ui.Box { h: .Fixed { pt: PLACES_H } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(8.0, 0.0) })
+        v.row("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 6.0, align: .Center, style: st }) { mut v =>
+            v.text_box("label", "Sections", .Fill, .Fixed { pt: 13.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left)))
+            small_chip(mut v, "marker", "+ Marker", false, LIT, 62.0, 18.0, .Do { act: .AddMarker })
+            tip(mut v, s.with_key("Add a marker at the playhead", .AddMarker))
+        }
+        draw_places_lane(s, mut v)
+    }
+}
+
+/// The names as a drag would leave them, for as long as it lasts.
+priv fn places_shown(s: State) -> (Vec<Marker>, Vec<Section>) {
+    let next = Session { tracks: [], auxes: [], master: Track { name: "" }, markers: s.session.markers.clone(), sections: s.session.sections.clone() }
+    match s.drag {
+        .Marker { from, to, moved: true, .. } => next.move_marker(from, to)
+        .SectionEdge { from, to, left, at, .. } => if next.section_at(from) is .Some(i) {
+            let x = next.sections[i].clone()
+            let _ = next.set_section(from, to, "")
+            let _ = next.set_section(if left { at } else { from }, if left { to } else { at }, x.name, x.color)
+            if next.section_at(if left { at } else { from }) is .Some(k) { next.sections[k].locked = x.locked }
+        }
+        _ => {}
+    }
+    (next.markers.clone(), next.sections.clone())
+}
+
+priv fn draw_places_lane(s: State, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true, ..filled(WELL) })
+    let (markers, sections) = places_shown(s)
+    let edge = s.arrange.lane_w + 8.0
+    v.stack("lane", ui.Box { h: .Fill, style: clip }) { mut v =>
+        fill(mut v, 0.0, 0.0, s.arrange.lane_w, MARKS_H, rgb(PANEL))
+        fill(mut v, 0.0, PLACES_H - 1.0, s.arrange.lane_w, 1.0, rgb(LINE))
+        if s.places.typed.is_none() && sections.is_empty() { write_at(mut v, "Drag over bars to name them, such as Verse 1", 8.0, MARKS_H + 3.0, 400.0, 10.0, rgb(FAINT)) }
+        if s.places.bars is .Some((from, to)) {
+            let left = std.f32.max(s.x_of(s.bar_start(from)), -8.0)
+            fill(mut v, left, MARKS_H, std.f32.min(s.x_of(s.bar_start(to)), edge) - left, PLACES_H - MARKS_H - 1.0, rgb(0xffffff).with_alpha(0.16), 3.0)
+        }
+        for x in sections {
+            // Bounded to just outside the view, as clips are, so that the name stays in sight.
+            let left = std.f32.max(s.x_of(s.bar_start(x.from)), -4.0)
+            let right = std.f32.min(s.x_of(s.bar_start(x.to)), edge)
+            if right <= left { continue }
+            let lit = s.places.bars == .Some((x.from, x.to))
+            // The colours to choose from are too bright for white letters.
+            let color = if x.color == 0 { rgb(x.shown_color()) } else { ui.Color.over_srgb(rgb(x.color), rgb(0x0a0b0d), 0.4) }
+            if lit { fill(mut v, left, MARKS_H, right - left - 1.0, PLACES_H - MARKS_H - 2.0, rgb(0xffffff), 3.5) }
+            let rim: f32 = if lit { 1.5 } else { 0.0 }
+            fill(mut v, left + rim, MARKS_H + rim, right - left - 1.0 - 2.0 * rim, PLACES_H - MARKS_H - 2.0 - 2.0 * rim, color, 3.0)
+            if right - left > 14.0 { write_at(mut v, if x.locked { "${x.name}, locked" } else { x.name.clone() }, left + 7.0, MARKS_H + 2.0, right - left - 10.0, 10.5, rgb(0xffffff)) }
+        }
+        for i in 0..markers.len() {
+            let m = markers[i]
+            let left = s.x_of(s.frames_of(m.at))
+            if left < -160.0 || left > s.arrange.lane_w { continue }
+            let next = if i + 1 < markers.len() { s.x_of(s.frames_of(markers[i + 1].at)) } else { edge + 200.0 }
+            let chosen = if s.drag is .Marker { to, moved: true, .. } { to == m.at } else { s.places.marker == .Some(m.at) }
+            let color = rgb(if chosen { 0xffffff } else { LIT })
+            fill(mut v, left, 1.0, 1.5, MARKS_H - 1.0, color)
+            for k in 0..4u64 { fill(mut v, left, 1.5 + 1.5 * k.to_f32(), 7.0 - 1.5 * k.to_f32(), 1.5, color) }
+            if next - left > 18.0 { write_at(mut v, m.name, left + 10.0, 1.0, std.f32.min(next - left - 12.0, 160.0), 9.5, if chosen { color } else { rgb(TEXT) }) }
+        }
+        if s.drag is .Section { from, to, at, copy, .. } && at is .Some(goal) && (goal < from || goal > to || copy) { fill(mut v, s.x_of(s.bar_start(goal)) - 1.5, MARKS_H - 2.0, 3.0, PLACES_H - MARKS_H + 2.0, rgb(AMBER), 1.0) }
+        fill(mut v, s.x_of(s.playhead), 0.0, 1.5, PLACES_H, rgb(CRIMSON))
+        v.col("hit", ui.Box { h: .Fill }) { mut v =>
+            v.rect("surface", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) })
+            v.on_input { move ev =>
+                if ev.kind is .Down { button, .. } && button == .Right && s.places_menu(ev.x, ev.y) is .Some(kind) { if right_click(ev, kind) is .Some(m) { return .Send(m) } }
+                if pointer_of(s, ev) is .Some(p) { .Send(.Places(.Lane { p })) } else { .Pass }
+            }
+        }
+        if s.places.typed is .Some(t) {
+            let at = if t.marker is .Some(tick) { s.frames_of(tick) } else { s.bar_start(t.from) }
+            let x = std.f32.clamp(s.x_of(at), 0.0, std.f32.max(s.arrange.lane_w - 160.0, 0.0))
+            let (top, h) = if t.marker.is_some() { (0.0f32, MARKS_H + 2.0) } else { (MARKS_H - 1.0, PLACES_H - MARKS_H) }
+            v.col("place", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: x, top } }) }) { mut v =>
+                let look = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Left), color: .Some(rgb(TEXT)), bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(CRIMSON)), radius: 3.0, pad: ui.Insets.xy(4.0, 0.0) })
+                v.field("name", if t.marker.is_some() { "Marker" } else { "Section" }, t.text, ui.FieldSpec { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: h }, style: look }) { move text => Msg.Places(.TypePlace { text }) }
+            }
+        }
+    }
+}
+
+/// The selected bars over all tracks, since an edit of them takes these along.
+pub fn draw_picked_bars(s: State, mut v: ui.View<Msg>) {
+    let .Some((from, to)) = s.places.bars else { return }
+    let left = std.f32.max(s.x_of(s.bar_start(from)), 0.0)
+    let right = std.f32.min(s.x_of(s.bar_start(to)), s.arrange.lane_w)
+    if right > left { fill(mut v, HEAD_W + left, 0.0, right - left, std.f32.min(s.all_lanes_h(), s.lanes_h()), rgb(0xffffff).with_alpha(0.07)) }
+}

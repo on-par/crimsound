@@ -1,0 +1,352 @@
+/// The lane above the ruler with the markers and the sections of the song: selecting, dragging and naming them, and the
+/// edits of whole bars on all tracks. Those are worked out in `packages/session/bars.blood`, and how the names go along in
+/// `sections.blood` beside it.
+namespace daw
+
+/// The upper part of the lane, with the markers.
+pub const MARKS_H: f32 = 15.0
+/// How near a section's edge is taken hold of, and how wide a marker's name counts as that.
+priv const EDGE_REACH: f32 = 6.0
+priv const MARK_GRAB: f32 = 64.0
+/// How many bars a double click on empty space names at most.
+priv const NAMED_BARS: u64 = 8
+/// While it plays, a marker passed this many milliseconds ago is not the one before.
+priv const JUST_PASSED_MS: u64 = 700
+
+/// `marker` is the one chosen, by its tick, and `bars` are those selected, the end exclusive.
+pub struct Places { typed: Option<PlaceTyped> = .None, marker: Option<u64> = .None, bars: Option<(u64, u64)> = .None }
+
+/// A name being typed, for a marker at a tick or for a section's bars.
+pub struct PlaceTyped { text: str, marker: Option<u64> = .None, from: u64 = 0, to: u64 = 0, color: u32 = 0 }
+
+/// The marker whose flag or name is under `x`, by its tick.
+priv fn State.marker_under(s: State, x: f32) -> Option<u64> {
+    let found: Option<u64> = .None
+    for m in s.session.markers { let left = s.x_of(s.frames_of(m.at)); if x >= left - 4.0 && x < left + MARK_GRAB { found = .Some(m.at) } }
+    found
+}
+
+/// The bar under `x`.
+priv fn State.bar_under(s: State, x: f32) -> u64 { s.session.bar_of(s.ticks_at(s.frame_at(x))) }
+
+/// The last bar line that something can be put at.
+priv fn State.last_bar(s: State) -> u64 { s.session.bar_of(s.ticks_at(s.last_place())) }
+
+/// "bar 5" or "bars 5 to 8", as they are counted on the ruler.
+pub fn bars_text(from: u64, to: u64) -> str { if to == from + 1 { "bar $to" } else { "bars ${from + 1} to $to" } }
+
+pub fn pick_bars(mut s: State, from: u64, to: u64) {
+    s.places.marker = .None
+    s.places.bars = if to > from { .Some((from, to)) } else { .None }
+}
+
+/// A click on a marker goes there, and on a section it selects its bars, which a double click loops. Dragging moves them,
+/// and with Option a copy of a section. Dragging over empty bars, or anywhere with Shift, selects those; a double click on
+/// empty space types a new name.
+pub fn places_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match p.kind {
+        .Down => { s.drag = .Nothing; if p.y < MARKS_H { marker_down(mut s, p) } else { section_down(mut s, p) } }
+        .Move => place_move(mut s, p)
+        .Up => place_up(mut s)
+    }
+}
+
+priv fn marker_down(mut s: State, p: Pointer) needs { Audio } {
+    s.places.bars = .None
+    s.places.marker = s.marker_under(p.x)
+    if s.places.marker is .Some(at) {
+        if p.clicks == 2 { type_marker(mut s, at); return }
+        s.drag = .Marker { from: at, to: at, from_x: p.x, moved: false }
+        seek(mut s, s.frames_of(at))
+    } else if p.clicks == 2 { type_marker(mut s, s.line_near(s.session.ticks_exact(s.frame_at(p.x)))) }
+}
+
+priv fn section_down(mut s: State, p: Pointer) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let bar = s.bar_under(p.x)
+    if s.session.section_at(bar) is .Some(ix) && !p.shift {
+        let x = s.session.sections[ix].clone()
+        pick_bars(mut s, x.from, x.to)
+        if p.clicks == 2 { update_transport(mut s, .LoopBars { from: x.from, to: x.to }); s.message = "Loop: ${x.name}"; return }
+        let (left, right) = (s.x_of(s.bar_start(x.from)), s.x_of(s.bar_start(x.to)))
+        let reach = std.f32.min(EDGE_REACH, (right - left) / 4.0)
+        if p.x < left + reach || p.x > right - reach { s.drag = .SectionEdge { from: x.from, to: x.to, left: p.x < left + reach, from_x: p.x, at: if p.x < left + reach { x.from } else { x.to } } }
+        else { s.drag = .Section { from: x.from, to: x.to, from_x: p.x, at: .None, copy: p.opt } }
+        s.message = "${x.name}: ${bars_text(x.from, x.to)}. Double-click to loop, drag to move, right-click for more"
+        return
+    }
+    pick_bars(mut s, 0, 0)
+    if p.clicks == 2 && !p.shift {
+        let end = bar + NAMED_BARS
+        for x in s.session.sections { if x.from > bar { end = std.num.min(end, x.from) } }
+        type_section(mut s, bar, end)
+        return
+    }
+    s.drag = .Bars { bar, from_x: p.x, names: !p.shift, moved: false }
+}
+
+priv fn place_move(mut s: State, p: Pointer) {
+    match s.drag {
+        .Marker { from, from_x, moved, .. } => {
+            if !moved && (p.x - from_x).abs() <= DRAG_START { return }
+            let by = s.session.ticks_exact(s.frame_at(p.x)) - s.session.ticks_exact(s.frame_at(from_x))
+            let to = std.num.min(s.line_near(std.f64.max(from.to_f64() + by, 0.0)), s.session.bar_tick(s.last_bar()))
+            s.drag = .Marker { from, to, from_x, moved: true }
+        }
+        .SectionEdge { from, to, left, from_x, at } => {
+            if at == (if left { from } else { to }) && (p.x - from_x).abs() <= DRAG_START { return }
+            let near = std.num.min(s.session.nearest_bar(s.session.ticks_exact(s.frame_at(p.x))), s.last_bar())
+            s.drag = .SectionEdge { from, to, left, from_x, at: if left { std.num.min(near, to - 1) } else { std.num.max(near, from + 1) } }
+        }
+        .Section { from, to, from_x, at, copy } => {
+            if at.is_none() && (p.x - from_x).abs() <= DRAG_START { return }
+            s.drag = .Section { from, to, from_x, at: .Some(s.drop_bar(p.x)), copy }
+        }
+        .Bars { bar, from_x, names, moved } => {
+            if !moved && (p.x - from_x).abs() <= DRAG_START { return }
+            let here = s.bar_under(p.x)
+            s.drag = .Bars { bar, from_x, names, moved: true }
+            pick_bars(mut s, std.num.min(bar, here), std.num.max(bar, here) + 1)
+        }
+        _ => {}
+    }
+}
+
+/// Where a section dragged to `x` would go: the nearest bar line that does not cut another section in two.
+priv fn State.drop_bar(s: State, x: f32) -> u64 {
+    let bar = std.num.min(s.session.nearest_bar(s.session.ticks_exact(s.frame_at(x))), s.last_bar())
+    for y in s.session.sections { if bar > y.from && bar < y.to { return if bar - y.from <= y.to - bar { y.from } else { y.to } } }
+    bar
+}
+
+priv fn place_up(mut s: State) needs { Audio, std.sys.Stdio } {
+    match std.mem.replace(mut s.drag, .Nothing) {
+        .Marker { from, to, moved, .. } => if moved && from != to {
+            s.session.move_marker(from, to)
+            s.places.marker = .Some(to)
+            s.history.label = "Move Marker"
+        }
+        .SectionEdge { from, to, left, at, .. } => {
+            let next = if left { (at, to) } else { (from, at) }
+            if next != (from, to) { size_section(mut s, from, to, next.0, next.1) }
+        }
+        .Section { from, to, at, copy, .. } => if at is .Some(goal) && (goal < from || goal > to || (copy && (goal == from || goal == to))) { place_bars(mut s, from, to, goal, !copy) }
+        .Bars { names, moved, .. } => if moved && s.places.bars is .Some((from, to)) {
+            if names { type_section(mut s, from, to) } else { s.message = "Selected ${bars_text(from, to)}. Right-click for what can be done with them" }
+        }
+        _ => {}
+    }
+}
+
+/// Gives a section other bars. What it grows over makes way.
+priv fn size_section(mut s: State, was_from: u64, was_to: u64, from: u64, to: u64) {
+    let .Some(ix) = s.session.section_at(was_from) else { return }
+    let x = s.session.sections[ix].clone()
+    let _ = s.session.set_section(was_from, was_to, "")
+    let _ = s.session.set_section(from, to, x.name, x.color)
+    if s.session.section_at(from) is .Some(k) { s.session.sections[k].locked = x.locked }
+    pick_bars(mut s, from, to)
+    s.history.label = "Resize Section"
+}
+
+// Names
+
+pub fn type_marker(mut s: State, at: u64) {
+    s.drag = .Nothing
+    s.places.marker = .Some(at)
+    let text = if s.session.marker_at(at) is .Some(i) { s.session.markers[i].name.clone() } else { "" }
+    s.places.typed = .Some(PlaceTyped { text, marker: .Some(at) })
+}
+
+/// Types what bars are called, which begins with the name they have if they are a section.
+pub fn type_section(mut s: State, from: u64, to: u64) {
+    s.drag = .Nothing
+    pick_bars(mut s, from, to)
+    let typed = PlaceTyped { text: "", from, to }
+    if s.session.section_at(from) is .Some(i) { let x = s.session.sections[i]; if x.from == from && x.to == to { typed.text = x.name.clone(); typed.color = x.color } }
+    s.places.typed = .Some(typed)
+}
+
+/// Takes the name typed, if it is to be kept. An empty one takes away what was there.
+pub fn end_place(mut s: State, keep: bool) {
+    let .Some(t) = std.mem.take(mut s.places.typed) else { return }
+    if !keep { return }
+    if t.marker is .Some(at) {
+        s.history.label = if place_name(t.text) == "" { "Delete Marker" } else if s.session.marker_at(at).is_some() { "Rename Marker" } else { "Add Marker" }
+        if !s.session.set_marker(at, t.text) { s.message = "$MAX_MARKERS markers is the limit" }
+        return
+    }
+    // With nothing typed over bars that were no section, those that reach into them stay.
+    let was = s.session.section_at(t.from)
+    let own = if was is .Some(i) { s.session.sections[i].from == t.from && s.session.sections[i].to == t.to } else { false }
+    if place_name(t.text) == "" && !own { return }
+    s.history.label = "Name Section"
+    if !s.session.set_section(t.from, t.to, t.text, t.color) { s.message = "$MAX_SECTIONS sections is the limit" }
+}
+
+/// Puts a marker at the playhead. Its name is typed at once, unless it plays: then the next one may be due.
+pub fn add_marker(mut s: State) {
+    let at = s.line_near(s.session.ticks_exact(s.engine.position))
+    if s.session.marker_at(at).is_none() {
+        let n: u64 = 1
+        while [m.name == "Marker $n" for m in s.session.markers].contains(true) { n += 1 }
+        if !s.session.set_marker(at, "Marker $n") { s.message = "$MAX_MARKERS markers is the limit"; return }
+        s.message = "Marker $n at ${s.bar_text(s.frames_of(at))}"
+    }
+    s.places.bars = .None
+    s.places.marker = .Some(at)
+    if s.engine.playing == 0 && s.engine.recording == 0 { type_marker(mut s, at) }
+}
+
+pub fn delete_marker(mut s: State, at: u64) { let _ = s.session.set_marker(at, ""); s.places.marker = .None }
+
+pub fn unname_section(mut s: State, from: u64) {
+    let .Some(ix) = s.session.section_at(from) else { return }
+    let x = s.session.sections[ix].clone()
+    let _ = s.session.set_section(x.from, x.to, "")
+    s.message = "${x.name} is no section any more. Its bars stay"
+}
+
+/// What Delete does while a marker or bars are selected. False if none are. Music goes only by the command for it.
+pub fn delete_place(mut s: State) -> bool {
+    if s.places.marker is .Some(at) {
+        if s.session.marker_at(at).is_none() { s.places.marker = .None; return false }
+        delete_marker(mut s, at)
+        s.history.label = "Delete Marker"
+        return true
+    }
+    let .Some((from, to)) = s.places.bars else { return false }
+    if s.session.section_at(from) is .Some(ix) && s.session.sections[ix].from == from && s.session.sections[ix].to == to {
+        unname_section(mut s, from)
+        s.places.bars = .None
+        s.history.label = "Remove Section Name"
+    } else { s.message = "Delete Bars in the Edit menu takes ${bars_text(from, to)} out of the song" }
+    true
+}
+
+/// Whether a message is a press on something else to select, after which Delete no longer means a marker or bars.
+pub fn msg_leaves_places(m: Msg) -> bool {
+    match m {
+        .Tracks(.Head { p, .. } | .GroupHead { p, .. }) | .Arrange(.Chords { p }) => p.kind == .Down
+        .SelectAllNotes => true
+        _ => if drag_over(m) is .Some(at) { at.1.kind == .Down && !match at.0 { .Places | .Ruler | .Loop => true, _ => false } } else { false }
+    }
+}
+
+// Going there
+
+/// Has the timeline show a frame, near its left edge if it was out of view.
+pub fn show_place(mut s: State, frame: u64) {
+    let x = s.x_of(frame)
+    if x < 0.0 || x > s.arrange.lane_w - 40.0 { s.arrange.view_start = frame; scroll_by(mut s, -40.0) }
+    s.arrange.follows = true
+}
+
+pub fn jump_marker(mut s: State, forward: bool) needs { Audio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before going to a marker"; return }
+    let here = s.engine.position
+    let passed = if s.engine.playing != 0 { JUST_PASSED_MS * SAMPLE_RATE.to_u64() / 1000 } else { 0 }
+    // A frame may be rounded down to just before its tick.
+    let tick = (s.session.ticks_exact(if forward { here } else { here.saturating_sub(passed) }) + 0.024).to_u64()
+    let found = if forward { s.session.marker_after(tick) } else { s.session.marker_before(tick) }
+    if forward && found.is_none() { s.message = "No marker behind the playhead"; return }
+    let at = found ?? 0
+    pick_bars(mut s, 0, 0)
+    if s.session.marker_at(at) is .Some(i) { s.places.marker = .Some(at); s.message = "${s.session.markers[i].name} at ${s.bar_text(s.frames_of(at))}" }
+    let frame = s.frames_of(at)
+    seek(mut s, frame)
+    show_place(mut s, frame)
+}
+
+// Whole bars, on all tracks
+
+/// An edit of whole bars: some before bar `at`, or those from `from` to `to`, copied or moved into room made at `at`.
+@derive(Copy)
+pub enum BarsEdit { Insert { at: u64, count: u64 }, Delete { from: u64, to: u64 }, Copy { from: u64, to: u64, at: u64, moves: bool } }
+
+priv fn changed_bars(mut s: Session, edit: BarsEdit) fails { BadEdit } {
+    match edit {
+        .Insert { at, count } => insert_bars(mut s, at, count, [])?
+        .Delete { from, to } => delete_bars(mut s, from, to, [])?
+        .Copy { from, to, at, moves } => copy_bars(mut s, from, to, at, true, moves, [])?
+    }
+}
+
+/// Puts what an edit made of the session in its place, or says why it cannot be done.
+priv fn edit_song(mut s: State, name: str, edit: BarsEdit) -> bool needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the bars"; return false }
+    let next = s.session.clone()
+    let why = try { changed_bars(mut next, edit)?; "" } catch { BadEdit { why } => why.clone() }
+    if why != "" { s.message = why; return false }
+    put_session(mut s, next, name)
+    true
+}
+
+/// Empty bars before bar `at`, which are selected then.
+pub fn insert_empty(mut s: State, at: u64, count: u64) needs { Audio, std.sys.Stdio } {
+    if !edit_song(mut s, "Insert Bars", .Insert { at, count }) { return }
+    pick_bars(mut s, at, at + count)
+    s.message = "Inserted ${bars_text(at, at + count)}"
+}
+
+pub fn take_bars(mut s: State, from: u64, to: u64) needs { Audio, std.sys.Stdio } {
+    if !edit_song(mut s, "Delete Bars", .Delete { from, to }) { return }
+    pick_bars(mut s, 0, 0)
+    s.message = "Deleted ${bars_text(from, to)}"
+}
+
+/// Copies bars into room made at bar `at`, or moves them there. They are selected where they are then.
+pub fn place_bars(mut s: State, from: u64, to: u64, at: u64, moves: bool) needs { Audio, std.sys.Stdio } {
+    if !edit_song(mut s, if moves { "Move Bars" } else { "Duplicate Bars" }, .Copy { from, to, at, moves }) { return }
+    let first = if moves && at > from { at - (to - from) } else { at }
+    pick_bars(mut s, first, first + to - from)
+    s.message = "${if moves { "Moved" } else { "Copied" }} ${bars_text(from, to)} to bar ${first + 1}"
+}
+
+// What the menus offer
+
+/// Where the command that inserts bars puts them, and how many: as many as are selected, before those, else one at the playhead.
+pub fn State.bars_to_insert(s: State) -> (u64, u64) { if s.places.bars is .Some((from, to)) { (from, to - from) } else { (s.session.nearest_bar(s.session.ticks_exact(s.engine.position)), 1) } }
+
+/// The rows for selected bars, whether they are a section or not.
+pub fn State.bars_rows(s: State, from: u64, to: u64) -> Vec<MenuRow> {
+    let off = s.engine.recording != 0
+    let count = to - from
+    let many = if count == 1 { "Bar" } else { "$count Bars" }
+    let own: Option<Section> = if s.session.section_at(from) is .Some(i) { .Some(s.session.sections[i].clone()) } else { .None }
+    if own is .Some(x) { if x.from != from || x.to != to { own = .None } }
+    let rows = [MenuRow { text: "Loop", picked: false, msg: .Transport(.LoopBars { from, to }), off }]
+    rows.push(MenuRow { text: if own.is_some() { "Rename Section" } else { "Name as Section" }, picked: false, msg: .Places(.NameBars { from, to }) })
+    if own is .Some(x) {
+        let now = if x.color == 0 { "Automatic" } else { "Other" }
+        for c in STRIP_COLORS { if c.rgb == x.color { now = c.name.clone() } }
+        rows.push(s.list_row("Color", now, .SectionColor { from }))
+        rows.push(MenuRow { text: "Remove Name", picked: false, msg: .Places(.DropSection { from }) })
+        rows.push(MenuRow { text: "Lock Against Compose", picked: x.locked, msg: .Places(.LockSection { from, on: !x.locked }) })
+    }
+    rows.push(MenuRow { text: "Duplicate $many", picked: false, msg: .Places(.DuplicateBars { from, to }), rule: true, off })
+    rows.push(MenuRow { text: if count == 1 { "Insert Empty Bar Before" } else { "Insert $count Empty Bars Before" }, picked: false, msg: .Places(.InsertBars { at: from, count }), off })
+    rows.push(MenuRow { text: "Delete $many", picked: false, msg: .Places(.DeleteBars { from, to }), rule: true, off })
+    rows
+}
+
+pub fn State.section_colors(s: State, from: u64) -> Vec<MenuRow> {
+    let .Some(ix) = s.session.section_at(from) else { return [] }
+    let x = s.session.sections[ix].clone()
+    let rows = [MenuRow { text: "Automatic", picked: x.color == 0, msg: .Places(.ColorSection { from, color: 0 }), swatch: .Some(Section { color: 0, ..x.clone() }.shown_color()) }]
+    for c in STRIP_COLORS { rows.push(MenuRow { text: c.name.clone(), picked: x.color == c.rgb, msg: .Places(.ColorSection { from, color: c.rgb }), swatch: .Some(c.rgb), rule: rows.len() == 1 }) }
+    rows
+}
+
+pub fn State.marker_menu_rows(s: State, at: u64) -> Vec<MenuRow> {
+    [MenuRow { text: "Go There", picked: false, msg: .Transport(.Seek { frame: s.frames_of(at) }), off: s.engine.recording != 0 }, MenuRow { text: "Rename Marker", picked: false, msg: .Places(.RenameMarker { at }) }, MenuRow { text: "Delete Marker", picked: false, msg: .Places(.DropMarker { at }), rule: true }]
+}
+
+/// What a right click at a place in the lane opens, or nothing where nothing is.
+pub fn State.places_menu(s: State, x: f32, y: f32) -> Option<MenuKind> {
+    if y < MARKS_H { return if s.marker_under(x) is .Some(at) { .Some(.Marker { at }) } else { .None } }
+    let bar = s.bar_under(x)
+    // Bars selected by hand come before the section they are in.
+    if s.places.bars is .Some((from, to)) { if bar >= from && bar < to { return .Some(.Bars { from, to }) } }
+    if s.session.section_at(bar) is .Some(i) { return .Some(.Bars { from: s.session.sections[i].from, to: s.session.sections[i].to }) }
+    .Some(.Bars { from: bar, to: bar + 1 })
+}

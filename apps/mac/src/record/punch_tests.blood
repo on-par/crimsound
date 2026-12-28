@@ -1,0 +1,215 @@
+/// Punching in and out, as far as it goes without an input: where a take begins and ends, and what is kept of it.
+namespace daw
+
+/// Bars of 96000 frames, and the punch from bar 3 to 5: its two bars are 192000 to 384000.
+priv fn with_punch() -> State {
+    let s = State.new()
+    s.session.bpm = 120.0
+    s.session.punch_on = true
+    s.session.punch_from = 2
+    s.session.punch_to = 4
+    s
+}
+
+/// A take as the engine leaves it, on its way to be placed.
+priv fn took(mut s: State, start: u64, frames: u64) -> EngineClip {
+    let (_, punch) = s.take_plan()
+    s.record.punch = punch
+    s.engine.rec_start = start
+    s.engine.rec_frames = frames
+    s.session.sources.push(Source { file: "take-${s.session.sources.len() + 1}.wav", frames })
+    fill_loaded(mut s)
+    EngineClip { id: 0, start, frames }
+}
+
+test "a take from bar 1 with a punch from bar 3 to 5 is a clip there, and the audio before it can be dragged out" {
+    provide { std.sys.Host, Audio } {
+        let s = with_punch()
+        let got = took(mut s, 0, 500000)
+        assert place_take(mut s, 0, 0, got, 0, 0) == .Some((0, 1))
+        assert s.session.clips.len() == 1
+        let c = s.session.clips[0].clone()
+        assert c.start == 192000 && c.end() == 384000
+        // Frame 192000 of the file is what was played at frame 192000 of the timeline.
+        let heard = clip_pieces(c)
+        assert heard.len() == 1 && heard[0].start == 192000 && heard[0].src == 192000 && heard[0].end == 384000
+        c.trim_start(48000)
+        let longer = clip_pieces(c)
+        assert c.start == 48000 && longer[0].start == 48000 && longer[0].src == 48000 && longer[0].end == 384000
+        c.trim_end(480000)
+        assert c.end() == 480000
+    }
+}
+
+test "a take punched over a clip becomes a take of it, crossfaded at both ends" {
+    provide { std.sys.Host, Audio } {
+        let s = with_punch()
+        s.session.sources.push(Source { file: "old.wav", frames: 960000 })
+        s.session.clips.push(Clip.of(0, 0, 0, 0, 960000))
+        let got = took(mut s, 96000, 400000)
+        assert place_take(mut s, 0, 1, got, 0, 0) == .Some((0, 1))
+        assert s.session.clips.len() == 1 && s.session.clips[0].takes.len() == 2
+        assert s.session.clips[0].start == 0 && s.session.clips[0].frames == 960000 && s.session.tracks[0].show_takes
+        let p = clip_pieces(s.session.clips[0])
+        assert p.len() == 3 && p[0].source == 0 && p[1].source == 1 && p[2].source == 0
+        // Each crossfade lies around the edge of the punch, and the new take is where it was played.
+        assert p[1].start == 192000 - COMP_FADE / 2 && p[0].end == 192000 + COMP_FADE / 2
+        assert p[1].end == 384000 + COMP_FADE / 2 && p[2].start == 384000 - COMP_FADE / 2
+        assert p[1].src == p[1].start - 96000 && p[2].src == p[2].start
+        // What was played before the punch can be chosen too.
+        s.session.clips[0].choose(100000, 192000, 1)
+        let more = clip_pieces(s.session.clips[0])
+        assert more[1].source == 1 && more[1].src == more[1].start - 96000 && more[1].start <= 100000
+    }
+}
+
+test "in a loop every round keeps its part of the punch" {
+    provide { std.sys.Host, Audio } {
+        let s = with_punch()
+        // The loop has bars 2 to 6, and the take goes round it twice and stops before the punch.
+        let (from, to) = (96000u64, 576000u64)
+        s.session.loop_from = 1
+        s.session.loop_to = 6
+        assert s.punch_fits_loop()
+        let got = took(mut s, 96000, 480000 * 2 + 50000)
+        assert place_take(mut s, 0, 0, got, from, to) == .Some((0, 2))
+        let c = s.session.clips[0].clone()
+        assert c.start == 192000 && c.end() == 384000 && c.takes.len() == 2
+        assert clip_pieces(c)[0].src == 480000 + 96000
+        s.session.loop_to = 3
+        assert !s.punch_fits_loop()
+    }
+}
+
+test "pre-roll begins before the punch or the playhead, and post-roll ends the take" {
+    let s = with_punch()
+    s.engine.position = 48000
+    assert s.take_plan() == (48000, .Some(Punch { from: 192000, to: 384000, stop: 384000 }))
+    s.engine.position = 700000
+    assert s.take_plan().0 == 192000
+    s.session.preroll = 1
+    s.session.postroll = 2
+    assert s.take_plan() == (96000, .Some(Punch { from: 192000, to: 384000, stop: 576000 }))
+    s.session.preroll = 4
+    assert s.take_plan().0 == 0
+    // While it plays already, it goes on from where it is.
+    s.engine.playing = 1
+    s.engine.position = 150000
+    assert s.take_plan().0 == 150000
+    s.engine.playing = 0
+    s.session.punch_on = false
+    s.session.preroll = 1
+    assert s.take_plan() == (54000, .Some(Punch { from: 150000 }))
+    s.session.preroll = 0
+    assert s.take_plan() == (150000, .None)
+}
+
+test "a take ends by itself after the post-roll, but not in a loop, and keeps nothing before the punch" {
+    let s = with_punch()
+    let (_, punch) = s.take_plan()
+    s.record.punch = punch
+    s.engine.recording = 1
+    s.engine.position = 383999
+    assert !s.punch_over()
+    s.engine.position = 384000
+    assert s.punch_over()
+    s.engine.cycle_to = 576000
+    assert !s.punch_over()
+    s.engine.cycle_to = 0
+    s.engine.rec_frames = 192000
+    assert s.stopped_early()
+    s.engine.rec_frames = 193000
+    assert !s.stopped_early()
+}
+
+test "a take with pre-roll keeps what comes from the playhead on" {
+    provide { std.sys.Host, Audio } {
+        let s = State.new()
+        s.session.bpm = 120.0
+        s.session.preroll = 1
+        s.engine.position = 192000
+        let got = took(mut s, 96000, 300000)
+        assert place_take(mut s, 0, 0, got, 0, 0) == .Some((0, 1))
+        assert s.session.clips[0].start == 192000 && s.session.clips[0].end() == 396000
+        s.session.clips[0].trim_start(0)
+        assert s.session.clips[0].start == 96000
+    }
+}
+
+/// Plays quarter notes, one per beat from the beginning, for 24 beats.
+priv fn play_beats(mut s: State) {
+    s.record.take_notes = [TakeNote { start: k * 24000, end: k * 24000 + 12000, pitch: 40 + k.to_u32(), velocity: 90 } for k in 0..24u64]
+}
+
+test "notes are kept inside the punch, and those before it can be dragged out" {
+    provide { std.sys.Host, Audio } {
+        let s = with_punch()
+        let got = took(mut s, 0, 500000)
+        play_beats(mut s)
+        // One is pressed a little early and held into the punch.
+        s.record.take_notes[7] = TakeNote { start: 191000, end: 200000, pitch: 99, velocity: 90 }
+        finish_midi_take(mut s, 2, got)
+        let c = s.session.midi_clips[0].clone()
+        assert c.start == 2 * BAR_TICKS && c.len == 2 * BAR_TICKS && s.session.midi_clips.len() == 1
+        let heard = c.sounds()
+        assert heard.len() == 9 && heard[0].start == 2 * BAR_TICKS && heard[8].start == 4 * BAR_TICKS - PPQ
+        c.trim_start(BAR_TICKS)
+        assert c.sounds().len() == 13 && c.sounds()[0].start == BAR_TICKS && c.sounds()[0].pitch == 44
+    }
+}
+
+test "notes punched over a clip are a take of it, and the rest of it stays" {
+    provide { std.sys.Host, Audio } {
+        let s = with_punch()
+        s.session.midi_clips.push(MidiClip { track: 2, start: 0, len: 8 * BAR_TICKS, notes: [Note { start: k * BAR_TICKS, len: PPQ, pitch: 30, velocity: 100 } for k in 0..8u64] })
+        s.session.midi_clips[0].tidy()
+        let got = took(mut s, 0, 500000)
+        play_beats(mut s)
+        finish_midi_take(mut s, 2, got)
+        let c = s.session.midi_clips[0].clone()
+        assert s.session.midi_clips.len() == 1 && c.take_count() == 2 && c.take == 1 && c.len == 8 * BAR_TICKS
+        // Two of the old notes have made way for eight.
+        assert c.notes.len() == 6 + 8
+        c.choose_take(0)
+        assert c.notes.len() == 8
+    }
+}
+
+test "the punch strip sets the punch and leaves the loop alone" {
+    let s = with_punch()
+    let x = s.x_of(s.bar_start(4))
+    let _ = punch_pointer(mut s, Pointer { kind: .Down, x, y: 5.0 })
+    assert punch_pointer(mut s, Pointer { kind: .Move, x: x + 96.0, y: 5.0 }) == .Some((2, 5))
+    assert s.punch_held() == .Some(.Right) && s.loop_held().is_none() && s.pointer_shape() == 3
+    assert punch_pointer(mut s, Pointer { kind: .Up, x: x + 96.0, y: 50.0 }).is_none()
+    assert s.punch_held().is_none() && (s.session.loop_from, s.session.loop_to) == (0, 4)
+}
+
+test "a project keeps its punch, undo leaves it alone, and a remote control is told" {
+    let s = with_punch()
+    let was = session_text(s)
+    s.session.postroll = 2
+    let p = project_of(s.session)
+    assert p.version == PUNCH_VERSION && p.valid()
+    let back = session_of(p)
+    assert back.punch_on && back.punch_from == 2 && back.punch_to == 4 && back.postroll == 2
+    p.punch_to = 2
+    assert !p.valid()
+    let r = remote_state(s)
+    assert r.punch_on && r.punch_from == 2 && r.punch_to == 4
+    s.session.punch_on = false
+    assert session_text(s) == was
+}
+
+test "the punch and its pre-roll are in bars of the song's signatures" {
+    let s = with_punch()
+    // Two bars of 4/4, then 3/4 with bars of 72000 frames.
+    s.session.signatures = [SignatureMark { bar: 2, beats: 3, unit: 4 }]
+    s.session.preroll = 1
+    s.session.postroll = 1
+    assert s.take_plan() == (96000, .Some(Punch { from: 192000, to: 336000, stop: 408000 }))
+    s.session.punch_on = false
+    // From beat 2 of bar 4 to beat 2 of bar 3.
+    s.engine.position = 288000
+    assert s.take_plan() == (216000, .Some(Punch { from: 288000 }))
+}

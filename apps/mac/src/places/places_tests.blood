@@ -1,0 +1,191 @@
+/// The lane with the markers and sections, by what the pointer and the commands do.
+namespace daw
+
+priv extern service PlacesBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// The middles of the lane's two parts, and a bar's width.
+priv const ON_MARKS: f32 = 6.0
+priv const ON_SECTIONS: f32 = 24.0
+priv const WIDE: f32 = 96.0
+
+/// Bars of 96 points at 120 bpm, with an intro, a verse and a chorus of two bars each, and audio with takes, a clip that
+/// loops, automation, a change of tempo and a glide, a chord and a marker over them.
+priv fn placed_song() -> State {
+    let s = State.new()
+    s.session.bpm = 120.0
+    s.session.sources = [Source { file: "a.wav", frames: 48000 * 60 }, Source { file: "b.wav", frames: 48000 * 60 }]
+    assert s.session.set_tempo(8 * BAR_TICKS, 90.0) && s.session.set_tempo(10 * BAR_TICKS, 140.0)
+    s.session.set_ramp(10 * BAR_TICKS, true)
+    let (from, to) = (s.frames_of(BAR_TICKS), s.frames_of(5 * BAR_TICKS))
+    s.session.clips = [Clip { track: 0, start: from, frames: to - from, takes: [Take { source: 0, src: 0, frames: to - from, at: 0 }, Take { source: 1, src: 100, frames: to - from, at: 0 }], comp: [Seg { from: 0, take: 0 }, Seg { from: 96000, take: 1 }] }]
+    s.session.midi_clips = [MidiClip { track: 2, start: 0, len: 6 * BAR_TICKS, loop_len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }] }]
+    s.session.tracks[2].autos = [AutoLane { target: Target.fx(AMP_GAIN_IX), name: "Amp Gain", points: [AutoPoint { at: BAR_TICKS, value: 0.2 }, AutoPoint { at: 5 * BAR_TICKS, value: 0.8 }] }]
+    s.session.set_chord(2 * BAR_TICKS, "F")
+    assert s.session.set_section(0, 2, "Intro") && s.session.set_section(2, 4, "Verse 1") && s.session.set_section(4, 6, "Chorus 1")
+    assert s.session.set_marker(3 * BAR_TICKS, "Breath")
+    s.arrange.snap = .Bar
+    fill_loaded(mut s)
+    forget_history(mut s)
+    s
+}
+
+priv fn places_said(s: State) -> str { std.text.join(["${x.name} ${x.from}-${x.to}" for x in s.session.sections], ", ") }
+
+priv fn press_place(mut s: State, kind: PointerKind, x: f32, y: f32, clicks: u32 = 1, shift: bool = false, opt: bool = false) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Places(.Lane { p: Pointer { kind, x, y, clicks, shift, opt } }))
+}
+
+/// Presses, moves and lets go.
+priv fn drag_place(mut s: State, y: f32, from: f32, to: f32, shift: bool = false, opt: bool = false) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    press_place(mut s, .Down, from, y, 1, shift, opt)
+    press_place(mut s, .Move, to, y)
+    press_place(mut s, .Up, to, y)
+}
+
+priv fn click_place(mut s: State, y: f32, x: f32, clicks: u32 = 1) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    press_place(mut s, .Down, x, y, clicks)
+    press_place(mut s, .Up, x, y)
+}
+
+test "each edit of whole bars is one step, and undo gives back the same session" {
+    provide { std.sys.Host, Audio, PlacesBench } {
+        assert PlacesBench.prepare(engine_sizes()) == 0
+        let edits: Vec<(PlacesMsg, str, str)> = [
+            (.InsertBars { at: 3, count: 2 }, "Insert Bars", "Intro 0-2, Verse 1 2-6, Chorus 1 6-8")
+            (.DeleteBars { from: 1, to: 3 }, "Delete Bars", "Intro 0-1, Verse 1 1-2, Chorus 1 2-4")
+            (.DuplicateBars { from: 2, to: 4 }, "Duplicate Bars", "Intro 0-2, Verse 1 2-4, Verse 2 4-6, Chorus 1 6-8")
+        ]
+        for (m, name, told) in edits {
+            let s = placed_song()
+            let was = session_text(s)
+            update(mut s, .Places(m.clone()))
+            assert places_said(s) == told && s.history.undo_names.len() == 1 && s.history.undo_names[0] == name
+            assert project_of(s.session).valid()
+            let after = session_text(s)
+            update(mut s, .Undo)
+            assert session_text(s) == was
+            update(mut s, .Redo)
+            assert session_text(s) == after
+        }
+        // The verse goes before the intro, and with Option a copy of it.
+        let s = placed_song()
+        let was = session_text(s)
+        drag_place(mut s, ON_SECTIONS, 3.0 * WIDE, 0.1 * WIDE)
+        assert places_said(s) == "Verse 1 0-2, Intro 2-4, Chorus 1 4-6" && s.history.undo_names.len() == 1 && s.history.undo_names[0] == "Move Bars"
+        assert s.session.markers[0].at == BAR_TICKS && s.places.bars == .Some((0, 2))
+        update(mut s, .Undo)
+        assert session_text(s) == was
+        drag_place(mut s, ON_SECTIONS, 3.0 * WIDE, 6.1 * WIDE, false, true)
+        assert places_said(s) == "Intro 0-2, Verse 1 2-4, Chorus 1 4-6, Verse 2 6-8" && s.places.bars == .Some((6, 8))
+        update(mut s, .Undo)
+        assert session_text(s) == was
+    }
+}
+
+test "a click on a section selects its bars, a double click loops them, and its edges can be dragged" {
+    provide { std.sys.Host, Audio, PlacesBench } {
+        assert PlacesBench.prepare(engine_sizes()) == 0
+        let s = placed_song()
+        assert !s.applies(.DeleteBars) && s.applies(.InsertBars)
+        click_place(mut s, ON_SECTIONS, 5.0 * WIDE)
+        assert s.places.bars == .Some((4, 6)) && s.applies(.DeleteBars) && s.history.undo.is_empty()
+        click_place(mut s, ON_SECTIONS, 5.0 * WIDE, 2)
+        assert s.session.loop_on && s.session.loop_from == 4 && s.session.loop_to == 6
+        // A little way is no drag. The edge between two sections belongs to the one it is pressed in.
+        drag_place(mut s, ON_SECTIONS, 5.0 * WIDE, 5.0 * WIDE + 2.0)
+        drag_place(mut s, ON_SECTIONS, 4.0 * WIDE + 2.0, 3.0 * WIDE)
+        assert places_said(s) == "Intro 0-2, Verse 1 2-3, Chorus 1 3-6" && s.places.bars == .Some((3, 6))
+        drag_place(mut s, ON_SECTIONS, 6.0 * WIDE - 2.0, 8.0 * WIDE)
+        assert places_said(s) == "Intro 0-2, Verse 1 2-3, Chorus 1 3-8"
+        // Never less than a bar.
+        drag_place(mut s, ON_SECTIONS, 2.0 * WIDE - 2.0, -200.0)
+        assert places_said(s) == "Intro 0-1, Verse 1 2-3, Chorus 1 3-8" && s.history.undo_names.len() == 3
+        // Delete takes the name, not the music.
+        let clips = s.session.midi_clips.len()
+        click_place(mut s, ON_SECTIONS, 2.5 * WIDE)
+        update(mut s, .Delete)
+        assert places_said(s) == "Intro 0-1, Chorus 1 3-8" && s.session.midi_clips.len() == clips && s.session.clips.len() == 1
+        update(mut s, .Undo)
+        assert places_said(s) == "Intro 0-1, Verse 1 2-3, Chorus 1 3-8"
+    }
+}
+
+test "bars dragged over get the name that is typed, and Escape leaves them without" {
+    provide { std.sys.Host, Audio, PlacesBench } {
+        assert PlacesBench.prepare(engine_sizes()) == 0
+        let s = placed_song()
+        drag_place(mut s, ON_SECTIONS, 6.5 * WIDE, 8.5 * WIDE)
+        assert s.places.bars == .Some((6, 9)) && s.places.typed.is_some()
+        update(mut s, .Places(.TypePlace { text: "Outro" }))
+        update(mut s, .Places(.EndPlace { keep: false }))
+        assert s.session.sections.len() == 3 && s.history.undo.is_empty() && s.places.bars == .Some((6, 9))
+        update(mut s, .Do { act: .NameBars })
+        update(mut s, .Places(.TypePlace { text: " Outro " }))
+        // Anything else that is done keeps what was typed.
+        update(mut s, .Transport(.ToggleMetronome))
+        assert s.places.typed.is_none() && places_said(s) == "Intro 0-2, Verse 1 2-4, Chorus 1 4-6, Outro 6-9" && s.history.undo_names[0] == "Name Section"
+        // With Shift bars are only selected, over a section too, and a name there keeps what sticks out.
+        drag_place(mut s, ON_SECTIONS, 3.5 * WIDE, 4.5 * WIDE, true)
+        assert s.places.bars == .Some((3, 5)) && s.places.typed.is_none()
+        update(mut s, .Do { act: .NameBars })
+        update(mut s, .Places(.EndPlace { keep: true }))
+        assert places_said(s) == "Intro 0-2, Verse 1 2-4, Chorus 1 4-6, Outro 6-9"
+        // A double click names what is free from there on, and a press elsewhere lets go of the bars.
+        click_place(mut s, ON_SECTIONS, 9.6 * WIDE, 2)
+        assert s.places.typed.is_some() && s.places.bars is .Some((9, _))
+        update(mut s, .Places(.EndPlace { keep: false }))
+        update(mut s, .Arrange(.Lane { track: 0, p: Pointer { kind: .Down, x: 9.6 * WIDE, y: 20.0 } }))
+        assert s.places.bars.is_none()
+    }
+}
+
+test "markers are added at the playhead, named, dragged, gone to and deleted" {
+    provide { std.sys.Host, Audio, PlacesBench } {
+        assert PlacesBench.prepare(engine_sizes()) == 0
+        let s = placed_song()
+        Audio.seek(s.bar_start(5))
+        update(mut s, .Tick)
+        update(mut s, .Do { act: .AddMarker })
+        assert s.session.markers.len() == 2 && s.session.markers[1].name == "Marker 1" && s.session.markers[1].at == 5 * BAR_TICKS && s.places.typed.is_some()
+        update(mut s, .Places(.TypePlace { text: "Lift" }))
+        update(mut s, .Places(.EndPlace { keep: true }))
+        assert s.session.markers[1].name == "Lift" && [n.clone() for n in s.history.undo_names] == ["Add Marker", "Rename Marker"]
+        drag_place(mut s, ON_MARKS, 5.0 * WIDE + 2.0, 1.1 * WIDE)
+        assert [m.at for m in s.session.markers] == [BAR_TICKS, 3 * BAR_TICKS] && s.places.marker == .Some(BAR_TICKS)
+        // From one to the next, and past the first to the beginning.
+        Audio.seek(0)
+        update(mut s, .Tick)
+        for (act, bar) in [(Act.NextMarker, 1u64), (.NextMarker, 3), (.NextMarker, 3), (.LastMarker, 1), (.LastMarker, 0)] {
+            update(mut s, .Do { act })
+            update(mut s, .Tick)
+            assert s.engine.position == s.bar_start(bar)
+        }
+        click_place(mut s, ON_MARKS, WIDE + 2.0)
+        assert s.engine.position == s.bar_start(1)
+        update(mut s, .Delete)
+        assert s.session.markers.len() == 1 && s.session.markers[0].name == "Breath"
+        // Typing nothing over a name takes the marker away.
+        click_place(mut s, ON_MARKS, 3.0 * WIDE + 2.0, 2)
+        update(mut s, .Places(.TypePlace { text: " " }))
+        update(mut s, .Places(.EndPlace { keep: true }))
+        assert s.session.markers.is_empty()
+        update(mut s, .Undo)
+        update(mut s, .Undo)
+        assert [m.name.clone() for m in s.session.markers] == ["Lift", "Breath"]
+    }
+}
+
+test "the menus of the lane offer what is under the pointer" {
+    let s = placed_song()
+    assert s.places_menu(3.0 * WIDE + 2.0, ON_MARKS) == .Some(.Marker { at: 3 * BAR_TICKS }) && s.places_menu(WIDE, ON_MARKS).is_none()
+    assert s.places_menu(3.0 * WIDE, ON_SECTIONS) == .Some(.Bars { from: 2, to: 4 }) && s.places_menu(7.5 * WIDE, ON_SECTIONS) == .Some(.Bars { from: 7, to: 8 })
+    pick_bars(mut s, 3, 8)
+    assert s.places_menu(3.5 * WIDE, ON_SECTIONS) == .Some(.Bars { from: 3, to: 8 })
+    assert [r.text.clone() for r in s.bars_rows(2, 4)] == ["Loop", "Rename Section", "Color", "Remove Name", "Lock Against Compose", "Duplicate 2 Bars", "Insert 2 Empty Bars Before", "Delete 2 Bars"]
+    assert [r.text.clone() for r in s.bars_rows(7, 8)] == ["Loop", "Name as Section", "Duplicate Bar", "Insert Empty Bar Before", "Delete Bar"]
+    assert s.section_colors(2)[0].picked && s.section_colors(2).len() == 17 && s.section_colors(9).is_empty()
+    s.engine.recording = 1
+    assert s.bars_rows(7, 8)[4].off && !s.applies(.InsertBars)
+}

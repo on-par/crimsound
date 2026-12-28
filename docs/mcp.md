@@ -63,19 +63,19 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 
 | Tool | |
 |---|---|
-| `get_project` | Tempo, time signature, key, chord track, loop, transport, and every track with its sound, level, effects and bars. No notes |
+| `get_project` | Tempo, time signature, key, chord track, sections, markers, loop, transport, and every track with its sound, level, effects and bars. No notes |
 | `get_notes` | A MIDI track's notes in a range of bars, beats and pitches, and the chords they make |
 | `describe` | What a part is like, without its notes: how many, how high and loud, its rhythm, key, chords or drums, and which bars repeat |
 | `get_clips` | The clips of a track or of all, by number: place, length, and an audio clip's name, gain, fades and warp |
 | `get_automation` | A track's lanes and their points, in the units `write_automation` takes |
 | `analyze` | What some bars sound like, in numbers and words: see [below](#what-analyze-tells) |
 | `rough_mix` | Levels, places, EQ, low cuts and sends for the whole song by the role of each track, checked by listening, and with `master_lufs` the limiter driven to a loudness. It leaves faders alone that somebody has moved since the last one: see [Mixing](compose.md#mixing). Answers when it is done, which may take a minute |
-| `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo, time signature, key and chords |
+| `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo, time signature, key, chords, sections and markers |
 | `edit_notes` | Changes some notes and leaves the rest: chosen by bars, beats, pitch, voice or drum, and then transposed, shifted, quantized, humanized, made louder or longer, muted, deleted, or with new ones beside them |
 | `edit_clips` | Moves, copies, splits, trims, repeats, mutes and deletes clips, and sets an audio clip's gain and fades |
-| `edit_bars` | Copies, moves, inserts and deletes whole bars, on all tracks or some |
+| `edit_bars` | Copies, moves, inserts and deletes whole bars, on all tracks or some. On all, sections and markers go along, and a copied section gets the next number |
 | `edit_tracks` | Adds, renames, moves, removes, colours and groups tracks, and adds a return |
-| `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, [how they are played](compose.md#how-a-part-is-played), tempo, time signature, key and chord track, transitions, tracks to remove |
+| `write_music` | A plan, the same as Compose's: parts with notes, chords or drums, [how they are played](compose.md#how-a-part-is-played), tempo, time signature, key and chord track, sections, transitions, tracks to remove. A part can go into a section by its name |
 | `set_chords` | The key of the song, and chords on its chord track. Parts that [follow the chords](compose.md#key-and-chords) play the new ones at once |
 | `set_mixer` | Level, pan, mute, solo |
 | `list_settings`, `set_setting` | Effects, what a compressor or a gate listens to, sends, the built-in instrument, a kit's drums, the master's limiter |
@@ -92,7 +92,7 @@ Of a clip that repeats, a change of only some rounds writes it out as plain note
 
 All that one connection changes is a single step of undo called "AI Edit", until the program calls `begin_step`, a minute passes without a change, or you change something yourself.
 
-A call is refused, with the reason in words, while you record, while CrimSound exports, listens to the mix or asks you something, and for changes also while automation is being recorded. Looking is always possible. So is a change to a track that the person has locked: `get_project` says which are, and gives their brief and rules for the song.
+A call is refused, with the reason in words, while you record, while CrimSound exports, listens to the mix or asks you something, and for changes also while automation is being recorded. Looking is always possible. So is a change to a track, or in the bars of a section, that the person has locked: `get_project` says which are, and gives their brief and rules for the song.
 
 ## What `analyze` tells
 

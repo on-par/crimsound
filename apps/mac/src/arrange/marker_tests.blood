@@ -1,0 +1,146 @@
+namespace daw
+
+/// The project's `audio` folder with a file of `samples`, and a clip of all of it at the song's beginning, at 120 BPM.
+priv fn with_file(name: str, samples: Vec<f32>) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = "build/$name"
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all("$dir/audio")?
+    let b = std.bytes.Bytes.with_capacity(44 + samples.len() * 2)
+    b.push_str("RIFF")
+    word(mut b, 36 + samples.len() * 2, 4)
+    b.push_str("WAVEfmt ")
+    for (x, n) in [(16u64, 4u64), (1, 2), (1, 2), (48000, 4), (96000, 4), (2, 2), (16, 2)] { word(mut b, x, n) }
+    b.push_str("data")
+    word(mut b, samples.len() * 2, 4)
+    for x in samples { word(mut b, ((x * 32000.0).to_i64() + 65536).to_u64() & 65535, 2) }
+    std.sys.Fs.write_atomic("$dir/audio/played.wav", b.view_of())?
+    let s = State.new()
+    s.project.dir = dir.clone()
+    s.project.untitled = false
+    let got = EngineClip {}
+    assert Audio.source_load(std.bytes.of_str("$dir/audio/played.wav"), mut got) == 0
+    let source = add_source(mut s, "played.wav", got)
+    s.session.bpm = 120.0
+    s.session.clips.push(Clip.of(0, 0, source, 0, got.frames))
+    s.arrange.selected = .Some(.Audio { ix: 0 })
+    s
+}
+
+priv fn work_out(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let rounds: u64 = 0
+    while s.shapes_wait() && rounds < 4000 {
+        poll_shapes(mut s)
+        std.time.sleep(std.time.millis(2))
+        rounds += 1
+    }
+    assert !s.shapes_wait() && s.loaded[s.session.clips[0].takes[0].source].id >= 0
+}
+
+/// The loudest of every 8 samples of what the clip plays.
+priv fn outline_of(s: State) -> Vec<f32> needs { Audio } {
+    let source = s.session.clips[0].takes[0].source
+    let n = s.session.sources[source].frames / 8
+    let out = Vec.filled<f32>(n, 0.0)
+    assert Audio.source_outline(s.loaded[source].id, 0, 8, mut out.items.slice_mut(0, n)) == 0
+    out
+}
+
+/// Clicks of 5 ms on every beat of 120 BPM for eight seconds, each early or late by up to 45 ms. The first is a beat in.
+priv const LATE: [i64; 15] = [900, -1400, 2100, 0, -700, 1900, -2100, 300, 1500, -1100, 700, -300, 2000, -1700, 400]
+
+priv fn loose_clicks() -> Vec<f32> {
+    let x = Vec.filled<f32>(384000, 0.0)
+    for i in 0..LATE.len() {
+        let at = ((i + 1).to_i64() * 24000 + LATE[i]).to_u64()
+        for k in 0..240u64 { x[at + k] = std.f32.cos(k.to_f32() * 0.4) * (1.0 - k.to_f32() / 240.0) * 0.8 }
+    }
+    x
+}
+
+test "clicks off the grid land on it after quantizing, sharp or smooth, and only there" {
+    provide { std.sys.Host, Audio } {
+        for sharp in [true, false] {
+            let s = with_file("quantize-test", loose_clicks())?
+            s.session.clips[0].sharp = sharp
+            quantize_clips(mut s, PPQ)
+            assert s.session.clips[0].pins.len() == LATE.len()
+            work_out(mut s)
+            let heard = outline_of(s)
+            let c = s.session.clips[0]
+            for i in 1..15u64 {
+                let line = (i * 24000).to_f64() + c.takes[0].src.to_f64() + c.offset.to_f64() - c.start.to_f64()
+                let first = heard.len()
+                for k in 0..heard.len() { if (k * 8).to_f64() > line - 9000.0 && heard[k] > 0.3 && first == heard.len() { first = k } }
+                // Within 2 ms, which is 96 frames.
+                assert ((first * 8).to_f64() - line).abs() < 96.0
+                for k in 0..heard.len() { let off = (k * 8).to_f64() - line; if off.abs() < 9000.0 && (off < -96.0 || off > 400.0) { assert heard[k] < 0.08 } }
+            }
+        }
+    }
+}
+
+test "a tone between moved markers keeps its pitch and its level, sharp or smooth" {
+    provide { std.sys.Host, Audio } {
+        let tone = [std.f32.sin((i.to_f64() * 440.0 / 48000.0 * 6.283185307179586).to_f32() % 6.2831855) * 0.5 for i in 0..288000u64]
+        for sharp in [true, false] {
+            let s = with_file("tone-test", tone)?
+            s.session.clips[0].sharp = sharp
+            for at in [48000u64, 144000, 240000] { let _ = s.session.pin(0, at) }
+            s.session.move_pin(0, 1, 7.0 * PPQ.to_f64())
+            fill_loaded(mut s)
+            work_out(mut s)
+            let source = s.session.clips[0].takes[0].source
+            // From 2 s to 2.75 s it is slower by 7/8 and later faster. Each crossing of zero is counted in peaks of 2 samples.
+            for from in [84000u64, 200000] {
+                let some = Vec.filled<f32>(24000, 0.0)
+                assert Audio.source_outline(s.loaded[source].id, from, 1, mut some.items.slice_mut(0, 24000)) == 0
+                let (dips, high) = (0u64, 0.0f32)
+                for i in 1..23999 { if some[i] < some[i - 1] && some[i] <= some[i + 1] && some[i] < 0.1 { dips += 1 }; high = std.f32.max(high, some[i]) }
+                // Half a second has 440 of them.
+                assert dips >= 437 && dips <= 443
+                assert high > 0.4 && high < 0.65
+            }
+        }
+    }
+}
+
+test "a double click pins a beat, a drag moves it, and another double click takes it away, each in one step" {
+    provide { std.sys.Host, Audio, MarkerBench } {
+        assert MarkerBench.prepare(engine_sizes()) == 0
+        let s = with_file("pin-test", loose_clicks())?
+        forget_history(mut s)
+        update(mut s, .Arrange(.ToggleMarkers))
+        while s.onsets_of(0).is_none() { poll_onsets(mut s) }
+        assert (s.onsets_of(0) ?? []).len() == LATE.len()
+        let steps = s.history.undo.len()
+        // Two points beside the first click, which is at 24900.
+        let x = s.x_of(24900)
+        press(mut s, x + 2.0, 2)
+        assert s.session.clips[0].pins.len() == 1 && (s.session.clips[0].pins[0].at.to_i64() - 24900).abs() < 60
+        assert s.history.undo.len() == steps + 1 && s.undo_label() == "Undo Add Warp Marker"
+        press(mut s, s.x_of(192000), 2)
+        press(mut s, s.x_of(288000), 2)
+        update(mut s, .Arrange(.Lane { track: 0, p: at(s.x_of(192000), .Down, 1) }))
+        update(mut s, .Arrange(.Lane { track: 0, p: at(s.x_of(216000), .Move, 1) }))
+        assert s.session.clips[0].bends.is_empty()
+        update(mut s, .Arrange(.Lane { track: 0, p: at(s.x_of(216000), .Up, 1) }))
+        assert s.undo_label() == "Undo Move Warp Marker" && !s.session.clips[0].bends.is_empty()
+        assert (heard_at(s.session.clips[0], s.session.clips[0].pins[1].at.to_f64()) - 216000.0).abs() < 2.0
+        work_out(mut s)
+        press(mut s, s.x_at(heard_at(s.session.clips[0], s.session.clips[0].pins[1].at.to_f64())), 2)
+        assert s.session.clips[0].pins.len() == 2 && s.session.clips[0].bends.is_empty() && s.undo_label() == "Undo Remove Warp Marker"
+        update(mut s, .Undo)
+        assert s.session.clips[0].pins.len() == 3 && !s.session.clips[0].bends.is_empty()
+    }
+}
+
+priv extern service MarkerBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv fn at(x: f32, kind: PointerKind, clicks: u32) -> Pointer { Pointer { x, y: 40.0, kind, clicks } }
+
+priv fn press(mut s: State, x: f32, clicks: u32) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Arrange(.Lane { track: 0, p: at(x, .Down, clicks) }))
+    update(mut s, .Arrange(.Lane { track: 0, p: at(x, .Up, clicks) }))
+}

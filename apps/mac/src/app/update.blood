@@ -16,18 +16,23 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         return
     }
     // Whatever is chosen from a list, or done instead, closes it.
-    if s.menu.is_some() && !match msg { .Tick | .Menu(.StepMenu { .. } | .ScrollMenu { .. }) | .Auto(.HoverPoint { .. }) | .Arrange(.HoverLoop { .. }) | .Panels(.Grip { .. }) => true, _ => false } { s.menu = .None }
+    if s.menu.is_some() && !match msg { .Tick | .Menu(.StepMenu { .. } | .ScrollMenu { .. }) | .Auto(.HoverPoint { .. }) | .Arrange(.HoverLoop { .. } | .HoverPunch { .. }) | .Panels(.Grip { .. }) => true, _ => false } { s.menu = .None }
     // Doing anything else gives the keys back to the commands. What was typed stays in the field.
-    if s.compose.typing && !match msg { .Tick | .Resized { .. } | .Compose(_) | .Arrange(.Wheel { .. } | .HoverLoop { .. }) | .Panels(.Grip { .. }) | .Auto(.HoverPoint { .. }) => true, _ => false } { s.compose.typing = false }
+    if s.compose.typing && !match msg { .Tick | .Resized { .. } | .Compose(_) | .Arrange(.Wheel { .. } | .HoverLoop { .. } | .HoverPunch { .. }) | .Panels(.Grip { .. }) | .Auto(.HoverPoint { .. }) => true, _ => false } { s.compose.typing = false }
     // Doing anything else strikes the chord typed so far.
-    if s.arrange.chord_typed.is_some() && !match msg { .Tick | .Resized { .. } | .Arrange(.FocusChord | .TypeChord { .. } | .EndChord { .. } | .Wheel { .. } | .HoverLoop { .. }) => true, .Arrange(.Chords { p }) => p.kind == .Up, _ => false } {
+    if s.arrange.chord_typed.is_some() && !match msg { .Tick | .Resized { .. } | .Arrange(.FocusChord | .TypeChord { .. } | .EndChord { .. } | .Wheel { .. } | .HoverLoop { .. } | .HoverPunch { .. }) => true, .Arrange(.Chords { p }) => p.kind == .Up, _ => false } {
         end_chord(mut s, true, true)
         settle_chords(mut s)
         s.history.label = "Edit Chords"
         commit(mut s)
     }
+    // Doing anything else takes the name of a marker or a section typed so far.
+    if s.places.typed.is_some() && !match msg { .Tick | .Resized { .. } | .Arrange(.Wheel { .. } | .HoverLoop { .. }) => true, .Places(m) => m.keeps_typing(), _ => false } {
+        end_place(mut s, true)
+        commit(mut s)
+    }
     // Doing anything else gives a track the name typed so far.
-    if s.arrange.rename.is_some() && !match msg { .Tick | .Resized { .. } | .Tracks(.FocusName | .TypeName { .. } | .EndRename { .. }) | .Arrange(.Wheel { .. } | .HoverLoop { .. }) => true, .Tracks(.Head { p, .. } | .GroupHead { p, .. }) => p.kind == .Up, .Arrange(.Lane { p, .. }) => p.kind == .Up, _ => false } {
+    if s.arrange.rename.is_some() && !match msg { .Tick | .Resized { .. } | .Tracks(.FocusName | .TypeName { .. } | .EndRename { .. }) | .Arrange(.Wheel { .. } | .HoverLoop { .. } | .HoverPunch { .. }) => true, .Tracks(.Head { p, .. } | .GroupHead { p, .. }) => p.kind == .Up, .Arrange(.Lane { p, .. }) => p.kind == .Up, _ => false } {
         let named = s.rename_step()
         end_rename(mut s, true)
         s.history.label = named
@@ -49,9 +54,12 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     if named != "" { s.history.label = named.clone() }
     let pointer = drag_over(msg)
     let on_chords = msg_on_chords(msg)
+    let frozen = if records { s.frozen_now() } else { [] }
+    let (bpm, tempos, key) = (s.session.bpm, s.session.tempos.clone(), s.session.key)
     // A press elsewhere, and Delete no longer means the point of the tempo.
     let pressed = match msg { .Tracks(.Head { p, .. } | .GroupHead { p, .. }) => p.kind == .Down, .SelectAllNotes => true, _ => if pointer is .Some(at) { at.0 != .Tempo && at.1.kind == .Down } else { false } }
     if pressed { s.arrange.tempo.chosen = .None }
+    if msg_leaves_places(msg) { pick_bars(mut s, 0, 0) }
     match msg {
         .Tick => {}
         .Resized { width, height } => {
@@ -62,7 +70,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Do { act } => {}
         .Undo => step(mut s, false)
         .Redo => step(mut s, true)
-        .Delete => if !delete_chord(mut s) && !delete_tempo_point(mut s) && !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clips(mut s) }
+        .Delete => if !delete_place(mut s) && !delete_chord(mut s) && !delete_tempo_point(mut s) && !delete_selected_point(mut s) && !delete_notes(mut s) { delete_clips(mut s) }
         .SelectAllNotes => if s.roll.open && s.roll_clip().is_some() { select_all_notes(mut s) } else { select_all_clips(mut s) }
         .ShowAbout => Audio.app_about()
         .Transport(m) => update_transport(mut s, m)
@@ -74,6 +82,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Panels(m) => update_panels(mut s, m)
         .Menu(m) => update_menu(mut s, m)
         .Arrange(m) => update_arrange(mut s, m)
+        .Places(m) => update_places(mut s, m)
         .Tracks(m) => update_tracks(mut s, m)
         .Auto(m) => update_auto(mut s, m)
         .Roll(m) => update_roll(mut s, m)
@@ -84,7 +93,11 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         .Rack(m) => update_rack(mut s, m)
         .Plugins(m) => update_plugins(mut s, m)
         .Export(m) => update_export(mut s, m)
+        .Freeze(m) => update_freeze(mut s, m)
+        .Templates(m) => update_templates(mut s, m)
     }
+    // Under another tempo or in another key it is the same music: then the files are made again.
+    if records && !frozen.is_empty() && s.session.bpm == bpm && s.session.tempos == tempos && s.session.key == key { guard_frozen(mut s, frozen) }
     if pointer is .Some(at) { hold_edge(mut s, at.0, at.1) }
     clamp_lanes(mut s)
     clamp_strips(mut s)
@@ -110,12 +123,19 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
         commit(mut s)
         tick(mut s)
     }
+    if s.punch_over() {
+        finish_take(mut s)
+        s.history.label = "Record"
+        commit(mut s)
+        tick(mut s)
+    }
     follow_export(mut s)
     poll_folder(mut s)
     poll_window(mut s)
     // A change now would make the lyrics being edited, or the answer to come, out of date.
     if ticked && !s.compose.editing_sheet && !s.asks() { poll_vocals(mut s) }
     poll_shapes(mut s)
+    poll_frozen(mut s)
     if s.export.quits && !s.export.running() {
         s.export.quits = false
         s.export.open = false
@@ -126,6 +146,7 @@ pub fn update(mut s: State, move msg: Msg) needs { Audio, std.sys.Fs, std.sys.St
     // Before the view may go to the playhead. A button let go of outside the app may never be heard of.
     if ticked && s.engine.mouse_down != 0 { if pull_edge(mut s) is .Some(again) { update(mut s, again) } }
     follow(mut s)
+    if ticked { watch_templates(mut s) }
     if ticked { if poll_menus(mut s) is .Some(chosen) { update(mut s, chosen) } }
     serve_remote(mut s, ticked)
     serve_compose(mut s, ticked)

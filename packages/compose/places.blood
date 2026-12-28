@@ -1,0 +1,93 @@
+/// Sections by their names: what a plan says of them, what a model is told, and which one words such as "the second verse"
+/// mean.
+namespace daw
+
+/// Names the `bars` from `bar`, counted from 1, as a section of the timeline.
+@derive(std.Json)
+pub struct PlanSection { name: str, bar: f64, bars: f64 }
+
+/// The sections of the timeline and those of the song's outline that are not on it, in order: the first bar of each, from 0,
+/// and the one after its last.
+pub fn places_known(s: Session) -> Vec<(str, u64, u64)> {
+    let out = [(x.name.clone(), x.from, x.to) for x in s.sections]
+    for p in s.song_places() {
+        let there = p.2 <= p.1
+        for x in s.sections { there = there || same_name(x.name, p.0) }
+        if !there { out.push(p.clone()) }
+    }
+    out.sort_by { a, b => a.1.cmp(b.1) }
+    out
+}
+
+/// The sections and the markers in a line each, for whoever writes music for the project. What `song_told` says already is
+/// left out.
+pub fn places_told(s: Session) -> str {
+    let known = s.song_places()
+    let named: Vec<str> = []
+    for x in s.sections { if !known.contains((x.name.clone(), x.from, x.to)) { named.push("${name_quoted(x.name)} bars ${x.from + 1}-${x.to}") } }
+    let out = if named.is_empty() { "" } else { "Sections: ${std.text.join(named, ", ")}.\n" }
+    if !s.markers.is_empty() { out.push("Markers: ${std.text.join(["${name_quoted(m.name)} at ${place_said(s, m.at)}" for m in s.markers], ", ")}.\n") }
+    out
+}
+
+/// The section a name means where there are several of its kind: the one that bar `here` is in, else the next, else the first.
+pub fn section_meant(places: Vec<(str, u64, u64)>, text: str, here: u64) -> Option<u64> {
+    // "Verse two" is written with a figure.
+    let said = std.text.join([if spoken(w) > 0 && !among(["first", "second"], w) { "${spoken(w)}" } else { w.clone() } for w in words_of(std.text.lower(text))], " ")
+    if section_said(places, said) is .Some(ix) { return .Some(ix) }
+    let kind = std.text.join([w.clone() for w in words_of(said) if !among(["the", "section", "part"], w)], " ")
+    let same = [i for i in 0..places.len() if std.text.lower(section_kind(places[i].0)) == kind]
+    if same.is_empty() { return .None }
+    for i in same { if places[i].2 > here { return .Some(i) } }
+    .Some(same[0])
+}
+
+pub fn Plan.check_sections(p: Plan) fails { BadPlan } {
+    if p.sections.len() > MAX_SECTIONS { fail BadPlan { why: "There are more than $MAX_SECTIONS sections." } }
+    for x in p.sections {
+        if place_name(x.name) == "" { fail BadPlan { why: "Every entry of \"sections\" needs a name." } }
+        if !(x.bar >= 1.0 && x.bars >= 1.0 && x.bar + x.bars - 1.0 <= (MAX_BARS / 2).to_f64()) { fail BadPlan { why: "\"${place_name(x.name)}\": bar counts from 1, and bars is how many the section has." } }
+    }
+}
+
+priv fn PlanSection.span(x: PlanSection) -> (u64, u64) { let from = std.f64.floor(x.bar).to_u64() - 1; (from, from + std.f64.ceil(x.bars).to_u64()) }
+
+/// Names the sections that a plan makes.
+pub fn Plan.put_sections(p: Plan, mut s: Session) { for x in p.sections { let (from, to) = x.span(); let _ = s.set_section(from, to, x.name) } }
+
+/// The plan with a bar for each part that names a section, of the plan's own or of the session. A part goes round until the
+/// section is full, unless it says how often or from which bar it plays.
+pub fn Plan.at_sections(p: Plan, s: Session) -> Plan fails { BadPlan } {
+    let out = p.clone()
+    out.versions.clear()
+    for v in p.versions { out.versions.push(v.at_sections(s)?) }
+    let places: Vec<(str, u64, u64)> = []
+    for x in p.sections { let (from, to) = x.span(); places.push((place_name(x.name), from, to)) }
+    let own = places.len()
+    for x in places_known(s) {
+        let there = false
+        for i in 0..own { there = there || same_name(places[i].0, x.0) }
+        if !there { places.push(x.clone()) }
+    }
+    for part in mut out.parts {
+        if part.section.trim() == "" { continue }
+        let name = part.track.trim()
+        let .Some(ix) = section_said(places, part.section) else {
+            let all = std.text.join([x.0.clone() for x in places], ", ")
+            fail BadPlan { why: "$name: there is no one section \"${part.section[0..part.section.floor_char_boundary(60)]}\". ${if all == "" { "The song has no sections: give \"bar\", or name them in \"sections\"." } else { "There are: $all." }}" }
+        }
+        let (_, from, to) = places[ix].clone()
+        part.section = ""
+        if part.bar >= 1.0 {
+            let first = std.f64.floor(part.bar).to_u64() - 1
+            if first < from || first >= to { fail BadPlan { why: "$name: bar ${first + 1} is not in ${places[ix].0}, which is bars ${from + 1}-$to." } }
+        } else {
+            part.bar = (from + 1).to_f64()
+            if part.mode == "clear" { part.bars = (to - from).to_f64(); part.repeat = 1.0 }
+            else if part.repeat == 1.0 && part.lyrics == "" && part.bars >= 1.0 { part.repeat = std.f64.max(std.f64.floor((to - from).to_f64() / std.f64.ceil(part.bars)), 1.0) }
+        }
+        let room = (to + 1).to_f64() - std.f64.floor(part.bar)
+        if part.mode != "keep" && std.f64.ceil(part.bars) * std.f64.round(part.repeat) > room { fail BadPlan { why: "$name: only ${std.text.fmt_f64_fixed(room, 0)} bars of ${places[ix].0} are left there. Give \"bars\", and \"repeat\" if it goes round." } }
+    }
+    out
+}

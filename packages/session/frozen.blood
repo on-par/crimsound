@@ -1,0 +1,61 @@
+/// Frozen tracks. One plays a file of its sound as it is before the fader, while its clips, instrument, rack and plugins
+/// stay in the session as they are.
+///
+/// The file is named after everything that sound is made from. If that changes all the same, as with the tempo, the name
+/// changes with it, and like one that is missing the file is made again. What a sidechain listened to is in it as it was.
+namespace daw
+
+priv const HEAD: str = "frozen-"
+
+/// Whether a file of a project only repeats what a track sounds like.
+pub fn is_frozen_file(file: str) -> bool { file.starts_with(HEAD) && file.ends_with(".wav") && !file.contains("/") }
+
+/// Whether the track plays its file now.
+pub fn Track.rests(t: Track) -> bool { t.frozen != "" && t.rested == t.frozen }
+
+/// The rack as the engine should have it: that of a track that plays its file is in there already.
+pub fn Track.rack(t: Track) -> FxParams { if t.rests() { FxParams {} } else { t.fx } }
+
+/// The file for a track as it is.
+pub fn Session.frozen_name(s: Session, track: u64) -> str {
+    let t = track_file(s.tracks[track])
+    let said = TrackFile { name: "", db: 0.0, pan: 0.0, mute: false, solo: false, fx: t.fx, inserts: [InsertFile { slot: x.slot, id: x.id.clone(), name: "", bypass: x.bypass, state: x.state.clone() } for x in t.inserts], kind: t.kind.clone(), synth: t.synth, comp_key: t.comp_key, gate_key: t.gate_key, note_fx: t.note_fx }
+    said.autos = [AutoFile { kind: a.kind, slot: a.slot, param: a.param, name: "", hand: 0.0, points: a.points.clone() } for a in t.autos if a.kind != VOLUME && a.kind != PAN && a.kind != SEND && !a.points.is_empty() && t.auto_mode != "off"]
+    let text = "${std.json.encode(said)}${s.bpm}"
+    if t.note_fx.scale.on || said.autos.any(|a| a.kind == NOTE_FX) { if s.key is .Some(k) { text.push(" k${k.root}:${k.scale}") } }
+    for m in s.tempos { text.push(" ${m.at}${if m.ramp { "~" } else { ":" }}${m.bpm}") }
+    for c in s.clips {
+        if c.track != track || c.mute { continue }
+        let f = clip_file(s.sources, c)
+        f.track = 0
+        f.name = ""
+        f.color = 0
+        text.push(std.json.encode(f))
+    }
+    for c in s.midi_clips {
+        if c.track != track || c.mute { continue }
+        let f = midi_clip_file(c)
+        f.track = 0
+        f.name = ""
+        f.color = 0
+        f.lyrics = ""
+        f.follow = .None
+        f.takes = []
+        f.take = 0
+        text.push(std.json.encode(f))
+    }
+    "$HEAD${mark_of(std.bytes.of_str(text))}.wav"
+}
+
+/// Where the last clip that sounds on a track ends, in frames, or 0.
+pub fn Session.track_end(s: Session, track: u64) -> u64 {
+    let end: u64 = 0
+    for c in s.clips { if c.track == track && !c.mute { end = std.num.max(end, c.end()) } }
+    for c in s.midi_clips { if c.track == track && !c.mute { end = std.num.max(end, s.frames_of(c.end())) } }
+    end
+}
+
+/// Gives the frozen tracks that have changed the files that fit.
+pub fn rename_frozen(mut s: Session) {
+    for i in 0..s.tracks.len() { if s.tracks[i].frozen != "" { s.tracks[i].frozen = s.frozen_name(i) } }
+}

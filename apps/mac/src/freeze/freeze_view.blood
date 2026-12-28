@@ -1,0 +1,77 @@
+/// How far a track is frozen or bounced, what Bounce in Place asks, and what a frozen track shows instead of its rack.
+namespace daw
+
+priv const RENDER_W: f32 = 320.0
+
+/// Over the timeline, above what is docked below it. Nothing else can be done meanwhile.
+pub fn draw_rendering(s: State, mut v: ui.View<Msg>) {
+    if s.freeze.job.is_none() { return }
+    let h: f32 = 60.0
+    let dock = if s.show_mixer || s.roll.open { s.dock_height() + 1.0 } else { 0.0 }
+    let place = v.style(ui.Style { pad: ui.Insets { left: std.f32.max(s.window_w - RENDER_W - 14.0, 0.0), top: std.f32.max(s.window_h - s.foot() - dock - s.rack_height() - h - 12.0, TOP_H) } })
+    v.col("render_place", ui.Box { style: place }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 8.0, border_w: 1.0, border: .Some(rgb(CRIMSON)), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.5, pad: ui.Insets.xy(12.0, 10.0), overlay: true, blocks_input: true, clip_children: true })
+        v.col("rendering", ui.Box { w: .Fixed { pt: RENDER_W }, h: .Fixed { pt: h }, gap: 8.0, style: st }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed { pt: 20.0 }, gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("title", s.freeze.title, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+                chip(mut v, "stop", "Cancel", false, LIT, 60.0, .Export(.CancelExport))
+            }
+            v.stack("progress", fixed(RENDER_W - 24.0, 8.0)) { mut v =>
+                fill(mut v, 0.0, 0.0, RENDER_W - 24.0, 8.0, rgb(WELL), 4.0)
+                fill(mut v, 0.0, 0.0, std.f32.max(s.export.status.progress * (RENDER_W - 24.0), 8.0), 8.0, rgb(CRIMSON), 4.0)
+            }
+        }
+    }
+}
+
+/// The question before a bounce.
+pub fn draw_bounce(s: State, mut v: ui.View<Msg>) {
+    let .Some(p) = s.freeze.panel else { return }
+    if p.track >= s.session.tracks.len() { return }
+    let name = s.session.tracks[p.track].name.clone()
+    let some = !s.picked().is_empty() && s.track_of(s.picked()[0]) == p.track
+    ui.kit.dialog(mut v, "bounce", true, "Bounce $name in Place", .Dark, Msg.Freeze(.CloseBounce), |mut v| {
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Freeze(.StartBounce))
+        asked_row(mut v, "what", "Bounce") { mut v =>
+            choice(mut v, "track", "Whole track", p.whole, 96.0, BouncePlan { whole: true, ..p })
+            if some { choice(mut v, "clips", "Selected clips", !p.whole, 96.0, BouncePlan { whole: false, ..p }) }
+        }
+        asked_row(mut v, "effects", "Effects") { mut v =>
+            choice(mut v, "with", "Included", p.effects, 96.0, BouncePlan { effects: true, ..p })
+            choice(mut v, "without", "Left out", !p.effects, 96.0, BouncePlan { effects: false, ..p })
+        }
+        asked_row(mut v, "then", if p.whole { "The old track" } else { "The old clips" }) { mut v =>
+            choice(mut v, "mute", "Mute", p.then == .Mute, 62.0, BouncePlan { then: .Mute, ..p })
+            choice(mut v, "remove", "Remove", p.then == .Remove, 62.0, BouncePlan { then: .Remove, ..p })
+            choice(mut v, "keep", "Keep", p.then == .Keep, 62.0, BouncePlan { then: .Keep, ..p })
+        }
+        v.row("answers", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            small_chip(mut v, "cancel", "Cancel", false, LIT, 74.0, 26.0, .Freeze(.CloseBounce))
+            small_chip(mut v, "start", "Bounce", true, CRIMSON, 74.0, 26.0, .Freeze(.StartBounce))
+        }
+    })
+}
+
+priv fn asked_row(mut v: ui.View<Msg>, key: str, label: str, chips: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: 96.0 }, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_REGULAR, MUTED, .Left)))
+        chips(mut v)
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: f32, plan: BouncePlan) { small_chip(mut v, key, label, on, LIT, w, 22.0, .Freeze(.PlanBounce { plan })) }
+
+/// In the place of a frozen track's effects and instrument.
+pub fn draw_frozen(s: State, track: u64, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 5.0, pad: ui.Insets.xy(16.0, 14.0) })
+    v.col("frozen", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: st }) { mut v =>
+        let t = s.session.tracks[track]
+        let waits = !t.rests()
+        v.text_box("title", if waits { "${t.name} is about to be frozen" } else { "${t.name} is frozen" }, .Fill, .Fixed { pt: 18.0 }, v.style(ink(13.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+        let text = if s.freeze.failed.contains(t.frozen) { "Its file could not be made, so it still plays its clips and effects." } else if waits { "It still plays its clips and effects. Its file is made as soon as the song stops." } else { "It plays a file of its sound, and its plugins are let go of. Volume, pan and sends still work." }
+        v.text_box("text", text, .Fill, .Fixed { pt: 16.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+        small_chip(mut v, "unfreeze", "Unfreeze", false, LIT, 84.0, 24.0, .Freeze(.Toggle { track }))
+        tip(mut v, "Bring back its clips, instrument and effects as they were")
+    }
+}

@@ -167,6 +167,8 @@ priv fn copy_clip(c: daw.ClipFile) -> daw.ClipFile { c.clone() }
 pub fn absent_plugins(s: daw.Session) -> Vec<str> {
     let names: Vec<str> = []
     for bus in s.buses() {
+        // What a frozen track's do is in its file.
+        if s.strip(bus).frozen != "" { continue }
         for x in s.strip(bus).inserts {
             let name = if x.name == "" { "An unnamed plugin" } else { x.name.clone() }
             if !x.bypass && !names.contains(name) { names.push(move name) }
@@ -326,6 +328,7 @@ priv fn Player.read(mut p: Player, i: u64) needs { Engine } {
 priv fn Player.load_more(mut p: Player) needs { Engine } {
     if p.next() is .Some(i) { p.read(i); return }
     p.fit_clips()
+    p.rest_frozen()
     p.trouble = unreadable_files(p.count(.Unreadable))
     p.mixed.clear()
     sync_engine(p.session, p.ids)
@@ -340,8 +343,20 @@ priv fn Player.load_late(mut p: Player) needs { Engine } {
     p.trouble = unreadable_files(p.count(.Unreadable))
     if p.reading[i] != .Read { return }
     p.fit_clips()
+    if p.rest_frozen() { sync_engine(p.session, p.ids); Engine.set_end(end_frame(p.session)); return }
     for t in 0..p.session.tracks.len() { if p.session.plays(t, i) { sync_regions(p.session, p.ids, t) } }
     Engine.set_end(end_frame(p.session))
+}
+
+/// Has frozen tracks play their files as far as those have been read. True if one begins to.
+pub fn Player.rest_frozen(mut p: Player) -> bool {
+    let new = false
+    for i in 0..p.session.tracks.len() {
+        let file = p.session.tracks[i].frozen.clone()
+        if file == "" || p.session.tracks[i].rested == file { continue }
+        if p.session.source_named(file) is .Some(ix) { if p.reading[ix] == .Read { p.session.tracks[i].rested = file.clone(); new = true } }
+    }
+    new
 }
 
 /// Whether a clip of a track has a take from a source.

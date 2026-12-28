@@ -1,0 +1,165 @@
+namespace daw
+
+/// Twelve bars of an intro, a verse and a chorus, with a tempo change, a glide, a waltz at the end, takes, a clip that
+/// loops, automation, chords and markers.
+priv fn small_song() -> Session {
+    let s = Session.new()
+    s.sources = [Source { file: "a.wav", frames: 48000 * 60 }, Source { file: "b.wav", frames: 48000 * 60 }]
+    assert s.set_tempo(4 * BAR_TICKS, 100.0) && s.set_tempo(8 * BAR_TICKS, 140.0)
+    s.set_ramp(8 * BAR_TICKS, true)
+    assert s.set_signature(10, Signature { beats: 3, unit: 4 })
+    let (from, to) = (s.frames_of(2 * BAR_TICKS), s.frames_of(9 * BAR_TICKS))
+    s.clips = [Clip { track: 0, start: from, frames: to - from, takes: [Take { source: 0, src: 0, frames: to - from, at: 0 }, Take { source: 1, src: 100, frames: to - from, at: 0 }], comp: [Seg { from: 0, take: 0 }, Seg { from: 96000, take: 1 }] }]
+    s.midi_clips = [MidiClip { track: 2, start: 0, len: 10 * BAR_TICKS, loop_len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }, Note { start: 2 * PPQ, len: PPQ, pitch: 64, velocity: 80 }] }]
+    s.tracks[2].autos = [AutoLane { target: Target.fx(AMP_GAIN_IX), name: "Amp Gain", points: [AutoPoint { at: BAR_TICKS, value: 0.2 }, AutoPoint { at: 7 * BAR_TICKS, value: 0.8 }] }]
+    s.set_chord(0, "Am")
+    s.set_chord(4 * BAR_TICKS, "F")
+    assert s.set_section(0, 2, "Intro") && s.set_section(2, 6, "Verse 1") && s.set_section(6, 10, "Chorus 1", 0x112233)
+    assert s.set_marker(3 * BAR_TICKS + PPQ, "Breath") && s.set_marker(6 * BAR_TICKS, "Here it comes")
+    s
+}
+
+priv fn place_told(s: Session) -> str { std.text.join(["${x.name} ${x.from}-${x.to}" for x in s.sections], ", ") }
+priv fn marked(s: Session) -> str { std.text.join(["${m.name} ${s.bar_of(m.at)}+${m.at - s.bar_place(m.at).start}" for m in s.markers], ", ") }
+
+/// Every note as it sounds, with the bar it is in.
+priv fn note_places(s: Session) -> Vec<(u64, u64, u32)> {
+    let out: Vec<(u64, u64, u32)> = []
+    for c in s.midi_clips { for n in c.sounds() { out.push((s.bar_of(n.start), n.start - s.bar_place(n.start).start, n.pitch)) } }
+    out.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    out
+}
+
+/// How long all audio is, in ticks.
+priv fn audio_ticks(s: Session) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..s.clips.len() { let p = s.span_of(.Audio { ix: i }); sum += p.1 - p.0 }
+    sum
+}
+
+priv fn whole(s: Session) -> bool { markers_valid(s.markers) && sections_valid(s.sections) && tempos_valid(s.tempos) && signatures_valid(s.signatures) && chords_valid(s.chords) && project_of(s).valid() }
+
+test "a section takes the place of what its bars were in, and a marker of the one there" {
+    let s = small_song()
+    assert place_told(s) == "Intro 0-2, Verse 1 2-6, Chorus 1 6-10"
+    // Amid another one, both ends of that stay.
+    assert s.set_section(3, 5, "  Pre\nchorus ") && place_told(s) == "Intro 0-2, Verse 1 2-3, Pre chorus 3-5, Verse 1 5-6, Chorus 1 6-10"
+    assert s.set_section(0, 6, "") && place_told(s) == "Chorus 1 6-10" && !s.set_section(4, 4, "Empty")
+    assert s.section_at(5).is_none() && s.section_at(9) == .Some(0) && s.section_at(10).is_none()
+    assert s.set_marker(6 * BAR_TICKS, "Again") && s.markers.len() == 2 && s.markers[1].name == "Again"
+    s.move_marker(6 * BAR_TICKS, 0)
+    assert marked(s) == "Again 0+0, Breath 3+960"
+    assert s.marker_after(0) == .Some(3 * BAR_TICKS + PPQ) && s.marker_before(3 * BAR_TICKS + PPQ) == .Some(0) && s.marker_after(4 * BAR_TICKS).is_none() && s.marker_before(0).is_none()
+    assert s.set_marker(0, "") && s.markers.len() == 1
+}
+
+test "a copy of a section gets the next number of its kind" {
+    let s = small_song()
+    assert s.next_section_name("Verse 1") == "Verse 2" && s.next_section_name("verse") == "verse 2" && s.next_section_name("Intro") == "Intro 2" && s.next_section_name("Bridge") == "Bridge"
+    assert s.set_section(20, 22, "Verse 9") && s.next_section_name("Verse 1") == "Verse 10"
+    assert section_kind("Verse 12") == "Verse" && section_kind("B2") == "B2" && section_kind("7") == "7"
+}
+
+test "markers and sections are saved, and refused where they cannot be right" {
+    let s = small_song()
+    let p = project_of(s)
+    assert p.version == PLACES_VERSION && p.valid()
+    let back = session_of(read_project(write_project(p))?)
+    assert back.markers == s.markers && back.sections == s.sections
+    let q = Session.new()
+    assert project_of(q).version < PROJECT_VERSION
+    assert q.set_section(0, 1, "A") && project_of(q).version == PLACES_VERSION
+    assert !sections_valid([Section { from: 0, to: 2, name: "A" }, Section { from: 1, to: 3, name: "B" }]) && !sections_valid([Section { from: 2, to: 2, name: "A" }]) && !sections_valid([Section { from: 0, to: 1, name: " " }])
+    assert !markers_valid([Marker { at: 5, name: "A" }, Marker { at: 5, name: "B" }]) && !markers_valid([Marker { at: 5, name: "" }])
+}
+
+test "bars put into a section make it longer, and all behind them moves along" {
+    let s = small_song()
+    let was = s.clone()
+    insert_bars(mut s, 8, 4, [])?
+    assert place_told(s) == "Intro 0-2, Verse 1 2-6, Chorus 1 6-14" && marked(s) == marked(was) && whole(s)
+    assert s.signature_at(13) == (Signature {}) && s.signature_at(14).beats == 3
+    let notes = [n for n in note_places(was) if n.0 < 8]
+    for n in note_places(was) { if n.0 >= 8 { notes.push((n.0 + 4, n.1, n.2)) } }
+    assert note_places(s) == notes && (audio_ticks(s) - audio_ticks(was)).abs() < 1.0
+    // At the edge of two sections they are in neither.
+    let t = was.clone()
+    insert_bars(mut t, 6, 2, [])?
+    assert place_told(t) == "Intro 0-2, Verse 1 2-6, Chorus 1 8-12" && marked(t) == "Breath 3+960, Here it comes 8+0"
+    delete_bars(mut t, 6, 8, [])?
+    assert place_told(t) == place_told(was) && marked(t) == marked(was) && note_places(t) == note_places(was) && t.signatures == was.signatures
+    for b in 0..12u64 { assert (t.frames_of(t.bar_tick(b)).to_i64() - was.frames_of(was.bar_tick(b)).to_i64()).abs() < 3 }
+}
+
+test "bars that are deleted take their names along" {
+    let s = small_song()
+    delete_bars(mut s, 1, 7, [])?
+    assert place_told(s) == "Intro 0-1, Chorus 1 1-4" && s.markers.is_empty() && whole(s)
+    // On some tracks only, the song's own places stay.
+    let t = small_song()
+    delete_bars(mut t, 1, 7, [2])?
+    assert place_told(t) == place_told(small_song()) && t.markers == small_song().markers
+}
+
+test "a section duplicated behind itself is the next of its kind, with all that is in it" {
+    let s = small_song()
+    let was = s.clone()
+    copy_bars(mut s, 2, 6, 6, true, false, [])?
+    assert place_told(s) == "Intro 0-2, Verse 1 2-6, Verse 2 6-10, Chorus 1 10-14" && s.sections[3].color == 0x112233 && whole(s)
+    assert marked(s) == "Breath 3+960, Breath 7+960, Here it comes 10+0"
+    assert s.chord_at(5 * BAR_TICKS) == "F" && s.chord_at(6 * BAR_TICKS) == "Am" && s.chord_at(8 * BAR_TICKS) == "F"
+    let notes = [n for n in note_places(was) if n.0 < 6]
+    for n in note_places(was) { if n.0 >= 2 && n.0 < 6 { notes.push((n.0 + 4, n.1, n.2)) } }
+    for n in note_places(was) { if n.0 >= 6 { notes.push((n.0 + 4, n.1, n.2)) } }
+    assert note_places(s) == notes && (audio_ticks(s) - audio_ticks(was) - (4 * BAR_TICKS).to_f64()).abs() < 1.0
+    for c in s.clips { assert c.takes.len() == 2 }
+}
+
+test "a section that is moved keeps its name, and nothing is lost" {
+    for (from, to, at, said) in [(6u64, 10u64, 2u64, "Intro 0-2, Chorus 1 2-6, Verse 1 6-10"), (0, 2, 6, "Verse 1 0-4, Intro 4-6, Chorus 1 6-10"), (2, 6, 10, "Intro 0-2, Chorus 1 2-6, Verse 1 6-10")] {
+        let s = small_song()
+        let was = s.clone()
+        copy_bars(mut s, from, to, at, true, true, [])?
+        assert place_told(s) == said && s.markers.len() == 2 && whole(s)
+        assert note_places(s).len() == note_places(was).len() && (audio_ticks(s) - audio_ticks(was)).abs() < 2.0
+        assert s.bar_tick(12) == was.bar_tick(12) && s.signature_at(9) == (Signature {}) && s.signature_at(10).beats == 3
+    }
+    // Over what is there, without room made: the bars it came from are left without a name.
+    let s = small_song()
+    copy_bars(mut s, 0, 2, 7, false, true, [])?
+    assert place_told(s) == "Verse 1 2-6, Chorus 1 6-7, Intro 7-9, Chorus 1 9-10" && whole(s)
+    // Bars of another length.
+    let w = small_song()
+    assert w.set_section(10, 12, "Waltz") && w.set_marker(w.bar_tick(11), "Turn")
+    copy_bars(mut w, 10, 12, 0, false, false, [])?
+    assert w.signature_at(0).beats == 3 && w.signature_at(2).beats == 4 && place_told(w) == "Waltz 2 0-2, Verse 1 2-6, Chorus 1 6-10, Waltz 10-12" && marked(w) == "Turn 1+0, Breath 3+960, Here it comes 6+0, Turn 11+0" && whole(w)
+}
+
+/// The same with an outline that is written to its second section.
+priv fn outlined() -> Session {
+    let s = small_song()
+    let part: Vec<SongSection> = [SongSection { name: "Intro", bars: 2 }, SongSection { name: "Verse 1", bars: 4 }, SongSection { name: "Chorus 1", bars: 4 }]
+    s.song = .Some(SongWork { outline: Outline { sections: part }, steps: [STEP_DONE, STEP_DONE, STEP_DONE, "", "", ""] })
+    s
+}
+
+test "the outline of a song goes along with its bars" {
+    let s = outlined()
+    // Behind the song nothing changes.
+    insert_bars(mut s, 11, 1, [])?
+    assert s.song == outlined().song
+    insert_bars(mut s, 4, 2, [])?
+    assert s.song_places() == [("Intro", 0, 2), ("Verse 1", 2, 8), ("Chorus 1", 8, 12)] && whole(s)
+    insert_bars(mut s, 0, 1, [])?
+    assert s.song_places()[0].1 == 1 && (s.song ?? SongWork { outline: Outline {} }).span() == (SongPlace { from: 1, to: 13 })
+    assert session_of(read_project(write_project(project_of(s)))?).song == s.song
+    let m = outlined()
+    copy_bars(mut m, 6, 10, 2, true, true, [])?
+    assert m.song_places() == [("Intro", 0, 2), ("Verse 1", 6, 10), ("Chorus 1", 2, 6)]
+    assert (m.song ?? SongWork { outline: Outline {} }).next() == .Some(3)
+    // One whose bars are gone is not written any more.
+    let d = outlined()
+    delete_bars(mut d, 6, 10, [])?
+    let w = d.song ?? SongWork { outline: Outline {} }
+    assert w.place(2).from == w.place(2).to && w.next() == .Some(4) && w.valid()
+}

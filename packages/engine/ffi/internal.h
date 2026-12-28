@@ -167,6 +167,7 @@ void buses_report_faults(void);
 // Where a bounce wants tracks, returns and groups copied to, as they leave their faders. NULL for the others.
 typedef struct {
     float *l[DAW_BUSES], *r[DAW_BUSES];
+    float *early_l[DAW_MAX_TRACKS], *early_r[DAW_MAX_TRACKS]; // tracks before their mute and fader
 } Taps;
 // Mixes `n` <= CHUNK frames of every track, return, group and the master into `l` and `r`. Real-time safe.
 void buses_render(const Clock *c, bool click, const Taps *taps, float *l, float *r, uint32_t n);

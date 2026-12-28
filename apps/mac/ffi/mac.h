@@ -3,11 +3,25 @@
 #pragma once
 #include "../../../packages/engine/ffi/internal.h"
 #include "daw_mac.h"
+#include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 
 // window.m and shell.m
 void app_take_title_bar(void); // before the UI opens its window
 void app_take_files(void); // before the UI starts: projects opened from the Finder reach it
+
+// bend.c, for shape.c. Frames of the original count as it is played: backwards from its end if `reversed`.
+typedef struct {
+    const char *from, *to;
+    const uint64_t *bends; // pairs, at least two
+    size_t bend_count;
+    const uint64_t *anchors;
+    size_t anchor_count;
+    float gain;
+    bool reversed, sharp;
+} DawBend;
+OSStatus bend_file(const DawBend *job); // writes `to`, and leaves it there if it fails
+OSStatus shape_open(const char *path, ExtAudioFileRef *file, uint32_t *channels); // shape.c: reads as woven floats
 
 // output.c
 // output_watch reopens the device if it has changed, and if it is gone or has stopped calling us plays to the software

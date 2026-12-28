@@ -18,18 +18,20 @@ after=$(git rev-parse HEAD)
 work=$repo/build/same-sound
 mkdir -p $work
 
-# render NAME COMMIT: writes what was heard to $work/NAME.txt.
+# render NAME COMMIT: writes what was heard to $work/NAME.txt, unless that is there from the same commit and the same test.
 render() {
-    local tree=$work/$1
+    local tree=$work/$1 made="$2 $(shasum scripts/same-sound/same_sound_tests.blood)"
+    [[ -f $work/$1.made && $(<$work/$1.made) == $made ]] && return
     [[ -d $tree/.git ]] || git clone -q --shared --no-checkout $repo $tree
     git -C $tree fetch -q origin $2 2>/dev/null || true
     git -C $tree checkout -q --detach $2
     cp $repo/scripts/same-sound/same_sound_tests.blood $tree/apps/ios/src/player/
-    rm -f $tree/same-sound-*.txt
-    (cd $tree && blood test apps/ios/src/player/same_sound_tests.blood -k "writes down what everything sounds like" --timeout 900) >$work/$1.log 2>&1 \
+    rm -f $tree/same-sound-*.txt(N)
+    (cd $tree && blood test --release apps/ios/src/player/same_sound_tests.blood -k "same sound:" --timeout 110) >$work/$1.log 2>&1 \
         || { echo "same-sound: rendering $2 failed:" >&2; tail -30 $work/$1.log >&2; exit 1 }
     rm $tree/apps/ios/src/player/same_sound_tests.blood
-    mv $tree/same-sound-*.txt $work/$1.txt
+    cat $tree/same-sound-*.txt >$work/$1.txt
+    print -r -- $made >$work/$1.made
 }
 
 echo "same-sound: $base (${before[1,7]}) with HEAD (${after[1,7]})"

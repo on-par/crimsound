@@ -105,6 +105,8 @@ With `Settings.compose_speak` the app reads its answers out, if they were asked 
 
 `compose_rules` in `prompt.blood` describes every field to the model, and `plan.blood` holds the limits. A field that is new belongs in both: a test fails if the rules do not name it. Beside music, a plan may have `"ask": "The verse or the whole song?"`, which stands alone, `"do": ["go to bar 5", "play"]`, and `"versions": [PLAN, PLAN]` in place of music of its own. Chords and styles are there so that a model can be short: the app chooses the notes.
 
+`"signature": "3/4"` sets the time signature from bar 1, and `"signatures": [{"bar": 9, "signature": "6/8"}]` changes it later. A bar of a part is as long as the signature makes it, and beats in `notes` are quarter notes from 0, so a bar of 6/8 has three. Steps of drums are sixteenths unless `grid` says how many share a bar. A part is written in the signature of its first bar: one that goes on past a change has to be two parts.
+
 ## Key and chords
 
 `key` and `chords` of a plan are those of the song. They go to `Session.key` and `Session.chords`, on the row under the timeline's ruler, and every request tells the model what is there. A part with `"follow": "chords"` has a style and no chords of its own: `follow_part` writes it from the track. If there is none in its bars, neither on the track nor in the plan, the plan is a bad one.
@@ -177,7 +179,7 @@ A file in `evals/compose/cases`, whose name begins with its kind:
 }
 ```
 
-`from` are files in `evals/compose/sessions`, each a request and the plan that came of it: together they make the session, and with `"recalled": true` the conversation too. `here` is the playhead's bar, and `selected` a track. `Expect` in `apps/compose-eval/src/cases.blood` has all that can be expected. What is not said is strict: no other track may change, none may be made, and in a session that is not empty the tempo stays.
+`from` are files in `evals/compose/sessions`, each a request and the plan that came of it: together they make the session, and with `"recalled": true` the conversation too. `here` is the playhead's bar, and `selected` a track. `Expect` in `apps/compose-eval/src/cases.blood` has all that can be expected. What is not said is strict: no other track may change, none may be made, and in a session that is not empty the tempo and the time signature stay.
 
 Every case needs an answer in `evals/compose/recorded`, or `make verify` fails. `make eval-compose PROVIDER=claude ARGS="--cases NAME --keep"` keeps the first good one of a run. An answer that must be found bad can be written beside it, with part of the reason in `fails`.
 
@@ -200,7 +202,7 @@ A built-in program that writes a plan is given its text and nothing else: as few
 
 ## Limits
 
-- 4/4 only, as the rest of the app. Tempo changes jump.
+- Tempo changes jump.
 - 96 parts a plan, 512 bars a part, 4 minutes for an answer, 8 step by step.
 
 ## Songwriting on Mac

@@ -1,0 +1,86 @@
+/// Exporting MIDI: clips, tracks or the whole song as a standard MIDI file.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum MidiWhat { Clips, Tracks, Song }
+
+/// What the dialog shows. `note` is how it went, and `failed` that it did not go well.
+pub struct MidiExport { what: MidiWhat, name: str, note: str = "", failed: bool = false }
+
+/// The chosen tracks that hold notes to export.
+priv fn State.midi_tracks(s: State) -> Vec<u64> { [t for t in s.chosen_tracks() if s.session.tracks[t].is_midi()] }
+
+pub fn open_midi_export(mut s: State) {
+    let what: MidiWhat = if s.picked_midi().is_empty() { .Song } else { .Clips }
+    s.export.midi = .Some(MidiExport { what, name: if s.export.settings.name == "" { s.project_name() } else { s.export.settings.name.clone() } })
+}
+
+priv fn State.midi_song(s: State, what: MidiWhat) -> MidiSong {
+    match what {
+        .Clips => midi_of_clips(s.session, s.picked_midi())
+        .Tracks => midi_of_tracks(s.session, s.midi_tracks())
+        .Song => midi_of_tracks(s.session, [t for t in 0..s.session.tracks.len() if s.session.tracks[t].is_midi()])
+    }
+}
+
+/// Writes the file under a name that none has yet.
+pub fn write_midi_export(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(m) = std.mem.take(mut s.export.midi) else { return }
+    let song = s.midi_song(m.what)
+    if song.parts.is_empty() {
+        s.export.midi = .Some(MidiExport { note: "There are no MIDI clips in it", failed: true, ..m })
+        return
+    }
+    let dir = s.export_dir()
+    let (note, failed) = try {
+        std.sys.Fs.make_dir_all(dir)?
+        let name = free_name(dir, file_name(m.name, "CrimSound"), "mid")?
+        std.sys.Fs.write("$dir/$name.mid", write_midi(song))?
+        s.export.file = "$dir/$name.mid"
+        log("info", "export.midi", "parts=${song.parts.len()} ${s.export.file}")
+        ("Exported $name.mid, ${song.parts.len()} ${if song.parts.len() == 1 { "track" } else { "tracks" }}", false)
+    } catch {
+        e => {
+            log("error", "export.midi", "status=io $e")
+            ("The folder cannot be written to", true)
+        }
+    }
+    s.message = note.clone()
+    s.export.midi = .Some(MidiExport { note, failed, ..m })
+}
+
+/// The message that changes one thing in the dialog.
+priv fn midi_with(m: MidiExport, change: (mut MidiExport) -> ()) -> Msg {
+    let next = MidiExport { note: "", failed: false, name: m.name.clone(), what: m.what }
+    change(mut next)
+    .Export(.SetMidi { midi: next })
+}
+
+pub fn draw_midi_export(s: State, mut v: ui.View<Msg>) {
+    let .Some(m) = s.export.midi else { return }
+    let clips = s.picked_midi().len()
+    let tracks = s.midi_tracks().len()
+    ui.kit.dialog(mut v, "midi_out", true, "Export MIDI", .Dark, Msg.Export(.CloseMidi), |mut v| {
+        setting(mut v, "what", "Write") { mut v =>
+            if clips > 0 { chip(mut v, "clips", if clips == 1 { "Selected clip" } else { "$clips clips" }, m.what == .Clips, CRIMSON, 92.0, midi_with(m) { mut x => x.what = .Clips }) }
+            if tracks > 0 { chip(mut v, "tracks", if tracks == 1 { "Selected track" } else { "$tracks tracks" }, m.what == .Tracks, CRIMSON, 92.0, midi_with(m) { mut x => x.what = .Tracks }) }
+            chip(mut v, "song", "Whole song", m.what == .Song, CRIMSON, 92.0, midi_with(m) { mut x => x.what = .Song })
+        }
+        hint(mut v, "about", "Notes, controllers and tempo changes. Loops are written out, muted notes left out.")
+        setting(mut v, "folder", "Folder") { mut v =>
+            v.text_box("path", s.export_dir(), .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+            chip(mut v, "choose", "Choose...", false, LIT, 66.0, .Export(.ChooseFolder))
+        }
+        v.row("name", ui.Box { h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center }) { mut v =>
+            v.text_box("label", "Name", .Fixed { pt: 84.0 }, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, MUTED, .Left)))
+            v.field("text", "File name", m.name, ui.FieldSpec { h: .Fixed { pt: 28.0 } }) { move text => midi_with(m) { mut x => x.name = text.clone() } }
+        }
+        if m.note != "" { v.text_box("note", m.note, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, if m.failed { AMBER } else { GREEN }, .Left))) }
+        v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if m.note != "" && !m.failed { chip(mut v, "reveal", "Show in Finder", false, LIT, 104.0, .Export(.RevealExport)) }
+            v.space()
+            chip(mut v, "close", "Close", false, LIT, 64.0, .Export(.CloseMidi))
+            chip(mut v, "write", "Export", true, CRIMSON, 74.0, .Export(.WriteMidi))
+        }
+    })
+}

@@ -1,0 +1,113 @@
+namespace daw
+
+/// A piano that loops two notes, a kit, a bass that recorded on channel 3, and an empty audio track.
+priv fn band() -> Session {
+    let s = Session.new()
+    s.bpm = 100.0
+    s.tracks = [new_track(.Audio, 1, 2), new_track(.Midi, 1, 2), new_track(.Midi, 2, 2), new_track(.Midi, 3, 2)]
+    let names: [str; 4] = ["Voice", "Piano", "Kit", "Bass"]
+    for i in 0..4u64 { s.tracks[i].name = names[i].clone() }
+    number_tracks(mut s)
+    s.tracks[1].synth = preset(20)
+    s.tracks[2].synth = preset(MAPLE_PRESET)
+    s.tracks[3].synth = preset(19)
+    let _ = s.set_tempo(4 * BAR_TICKS, 80.0)
+    s.midi_clips = [
+        MidiClip { track: 1, start: 2 * BAR_TICKS, len: 3 * BAR_TICKS, loop_len: BAR_TICKS, notes: [Note { start: 13, len: 400, pitch: 60, velocity: 90 }, Note { start: PPQ, len: 1, pitch: 64, velocity: 70 }, Note { start: 1000, len: 9, pitch: 50, velocity: 70, mute: true }] }
+        MidiClip { track: 2, start: 0, len: BAR_TICKS, notes: [Note { start: 0, len: 100, pitch: 36, velocity: 110 }] }
+        MidiClip { track: 3, start: BAR_TICKS, len: 2 * BAR_TICKS, notes: [Note { start: 7, len: 100, pitch: 36, velocity: 110, channel: 2 }], controls: [Control { at: 3, status: PITCH_BEND, channel: 2, a: 5, b: 90 }, Control { at: 90, status: PITCH_BEND, channel: 2, a: 0, b: 64 }] }
+    ]
+    for c in mut s.midi_clips { c.tidy() }
+    s
+}
+
+priv fn heard(s: Session, track: u64) -> Vec<(u64, u64, u32, u32)> {
+    let out: Vec<(u64, u64, u32, u32)> = []
+    for c in s.midi_clips { if c.track == track { for n in c.sounds() { if !n.mute { out.push((n.start, n.end, n.pitch, n.velocity)) } } } }
+    out
+}
+
+priv fn moved(s: Session, track: u64) -> Vec<(u64, u32, u32, u32)> {
+    let all: Vec<Change> = []
+    for c in s.midi_clips { if c.track == track { for e in c.changes() { all.push(e) } } }
+    [(e.at, e.status, e.a, e.b) for e in settled(all)]
+}
+
+priv fn through_file(song: MidiSong) -> MidiSong { read_midi(write_midi(song)) ?? MidiSong {} }
+
+test "a song that is exported and imported plays the same notes, controllers and tempos" {
+    let s = band()
+    let song = through_file(midi_of_tracks(s, [1, 2, 3]))
+    let new = Session.new()
+    new.tracks = [new_track(.Audio, 1, 2)]
+    let (tracks, left) = add_midi(mut new, song, 0, MidiTaking {})
+    assert tracks == [1, 2, 3] && left == 0
+    for t in tracks {
+        assert new.tracks[t].name == s.tracks[t].name && heard(new, t) == heard(s, t) && moved(new, t) == moved(s, t)
+        assert new.tracks[t].synth == s.tracks[t].synth
+    }
+    assert heard(new, 1).len() == 6 && moved(new, 3).len() == 2
+    assert new.bpm == 100.0 && new.tempos == s.tempos
+    // A clip begins with the bar it is first heard in, and is as long as it was.
+    assert new.midi_clips[0].start == 2 * BAR_TICKS && new.midi_clips[0].end() == 5 * BAR_TICKS
+    assert new.midi_clips[2].start == BAR_TICKS && new.midi_clips[2].end() == 3 * BAR_TICKS
+}
+
+test "every track of a song has a channel of its own, and the drums theirs" {
+    let song = midi_of_tracks(band(), [1, 2, 3])
+    assert song.parts[0].channel() == .Some(0) && song.parts[1].channel() == .Some(DRUM_CHANNEL) && song.parts[2].channel() == .Some(2)
+    assert song.parts[0].program == .Some(0) && song.parts[1].program == .None && song.parts[2].program == .Some(33)
+}
+
+test "a clip is exported from its own beginning, with the tempo there" {
+    let s = band()
+    let song = midi_of_clips(s, [0])
+    assert song.parts.len() == 1 && song.parts[0].notes.len() == 6 && song.parts[0].notes[0].start == 13
+    assert song.tempos == [TempoMark { at: 0, bpm: 100.0 }, TempoMark { at: 2 * BAR_TICKS, bpm: 80.0 }]
+    assert song.parts[0].end == 3 * BAR_TICKS && midi_of_clips(s, []).parts.is_empty()
+}
+
+test "a pedal held over the seam of two clips is not let go there, whatever their order" {
+    let s = band()
+    let down = Control { at: 0, status: CONTROL_CHANGE, a: CC_PEDAL, b: 127 }
+    let first = MidiClip { track: 1, start: 0, len: BAR_TICKS, controls: [down] }
+    let second = MidiClip { track: 1, start: BAR_TICKS, len: BAR_TICKS, offset: BAR_TICKS, controls: [down] }
+    s.midi_clips = [second, first]
+    let p = midi_of_tracks(s, [1]).parts[0]
+    assert [e.b for e in p.controls] == [127, 127, 0]
+}
+
+test "a file keeps to the song's tempo if it should, and takes over only from where it goes" {
+    let s = band()
+    let song = MidiSong { tempos: [TempoMark { at: BAR_TICKS, bpm: 150.0 }], parts: [MidiPart { program: .Some(0), notes: [Note { start: 0, len: 10, pitch: 60, velocity: 1 }] }] }
+    let before = s.tempos.clone()
+    let _ = add_midi(mut s, song, 2 * BAR_TICKS, MidiTaking { tempos: false, sounds: false })
+    assert s.bpm == 100.0 && s.tempos == before && s.tracks[4].synth == (SynthParams {}) && s.midi_clips[3].start == 2 * BAR_TICKS
+    let _ = add_midi(mut s, song, 2 * BAR_TICKS, MidiTaking {})
+    assert s.bpm == 100.0 && s.tempos == [TempoMark { at: 2 * BAR_TICKS, bpm: 120.0 }, TempoMark { at: 3 * BAR_TICKS, bpm: 150.0 }]
+    assert tempos_valid(s.tempos) && read_whole(s)
+}
+
+/// Whether the session could be saved and opened again.
+priv fn read_whole(s: Session) -> bool { try { let _ = read_project(write_project(project_of(s)))?; true } catch { _ => false } }
+
+test "a file that is longer than a project, too fast, or has too many tracks still leaves one that can be saved" {
+    let s = Session.new()
+    let far = MAX_BARS * BAR_TICKS
+    let part = MidiPart { notes: [Note { start: 5, len: far * 2, pitch: 60, velocity: 1 }, Note { start: far, len: 1, pitch: 60, velocity: 1 }], controls: [Control { at: far, status: PRESSURE, a: 1 }], end: far * 3 }
+    let parts: Vec<MidiPart> = []
+    for _ in 0..80u64 { parts.push(part.clone()) }
+    let marks: Vec<TempoMark> = [TempoMark { at: i * 10, bpm: 5000.0 } for i in 0..1000u64]
+    let (tracks, left) = add_midi(mut s, MidiSong { tempos: marks, parts }, 0, MidiTaking {})
+    assert s.tracks.len() == MAX_TRACKS && tracks.len() + left == 80 && left > 0
+    assert s.bpm == BPM_MAX && read_whole(s)
+}
+
+test "every program has a preset, and every preset a program that leads back to its family" {
+    for p in 0..128u32 { assert preset_for_program(p) < PRESETS && preset(preset_for_program(p)).kit == 0 }
+    for i in 0..PRESETS {
+        let sound = preset(i)
+        let .Some(p) = program_for(sound) else { assert sound.kit != 0; continue }
+        if preset_family(i) != .Some(.Synths) { assert preset_family(preset_for_program(p)) == preset_family(i) }
+    }
+}

@@ -33,6 +33,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `packages/dsp` | Effects, tuning, finding a key and finding a beat (`beat`), synth, drum kits, limiter, loudness, automation curves, the EQ's presets and the kinds of reverb (`fx_presets`), the spectrum for a picture, and every setting by number. Pure: no app, no C, no system | |
 | `packages/session` | A project without an app: `Session` with its tracks, clips, notes and automation lanes, how each of them changes, and reading, checking and writing `project.json`. `shape` has warped and transposed clips, which play copies named after what they are made from. `saving` has the rules that keep a save from losing anything. No service, no C, no UI | |
 | `packages/engine` | The engine without a device: transport, mixing, clips, streaming, MIDI and bouncing. In Blood, what a `Session` is to it: lists of regions, notes and automation. `ffi/internal.h` says at its end what a program has to bring | in `packages/engine/ffi`: `daw_audio.h`, `internal.h`, `engine.c`, `buses.c`, `clips.c`, `stream.c`, `midi.c`, `automation.c`, `delays.c`, `master.c`, `bounce.m`, `sink.c`, `tempo.c`, `diag.c` |
+| `packages/midi-file` | Standard MIDI files: reading and writing them, which General MIDI sound is which preset, and how a file goes into a `Session` and out of it. Bytes in, values out. No service, no C, no UI | |
 | `packages/remote` | What a remote control and the Mac say to each other: commands, state, pairing codes. Text in, values out. No service, no keys, no C, no UI | |
 | `packages/remote-link` | The connection of a remote control, for the iPhone app and the test client: finding Macs, the keys, the encrypted link. It knows nothing of what the messages say | its own: `ffi/link.m` |
 | `packages/compose` | From words to music: what a model is told, how each provider is asked and answers, the plan that comes back, and putting it into a `Session`. No service, no keys, no C, no UI | |
@@ -42,7 +43,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/app` | `state` (the session, how it is shown, and what the engine reports), `msg`, `update`, `sync` (session to engine), `tick` (engine to session), `history` (undo), `commands` (menus and keys), `strip_menu` (what a right click on a track or a group offers), `panes`, `main`, diagnostics | `app.m`, `shell.m`, `window.m` |
 | `apps/mac/src/ui` | Colours, widgets (`theme`), lists that open from a button (`dropdown`). A new button gets a `tip`, which shows when the pointer rests on it | `tips.m` |
 | `apps/mac/src/transport` | The top bar, playing, loop, tempo | |
-| `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing. `group_edit` has groups of tracks: choosing several, dragging, grouping. `edge_scroll` scrolls the timeline and the piano roll while something is held at their edge. `warp` finds a clip's tempo and has the copies made that warped and transposed clips play. `vocals` has local vocals; the app installs what they need with `apps/mac/vocals/setup.sh` | `shape.c`, `vocals.m`, `vocals_setup.m` |
+| `apps/mac/src/arrange` | Timeline, clips, takes, tracks, importing. `group_edit` has groups of tracks: choosing several, dragging, grouping. `edge_scroll` scrolls the timeline and the piano roll while something is held at their edge. `midi_import` has MIDI files and dragging clips out. `warp` finds a clip's tempo and has the copies made that warped and transposed clips play. `vocals` has local vocals; the app installs what they need with `apps/mac/vocals/setup.sh` | `shape.c`, `vocals.m`, `vocals_setup.m` |
 | `apps/mac/src/automation` | Lanes, recording them, what settings are called | |
 | `apps/mac/src/roll` | The piano roll | |
 | `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi_input.m` |
@@ -51,7 +52,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/rack` | The effects' controls and pictures. `scope` reads the sound before and after the EQ for the spectrum behind its curve | |
 | `apps/mac/src/mixer` | Mixer, inspector, mastering, and the output device the master plays to (`output`) | |
 | `apps/mac/src/plugins` | Audio Units and VST3 in their slots | `plugins.m`, `plugin_*.m`, `vst3_*` |
-| `apps/mac/src/export` | Export and its presets | |
+| `apps/mac/src/export` | Export and its presets, and MIDI files (`midi_export`) | |
 | `apps/mac/src/project` | The session to and from a project file, opening, saving, recovery | |
 | `apps/mac/src/settings` | What belongs to the user, not to a project, and the settings panel: its pages (`tabs`), what they are made of (`settings_kit`), and those of no other feature | |
 | `apps/mac/src/compose` | Compose by words: its bar and page in the settings, the conversation, asking, working with tools (`tools`), speech, applying a plan. `door` is the one way into a session for all that is not the person's own hand | `ask.m`, `speech.m` |

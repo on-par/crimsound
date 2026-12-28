@@ -11,7 +11,7 @@ BASE ?= origin/main
 build_eval = mkdir -p build && blood build compose_eval.main -o build/compose-eval
 recorded_evals = $(build_eval) && build/compose-eval recorded evals/compose
 
-.PHONY: setup check test modules test-ios-files test-heard verify verify-portable compare eval-compose build mcp test-gate test-vocals remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
+.PHONY: setup check test modules test-ios-files test-heard verify verify-portable compare bench eval-compose build mcp test-gate test-vocals remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
 
 setup:
 	./scripts/setup.sh
@@ -53,6 +53,10 @@ verify-portable:
 # For a change that should change nothing, such as moving files: builds and starts BASE and HEAD, and compares.
 compare:
 	@$(need_blood) && ./scripts/compare.sh $(BASE)
+
+# How much of real time a heavy session takes on one core and on more. Under a name of its own: an older build would open the app.
+bench:
+	@$(need_blood) && rm -f build/crimsound-bench && blood build daw.main -o build/crimsound-bench && ./build/crimsound-bench --bench
 
 # How well a provider composes: see docs/compose.md. Without one, only the recorded answers are checked. ARGS is for the
 # script, as in make eval-compose PROVIDER=claude ARGS="--runs 1 --cases easy,edit".

@@ -1,0 +1,118 @@
+/// The outline of a whole song, and how far it has been written: what Compose agrees on with the person before it writes,
+/// and what later requests call the song's parts. Where a part of it lies is only said by `Session.song_places`, so that
+/// sections of the timeline could take its place.
+namespace daw
+
+pub const MOST_SECTIONS: u64 = 32
+pub const MOST_VOICES: u64 = 16
+/// The longest section, in bars.
+pub const MOST_SECTION_BARS: u64 = 64
+
+/// A section: how long it is, how much it has of energy, from 1 to 5, what it is for, which tracks play, and its chords,
+/// bars with | between that go round until it is full.
+@derive(Eq, std.Json)
+pub struct SongSection { name: str, bars: u64 = 8, energy: u64 = 3, purpose: str = "", plays: Vec<str> = [], chords: str = "" }
+
+@derive(Eq, std.Json)
+pub struct SongVoice { track: str, instrument: str = "", role: str = "" }
+
+/// `vocal` is the track that is sung, if any is.
+@derive(Eq, std.Json)
+pub struct Outline { title: str = "", key: str = "", tempo: f64 = 100.0, signature: str = "4/4", tracks: Vec<SongVoice> = [], vocal: str = "", sections: Vec<SongSection> = [] }
+
+pub const STEP_DONE: str = "done"
+
+/// A song that is being written from bar `from`, counted from 0. `steps` has for each of `Outline.steps` what became of
+/// it: nothing yet, `STEP_DONE`, or why it was skipped.
+@derive(Eq, std.Json)
+pub struct SongWork { asked: str = "", outline: Outline, from: u64 = 0, steps: Vec<str> = [] }
+
+/// One request to a provider, or for `Tracks` none: the outline says all of that.
+@derive(Copy, Eq)
+pub enum SongStep { Tracks, Section { ix: u64 }, Links, Mix }
+
+/// What there is to do, in order.
+pub fn Outline.steps(o: Outline) -> Vec<SongStep> {
+    let out: Vec<SongStep> = [.Tracks]
+    for i in 0..o.sections.len() { out.push(.Section { ix: i }) }
+    out.push(.Links)
+    out.push(.Mix)
+    out
+}
+
+pub fn Outline.bars(o: Outline) -> u64 {
+    let n: u64 = 0
+    for x in o.sections { n += x.bars }
+    n
+}
+
+/// The first bar of a section and the one after its last, from the beginning of the song.
+pub fn Outline.place(o: Outline, ix: u64) -> (u64, u64) {
+    let from: u64 = 0
+    for i in 0..ix { from += o.sections[i].bars }
+    (from, from + o.sections[ix].bars)
+}
+
+pub fn Outline.seconds(o: Outline) -> f64 { (o.bars() * (signature_named(o.signature) ?? Signature {}).bar_ticks()).to_f64() / PPQ.to_f64() * 60.0 / o.tempo }
+
+/// The first step that is still to be done.
+pub fn SongWork.next(w: SongWork) -> Option<u64> {
+    for i in 0..w.steps.len() { if w.steps[i] == "" { return .Some(i) } }
+    .None
+}
+
+/// Whether a project may have it. What an outline has to be to be agreed to is `packages/compose`'s.
+pub fn SongWork.valid(w: SongWork) -> bool {
+    let o = w.outline
+    if o.sections.is_empty() || o.sections.len() > MOST_SECTIONS || o.tracks.len() > MOST_VOICES || w.steps.len() != o.steps().len() { return false }
+    if !(o.tempo >= BPM_MIN.to_f64() && o.tempo <= BPM_MAX.to_f64()) || signature_named(o.signature).is_none() || w.from > MAX_BARS / 2 { return false }
+    for x in o.sections { if x.bars == 0 || x.bars > MOST_SECTION_BARS || x.energy == 0 || x.energy > 5 { return false } }
+    true
+}
+
+/// The song's parts by name: the first bar of each, from 0, and the one after its last.
+pub fn Session.song_places(s: Session) -> Vec<(str, u64, u64)> {
+    let .Some(w) = s.song else { return [] }
+    let out: Vec<(str, u64, u64)> = []
+    for i in 0..w.outline.sections.len() { let p = w.outline.place(i); out.push((w.outline.sections[i].name.clone(), w.from + p.0, w.from + p.1)) }
+    out
+}
+
+pub fn Outline.has_track(o: Outline, name: str) -> bool {
+    for t in o.tracks { if std.text.lower(t.track).trim() == std.text.lower(name).trim() { return true } }
+    false
+}
+
+/// "2:05".
+pub fn clock_said(seconds: f64) -> str {
+    let n = std.f64.round(std.f64.max(seconds, 0.0)).to_u64()
+    let out = "${n / 60}:"
+    out.push_u64_pad_start(n % 60, 2, std.text.Char('0'))
+    out
+}
+
+/// The outline in a line or two, for whoever cannot see the page.
+pub fn Outline.said(o: Outline) -> str { "\"${o.title}\", ${o.key}, ${std.text.fmt_f64_fixed(o.tempo, 0)} BPM, ${o.signature}, ${clock_said(o.seconds())}: ${std.text.join(["${x.name} ${x.bars}" for x in o.sections], ", ")} bars." }
+
+pub fn SongWork.step_name(w: SongWork, k: u64) -> str { match w.outline.steps()[k] { .Tracks => "Tracks and chords", .Section { ix } => w.outline.sections[ix].name.clone(), .Links => "Transitions", .Mix => "Rough mix" } }
+
+/// The song with a step done, or skipped with a reason.
+pub fn SongWork.with_step(w: SongWork, k: u64, came: str) -> SongWork {
+    let out = w.clone()
+    out.steps[k] = if came == "" { "skipped".clone() } else { came.clone() }
+    out
+}
+
+/// How many sections are written.
+pub fn SongWork.written(w: SongWork) -> u64 {
+    let n: u64 = 0
+    for i in 0..w.outline.sections.len() { if w.steps[i + 1] == STEP_DONE { n += 1 } }
+    n
+}
+
+/// What was skipped and why, in a sentence, or "".
+pub fn SongWork.skipped(w: SongWork) -> str {
+    let out: Vec<str> = []
+    for i in 0..w.steps.len() { if w.steps[i] != "" && w.steps[i] != STEP_DONE { out.push("${w.step_name(i)} (${w.steps[i]})") } }
+    if out.is_empty() { "" } else { "Skipped: ${std.text.join(out, "; ")}" }
+}

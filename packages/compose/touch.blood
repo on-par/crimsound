@@ -1,0 +1,349 @@
+/// What makes a part sound played: feel, dynamics, accents, variation, fills and articulation. All of it is worked out
+/// from the notes as they are written, their places and a seed, so the same plan always gives the same notes, and one
+/// chord of a part can be worked out without the others.
+namespace daw
+
+pub const FEELS: str = "laid back, pushed, tight, loose"
+pub const ARTICULATIONS: str = "staccato, legato, slide, vibrato, pedal"
+/// What may stand behind a single note.
+pub const NOTE_MARKS: str = "staccato, legato, slide, bend, fall, vibrato"
+
+priv const STACCATO: u32 = 1
+priv const LEGATO: u32 = 2
+priv const SLIDE: u32 = 4
+priv const BEND: u32 = 8
+priv const FALL: u32 = 16
+priv const VIBRATO: u32 = 32
+priv const PEDAL: u32 = 64
+priv const SIXTEENTH: u64 = PPQ / 4
+/// What a feel moves a note by at the most, in ticks, before its share of chance: 37 ms at 100 BPM.
+priv const DRAG: f64 = 60.0
+
+/// A note, where it was written before anything moved it, and its marks.
+@derive(Copy)
+pub struct Struck { n: Note, at: u64, marks: u32 = 0 }
+
+pub fn note_mark(word: str) -> Option<u32> {
+    match std.text.lower(word) {
+        "staccato" => .Some(STACCATO), "legato" => .Some(LEGATO), "slide" => .Some(SLIDE), "bend" => .Some(BEND)
+        "fall" => .Some(FALL), "vibrato" => .Some(VIBRATO), "pedal" => .Some(PEDAL), _ => .None
+    }
+}
+
+priv fn marks_said(words: str) -> Option<u32> {
+    let out: u32 = 0
+    for w in words_of(words.replace(",", " ").replace("+", " ")) { out = out | (note_mark(w) ?? return .None) }
+    .Some(out)
+}
+
+/// A number from 0 to less than 1 that depends on nothing but what is given.
+priv fn luck(seed: u64, place: u64, what: u64) -> f64 {
+    let x = (seed % 1_000_003 * 73_856_093 + place % 1_000_000_007 * 19_349 + what * 83_492_791 + 12_345) % 2_147_483_647
+    for _ in 0..4 { x = (x * 48_271 + 11) % 2_147_483_647 }
+    x.to_f64() / 2_147_483_647.0
+}
+
+/// A seed from a name and a number, so that two tracks do not move alike.
+pub fn seed_of(name: str, number: f64) -> u64 {
+    let x = std.f64.round(number).to_u64() * 7919 + 17
+    let low = std.text.lower(name.trim())
+    for i in 0..low.len() { x = (x * 131 + low.byte(i).to_u64()) % 1_000_003 }
+    x
+}
+
+priv fn feel_key(feel: str) -> str { std.text.lower(feel).trim().replace("-", " ").replace("_", " ") }
+
+/// How loud a sign such as `mf` is, as a velocity.
+priv fn sign_level(sign: str) -> Option<f64> {
+    match std.text.lower(sign) {
+        "ppp" => .Some(22.0), "pp" => .Some(36.0), "p" => .Some(50.0), "mp" => .Some(66.0), "mf" => .Some(82.0)
+        "f" => .Some(100.0), "ff" => .Some(114.0), "fff" => .Some(124.0), _ => .None
+    }
+}
+
+/// The levels of dynamics such as `p < f > mp`, which stand evenly over the part, or nothing if they cannot be read. A
+/// `<` or `>` at an end begins or ends in the middle.
+priv fn levels_of(text: str) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    let grows: Option<bool> = .None
+    for w in words_of(text.replace("<", " < ").replace(">", " > ").replace(",", " ")) {
+        if w == "<" || w == ">" {
+            if grows.is_some() { return .None }
+            if out.is_empty() { out.push(if w == "<" { 50.0 } else { 100.0 }) }
+            grows = .Some(w == "<")
+            continue
+        }
+        let level = sign_level(w) ?? return .None
+        if grows is .Some(up) { if up != (level > out[out.len() - 1]) { return .None } } else if !out.is_empty() { return .None }
+        out.push(level)
+        grows = .None
+    }
+    if grows is .Some(up) { let last = out[out.len() - 1]; out.push(if up { std.f64.min(last + 45.0, 120.0) } else { std.f64.max(last - 45.0, 24.0) }) }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// How long what is counted in a bar is: a quarter note, or three eighths in 6/8 and its like.
+pub fn pulse_of(x: Signature) -> u64 { if x.unit == 8 && x.beats % 3 == 0 { PPQ * 3 / 2 } else { PPQ } }
+
+/// Why these cannot be played, or "".
+pub fn touch_trouble(t: Playing) -> str {
+    if t.dynamics.len() + t.accents.len() + t.articulation.len() + t.feel.len() > 400 { return "how it is played must be said in a few words" }
+    if feel_key(t.feel) != "" && !FEELS.split(", ").contains(feel_key(t.feel)) { return "feel must be one of $FEELS" }
+    if !(t.amount >= 0.0 && t.amount <= 1.0) { return "amount must be from 0 to 1" }
+    if !(t.vary >= 0.0 && t.vary <= 1.0) { return "vary must be from 0 to 1" }
+    if t.dynamics.trim() != "" && levels_of(t.dynamics).is_none() { return "dynamics must be such as mf, p < f or p < f > mp, with signs from ppp to fff" }
+    for i in 0..t.accents.len() { if match t.accents.byte(i) { 88 | 120 | 111 | 46 | 32 | 124 => false, _ => true } { return "accents are steps over one bar: X is louder, o softer, and . as it is" } }
+    let m = marks_said(t.articulation) ?? return "articulation must be from $ARTICULATIONS"
+    if m & (BEND | FALL) != 0 { return "bend and fall stand behind single notes" }
+    ""
+}
+
+/// Whether the player is one of a few kinds, which have habits of their own: `drums`, `keys`, `guitar`, `bass` or none.
+pub fn player_of(t: Track) -> str {
+    if t.synth.kit != 0 && t.insert_in(INSTRUMENT_SLOT).is_none() { return "drums" }
+    let sound = std.text.lower(if t.insert_in(INSTRUMENT_SLOT).is_none() && t.synth.preset() is .Some(ix) { preset_name(ix) } else { t.name })
+    if sound.contains("bass") { "bass" } else if sound.contains("guitar") { "guitar" } else if sound.contains("piano") || sound.contains("keys") || sound.contains("rhodes") { "keys" } else { "" }
+}
+
+/// How loud the player strikes here, beside the others, and how late, as a share of the feel.
+priv fn habit(t: Playing, x: Struck) -> (f64, f64) {
+    let place = x.at % t.bar
+    // Beats, what is halfway through a quarter note, and the rest.
+    let (first, beat, eighth) = (place < SIXTEENTH, place % t.beat < SIXTEENTH, place / SIXTEENTH % 2 == 0)
+    if t.player == "drums" {
+        let p = x.n.pitch
+        if p == KICK { return (if first { 1.0 } else { 0.93 }, 0.25) }
+        if p == SNARE || p == CLAP || p == 40 || p == RIM { return (1.0, 1.0) }
+        return (if beat { 1.0 } else if eighth { 0.85 } else { 0.7 }, 0.5)
+    }
+    (if first { 1.03 } else if beat { 1.0 } else if eighth { 0.92 } else { 0.86 }, 1.0)
+}
+
+/// Plays notes of the ticks from `from` to `to` of a part, and all of them stay there. However a feel leans forward, no
+/// note begins before the bar it is written in, so that a bar that is written anew takes all of its notes along. Notes
+/// of one pitch never overlap.
+pub fn touched(notes: Vec<Struck>, t: Playing, from: u64, to: u64) -> Vec<Struck> {
+    let all = varied(notes, t)
+    // Notes that are struck together are one hand's.
+    all.sort_by { a, b => if a.at == b.at { a.n.pitch.cmp(b.n.pitch) } else { a.at.cmp(b.at) } }
+    let feel = feel_key(t.feel)
+    let depth = std.f64.min(t.amount * 2.0, 1.0)
+    let levels = levels_of(t.dynamics) ?? []
+    let steps: Vec<u8> = [b for b in std.bytes.of_str(t.accents) if b != 32 && b != 124]
+    let part = marks_said(t.articulation) ?? 0
+    let i: u64 = 0
+    let out: Vec<Struck> = []
+    while i < all.len() {
+        let end = i + 1
+        while end < all.len() && all[end].at == all[i].at { end += 1 }
+        let count = end - i
+        let at = all[i].at
+        // The next that is struck, for what is held until then.
+        let next = if end < all.len() { all[end].at } else { to }
+        let up = t.player == "guitar" && at % t.bar % t.beat != 0
+        for k in i..end {
+            let x = all[k]
+            let (strength, share) = habit(t, x)
+            let loud = x.n.velocity.to_f64()
+            if !levels.is_empty() {
+                let along = at.to_f64() / std.num.max(t.whole, 1).to_f64() * (levels.len() - 1).to_f64()
+                let seg = std.num.min(along.to_u64(), std.num.max(levels.len(), 2) - 2)
+                let level = if levels.len() == 1 { levels[0] } else { levels[seg] + (levels[seg + 1] - levels[seg]) * (along - seg.to_f64()) }
+                loud = loud * level / std.f64.max(t.velocity, 1.0)
+            }
+            if !steps.is_empty() { loud = loud * match steps[at % t.bar * steps.len() / t.bar] { 88 => 1.25, 111 => 0.7, _ => 1.0 } }
+            let late = 0.0f64
+            if feel != "" {
+                loud = loud * (1.0 + (strength - 1.0) * depth)
+                let spread = match feel { "tight" => 3.0, "loose" => 13.0, _ => 7.0 }
+                loud += (luck(t.seed, at, x.n.pitch.to_u64() + 1) * 2.0 - 1.0) * spread * depth
+                let lean = match feel { "laid back" => DRAG, "pushed" => 0.0 - DRAG * 0.8, _ => 0.0 }
+                let wander = match feel { "tight" => 5.0, "loose" => 40.0, _ => 12.0 }
+                // A drummer's hands and feet are not quite together, a hand's fingers move as one.
+                let who = if t.player == "drums" { x.n.pitch.to_u64() } else { 0 }
+                late = t.amount * (lean * share + wander * (luck(t.seed, at, who + 1000) * 2.0 - 1.0))
+                if count > 2 && feel != "tight" {
+                    let rank = if up { end - 1 - k } else { k - i }
+                    if t.player == "keys" { late += rank.to_f64() * t.amount * 14.0; loud = loud * (if k + 1 == end { 1.0 + 0.05 * depth } else if k > i { 1.0 - 0.08 * depth } else { 1.0 }) }
+                    if t.player == "guitar" { late += rank.to_f64() * t.amount * 24.0; if up { loud = loud * (1.0 - 0.1 * depth) } }
+                }
+            }
+            let marks = x.marks | part
+            let len = x.n.len
+            if marks & LEGATO != 0 && next > at { len = std.num.max(len, next - at) }
+            if marks & STACCATO != 0 { len = std.num.max(len * 9 / 20, MIN_TICKS) }
+            let start = std.f64.round(std.f64.max(x.n.start.to_f64() + late, 0.0)).to_u64()
+            start = std.num.max(start, std.num.max(from, at / t.bar * t.bar))
+            start = std.num.min(start, to - std.num.min(MIN_TICKS, to))
+            let stop = std.num.max(std.num.min(start + len, to), start + MIN_TICKS)
+            out.push(Struck { n: Note { start, len: stop - start, velocity: std.f64.clamp(std.f64.round(loud), 1.0, 127.0).to_u32(), ..x.n }, at, marks })
+        }
+        i = end
+    }
+    apart(out)
+}
+
+/// Ends each note where the next of its pitch begins, and leaves one of two that begin together.
+priv fn apart(notes: Vec<Struck>) -> Vec<Struck> {
+    let all = notes.clone()
+    all.sort_by { a, b => if a.n.pitch != b.n.pitch { a.n.pitch.cmp(b.n.pitch) } else { a.n.start.cmp(b.n.start) } }
+    let out: Vec<Struck> = []
+    for i in 0..all.len() {
+        let x = all[i]
+        if i + 1 < all.len() && all[i + 1].n.pitch == x.n.pitch {
+            let room = all[i + 1].n.start - x.n.start
+            if room == 0 { continue }
+            if x.n.len > room { x.n.len = room }
+        }
+        out.push(x)
+    }
+    out.sort_by { a, b => if a.n.start != b.n.start { a.n.start.cmp(b.n.start) } else { a.n.pitch.cmp(b.n.pitch) } }
+    out
+}
+
+/// Changes a little from bar to bar. The first bar is as it was written.
+priv fn varied(notes: Vec<Struck>, t: Playing) -> Vec<Struck> {
+    if t.vary <= 0.0 { return notes.clone() }
+    let bars: Vec<u64> = []
+    for x in notes { let b = x.at / t.bar; if b > 0 && !bars.contains(b) { bars.push(b) } }
+    let out: Vec<Struck> = notes.clone()
+    for b in bars {
+        let first = b * t.bar
+        let mine: Vec<Struck> = [x for x in out if x.at / t.bar == b]
+        if t.player == "drums" { vary_drums(mut out, mine, t, first) } else {
+            let onsets: Vec<u64> = []
+            for x in mine { if !onsets.contains(x.at) { onsets.push(x.at) } }
+            // Something is left out between the beats, never on one.
+            if onsets.len() >= 3 { out = [x for x in out if x.at / t.bar != b || x.at % t.bar % t.beat == 0 || luck(t.seed, x.at, 7) >= t.vary * 0.3] }
+        }
+    }
+    out
+}
+
+priv fn hit_at(all: Vec<Struck>, at: u64, pitch: u32) -> bool {
+    for x in all { if x.at == at && x.n.pitch == pitch { return true } }
+    false
+}
+
+priv fn strike(at: u64, pitch: u32, loud: f64) -> Struck { Struck { n: Note { start: at, len: SIXTEENTH / 2, pitch, velocity: std.f64.clamp(loud, 1.0, 127.0).to_u32() }, at } }
+
+priv fn vary_drums(mut out: Vec<Struck>, mine: Vec<Struck>, t: Playing, first: u64) {
+    let bar = first / t.bar
+    let count = t.bar / SIXTEENTH
+    let kicks: Vec<u64> = []
+    let snare = false
+    let hats = false
+    for x in mine {
+        if x.n.pitch == KICK && x.at != first { kicks.push(x.at) }
+        if x.n.pitch == SNARE || x.n.pitch == 40 { snare = true }
+        if x.n.pitch == CLOSED_HAT { hats = true }
+    }
+    if kicks.len() > 1 && luck(t.seed, bar, 1) < t.vary * 0.6 {
+        let gone = kicks[(luck(t.seed, bar, 2) * kicks.len().to_f64()).to_u64()]
+        out = [x for x in out if !(x.at == gone && x.n.pitch == KICK)]
+    } else if count > 10 && luck(t.seed, bar, 3) < t.vary * 0.6 && !hit_at(mine, first + 10 * SIXTEENTH, KICK) { out.push(strike(first + 10 * SIXTEENTH, KICK, t.velocity * 0.8)) }
+    if snare {
+        for step in [7u64, 9, count - 1] { if step < count && luck(t.seed, first + step, 4) < t.vary && !hit_at(mine, first + step * SIXTEENTH, SNARE) { out.push(strike(first + step * SIXTEENTH, SNARE, t.velocity * (0.3 + 0.12 * luck(t.seed, first + step, 5)))) } }
+    }
+    let last = first + std.num.max(count, 2) * SIXTEENTH - 2 * SIXTEENTH
+    if hats && luck(t.seed, bar, 6) < t.vary * 0.8 && !hit_at(mine, last, OPEN_HAT) {
+        out = [x for x in out if !(x.at >= last && x.at < first + t.bar && x.n.pitch == CLOSED_HAT)]
+        out.push(strike(last, OPEN_HAT, t.velocity * 0.85))
+    }
+}
+
+/// The bars, from 0, that a fill ends: `every 4`, or `end`. Nothing if that cannot be read.
+pub fn fill_bars(fill: str, bars: u64) -> Option<Vec<u64>> {
+    let w = words_of(std.text.lower(fill))
+    if w.is_empty() { return .Some([]) }
+    if w == ["end"] || w == ["at", "the", "end"] { return .Some([std.num.max(bars, 1) - 1]) }
+    if w[0] != "every" || w.len() < 2 { return .None }
+    let n = try { std.text.parse_u64(w[1])? } catch { _ => return .None }
+    if n < 2 || n > 64 { return .None }
+    .Some([b for b in 0..bars if (b + 1) % n == 0])
+}
+
+/// Half a bar of 4/4 in sixteenths each: snare, high, middle and low tom, and both hands together in capitals.
+priv const FILLS: [str; 6] = ["s.sshhll", "sshhmmll", "s..ss.sS", "ssssSsSs", "h.hm.ml.", "s.hhs.ll"]
+
+/// Drums with fills at the end of these bars, two quarter notes long, or one beat of eighths in threes, and a crash on what comes after each.
+pub fn with_fills(notes: Vec<Struck>, t: Playing, bars: Vec<u64>) -> Vec<Struck> {
+    let out = notes.clone()
+    for b in bars {
+        let end = (b + 1) * t.bar
+        // A fill leads into what follows, so of one that is too long the beginning is left out.
+        let len = std.num.min(if t.beat == PPQ * 3 / 2 { 6 } else { 8 }, t.bar / SIXTEENTH)
+        let half = end - len * SIXTEENTH
+        out = [x for x in out if x.at < half || x.at >= end || x.n.pitch == KICK]
+        let line = FILLS[(luck(t.seed, b, 20) * FILLS.len().to_f64()).to_u64()]
+        for i in line.len() - len..line.len() {
+            let pitch = match line.byte(i) { 115 | 83 => SNARE, 104 => HIGH_TOM, 109 => MID_TOM, 108 => LOW_TOM, _ => continue }
+            // It grows towards the bar it leads into.
+            let force = t.velocity * (0.72 + 0.045 * i.to_f64()) + if line.byte(i) < 97 { 12.0 } else { 0.0 }
+            let at = end - (line.len() - i) * SIXTEENTH
+            out.push(Struck { n: Note { start: at, len: SIXTEENTH / 2, pitch, velocity: std.f64.clamp(force, 1.0, 127.0).to_u32() }, at })
+        }
+        if end >= t.whole { continue }
+        for pitch in [CRASH, KICK] { if !hit_at(out, end, pitch) { out.push(Struck { n: Note { start: end, len: SIXTEENTH, pitch, velocity: std.f64.clamp(t.velocity * 1.08, 1.0, 127.0).to_u32() }, at: end }) } }
+    }
+    out
+}
+
+/// A bend by semitones, up to 2 either way, which is as far as the built-in instruments go.
+priv fn bend_to(at: u64, semitones: f64) -> Control {
+    let v = std.f64.clamp(std.f64.round(8192.0 + semitones * 4096.0), 0.0, 16383.0).to_u32()
+    Control { at, status: PITCH_BEND, a: v % 128, b: v / 128 }
+}
+
+priv fn wheel_to(at: u64, value: u32) -> Control { Control { at, status: CONTROL_CHANGE, a: CC_WHEEL, b: value } }
+
+/// Bends, the wheel and the pedal for notes that are played. A line has them, a chord only the pedal: a bend takes all
+/// that sounds along. All of it is back at rest where its note ends.
+pub fn touch_controls(notes: Vec<Struck>, articulation: str, changes: Vec<u64>, whole: u64, bar: u64 = BAR_TICKS) -> Vec<Control> {
+    let out: Vec<Control> = []
+    let before: Option<u32> = .None
+    for i in 0..notes.len() {
+        let x = notes[i]
+        let (start, end) = (x.n.start, x.n.start + x.n.len)
+        let alone = (i == 0 || notes[i - 1].at != x.at) && (i + 1 == notes.len() || notes[i + 1].at != x.at)
+        let last = before
+        before = .Some(x.n.pitch)
+        if !alone { continue }
+        // Nothing of a note may reach into the next one.
+        if i + 1 < notes.len() { end = std.num.min(end, notes[i + 1].n.start) }
+        if end < start + 8 { continue }
+        let long = end - start
+        let from = if x.marks & BEND != 0 { -2.0 } else if x.marks & SLIDE != 0 && last is .Some(p) { std.f64.clamp(p.to_f64() - x.n.pitch.to_f64(), -2.0, 2.0) } else { 0.0 }
+        if from != 0.0 {
+            let glide = std.num.min(if x.marks & BEND != 0 { PPQ / 3 } else { PPQ / 6 }, long / 2)
+            for k in 0..7u64 { out.push(bend_to(start + glide * k / 6, from * (6 - k).to_f64() / 6.0)) }
+        }
+        if x.marks & FALL != 0 {
+            let glide = std.num.min(PPQ / 2, long / 3)
+            for k in 1..7u64 { out.push(bend_to(end - 1 - glide * (6 - k) / 6, 0.0 - k.to_f64() / 3.0)) }
+            out.push(bend_to(end, 0.0))
+        }
+        // Too short a note has no time for it.
+        if x.marks & VIBRATO != 0 && long >= PPQ / 2 {
+            for k in 1..5u64 { out.push(wheel_to(start + long * (2 + k) / 8, k.to_u32() * 20)) }
+            out.push(wheel_to(end, 0))
+        }
+    }
+    if (marks_said(articulation) ?? 0) & PEDAL != 0 {
+        let downs: Vec<u64> = [b * bar for b in 0..up_to(whole, bar) / bar]
+        for c in changes { if c < whole && !downs.contains(c) { downs.push(c) } }
+        downs.sort_by { a, b => a.cmp(b) }
+        for i in 0..downs.len() {
+            // Down just behind the notes, and up where the next ones come, as a foot does.
+            let end = if i + 1 < downs.len() { downs[i + 1] } else { whole }
+            if end < downs[i] + PPQ / 4 { continue }
+            out.push(Control { at: downs[i] + PPQ / 12, status: CONTROL_CHANGE, a: CC_PEDAL, b: 127 })
+            out.push(Control { at: end - 1, status: CONTROL_CHANGE, a: CC_PEDAL, b: 0 })
+        }
+    }
+    sort_controls(mut out)
+    [c for c in out if c.at <= whole]
+}
+
+/// Whether it leaves every note as it is written.
+pub fn plays_plain(t: Playing) -> bool { t.feel.trim() == "" && t.dynamics.trim() == "" && t.accents.trim() == "" && t.articulation.trim() == "" && t.vary <= 0.0 }

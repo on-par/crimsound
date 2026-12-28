@@ -1,0 +1,150 @@
+/// The mix worked out by several threads in the real engine, against the same by one: not a bit may differ.
+namespace companion
+
+priv extern service Cores {
+    fn most_cores() -> u32 = "daw_audio_most_cores"
+    fn take_loads(mut out: [f32]) -> u32 = "daw_audio_take_loads"
+    fn allocations() -> u32 = "crimsound_test_allocations"
+}
+
+/// Longer than what is kept in memory, so that it is read from the disk while it plays.
+priv const LONG: u64 = 600000
+priv const SHORT: u64 = 6000
+
+/// Every kind of track, with effects that remember what came before, in groups, with sends, automation and delay compensation.
+/// `turn` puts them together in another way.
+priv fn busy_session(b: Bench, tracks: u64, turn: u64) -> daw.Session {
+    let s = b.session.clone()
+    s.tracks = []
+    s.clips = []
+    s.midi_clips = []
+    for i in 0..tracks {
+        let k = i + turn
+        let plays = k % 3 == 0
+        let t = daw.new_track(if plays { .Midi } else { .Audio }, i + 1, s.auxes.len())
+        t.db = -18.0
+        t.pan = (k % 5).to_f32() / 4.0 - 0.5
+        for u in 0..daw.UNITS.len() { let unit = daw.UNITS[u]; if (k + u) % 3 != 0 { t.fx = t.fx.with_unit(unit, daw.unit_starts(unit)[(k % 3) + 1].1) } }
+        t.fx.eq.on = true
+        t.fx.comp.on = k % 2 == 0
+        t.fx.delay.on = k % 4 == 1
+        t.fx.reverb.on = k % 4 == 2
+        t.fx.amp.on = k % 5 == 0
+        if s.auxes.len() > 0 { t.sends[k % s.auxes.len()] = daw.Send { db: -6.0, pre: k % 2 == 1 } }
+        t.autos = [daw.AutoLane { target: daw.Target.fx(daw.STEREO_WIDTH_IX), name: "", points: [daw.AutoPoint { at: 0, value: 0.2 }, daw.AutoPoint { at: 700, value: 0.9 }] }]
+        s.tracks.push(t)
+        if plays {
+            let notes = [daw.Note { start: n * 120, len: 200, pitch: (40 + (n * 7 + k) % 40).to_u32(), velocity: 90 } for n in 0..16u64]
+            s.midi_clips.push(daw.MidiClip { track: i, start: 0, len: 4 * daw.PPQ, notes })
+        } else {
+            let source = k % s.sources.len()
+            s.clips.push(daw.Clip.of(i, k * 100, source, 0, s.sources[source].frames))
+        }
+    }
+    daw.number_tracks(mut s)
+    for g in 0..2u64 {
+        let at = s.add_group() ?? 99
+        for i in 0..3u64 { s.tracks[g * 3 + i].enter(.Some(at)) }
+        s.groups[at].fx.comp.on = true
+        s.groups[at].fx.reverb.on = g == 1
+    }
+    daw.tidy_groups(mut s)
+    // A chain of listeners, against the order of the tracks, and a group that listens to a track and to the other group.
+    for i in 6..10u64 { daw.put_key(mut s, i, false, daw.SideKey { source: s.tracks[i + 1].uid, pre: i % 2 == 0 }) }
+    daw.put_key(mut s, daw.GROUP_BUS, false, daw.SideKey { source: s.strip(daw.GROUP_BUS + 1).uid })
+    daw.put_key(mut s, daw.GROUP_BUS + 1, true, daw.SideKey { source: s.tracks[8].uid, pre: true })
+    s
+}
+
+/// The files of the mix, of a group and of a track, to the last byte.
+priv fn exported(b: Bench, s: daw.Session, cores: u32, length: u64) -> Vec<Vec<u8>> needs { Engine, Lab, Cores, std.sys.Fs } {
+    Lab.set_cores(cores)
+    sync_engine(s, b.ids)
+    Engine.bounce_clear()
+    let buses: Vec<u64> = [daw.MASTER_BUS, daw.GROUP_BUS, 7]
+    for bus in buses { assert Engine.bounce_add(bus.to_u32(), std.bytes.of_str("${b.dir}/cores-$bus.wav")) == 0 }
+    assert Engine.bounce_start(daw.BounceSpec { from: 0, to: length, tail: daw.TAIL_NONE }) == 0
+    assert Lab.bounced() == 0
+    let all: Vec<Vec<u8>> = []
+    for bus in buses { all.push(std.sys.Fs.read("${b.dir}/cores-$bus.wav") ?? []) }
+    all
+}
+
+priv fn same(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> bool {
+    for i in 0..a.len() { if a[i].len() < SHORT || a[i] != b[i] { return false } }
+    a.len() == b.len()
+}
+
+/// Exports `length` frames of a session on one core and on each of `cores`.
+priv fn alike(dir: str, tracks: u64, turn: u64, length: u64, cores: Vec<u32>) -> bool needs { Engine, Lab, Cores, std.sys.Fs } {
+    starts()
+    let b = bench(dir)
+    b.session = plain(b)
+    b.session.groups = []
+    let path = "$dir/long.wav"
+    assert Lab.noise(std.bytes.of_str(path), 5, LONG.to_u32()) == 0
+    let clip = daw.EngineClip {}
+    assert Engine.source_load(std.bytes.of_str(path), mut clip) == 0
+    b.ids.push(clip.id)
+    b.session.sources.push(daw.Source { file: "long.wav", frames: LONG })
+    let s = busy_session(b, tracks, turn)
+    // Plugins that are late move tracks into stages of their own.
+    if turn == 1 { for i in 0..4u32 { Lab.plugin(i * 3, 0, 100 + i * 700, 0.7) } }
+    let one = exported(b, s, 1, length)
+    for n in cores { if !same(one, exported(b, s, n, length)) { return false } }
+    // Another level is another file, or all of this would say nothing.
+    s.tracks[7].db = -19.0
+    !same(one, exported(b, s, 0, length))
+}
+
+test "an export is the same to the last bit on one core, on one again and on three" {
+    provide { std.sys.Host, Engine, Lab, Cores } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert alike(dir.path(), 12, 0, 4000, [1, 3])
+    }
+}
+
+test "an export with late plugins is the same to the last bit on one core and on all" {
+    provide { std.sys.Host, Engine, Lab, Cores } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert alike(dir.path(), 17, 1, 3000, [2, Cores.most_cores()])
+    }
+}
+
+test "an export of as many tracks as there can be is the same to the last bit on one core and on all" {
+    provide { std.sys.Host, Engine, Lab, Cores } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert alike(dir.path(), 64, 2, 1024, [Cores.most_cores()])
+    }
+}
+
+test "helpers take part in what is played, once it is much, and allocate nothing" {
+    provide { std.sys.Host, Engine, Lab, Ear, Cores } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        b.session = plain(b)
+        b.session.groups = []
+        let s = busy_session(b, 32, 0)
+        let loads = Vec.filled<f32>(12, 0.0)
+        for cores in [1u32, 2, 4] {
+            Lab.set_cores(cores)
+            sync_engine(s, b.ids)
+            Engine.seek(0)
+            Engine.play()
+            let _ = Ear.render(4)
+            let before = Cores.allocations()
+            let _ = Cores.take_loads(mut loads.items.slice_mut(0, 12))
+            assert Ear.render(16) > 0.001
+            assert Cores.allocations() == before
+            assert Cores.take_loads(mut loads.items.slice_mut(0, 12)) == std.num.min(cores, Cores.most_cores())
+            for i in 0..12u64 { assert (loads[i] > 0.0) == (i < cores.to_u64()) }
+            Engine.stop()
+            let _ = Ear.render(3)
+        }
+    }
+}

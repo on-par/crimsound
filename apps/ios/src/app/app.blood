@@ -2,11 +2,11 @@
 /// sends every touch and frame through `blood_ios_event`; `host/surface.m` adds the pinch.
 namespace companion
 
-pub enum Msg { Show { page: Page }, Timeline(TimelineMsg), Files(FilesMsg), Player(PlayerMsg), Mixer(MixerMsg), Remote(RemoteMsg), Compose(ComposeMsg) }
+pub enum Msg { Show { page: Page }, Timeline(TimelineMsg), Files(FilesMsg), Player(PlayerMsg), Mixer(MixerMsg), Remote(RemoteMsg), Compose(ComposeMsg), Record(RecordMsg) }
 
 /// Without a `timeline` the project could not be read, and `refused` says why. `example` is the text of the project the app
 /// comes with.
-pub struct App { page: Page = .Home, example: str = "", mixer: Mixer = Mixer {}, timeline: Option<Timeline> = .None, refused: str = "", files: Files = Files {}, player: Player = Player {}, remote: Remote = Remote {}, compose: Compose = Compose {} }
+pub struct App { page: Page = .Home, example: str = "", mixer: Mixer = Mixer {}, timeline: Option<Timeline> = .None, refused: str = "", files: Files = Files {}, player: Player = Player {}, remote: Remote = Remote {}, compose: Compose = Compose {}, record: Record = Record {} }
 
 /// The host's own kind of event: two fingers, `a` their spread in 1/65536 of what it was at first, `b` the
 /// middle between them in 1/16 of a point, `mods` 1 at first.
@@ -39,8 +39,8 @@ priv fn draw(a: App, mut v: ui.View<Msg>) {
 priv fn draw_project(a: App, mut v: ui.View<Msg>) {
     if a.timeline is .Some(t) {
         v.col("project", ui.Box { h: .Fill }) { mut v =>
-            if a.page == .Mixer { v.col("desk", ui.Box { h: pt(std.f32.max(a.remote.h - a.player.height(), 1.0)) }) { mut v => draw_mixer_page(a, a.remote.h - a.player.height(), mut v) } } else { draw_timeline(t, a.files, a.player, mut v) }
-            draw_player(a.player, mut v)
+            if a.page == .Mixer { v.col("desk", ui.Box { h: pt(std.f32.max(a.remote.h - a.player.height(), 1.0)) }) { mut v => draw_mixer_page(a, a.remote.h - a.player.height(), mut v) } } else { draw_timeline(t, a.files, a.player, a.record, mut v) }
+            draw_player(a.player, a.record, mut v)
         }
         return
     }
@@ -60,7 +60,9 @@ priv fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         }
         .Timeline(m) => a.with_timeline { mut t => update_timeline(mut t, m) }
         .Files(m) => update_files(mut a, m)
-        .Player(m) => update_player(mut a.player, m)
+        // During a take the transport only ends it.
+        .Player(m) => if a.record.live is .None { update_player(mut a.player, m) } else if m is .PlayOrStop { update_record(mut a, .Press) }
+        .Record(m) => update_record(mut a, m)
         .Mixer(m) => update_mixer(mut a, move m)
         .Remote(m) => update_remote(mut a.remote, move m)
         .Compose(m) => {
@@ -91,6 +93,7 @@ pub fn App.show(mut a: App, move p: daw.ProjectFile, same: bool) {
         if same { t.left = old.left; t.top = old.top; t.zoom = old.zoom }
         t.resize(old.w, old.h)
     }
+    a.record.closed()
     a.player.open_waiting(p, if same { a.player.status.position } else { 0 })
     let open: Option<u64> = if same { a.mixer.open } else { .None }
     a.mixer = Mixer { open: if open is .Some(bus) && a.player.session.buses().contains(bus) { open } else { .None } }
@@ -173,13 +176,14 @@ pub fn ios_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, _
         // On either page: what plays here goes on, and has to end.
         let was = r.app.player.at()
         let moved = r.app.player.moves()
-        let trouble = r.app.player.trouble.clone()
+        let trouble = "${r.app.player.trouble}\0${r.app.player.note}"
         r.app.player.metered = if r.app.page is .Home | .Mixer { r.app.mixer.open ?? daw.MASTER_BUS } else { NO_METERS }
         run_player(mut r.app.player, kind == ui.engine.EV_TICK)
+        run_record(mut r.app)
         if r.app.player.take_bounced() is .Some(file) { r.app.files.wish(SHARE, file) }
         r.app.follow_player(r.w, page_height(r.h), was)
         // The page may have been drawn before the player had anything to say.
-        if r.app.player.trouble != trouble { r.surface.window.invalidate() }
+        if "${r.app.player.trouble}\0${r.app.player.note}" != trouble { r.surface.window.invalidate() }
         if (r.app.page.plays() || r.app.page == .Home) && (moved || r.app.player.moves()) { r.surface.window.invalidate() }
         r.surface.frame_with(r.app, handle, draw)
         send_wishes(mut r.app.files)

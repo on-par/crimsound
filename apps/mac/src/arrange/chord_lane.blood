@@ -27,7 +27,7 @@ priv fn State.chord_under(s: State, x: f32) -> Option<u64> {
 }
 
 /// Where a chord may be struck: beats, or bars where those are too narrow.
-priv fn State.chord_grid(s: State) -> u64 { std.num.max(s.grid_ticks(), PPQ) }
+priv fn State.chord_grid(s: State, bar: BarPlace) -> u64 { std.num.max(s.grid_at(bar.start), bar.signature.beat_ticks()) }
 
 /// A click on a chord's name selects it, a double click types it anew, and a click elsewhere types a new one. Dragging
 /// takes a chord to another beat, with Option a copy of it.
@@ -40,15 +40,19 @@ pub fn chord_pointer(mut s: State, p: Pointer) {
             if under is .Some(at) {
                 if p.clicks == 2 { type_chord(mut s, at) } else { s.drag = .Chord { from: at, to: at, from_x: p.x, moved: false, copy: p.opt } }
             } else {
-                let grid = s.chord_grid()
-                type_chord(mut s, s.ticks_at(s.frame_at(p.x)) / grid * grid)
+                let at = s.ticks_at(s.frame_at(p.x))
+                let bar = s.session.bar_place(at)
+                let grid = s.chord_grid(bar)
+                type_chord(mut s, bar.start + (at - bar.start) / grid * grid)
             }
         }
         .Move => {
             let .Chord { from, from_x, moved, copy, .. } = s.drag else { return }
             if !moved && (p.x - from_x).abs() <= DRAG_START { return }
             let by = s.session.ticks_exact(s.frame_at(p.x)) - s.session.ticks_exact(s.frame_at(from_x))
-            s.drag = .Chord { from, to: nearest(std.f64.max(from.to_f64() + by, 0.0), s.chord_grid()), from_x, moved: true, copy }
+            let goal = std.f64.max(from.to_f64() + by, 0.0)
+            let to = nearest_line(s.session.signature, s.session.signatures.view_of(), goal, s.chord_grid(s.session.bar_place(goal.to_u64())))
+            s.drag = .Chord { from, to, from_x, moved: true, copy }
         }
         .Up => if std.mem.replace(mut s.drag, .Nothing) is .Chord { from, to, moved, copy, .. } {
             if !moved || from == to { return }
@@ -70,7 +74,7 @@ pub fn end_chord(mut s: State, keep: bool, leaves: bool) {
     let text = c.text.trim()
     if !keep { return }
     if text == "" || text == "NC" {
-        if text == "" { s.session.set_chord(c.at, "") } else { let _ = s.session.put_chords(c.at, s.session.chord_end(c.at) ?? c.at + BAR_TICKS, [ChordMark { at: c.at, name: "" }]) }
+        if text == "" { s.session.set_chord(c.at, "") } else { let _ = s.session.put_chords(c.at, s.session.chord_end(c.at) ?? s.session.bar_place(c.at).end(), [ChordMark { at: c.at, name: "" }]) }
         return
     }
     if !text.contains("|") && !text.contains(" ") && text.len() <= MAX_CHORD_NAME && harmony_of(text).is_some() {
@@ -78,7 +82,7 @@ pub fn end_chord(mut s: State, keep: bool, leaves: bool) {
         s.arrange.chord = .Some(c.at)
         return
     }
-    let read: Option<(Vec<ChordAt>, u64)> = try { Option<(Vec<ChordAt>, u64)>.Some(PlanChords { chords: text }.read()?) } catch { BadPlan { why } => { s.message = why.clone(); Option<(Vec<ChordAt>, u64)>.None } }
+    let read: Option<(Vec<ChordAt>, u64)> = try { Option<(Vec<ChordAt>, u64)>.Some(PlanChords { chords: text }.laid(s.session, c.at)?) } catch { BadPlan { why } => { s.message = why.clone(); Option<(Vec<ChordAt>, u64)>.None } }
     if read is .Some((chords, len)) { let _ = s.session.put_chords(c.at, c.at + len, marks_of(chords, c.at, len)) }
     else if !leaves { s.arrange.chord_typed = .Some(c) }
 }

@@ -1,0 +1,219 @@
+/// Recording the microphone onto a track. The recorder is the one of `packages/engine`, as on the Mac, and `host/microphone.m`
+/// brings it the sound.
+///
+/// A take is a file on this iPhone first. When it ends, `App.finish_take` puts it into the project's text, and the host
+/// brings the file into the project's folder, now or as soon as that can be reached: see `Sound.Kept`. Messages only note
+/// what was asked for. `run_record` does it, after every event.
+namespace companion
+
+/// The take that is on, and the file it goes into.
+pub struct TakeOn { track: u64, file: str }
+
+/// The project's text before the last take, and with it. Once the text is another one, the take cannot be undone.
+pub struct UndoTake { was: str, now: str }
+
+pub struct Record {
+    armed: Option<u64> = .None
+    live: Option<TakeOn> = .None
+    click: bool = true
+    undo: Option<UndoTake> = .None
+    /// What was said of the last take, which has the button that undoes it.
+    told: str = ""
+    /// The microphone's peak, falling smoothly.
+    level: f32 = 0.0
+    pressed: bool = false
+}
+
+/// Another project is open now, or the same one was read again.
+pub fn Record.closed(mut r: Record) { r = Record { click: r.click, live: std.mem.take(mut r.live), pressed: r.pressed } }
+
+pub fn update_record(mut a: App, msg: RecordMsg) {
+    match msg {
+        .Press => a.record.pressed = true
+        .Arm { track } => if a.record.live is .None { a.record.armed = if a.record.armed == .Some(track) { .None } else { .Some(track) } }
+        .Click => if a.record.live is .None { a.record.click = !a.record.click }
+        .AddTrack => if a.can_record() {
+            if !a.add_track() { a.files.tell("No track was added", "There are as many as a project can have, or this project.json is written in a way this app cannot change safely.") }
+        }
+        .Undo => a.undo_take()
+    }
+}
+
+/// Not while files are asked about or the mix is written.
+priv fn App.can_record(a: App) -> bool { a.record.live is .None && a.can_mix() && a.files.step is .Idle && a.player.phase == .Ready }
+
+/// Puts a changed text of the project on screen and before the player.
+priv fn App.take_text(mut a: App, move text: str) -> bool {
+    let p = try { daw.read_project(text)? } catch { _ => return false }
+    a.player.renew(p)
+    a.with_timeline { mut t =>
+        t.project = p.clone()
+        t.resize(t.w, t.h)
+    }
+    a.files.text = move text
+    a.files.note_edits()
+    true
+}
+
+priv fn App.add_track(mut a: App) -> bool {
+    let text = try { daw.with_audio_track(a.files.text)? } catch { _ => return false }
+    if !a.take_text(move text) { return false }
+    a.record.armed = .Some(a.player.session.tracks.len() - 1)
+    true
+}
+
+/// The chosen track, or else the first audio track that has nothing on it yet.
+pub fn App.track_to_record(a: App) -> Option<u64> {
+    let tracks = a.player.session.tracks
+    if a.record.armed is .Some(i) { if i < tracks.len() && !tracks[i].is_midi() { return .Some(i) } }
+    for i in 0..tracks.len() {
+        if tracks[i].is_midi() { continue }
+        let empty = true
+        for c in a.player.session.clips { empty = empty && c.track != i }
+        if empty { return .Some(i) }
+    }
+    .None
+}
+
+/// Why there is no take, or why it ended, in the user's words.
+pub fn record_problem(status: i32) -> str {
+    match status {
+        daw.ERR_MIC_PENDING => "Allow CrimSound to use the microphone, then press Record again."
+        daw.ERR_MIC_DENIED => "CrimSound may not use the microphone. Allow it in Settings, Apps, CrimSound."
+        daw.ERR_NO_INPUT => "There is no microphone to record from."
+        daw.ERR_INPUT_LOST => "The microphone was taken away, as by a call."
+        NO_SPACE => "This iPhone has no room left."
+        _ => "The microphone or its file could not be used (status $status)."
+    }
+}
+
+/// ENOSPC, as the recorder reports it.
+priv const NO_SPACE: i32 = 28
+
+/// After every event, behind `run_player`.
+pub fn run_record(mut a: App) needs { Engine } {
+    let pressed = std.mem.replace(mut a.record.pressed, false)
+    if a.record.live is .None {
+        if pressed { a.start_take() }
+        return
+    }
+    let s = a.player.status
+    a.record.level = std.f32.max(a.record.level * 0.86, Engine.mic_peak())
+    // A call, unplugged headphones or a full disk end it as well.
+    if pressed || s.take_status != 0 || (s.playing == 0 && s.count_in == 0) { a.finish_take(); return }
+    a.player.note = if s.count_in > 0 { "Recording begins in ${s.count_in}..." } else { a.record.told.clone() }
+}
+
+priv fn App.start_take(mut a: App) needs { Engine } {
+    if !a.can_record() { a.player.note = "Not now: the project is still being opened, saved or exported."; return }
+    a.player.trouble = ""
+    if a.files.name == "" { a.files.ask_for_home(); return }
+    if a.track_to_record() is .None && !a.add_track() { a.player.trouble = "This project has no room for another track. Choose an audio track with its R."; return }
+    let .Some(track) = a.track_to_record() else { return }
+    // The engine may not know the track yet.
+    run_player(mut a.player, false)
+    let name = folder_name(a.player.session.tracks[track].name)
+    let path = host_text { mut out => Engine.take_path(std.bytes.of_str(name), mut out) }
+    if path == "" { a.player.trouble = record_problem(daw.ERR_LIMIT); return }
+    let on: u32 = if a.record.click { 1 } else { 0 }
+    // One long take: the loop is there for listening.
+    Engine.set_loop(0, 0, 0)
+    Engine.set_end(0)
+    Engine.set_metronome(on)
+    Engine.set_count_in(on)
+    Engine.record_clear()
+    let status = Engine.record_add(0, 0, std.bytes.of_str(path))
+    if status == 0 { status = Engine.record() }
+    if status != 0 {
+        Engine.record_clear()
+        Engine.take_kept()
+        a.end_recording()
+        a.player.trouble = record_problem(status)
+        return
+    }
+    a.record.armed = .Some(track)
+    a.record.undo = .None
+    a.record.level = 0.0
+    a.record.live = .Some(TakeOn { track, file: last_part(path) })
+    let sounds = a.record.click || daw.last_frame(a.player.session) > 0
+    a.record.told = if sounds && Engine.aloud() != 0 { "Recording ${a.player.session.tracks[track].name}. Wear headphones, or the microphone hears the speaker as well." } else { "Recording ${a.player.session.tracks[track].name}." }
+    a.player.note = a.record.told.clone()
+    // So that this event ends with a transport that rolls.
+    Engine.poll(mut a.player.status)
+}
+
+priv fn last_part(path: str) -> str {
+    let from = path.len()
+    let bytes = std.bytes.of_str(path)
+    while from > 0 && bytes[from - 1] != 47 { from -= 1 }
+    path[from..path.len()].clone()
+}
+
+/// Everything a take has changed of how the project plays.
+priv fn App.end_recording(mut a: App) needs { Engine } {
+    Engine.set_metronome(0)
+    Engine.set_count_in(0)
+    sync_loop(a.player.session)
+    Engine.set_end(end_frame(a.player.session))
+    a.record.level = 0.0
+}
+
+/// Ends the take and puts it on its track.
+priv fn App.finish_take(mut a: App) needs { Engine } {
+    let .Some(live) = std.mem.take(mut a.record.live) else { return }
+    let why = a.player.status.take_status
+    a.record.told = ""
+    if a.player.status.count_in != 0 {
+        Engine.record_cancel()
+        Engine.record_end()
+        Engine.take_kept()
+        a.end_recording()
+        a.player.note = if why != 0 { "${record_problem(why)} Nothing was recorded." } else { "" }
+        Engine.poll(mut a.player.status)
+        return
+    }
+    let span = daw.EngineClip {}
+    let got = daw.EngineClip {}
+    Engine.record_stop(mut span)
+    let status = Engine.record_take(0, mut got)
+    Engine.record_clear()
+    Engine.record_end()
+    if why == 0 && status != daw.ERR_EMPTY_TAKE { why = status }
+    let added = false
+    if got.id >= 0 { added = a.place_take(live, got) }
+    // Else the app offers the file at its next start.
+    if added || got.id < 0 { Engine.take_kept() }
+    a.end_recording()
+    Engine.poll(mut a.player.status)
+    let name = a.player.session.tracks[live.track].name.clone()
+    let ended = if why != 0 { "${record_problem(why)} " } else { "" }
+    a.record.told = if added { "${ended}Recorded $name, ${length_text(got.frames)}." }
+        else if got.id < 0 { "${ended}Nothing was recorded." }
+        else { "The recording could not be put into the project. CrimSound offers it to you when it starts the next time." }
+    a.player.note = a.record.told.clone()
+}
+
+/// Minutes and seconds.
+priv fn length_text(frames: u64) -> str {
+    let s = (frames + 24_000) / 48_000
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}
+
+priv fn App.place_take(mut a: App, live: TakeOn, got: daw.EngineClip) -> bool {
+    let was = a.files.text.clone()
+    let text = try { daw.with_take(was, live.track, live.file, got.start, got.frames)? } catch { _ => return false }
+    a.player.add_source(live.file, got)
+    a.files.audio.push(AudioFile { file: live.file.clone() })
+    if !a.take_text(move text) { return false }
+    a.record.undo = .Some(UndoTake { was, now: a.files.text.clone() })
+    get_audio(mut a.files)
+    true
+}
+
+/// The file stays in the project's folder, where it does no harm.
+priv fn App.undo_take(mut a: App) {
+    if !a.can_record() { return }
+    let .Some(u) = std.mem.take(mut a.record.undo) else { return }
+    if u.now != a.files.text { a.player.note = "The project was changed since, so the recording stays."; return }
+    if a.take_text(u.was.clone()) { a.player.note = "The recording was taken out again." }
+}

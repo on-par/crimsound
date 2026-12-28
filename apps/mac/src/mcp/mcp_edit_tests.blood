@@ -20,7 +20,7 @@ priv fn song_for_tools() -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn does(mut s: State, name: str, args: str) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    try { run_mcp_tool(mut s, 5, "AI Edit", read_mcp_tool(name, args)?)? } catch { BadCall { why } => "REFUSED $why" }
+    try { run_mcp_tool(mut s, 5, "AI Edit", read_mcp_tool(name, args, s.session.meter())?)? } catch { BadCall { why } => "REFUSED $why" }
 }
 
 test "edits of every kind are one step of undo, which brings all of it back" {
@@ -101,5 +101,21 @@ test "a program sets the key and the chords, and writes parts that follow them" 
         let bass = [x.pitch % 12 for x in sounds_in(s.session, 1, 0, 4 * BAR_TICKS)]
         assert bass == [9, 2, 9, 5]
         for bad in ["{}", r#"{"chords":[{"chords":"Am"}]}"#, r#"{"chords":[{"bar":1,"chords":"Am","bars":2}]}"#, r#"{"key":"loud"}"#, r#"{"key":"C","tempo":90}"#] { assert does(mut s, "set_chords", bad).starts_with("REFUSED") }
+    }
+}
+
+test "tools for bars, notes and automation count as the song does" {
+    provide { std.sys.Host, Audio, ToolBench } {
+        assert ToolBench.prepare(engine_sizes()) == 0
+        let s = song_for_tools()
+        assert s.session.set_signature(0, Signature { beats: 3, unit: 4 }) && s.session.set_signature(2, Signature { beats: 6, unit: 8 })
+        s.session.midi_clips[0] = MidiClip { track: 0, start: 0, len: s.session.bar_tick(4), notes: [Note { start: s.session.bar_tick(b), len: PPQ, pitch: 60 + 4 * b.to_u32(), velocity: 80 } for b in 0..4u64] }
+        forget_history(mut s)
+        assert does(mut s, "edit_notes", r#"{"track":"Keys","from_bar":3,"to_bar":3,"shift":1}"#).contains("from 0 at bar 3: G#4 1 1 80")
+        assert does(mut s, "edit_bars", r#"{"action":"insert","at_bar":3,"bars":1}"#).contains("The song ends with bar 5 now")
+        assert s.session.signatures == [SignatureMark { bar: 3, beats: 6, unit: 8 }]
+        assert !does(mut s, "write_automation", r#"{"track":"Keys","setting":"volume","points":[{"bar":4,"beat":6,"value":-6}]}"#).starts_with("REFUSED")
+        assert s.mcp_look(.GetAutomation { track: "Keys", setting: "", from: 4, to: .Some(4) })? is .Some(text) && text.contains("4 6 -6")
+        assert s.mcp_look(.GetNotes { track: "Keys", from: 4, to: .None, low: 0, high: 127, from_beat: .None, to_beat: .Some(3.0) })? is .Some(notes) && notes.contains("bars 4-4") && notes.contains("G#4 1 1 80")
     }
 }

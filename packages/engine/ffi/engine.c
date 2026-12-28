@@ -403,6 +403,7 @@ void daw_audio_shutdown(void) {
     midi_free();
     autos_free();
     tempo_free();
+    preview_free();
     clips_free();
     buses_free();
     delays_free();
@@ -419,6 +420,7 @@ void daw_audio_poll(DawStatus *out) {
     clips_poll();
     autos_poll();
     tempo_poll();
+    preview_poll();
     buses_report_faults();
     plugins_poll();
     plan_poll();

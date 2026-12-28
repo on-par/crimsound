@@ -4,7 +4,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <string.h>
 
-static NSString *chosen; // not collected yet
+static NSString *chosen[2]; // not collected yet, by DAW_FOLDER_*
 static NSOpenPanel *panel;
 
 void daw_app_setup(void) {
@@ -30,7 +30,8 @@ void daw_app_setup(void) {
 }
 
 // Not modal: the panel has its own window, and the choice is picked up by the next poll.
-void daw_app_choose_folder(void) {
+void daw_app_choose_folder(uint32_t what) {
+    if (what > DAW_FOLDER_SOUNDS) return;
     @autoreleasepool {
         if (panel) {
             [panel makeKeyAndOrderFront:nil];
@@ -41,19 +42,20 @@ void daw_app_choose_folder(void) {
         panel.canChooseDirectories = YES;
         panel.canCreateDirectories = YES;
         panel.prompt = @"Choose";
-        panel.message = @"Choose the folder CrimSound exports to";
+        panel.message = what == DAW_FOLDER_SOUNDS ? @"Choose a folder of sounds for the browser" : @"Choose the folder CrimSound exports to";
         [panel beginWithCompletionHandler:^(NSModalResponse answer) {
-            if (answer == NSModalResponseOK) chosen = panel.URL.path;
+            if (answer == NSModalResponseOK) chosen[what] = panel.URL.path;
             else daw_log("debug", "app.folder", (int32_t)answer, "no folder was chosen");
             panel = nil;
         }];
     }
 }
 
-int64_t daw_app_chosen_folder(uint8_t *out, size_t cap) {
+int64_t daw_app_chosen_folder(uint32_t what, uint8_t *out, size_t cap) {
+    if (what > DAW_FOLDER_SOUNDS) return 0;
     @autoreleasepool {
-        NSData *bytes = [chosen dataUsingEncoding:NSUTF8StringEncoding];
-        chosen = nil;
+        NSData *bytes = [chosen[what] dataUsingEncoding:NSUTF8StringEncoding];
+        chosen[what] = nil;
         if (bytes.length > cap) {
             daw_log("warn", "app.folder", DAW_ERR_LIMIT, "the folder's path is too long");
             return 0;

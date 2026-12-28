@@ -1,0 +1,71 @@
+/// Messages about the browser, and what they do.
+namespace daw
+
+pub enum BrowserMsg {
+    Toggle
+    ShowTab { tab: BrowserTab }
+    /// Gives the search field the keyboard, once it is there.
+    Write
+    Search { text: str }
+    EndSearch
+    /// Lists only this kind of file, or all.
+    PickKind { kind: Option<SoundKind> }
+    NearTempo { on: bool }
+    InKey { on: bool }
+    OnlyFavorites { on: bool }
+    Favor { item: SoundItem, on: bool }
+    /// Picks a row, and plays it if it can be heard.
+    Press { item: SoundItem }
+    /// Puts it where the selection is.
+    Use { item: SoundItem }
+    /// The pointer with a row in it is here, and began there.
+    Hold { held: HeldSound }
+    Drop { item: SoundItem, x: f32, y: f32 }
+    LetGo
+    Hush
+    /// How loud sounds are tried out, in dB.
+    SetLevel { db: f32 }
+    ChooseFolder
+    DropFolder { path: str }
+    /// Looks through all folders again.
+    Rescan
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn BrowserMsg.aside(m: BrowserMsg) -> bool { match m { .Use { .. } | .Drop { .. } => false, _ => true } }
+
+pub fn update_browser(mut s: State, move m: BrowserMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .Toggle => show_browser(mut s, !s.browser.open)
+        .ShowTab { tab } => { s.browser.tab = tab; list_sounds(mut s) }
+        .Write => { if !s.browser.open { show_browser(mut s, true) }; s.browser.typing = true }
+        .Search { text } => { s.browser.query = text; list_sounds(mut s) }
+        .EndSearch => s.browser.typing = false
+        .PickKind { kind } => { s.browser.kind = kind; list_sounds(mut s) }
+        .NearTempo { on } => { s.browser.near_tempo = on; list_sounds(mut s) }
+        .InKey { on } => {
+            if on && s.session.key.is_none() { s.message = "The song has no key yet. The key is chosen in the lane under the ruler"; return }
+            s.browser.in_key = on
+            list_sounds(mut s)
+        }
+        .OnlyFavorites { on } => { s.browser.only_favorites = on; list_sounds(mut s) }
+        .Favor { item, on } => { favor_sound(mut s, item, on); list_sounds(mut s) }
+        .Press { item } => {
+            s.browser.held = .None
+            s.browser.picked = .Some(item.clone())
+            if item.heard() { try_sound(mut s, item) } else {
+                hush_sound(mut s)
+                s.message = if item is .File { .. } { "${item.name()}: drag it to the timeline to use its notes" } else { "${item.name()}: drag it to a track, or press + for the one that is selected" }
+            }
+        }
+        .Use { item } => use_item(mut s, item)
+        .Hold { held } => { s.browser.picked = .Some(held.item.clone()); s.browser.held = .Some(held) }
+        .Drop { item, x, y } => { s.browser.held = .None; drop_sound(mut s, item, x, y) }
+        .LetGo => s.browser.held = .None
+        .Hush => hush_sound(mut s)
+        .SetLevel { db } => { s.settings.preview_db = std.f32.clamp(db, PREVIEW_DB_MIN, PREVIEW_DB_MAX); Audio.preview_level(gain_of(s.settings.preview_db)) }
+        .ChooseFolder => Audio.app_choose_folder(FOLDER_SOUNDS)
+        .DropFolder { path } => drop_sound_folder(mut s, path)
+        .Rescan => { find_sounds(mut s); s.message = "Looking through the folders again" }
+    }
+}

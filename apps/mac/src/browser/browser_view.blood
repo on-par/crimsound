@@ -1,0 +1,181 @@
+/// The browser's panel at the left, what is dragged out of it, and its page in the settings.
+namespace daw
+
+priv const SOUND_ROW_H: f32 = 32.0
+priv const TITLE_ROW_H: f32 = 22.0
+
+pub fn browser_field_id() -> ui.Id { ui.key("root").child("panels").child("body").child("browser").child("words") }
+
+pub fn draw_sound_browser(s: State, mut v: ui.View<Msg>) {
+    let b = s.browser
+    let w = s.inner()
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true, pad: ui.Insets.xy(10.0, 10.0) })
+    v.col("browser", ui.Box { w: .Fixed { pt: s.inspector_w() }, h: .Fill, gap: 6.0, style: st }) { mut v =>
+        let half = (w - 4.0) * 0.5
+        v.row("tabs", ui.Box { h: .Fixed { pt: 24.0 }, gap: 4.0 }) { mut v =>
+            small_chip(mut v, "files", "Files", b.tab == .Files, LIT, half, 24.0, .Browser(.ShowTab { tab: .Files }))
+            tip(mut v, "The audio and MIDI files of your folders, and the project's own audio")
+            small_chip(mut v, "sounds", "Sounds", b.tab == .Sounds, LIT, half, 24.0, .Browser(.ShowTab { tab: .Sounds }))
+            tip(mut v, "Instruments, drum kits, track templates, and presets of plugins, the EQ and the amp")
+        }
+        let look = ui.Style { bg: .Some(rgb(WELL)), radius: 5.0, border_w: 1.0, border: .Some(rgb(if b.typing { CRIMSON } else { EDGE })), pad: ui.Insets.xy(8.0, 5.0), ..ink(12.0, ui.FACE_MEDIUM, if b.query == "" { FAINT } else { TEXT }, .Left) }
+        if b.typing {
+            v.field("words", "Search", b.query, ui.FieldSpec { h: .Fixed { pt: 27.0 }, style: v.style(look) }) { move text => Msg.Browser(.Search { text }) }
+        } else {
+            v.button_box("words", if b.query == "" { "Search" } else { b.query }, .Fill, .Fixed { pt: 27.0 }, v.style(look), .Browser(.Write))
+            tip(mut v, "Search by name")
+        }
+        if b.tab == .Files { draw_sound_kinds(s, w, mut v) }
+        draw_sound_filters(s, w, mut v)
+        v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v => draw_sound_rows(s, w, mut v) }
+        draw_browser_foot(s, w, mut v)
+    }
+}
+
+priv fn draw_sound_kinds(s: State, w: f32, mut v: ui.View<Msg>) {
+    let kinds: Vec<(Option<SoundKind>, str, str)> = [(.None, "All", "All files"), (.Some(.Loop), "Loops", "Only loops"), (.Some(.Shot), "Shots", "Only single sounds, played once"), (.Some(.Long), "Long", "Only longer recordings"), (.Some(.Midi), "MIDI", "Only MIDI files")]
+    let each = (w - 4.0 * 3.0) / 5.0
+    v.row("kinds", ui.Box { h: .Fixed { pt: 20.0 }, gap: 3.0 }) { mut v =>
+        for (kind, name, about) in kinds {
+            small_chip(mut v, name, name, s.browser.kind == kind, LIT, each, 20.0, .Browser(.PickKind { kind }))
+            tip(mut v, about)
+        }
+    }
+}
+
+priv fn draw_sound_filters(s: State, w: f32, mut v: ui.View<Msg>) {
+    let b = s.browser
+    v.row("filters", ui.Box { h: .Fixed { pt: 20.0 }, gap: 3.0 }) { mut v =>
+        let each = (w - 6.0) / 3.0
+        if b.tab == .Files {
+            small_chip(mut v, "tempo", "Tempo", b.near_tempo, LIT, each, 20.0, .Browser(.NearTempo { on: !b.near_tempo }))
+            tip(mut v, "Only what is near the song's tempo, or half or twice of it")
+            small_chip(mut v, "key", "Key", b.in_key, LIT, each, 20.0, .Browser(.InKey { on: !b.in_key }))
+            tip(mut v, "Only what is in the song's key, or its relative major or minor")
+        }
+        small_chip(mut v, "favorites", "Favorites", b.only_favorites, AMBER, each, 20.0, .Browser(.OnlyFavorites { on: !b.only_favorites }))
+        tip(mut v, "Only what has a star")
+    }
+}
+
+priv fn browser_note(mut v: ui.View<Msg>, key: str, text: str, h: f32) { v.text_box(key, text, .Fill, .Fixed { pt: h }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left))) }
+
+priv fn draw_sound_rows(s: State, w: f32, mut v: ui.View<Msg>) {
+    let b = s.browser
+    for i in 0..b.rows.len() {
+        let r = b.rows[i]
+        if r.item is .Some(item) { draw_sound(s, r, item, i, w, mut v) } else {
+            v.col_ix(i, ui.Box { h: .Fixed { pt: TITLE_ROW_H } }) { mut v => v.text_box("title", r.name, .Fill, .Fill, v.style(ui.Style { pad: ui.Insets { top: 6.0 }, ..ink(10.0, ui.FACE_SEMIBOLD, MUTED, .Left) })) }
+        }
+    }
+    if b.more > 0 { browser_note(mut v, "more", "${b.more} more. Search to narrow them down.", 30.0) }
+    if b.tab == .Files && b.index.folders.is_empty() { browser_note(mut v, "none", "Add a folder with your samples, loops or MIDI files. Its files stay where they are.", 46.0) }
+    else if b.rows.is_empty() { browser_note(mut v, "none", if s.indexes() { "Still looking" } else { "Nothing fits" }, 18.0) }
+}
+
+priv fn draw_sound(s: State, r: SoundRow, item: SoundItem, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let picked = if s.browser.picked is .Some(p) { p == item } else { false }
+    let plays = if s.browser.plays is .Some(p) { p == item } else { false }
+    let look = v.style(ui.Style { bg: .Some(if picked { rgb(PRESSED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(if picked { PRESSED } else { CONTROL })), radius: 4.0, pad: ui.Insets.zero() })
+    let wide = w - 8.0
+    v.stack_ix(i, ui.Box { style: look, ..fixed(wide, SOUND_ROW_H) }) { mut v =>
+        let tall = r.note != ""
+        let x: f32 = 20.0
+        write_at(mut v, r.name, x, if tall { 2.0 } else { 8.0 }, wide - x - 20.0, 11.0, rgb(if plays { GREEN } else { TEXT }))
+        if tall { write_at(mut v, r.note, x, 16.0, wide - x - 20.0, 9.5, rgb(MUTED)) }
+        clear_button(mut v, "press", r.name, .Browser(.Press { item: item.clone() }))
+        tip(mut v, if item.heard() { "${r.name}. Click to hear it with the song, drag it to a track" } else { "${r.name}. Drag it to a track" })
+        v.on_drag { ev =>
+            let far = ev.dx.abs() + ev.dy.abs() >= DRAG_FROM
+            match ev.kind {
+                .Start => .None
+                .Move => if far { .Some(.Browser(.Hold { held: HeldSound { item: item.clone(), x: ev.x, y: ev.y, from_x: ev.start_x, from_y: ev.start_y } })) } else { .None }
+                // Whoever lets go where they pressed has clicked.
+                .End => if far || s.browser.held.is_some() { .Some(.Browser(.Drop { item: item.clone(), x: ev.x, y: ev.y })) } else { .Some(.Browser(.Press { item: item.clone() })) }
+                .Cancel => .Some(.Browser(.LetGo))
+            }
+        }
+        sound_mark(mut v, "favor", 0.0, if r.favorite { "star.fill" } else { "star" }, if r.favorite { AMBER } else { FAINT }, if r.favorite { "Take ${r.name} off the favorites" } else { "Make ${r.name} a favorite" }, .Browser(.Favor { item: item.clone(), on: !r.favorite }))
+        sound_mark(mut v, "use", wide - 19.0, "plus", MUTED, if item is .File { .. } | .Project { .. } { "Put ${r.name} at the playhead" } else if item is .Track { .. } { "Add ${r.name} to the song" } else { "Give ${r.name} to the selected track" }, .Browser(.Use { item: item.clone() }))
+    }
+}
+
+/// A small symbol that can be clicked, in a row's own place.
+priv fn sound_mark(mut v: ui.View<Msg>, key: str, x: f32, symbol: str, color: u32, about: str, move msg: Msg) {
+    v.col("${key}_place", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: x, top: 7.0 } }) }) { mut v =>
+        v.stack(key, fixed(18.0, 18.0)) { mut v =>
+            clear_button(mut v, "hit", about, msg)
+            tip(mut v, about)
+            v.col("face", ui.Box { h: .Fill, style: v.style(ui.Style { pad: ui.Insets.xy(2.0, 1.0) }) }) { mut v =>
+                v.decorative()
+                v.system_symbol("icon", symbol, 15.0, 10.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: rgb(color) })
+            }
+        }
+    }
+}
+
+pub const PREVIEW_DB_MIN: f32 = -36.0
+pub const PREVIEW_DB_MAX: f32 = 6.0
+
+priv fn preview_bar(s: State, w: f32, mut v: ui.View<Msg>) {
+    let span = PREVIEW_DB_MAX - PREVIEW_DB_MIN
+    value_bar(mut v, "level", "Preview level", "Preview", "${db_text(s.settings.preview_db)} dB", Bar { ratio: (s.settings.preview_db - PREVIEW_DB_MIN) / span, home: (PREVIEW_DB - PREVIEW_DB_MIN) / span, w }) { x => Msg.Browser(.SetLevel { db: PREVIEW_DB_MIN + x * span }) }
+}
+
+priv fn draw_browser_foot(s: State, w: f32, mut v: ui.View<Msg>) {
+    let left = s.browser.index.left()
+    if s.browser.scan.is_some() || left > 0 { browser_note(mut v, "work", if left > 0 { "Listening to $left more files" } else { "Looking for files" }, 15.0) }
+    preview_bar(s, w, mut v)
+    v.row("foot", ui.Box { h: .Fixed { pt: 22.0 }, gap: 4.0 }) { mut v =>
+        let half = (w - 4.0) * 0.5
+        small_chip(mut v, "add", "Add Folder...", false, LIT, half, 22.0, .Browser(.ChooseFolder))
+        tip(mut v, "Add a folder of samples, loops or MIDI files")
+        small_chip(mut v, "stop", "Stop", s.browser.plays.is_some(), GREEN, half, 22.0, .Browser(.Hush))
+        tip(mut v, "Stop the sound that is being tried out")
+    }
+}
+
+/// What is being dragged out of the browser, beside the pointer, with what letting go would do.
+pub fn draw_held_sound(s: State, mut v: ui.View<Msg>) {
+    let .Some(h) = s.browser.held else { return }
+    let said = s.spot_said(h.item, s.spot_for(h.item, h.x, h.y))
+    let place = v.style(ui.Style { pad: ui.Insets { left: std.f32.clamp(h.x + 14.0, 0.0, s.window_w - 210.0), top: std.f32.clamp(h.y + 10.0, 0.0, s.window_h - 40.0) } })
+    v.col("held_place", ui.Box { style: place }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(rgb(PANEL_HI)), radius: 6.0, border_w: 1.0, border: .Some(rgb(if said == "" { EDGE } else { GREEN })), pad: ui.Insets.zero() })
+        v.stack("held", ui.Box { style: look, ..fixed(200.0, 34.0) }) { mut v =>
+            v.decorative()
+            write_at(mut v, h.item.name(), 8.0, 3.0, 184.0, 11.0, rgb(TEXT))
+            write_at(mut v, if said == "" { "Drag it to a track" } else { said }, 8.0, 17.0, 184.0, 10.0, rgb(MUTED))
+        }
+    }
+}
+
+/// The page of the settings with the folders.
+pub fn draw_sounds_page(s: State, mut v: ui.View<Msg>) {
+    v.col("folders", page_part()) { mut v =>
+        page_title(mut v, "Folders")
+        page_text(mut v, "about", "The browser lists the audio and MIDI files in these folders, and listens to them for their tempo and key. The files stay where they are and are not changed. What it finds is kept in sounds.json in CrimSound's folder in Application Support.")
+        for i in 0..s.browser.index.folders.len() {
+            let f = s.browser.index.folders[i]
+            page_row(mut v, "folder$i", leaf(f.path), "${s.home_text(f.path)}, ${f.files.len()} files${if f.gone { ". Not connected" } else { "" }}", 70.0) { mut v =>
+                page_button(mut v, "drop", "Remove", 70.0, .Browser(.DropFolder { path: f.path.clone() }))
+                tip(mut v, "Take ${leaf(f.path)} off the list. Its files stay")
+            }
+        }
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            page_button(mut v, "add", "Add Folder...", 100.0, .Browser(.ChooseFolder), true)
+            tip(mut v, "Add a folder of samples, loops or MIDI files")
+            page_button(mut v, "again", "Look Again", 100.0, .Browser(.Rescan))
+            tip(mut v, "Look through all folders for new and changed files")
+        }
+    }
+    v.col("hearing", page_part()) { mut v =>
+        page_title(mut v, "Trying Out")
+        page_text(mut v, "about", "A click on a file plays it through the master. Loops play at the song's tempo and begin with its next bar.")
+        preview_bar(s, 240.0, mut v)
+    }
+    v.col("programs", page_part()) { mut v =>
+        page_title(mut v, "AI Programs")
+        page_text(mut v, "about", "Programs that you connect over MCP can search the names, tempos and keys of these files. They learn the names of the folders, not where those are, and never get the sounds.")
+    }
+}

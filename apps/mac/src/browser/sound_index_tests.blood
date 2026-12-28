@@ -1,0 +1,85 @@
+namespace daw
+
+priv fn name_tells(name: str) -> str {
+    let (bpm, key) = named_facts(name)
+    "${if bpm is .Some(x) { mcp_number(x.to_f64()) } else { "-" }} ${if key is .Some(k) { k.said() } else { "-" }}"
+}
+
+priv fn settled(name: str, facts: SoundFacts, heard: Option<Beat>) -> SoundFile {
+    let f = SoundFile { at: name.clone() }
+    f.settle(facts, heard)
+    f
+}
+
+test "a name tells the tempo and the key" {
+    for (name, said) in [
+        ("Loop_120bpm_Am.wav", "120 A minor"), ("Break 96 BPM.aif", "96 -"), ("bpm_174_reese_F#min.wav", "174 F# minor"), ("Pad 92.5bpm Ebmaj.wav", "92.5 D# major")
+        ("DRUM_LOOP_88_punchy.wav", "88 -"), ("Keys_110_C_Major.wav", "110 C major"), ("Bass 140bpm G.wav", "140 G major"), ("strings a minor 70 bpm.flac", "70 A minor")
+        ("Kick 90.wav", "- -"), ("Take A.wav", "- -"), ("Snare_01.wav", "- -"), ("I am here.wav", "- -"), ("Bell Bb.wav", "- A# major"), ("909 Clap.wav", "- -"), ("120.wav", "- -"), (".wav", "- -"), ("", "- -")
+        ("Loop 999bpm.wav", "- -"), ("Riff_C#m_125.wav", "125 C# minor")
+    ] {
+        let now = name_tells(name)
+        assert "$name: $now" == "$name: $said"
+    }
+}
+
+test "keys with the same notes go together, and a tempo counts double or half" {
+    let (c, a, g) = (SongKey { root: 0, scale: 1 }, SongKey { root: 9, scale: 2 }, SongKey { root: 7, scale: 1 })
+    assert keys_agree(c, a) && !keys_agree(c, g) && keys_agree(SongKey { root: 2, scale: 4 }, c) && keys_agree(SongKey { root: 7, scale: 5 }, c)
+    assert tempo_beside(174.0, 87.0) == 87.0 && tempo_beside(70.0, 140.0) == 140.0 && tempo_beside(100.0, 120.0) == 100.0
+    assert tempos_agree(174.0, 90.0) && !tempos_agree(100.0, 120.0) && !tempos_agree(0.0, 120.0)
+}
+
+test "the name counts before the file, and the file before what is heard" {
+    let four = SoundFacts { frames: 4 * 48_000 }
+    let named = settled("Loops/Loop_120bpm_Am.wav", SoundFacts { bpm: 90.0, root: 5, scale: 1, ..four }, .Some(Beat { bpm: 60.0, first: 0.0 }))
+    assert named.kind() == .Loop && named.bpm == 120.0 && named.beats == 8 && named.key == .Some(SongKey { root: 9, scale: 2 }) && named.said() == "120.0 BPM, A minor, 4.0 s"
+    let acid = settled("x.wav", SoundFacts { beats: 8, bpm: 120.0, root: 5, scale: 1, ..four }, .None)
+    assert acid.beats == 8 && acid.key == .Some(SongKey { root: 5, scale: 1 })
+    let heard = settled("x.wav", four, .Some(Beat { bpm: 119.4, first: 0.0 }))
+    assert heard.beats == 8 && heard.bpm == 120.0
+    // It rings on for a while.
+    let tail = settled("x 120bpm.wav", SoundFacts { frames: 48_000 * 23 / 5 }, .None)
+    assert tail.beats == 8 && tail.bpm == 120.0
+    assert settled("Hit.wav", SoundFacts { frames: 9_000 }, .None).kind() == .Shot && settled("Song.wav", SoundFacts { frames: 48_000 * 200 }, .Some(Beat { bpm: 101.0, first: 0.0 })).kind() == .Long
+    assert settled("Hit 120bpm.wav", SoundFacts { once: 1, ..four }, .None).kind() == .Shot
+    let broken = settled("x.wav", SoundFacts { status: -5 }, .None)
+    assert broken.looked && broken.frames == 0 && broken.kind() == .Shot
+}
+
+test "an index of a thousand files is searched by name, kind, tempo and key" {
+    let keys = ["Am", "C", "F#m", "Eb"]
+    let files: Vec<SoundFile> = []
+    for i in 0..1000u64 {
+        let f = SoundFile { at: "${if i % 2 == 0 { "Drums" } else { "Keys" }}/Loop ${i}x_${80 + i % 100}bpm_${keys[i % 4]}.wav", size: i }
+        // Eight beats.
+        f.settle(SoundFacts { frames: (8.0 * 60.0 / (80 + i % 100).to_f64() * SAMPLE_RATE).to_u64() }, .None)
+        files.push(f)
+    }
+    files.push(SoundFile { at: "Kick.wav", looked: true, frames: 9_000 })
+    files.push(SoundFile { at: "Groove 90bpm.mid", looked: true, bpm: 90.0 })
+    let x = SoundIndex { folders: [SoundFolder { path: "/Users/me/My Pack", files }] }
+    assert x.count() == 1002 && x.search(SoundAsk {}).len() == 1002
+    for f in x.folders[0].files { assert f.kind() != .Shot || f.at == "Kick.wav" }
+    assert x.search(SoundAsk { words: "drums" }).len() == 500 && x.search(SoundAsk { words: "KEYS 99bpm" }).len() == 10 && x.search(SoundAsk { words: "pack kick" }).len() == 1
+    assert x.search(SoundAsk { kind: .Some(.Midi) }).len() == 1 && x.search(SoundAsk { kind: .Some(.Loop) }).len() == 1000
+    // From 110.4 to 129.6, and no tempo of these is half or double of that but 80 to 100 is not.
+    for (i, k) in x.search(SoundAsk { bpm: 120.0 }) { let bpm = x.folders[i].files[k].bpm; assert bpm >= 110.0 && bpm <= 130.0 }
+    assert x.search(SoundAsk { bpm: 120.0 }).len() == 190
+    // A minor and C major.
+    assert x.search(SoundAsk { key: .Some(SongKey { root: 0, scale: 1 }) }).len() == 500
+    // It is written and read again as it was.
+    let back = read_sound_index(std.json.encode(x))?
+    assert back.folders[0].files == x.folders[0].files
+}
+
+test "what is known of a file stays until it is another one, and nothing leads out of a folder" {
+    let f = SoundFolder { path: "/a", files: [SoundFile { at: "b.wav", size: 1, stamp: 5, looked: true, bpm: 90.0 }, SoundFile { at: "a.wav", size: 1, stamp: 5, looked: true, bpm: 80.0 }, SoundFile { at: "old.wav", looked: true }] }
+    f.take([SoundFile { at: "new.wav" }, SoundFile { at: "b.wav", size: 1, stamp: 5 }, SoundFile { at: "a.wav", size: 2, stamp: 5 }])
+    assert [x.at.clone() for x in f.files] == ["a.wav", "b.wav", "new.wav"] && !f.files[0].looked && f.files[1].bpm == 90.0
+    let x = SoundIndex { folders: [f] }
+    assert x.unlooked() == .Some((0, 0))
+    let bad = read_sound_index(r#"{"folders":[{"path":"/a","files":[{"at":"../secret.wav"},{"at":"/etc/x.wav"},{"at":"b/../../c.wav"},{"at":"fine/x.wav"}]},{"path":"rel","files":[]}]}"#)?
+    assert bad.folders.len() == 1 && bad.folders[0].files.len() == 1
+    assert is_sound_file("A.WAV") && is_sound_file("x.mid") && !is_sound_file(".wav") && !is_sound_file("x.txt")
+}

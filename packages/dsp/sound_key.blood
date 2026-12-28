@@ -1,0 +1,49 @@
+/// The key of a loop or a song, chords and all, by how strong each of the twelve notes is in it. Not for the audio thread, but
+/// it needs no memory.
+namespace daw
+
+/// It listens to every eighth sample, in windows of two thirds of a second.
+priv const KEY_THIN: u64 = 8
+priv const KEY_WINDOW: u64 = 4096
+/// The lowest note it listens for, and how many: from C3 to B6.
+priv const KEY_LOWEST: u32 = 48
+priv const KEY_NOTES: u32 = 48
+/// How much of what is heard has to lie on notes and not between them. Drums and noise lie everywhere.
+priv const TONAL: f64 = 0.55
+
+/// How loud a pitch is in a window, as Goertzel has it.
+priv fn pitch_strength(x: [f32; 4096], pitch: f64) -> f64 {
+    let hz = 440.0 * std.f64.pow(2.0, (pitch - 69.0) / 12.0)
+    let turn = 2.0 * std.f64.cos(2.0 * std.f64.PI * hz * KEY_THIN.to_f64() / 48_000.0)
+    let (a, b) = (0.0f64, 0.0f64)
+    for i in 0..KEY_WINDOW { let now = x[i].to_f64() + turn * a - b; b = a; a = now }
+    a * a + b * b - turn * a * b
+}
+
+/// The root and the scale, `MAJOR` or `MINOR`. `sound` is one channel, at the sample rate.
+pub fn key_of_sound(sound: [f32]) -> Option<(u32, u32)> {
+    let tally = NoteTally {}
+    let (on, all) = (0.0f64, 0.0f64)
+    let x = [0.0f32; 4096]
+    for w in 0..sound.len() / (KEY_WINDOW * KEY_THIN) {
+        for i in 0..KEY_WINDOW {
+            let sum: f32 = 0.0
+            for k in 0..KEY_THIN { sum += sound[(w * KEY_WINDOW + i) * KEY_THIN + k] }
+            x[i] = sum / KEY_THIN.to_f32() * (0.5 - 0.5 * std.f32.cos(2.0 * std.f32.PI * i.to_f32() / KEY_WINDOW.to_f32()))
+        }
+        for n in 0..KEY_NOTES {
+            let pitch = (KEY_LOWEST + n).to_f64()
+            let here = pitch_strength(x, pitch)
+            let beside = std.f64.max(pitch_strength(x, pitch - 0.5), pitch_strength(x, pitch + 0.5))
+            all += here + beside
+            if here <= beside { continue }
+            on += here - beside
+            tally.seconds[((KEY_LOWEST + n) % 12).to_u64()] += std.f64.sqrt(here - beside).to_f32()
+        }
+    }
+    if all <= 0.000001 || on < TONAL * all { return .None }
+    // It asks for so many seconds of singing.
+    let whole = tally.total()
+    for i in 0..12u64 { tally.seconds[i] *= 2.0 * TALLY_LEAST / whole }
+    tally.key()
+}

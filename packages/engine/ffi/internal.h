@@ -254,6 +254,12 @@ uint64_t master_limiter_bytes(void);
 uint64_t master_tap_bytes(void);
 uint64_t master_stats_bytes(void);
 
+// preview.c: a sound that is tried out
+void preview_mix(const Clock *c, float *l, float *r, uint32_t n); // audio thread: adds it to what goes into the master
+int32_t preview_give(float *stereo, uint64_t frames, bool loops); // main thread: plays it in place of the last one, and owns it
+void preview_poll(void); // frees what the renderer has let go of
+void preview_free(void); // once nothing renders any more
+
 // record.c: takes. What it reads the input from is in input.h
 int32_t record_status(void); // why the take cannot go on, or 0
 void record_quit(void);

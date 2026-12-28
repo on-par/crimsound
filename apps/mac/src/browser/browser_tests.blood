@@ -1,0 +1,297 @@
+/// The browser: finding and listening to files, playing them through the real engine, and putting them to use.
+namespace daw
+
+priv extern service SoundBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+    /// `half` is the first half of the room for the frames, which are pairs.
+    fn render(mut half: [f32], host_time: u64) = "engine_render"
+}
+
+/// A stereo WAV of a tone at 48 kHz, with the chunk that says it is a loop if it has `beats`.
+priv fn tone_file(frames: u64, beats: u64, bpm: f32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(100 + frames * 4)
+    let more: u64 = if beats > 0 { 32 } else { 0 }
+    out.push_str("RIFF")
+    put(mut out, 36 + more + frames * 4, 4)
+    out.push_str("WAVEfmt ")
+    for (x, n) in [(16u64, 4u64), (1, 2), (2, 2), (48000, 4), (192000, 4), (4, 2), (16, 2)] { put(mut out, x, n) }
+    if beats > 0 {
+        out.push_str("acid")
+        for (x, n) in [(24u64, 4u64), (0, 4), (60, 2), (0, 2), (0, 4), (beats, 4), (4, 2), (4, 2), (std.f32.to_bits(bpm).to_u64(), 4)] { put(mut out, x, n) }
+    }
+    out.push_str("data")
+    put(mut out, frames * 4, 4)
+    for i in 0..frames {
+        let x = (std.f64.sin(i.to_f64() * 0.0576) * 8000.0).to_i64()
+        for _ in 0..2 { put(mut out, (x + 65536).to_u64() & 65535, 2) }
+    }
+    out
+}
+
+/// A state with a folder for its index, and one with sounds that has been added.
+priv fn browsing(root: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = State.new()
+    s.support = "$root/support"
+    s.project.dir = "$root/song"
+    s.project.untitled = false
+    std.sys.Fs.make_dir_all("$root/song/audio")?
+    std.sys.Fs.make_dir_all("$root/Loops/Drums")?
+    forget_history(mut s)
+    serve_browser(mut s)
+    add_sound_folder(mut s, "$root/Loops/")
+    s
+}
+
+/// Ticks until every file has been looked at. Returns whether that came to an end.
+priv fn indexed_all(mut s: State) -> bool needs { Audio, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let rounds: u64 = 0
+    while s.indexes() && rounds < 30_000 {
+        serve_browser(mut s)
+        rounds += 1
+        std.time.sleep(std.time.Duration { ns: 200_000 })
+    }
+    !s.indexes()
+}
+
+/// Ticks until what was asked for plays, or cannot be.
+priv fn tried_out(mut s: State) -> bool needs { Audio, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    for _ in 0..3000 {
+        if Audio.app_tried() == 0 { return true }
+        std.time.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Renders blocks and returns the first frame that is not silent, counted from here.
+priv fn first_sound(blocks: u64) -> Option<u64> needs { SoundBench } {
+    let room = Vec.filled<f32>(1024, 0.0)
+    for b in 0..blocks {
+        SoundBench.render(mut room.items.slice_mut(0, 512), 0)
+        for i in 0..512 { if room[2 * i].abs() > 0.0005 { return .Some(b * 512 + i) } }
+    }
+    .None
+}
+
+test "a folder with a thousand files is indexed, kept, and found again without looking twice" {
+    provide { std.sys.Host, Audio, SoundBench } {
+        assert SoundBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let s = browsing(root)?
+        for i in 0..1000u64 { std.sys.Fs.write_atomic("$root/Loops/${if i % 2 == 0 { "Drums/" } else { "" }}Loop ${i}_${80 + i % 100}bpm_${if i % 4 == 0 { "Am" } else { "F#m" }}.wav", [])? }
+        for name in ["notes.txt", ".hidden.wav", ".wav"] { std.sys.Fs.write_atomic("$root/Loops/$name", [])? }
+        assert indexed_all(mut s)
+        assert s.browser.index.folders.len() == 1 && s.browser.index.count() == 1000 && s.browser.index.left() == 0
+        // Those that cannot be read have what their names say.
+        assert s.browser.index.search(SoundAsk { words: "drums loop", bpm: 80.0 }).len() > 20
+        for (i, k) in s.browser.index.search(SoundAsk { words: "bpm", key: song_key_named("A minor") }) { assert s.browser.index.folders[i].files[k].at.contains("Am") }
+        assert s.browser.index.search(SoundAsk { key: song_key_named("A minor") }).len() == 250
+        list_sounds(mut s)
+        assert s.browser.rows.len() == 250 && s.browser.more == 751 && s.browser.rows[0].item.is_none()
+        keep_index(mut s, true)
+        let again = browsing(root)?
+        assert again.browser.index.count() == 1000 && again.browser.index.left() == 0 && again.message.contains("already")
+        // A new one, one that is gone, and one that is no longer what it was.
+        std.sys.Fs.write_atomic("$root/Loops/New_90bpm.wav", [])?
+        std.sys.Fs.remove("$root/Loops/Loop 1_81bpm_F#m.wav")?
+        std.sys.Fs.write_atomic("$root/Loops/Loop 3_83bpm_F#m.wav", [0u8, 1, 2])?
+        find_sounds(mut again)
+        let looks: u64 = 0
+        while (again.browser.scan.is_some() || !again.browser.waiting.is_empty()) { scan_on(mut again); looks += 1 }
+        assert looks > 3 && again.browser.index.count() == 1000 && again.browser.index.left() == 2
+        // A disk that is not connected takes nothing with it.
+        std.sys.Fs.rename("$root/Loops", "$root/Away")?
+        find_sounds(mut again)
+        assert indexed_all(mut again) && again.browser.index.folders[0].gone && again.browser.index.count() == 1000
+    }
+}
+
+test "a loop is known by its chunk, plays in time from the next bar, and is not in the way when it stops" {
+    provide { std.sys.Host, Audio, SoundBench } {
+        assert SoundBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let s = browsing(root)?
+        // Four beats at 100 BPM, in a song at 120.
+        std.sys.Fs.write_atomic("$root/Loops/Tone.wav", tone_file(115200, 4, 100.0).view_of())?
+        assert indexed_all(mut s)
+        let path = "$root/Loops/Tone.wav"
+        let f = s.sound_at(path) ?? SoundFile { at: "" }
+        assert f.kind() == .Loop && f.bpm == 100.0 && f.beats == 4 && f.frames == 115200
+        s.session.bpm = 120.0
+        assert f.fit(120.0) == SoundFit { stretch: 100.0 / 120.0, frames: 96000, loops: true } && f.fit(100.0).stretch == 1.0 && f.fit(200.0).stretch == 1.0
+        sync_engine(s)
+        sync_clock(s)
+        let item = SoundItem.File { path: path.clone() }
+        // At rest it plays at once, and a second click stops it.
+        update(mut s, .Browser(.Press { item: item.clone() }))
+        assert tried_out(mut s) && s.browser.plays.is_some() && !s.history.open.is_some() && s.history.undo.is_empty()
+        assert (first_sound(8) ?? 99999) < 1024
+        // It is in no bounce.
+        assert loudest_of(mixed_down(s, "mixdown")) == 0.0 && first_sound(40).is_some()
+        update(mut s, .Browser(.Press { item: item.clone() }))
+        assert s.browser.plays.is_none()
+        let _ = first_sound(1)
+        assert first_sound(20).is_none()
+        // While the song plays it waits for the second bar, at 2 s.
+        Audio.seek(24000)
+        Audio.play()
+        let _ = first_sound(1)
+        let e = EngineStatus {}
+        Audio.poll(mut e)
+        try_sound(mut s, item)
+        assert tried_out(mut s)
+        let began = e.position + (first_sound(400) ?? 0)
+        assert e.playing != 0 && began >= 96000 && began < 96000 + 1500
+        // Still there after it has gone round.
+        for _ in 0..6 { assert first_sound(40).is_some() }
+        hush_sound(mut s)
+        Audio.stop()
+        let d = EngineDiag {}
+        Audio.diag(mut d)
+        assert d.allocations == 0 && d.underruns == 0
+    }
+}
+
+/// A song with one MIDI track and one of audio, and a loop, a hit and a MIDI file in the folder.
+priv fn ready_to_drop(root: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let s = browsing(root)?
+    std.sys.Fs.write_atomic("$root/Loops/Beat_100bpm.wav", tone_file(115200, 0, 0.0).view_of())?
+    std.sys.Fs.write_atomic("$root/Loops/Drums/Hit.wav", tone_file(4800, 0, 0.0).view_of())?
+    std.sys.Fs.write_atomic("$root/Loops/Tune.mid", write_midi(MidiSong { tempos: [TempoMark { at: 0, bpm: 93.0 }], parts: [MidiPart { notes: [Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }] }] }).view_of())?
+    assert indexed_all(mut s)
+    s.session.tracks = [new_track(.Midi, 1, s.session.auxes.len()), new_track(.Audio, 1, s.session.auxes.len())]
+    s.session.bpm = 120.0
+    number_tracks(mut s.session)
+    update(mut s, .Resized { width: 1400.0, height: 1000.0 })
+    sync_engine(s)
+    forget_history(mut s)
+    s
+}
+
+/// The middle of a track's row in the window, some way into the timeline.
+priv fn on_row(s: State, track: u64, beyond: f32) -> (f32, f32) {
+    let y: f32 = 0.0
+    for i in 0..track { y += s.head_h(i) + s.track_h(i) }
+    (s.window_w - s.arrange.lane_w + beyond, TOP_H + EDIT_H + RULER_H + s.tempo_lane_h() + 2.0 + y + 20.0 - s.arrange.lanes_top)
+}
+
+test "a loop dropped on a track follows the tempo, a hit goes to the sampler, and a preset to the track under it, each as one step" {
+    provide { std.sys.Host, Audio, SoundBench } {
+        assert SoundBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let s = ready_to_drop(root)?
+        assert (s.sound_at("$root/Loops/Tune.mid") ?? SoundFile { at: "" }).bpm == 93.0
+        let beat = SoundItem.File { path: "$root/Loops/Beat_100bpm.wav" }
+        let (x, y) = on_row(s, 1, 0.0)
+        assert s.spot_for(beat, x, y) is .Lane { track: 1, at: 0 } && s.spot_said(beat, s.spot_for(beat, x, y)).contains(s.session.tracks[1].name)
+        update(mut s, .Browser(.Drop { item: beat.clone(), x, y }))
+        assert s.session.clips.len() == 1 && s.history.undo.len() == 1 && s.undo_label() == "Undo Add Beat_100bpm.wav"
+        let c = s.session.clips[0]
+        assert c.track == 1 && c.start == 0 && c.warp == 100.0 && c.frames == 96000
+        // Its file is the project's own now, and listed as such.
+        assert std.sys.Fs.exists("$root/song/audio/Beat_100bpm.wav")? && s.own_sounds().len() == 1 && s.own_sounds()[0].beats == 4
+        update(mut s, .Browser(.Use { item: .Project { file: "Beat_100bpm.wav" } }))
+        assert s.session.clips.len() == 2 && s.own_sounds().len() == 1
+        // Onto the MIDI track's sampler.
+        let hit = SoundItem.File { path: "$root/Loops/Drums/Hit.wav" }
+        let (mx, my) = on_row(s, 0, 30.0)
+        assert s.spot_for(hit, mx, my) == .Sampler { track: 0 }
+        update(mut s, .Browser(.Drop { item: hit, x: mx, y: my }))
+        assert s.session.tracks[0].synth.wave == OWN_SOUND && s.session.clips.len() == 2
+        // An instrument takes the sampler's place, and one on a track of audio gets a track of its own.
+        update(mut s, .Browser(.Drop { item: .Instrument { ix: 3 }, x: mx, y: my }))
+        assert s.session.tracks[0].synth.preset() == .Some(3) && s.session.tracks.len() == 2
+        update(mut s, .Browser(.Drop { item: .Instrument { ix: 4 }, x, y }))
+        assert s.session.tracks.len() == 3 && s.session.tracks[2].is_midi() && s.session.tracks[2].synth.preset() == .Some(4)
+        // The new track may have scrolled the others.
+        let (x, y) = on_row(s, 1, 0.0)
+        update(mut s, .Browser(.Drop { item: .Eq { ix: 2 }, x, y }))
+        assert s.session.tracks[1].fx.eq_preset() == .Some(2) && s.session.tracks[1].fx.eq.on
+        update(mut s, .Browser(.Drop { item: .Amp { ix: 2 }, x, y }))
+        assert s.session.tracks[1].fx.amp == amp_start(2)
+        // A MIDI file is asked about, as it is when it comes from the Finder.
+        update(mut s, .Browser(.Drop { item: .File { path: "$root/Loops/Tune.mid" }, x, y }))
+        assert s.arrange.midi_files.len() == 1
+        // Nothing comes of the browser's own panel, or of a file that no folder has.
+        s.arrange.midi_files.clear()
+        let steps = s.history.undo.len()
+        update(mut s, .Browser(.Drop { item: beat, x: 20.0, y }))
+        update(mut s, .Browser(.Use { item: .File { path: "$root/song/audio/Beat_100bpm.wav" } }))
+        assert s.history.undo.len() == steps && s.session.clips.len() == 2
+    }
+}
+
+priv fn draw_browsing(s: State, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        draw_sound_browser(s, mut v)
+        draw_held_sound(s, mut v)
+    }
+}
+
+test "the browser takes the inspector's place, narrows its list, and keeps favorites" {
+    provide { std.sys.Host, Audio, SoundBench } {
+        assert SoundBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let s = ready_to_drop(root)?
+        update(mut s, .Do { act: .Browser })
+        assert s.browser.open && s.ticked(.Browser) && !s.ticked(.Inspector) && s.browser.rows.len() == 4 && s.history.undo.is_empty()
+        let lanes = s.arrange.lane_w
+        update(mut s, .Panels(.ToggleInspector))
+        assert !s.browser.open && s.show_inspector && s.arrange.lane_w == lanes
+        update(mut s, .Browser(.Write))
+        update(mut s, .Browser(.Search { text: "drums HIT" }))
+        assert s.browser.typing && s.browser.rows.len() == 2 && s.browser.rows[1].name == "Hit.wav"
+        update(mut s, .Transport(.Rewind))
+        assert !s.browser.typing
+        let hit = SoundItem.File { path: "$root/Loops/Drums/Hit.wav" }
+        update(mut s, .Browser(.Favor { item: hit, on: true }))
+        update(mut s, .Browser(.Search { text: "" }))
+        update(mut s, .Browser(.OnlyFavorites { on: true }))
+        assert s.browser.rows.len() == 2 && s.browser.rows[1].favorite
+        update(mut s, .Browser(.OnlyFavorites { on: false }))
+        update(mut s, .Browser(.PickKind { kind: .Some(.Midi) }))
+        assert s.browser.rows.len() == 2 && s.browser.rows[1].name == "Tune.mid"
+        update(mut s, .Browser(.ShowTab { tab: .Sounds }))
+        update(mut s, .Browser(.Search { text: "eq" }))
+        assert s.browser.rows.len() >= EQ_PRESETS
+        keep_index(mut s, true)
+        assert browsing(root)?.browser.index.favorites == ["file:$root/Loops/Drums/Hit.wav"]
+        // Drawn, with a row being dragged.
+        update(mut s, .Browser(.Hold { held: HeldSound { item: .Eq { ix: 1 }, x: 700.0, y: 300.0, from_x: 40.0, from_y: 200.0 } }))
+        let w = ui.Scene.open<Msg>(8192, 1400.0, 1000.0)
+        let shell = ui.FakeShell {}
+        let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_browsing)
+        assert w.rect_of(ui.key("root").child("browser").child("words")).is_some() && w.rect_of(ui.key("root").child("held_place").child("held")).is_some()
+    }
+}
+
+test "find_sound tells names and tempos, and never where a folder is" {
+    provide { std.sys.Host, Audio, SoundBench } {
+        assert SoundBench.prepare(engine_sizes()) == 0
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let s = ready_to_drop(root)?
+        s.browser.plugin_presets = [("au:x", "Secret", "Beat of Mine")]
+        let said = run_mcp_tool(mut s, 1, "AI", read_mcp_tool("find_sound", r#"{"query":"beat"}"#)?)?
+        assert said.contains("File: Loops/Beat_100bpm.wav, loop, 100.0 BPM") && !said.contains(root) && !said.contains("Mine")
+        assert run_mcp_tool(mut s, 1, "AI", read_mcp_tool("find_sound", r#"{"query":"kit"}"#)?)?.contains("Drum kits: ")
+        for all in [r#"{"most":200}"#, r#"{"kind":"midi"}"#, r#"{"bpm":100}"#] {
+            let text = run_mcp_tool(mut s, 1, "AI", read_mcp_tool("find_sound", all)?)?
+            assert !text.contains(root) && !text.contains("/Loops") && text.contains("Loops/")
+        }
+        // What lies outside the folders cannot be asked for, however it is written.
+        let elsewhere = run_mcp_tool(mut s, 1, "AI", read_mcp_tool("find_sound", r#"{"query":"../song"}"#)?)?
+        assert elsewhere == "Nothing fits." && s.history.undo.is_empty()
+        assert run_mcp_tool(mut s, 1, "AI", read_mcp_tool("find_sound", r#"{"most":1}"#)?)?.starts_with("1 of ")
+        let why = try { run_mcp_tool(mut s, 1, "AI", read_mcp_tool("find_sound", r#"{"key":"H flat"}"#)?)? } catch { BadCall { why } => why }
+        assert why.contains("is no key")
+    }
+}

@@ -53,8 +53,11 @@ int64_t daw_app_lyric_result(uint8_t *out, size_t cap);
 // Makes a copy of a file of exactly `frames` frames at 48 kHz that lasts `stretch` times as long, sounds higher by
 // `semitones`, is `gain` times as loud and with `reversed` plays backwards, in the background, one at a time. Its name has no file until it is whole. The poll says once how it ended:
 // DAW_SHAPE_DONE, or a status below 0.
+// With `bends`, pairs of a frame of the original as it is played and one of the copy, from 0 to both ends, it is stretched
+// evenly only between them, and `stretch` does not count. At `anchors`, frames of the original in order, sounds begin that
+// stay as they are. `sharp` puts beats together from pieces of the original; otherwise tones stay smooth.
 enum { DAW_SHAPE_IDLE, DAW_SHAPE_RUNNING, DAW_SHAPE_DONE };
-int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t frames, double stretch, double semitones, double gain, uint32_t reversed);
+int32_t daw_shape_start(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t frames, double stretch, double semitones, double gain, uint32_t reversed, const uint64_t *bends, size_t bend_count, const uint64_t *anchors, size_t anchor_count, uint32_t sharp);
 int32_t daw_shape_poll(void);
 // Sing on this Mac, in the background. `job` is the caller's number for what comes of it.
 void daw_app_sing_phrases(uint64_t job, const uint8_t *data, size_t len);

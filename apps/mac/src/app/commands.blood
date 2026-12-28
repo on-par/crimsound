@@ -8,7 +8,7 @@ namespace daw
 pub enum Act {
     About, Settings
     New, Open, Save, SaveAs, Revert, Import, Vocal, Export, ExportMidi
-    Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
+    Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Markers, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mix, Before, Mute, Solo, Arm, Automation, Takes
     Play, Stop, Record, Rewind, Cycle, Click, CountIn, Compare, AddTempo, GlideTempo, RemoveTempo, AddSignature, RemoveSignature, Typing, Panic, Compose, Talk
     Inspector, Rack, Mixer, Roll, TempoLane, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
@@ -20,7 +20,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 91] = [
+pub const COMMANDS: [Command; 92] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -45,13 +45,14 @@ pub const COMMANDS: [Command; 91] = [
     Command { act: .Warp, id: "warp-clip", title: "Warp Clip to Tempo", menu: "Edit", key: "opt+w", rule: true }
     Command { act: .PitchUp, id: "pitch-up", title: "Transpose Clip Up", menu: "Edit", key: "opt+up" }
     Command { act: .PitchDown, id: "pitch-down", title: "Transpose Clip Down", menu: "Edit", key: "opt+down" }
+    Command { act: .Markers, id: "warp-markers", title: "Warp Markers", menu: "Edit", key: "opt+m" }
     Command { act: .RenameClip, id: "rename-clip", title: "Rename Clip", menu: "Edit", rule: true }
     Command { act: .MuteClip, id: "mute-clip", title: "Mute Clip", menu: "Edit", key: "shift+m" }
     Command { act: .Reverse, id: "reverse-clip", title: "Reverse Clip", menu: "Edit", key: "opt+r" }
     Command { act: .Normalize, id: "normalize-clip", title: "Normalize Clip to -1 dBFS", menu: "Edit" }
     Command { act: .StripSilence, id: "strip-silence", title: "Strip Silence...", menu: "Edit" }
     Command { act: .Consolidate, id: "consolidate", title: "Consolidate Clips", menu: "Edit", key: "opt+j" }
-    Command { act: .Quantize, id: "quantize", title: "Quantize Notes", menu: "Edit", key: "cmd+u", rule: true }
+    Command { act: .Quantize, id: "quantize", title: "Quantize", menu: "Edit", key: "cmd+u", rule: true }
     Command { act: .MuteNotes, id: "mute-notes", title: "Mute Notes", menu: "Edit", key: "ctrl+m" }
     Command { act: .AddAudio, id: "add-audio", title: "New Audio Track", menu: "Track", key: "cmd+opt+a" }
     Command { act: .AddMidi, id: "add-midi", title: "New MIDI Track", menu: "Track", key: "cmd+opt+s" }
@@ -270,9 +271,10 @@ pub fn State.applies(s: State, act: Act) -> bool {
         .Loop => s.arrange.selected is .Some(.Midi { .. })
         .RenameClip | .MuteClip => s.arrange.selected.is_some()
         .Consolidate => !recording && s.audio_clip().is_some()
-        .Warp | .PitchUp | .PitchDown | .Reverse | .Normalize | .StripSilence => s.audio_clip().is_some()
+        .Quantize => s.edits_notes() || s.audio_clip().is_some()
+        .Warp | .Markers | .PitchUp | .PitchDown | .Reverse | .Normalize | .StripSilence => s.audio_clip().is_some()
         .Delete => s.arrange.selected.is_some() || s.arrange.chord.is_some() || s.point.is_some() || s.roll_clip().is_some()
-        .Quantize | .MuteNotes | .Taller | .Lower | .RollFit | .NudgeUp | .NudgeDown | .OctaveUp | .OctaveDown => s.edits_notes()
+        .MuteNotes | .Taller | .Lower | .RollFit | .NudgeUp | .NudgeDown | .OctaveUp | .OctaveDown => s.edits_notes()
         .NudgeLeft | .NudgeRight | .BarLeft | .BarRight => s.edits_notes() || s.arrange.selected.is_some()
         .DeleteTrack => !recording && s.chosen_tracks().len() < s.session.tracks.len()
         .TrackUp => !recording && s.stepped(-1).is_some()
@@ -304,6 +306,7 @@ pub fn State.ticked(s: State, act: Act) -> bool {
         .MuteClip => match s.arrange.selected { .Some(clip) => s.mutes(clip), .None => false }
         .Reverse => match s.audio_clip() { .Some(ix) => s.session.clips[ix].reversed, .None => false }
         .StripSilence => s.arrange.silence.open
+        .Markers => s.arrange.markers.shown
         .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes, .Before => s.hears_before()
         .Cycle => s.session.loop_on, .Click => s.session.metronome, .CountIn => s.session.count_in, .Compare => s.compare.on, .Typing => s.typing
         .Inspector => s.show_inspector, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .TempoLane => s.arrange.tempo.open, .Diagnostics => s.show_hud
@@ -319,9 +322,9 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
     match act {
         .About => .ShowAbout, .Settings => .Settings(.ToggleSettings)
         .New => .Project(.NewProject), .Open => .Project(.OpenProject { dir: "" }), .Save => .Project(.Save), .SaveAs => .Project(.SaveAs), .Revert => .Project(.Load), .Import => .Tracks(.Import), .Vocal => .Tracks(.Vocal), .Export => .Export(.OpenExport), .ExportMidi => .Export(.OpenMidi)
-        .Undo => .Undo, .Redo => .Redo, .Cut => .Arrange(.CutClips), .Copy => .Arrange(.CopyClips), .Paste => .Arrange(.PasteClips), .Duplicate => .Arrange(.DuplicateClip), .Split => .Arrange(.SplitClip), .Loop => .Arrange(.LoopClip), .Warp => .Arrange(.ToggleWarp), .PitchUp => .Arrange(.StepPitch { by: 1 }), .PitchDown => .Arrange(.StepPitch { by: -1 }), .Delete => .Delete
+        .Undo => .Undo, .Redo => .Redo, .Cut => .Arrange(.CutClips), .Copy => .Arrange(.CopyClips), .Paste => .Arrange(.PasteClips), .Duplicate => .Arrange(.DuplicateClip), .Split => .Arrange(.SplitClip), .Loop => .Arrange(.LoopClip), .Warp => .Arrange(.ToggleWarp), .Markers => .Arrange(.ToggleMarkers), .PitchUp => .Arrange(.StepPitch { by: 1 }), .PitchDown => .Arrange(.StepPitch { by: -1 }), .Delete => .Delete
         .RenameClip => .Arrange(.BeginClipName), .MuteClip => .Arrange(.MuteClips), .Reverse => .Arrange(.Reverse), .Normalize => .Arrange(.Normalize { db: -1.0, loudness: false }), .StripSilence => .Arrange(.ShowSilence { open: !s.arrange.silence.open }), .Consolidate => .Arrange(.Consolidate)
-        .SelectAll => .SelectAllNotes, .Quantize => .Roll(.Quantize), .MuteNotes => .Roll(.MuteNotes)
+        .SelectAll => .SelectAllNotes, .Quantize => if s.edits_notes() { .Roll(.Quantize) } else { .Arrange(.QuantizeAudio { grid: 0 }) }, .MuteNotes => .Roll(.MuteNotes)
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })

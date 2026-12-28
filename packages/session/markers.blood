@@ -1,0 +1,334 @@
+/// Warp markers: clips that are not stretched evenly, because beats in them are pinned to places in the music or because the
+/// tempo changes under them.
+///
+/// A clip keeps two things. Its `pins` say which frame of the recording belongs to which tick, and are what one edits. Its
+/// `bends` say which frame of the recording is which frame of the copy that the clip plays: they follow from the pins and the
+/// tempo, and are kept so that the copy can be made again. Both count the frames of the recording as the clip plays it, so
+/// from its end if it is reversed. A clip with several takes has neither and is stretched evenly.
+namespace daw
+
+/// `tick` counts from anywhere: only how far pins lie apart matters. Where a clip lies is up to its start.
+@derive(Copy, Eq, std.Json)
+pub struct Pin { at: u64, tick: f64 }
+
+/// Between two of these the copy is stretched evenly. The first is 0 to 0, the last the ends of both files.
+@derive(Copy, Eq, std.Json)
+pub struct Bend { from: u64, to: u64 }
+
+/// How a clip has to be stretched: as `bends` say, or evenly if there are none.
+pub struct Fit { stretch: u64, bends: Vec<Bend> = [] }
+
+pub const MAX_PINS: u64 = 4096
+/// The nearest that two pins may lie, in frames of the recording: 10 ms.
+pub const PIN_APART: u64 = 480
+/// How much slower or faster than its tempo the sound between two pins may get.
+pub const PIN_STRETCH: f64 = 4.0
+/// The most places in one glide of the tempo at which a clip over it is bent.
+priv const GLIDE_TURNS: u64 = 256
+/// Bends that differ by no more frames than this are the same, or rounding would have copies made again and again.
+priv const SAME_BEND: u64 = 2
+
+/// A number for the way a clip is bent, to name its copy by, or 0 if it is not.
+pub fn bend_number(bends: Vec<Bend>, pins: Vec<Pin>) -> u64 {
+    if bends.is_empty() { return 0 }
+    let h: u64 = 17
+    for b in bends { h = stirred_in(stirred_in(h, b.from), b.to) }
+    for p in pins { h = stirred_in(h, p.at) }
+    h + 1
+}
+
+/// Below 2^48, so that nothing on the way loses digits.
+priv fn stirred_in(h: u64, x: u64) -> u64 { ((h ^ (h >> 29)) % 0x7fffffff * 0x1ffff + (x % 0x7fffffff) * 31 + (h >> 16)) % 0xffffffffffff }
+
+/// Where a frame of the recording is in the copy. Before the first bend and after the last it goes on as beside them.
+pub fn bent(bends: Vec<Bend>, at: f64) -> f64 {
+    let k = bend_near(bends, at, false)
+    let (a, b) = (bends[k], bends[k + 1])
+    a.to.to_f64() + (at - a.from.to_f64()) * (b.to - a.to).to_f64() / (b.from - a.from).to_f64()
+}
+
+/// The other way round.
+pub fn unbent(bends: Vec<Bend>, at: f64) -> f64 {
+    let k = bend_near(bends, at, true)
+    let (a, b) = (bends[k], bends[k + 1])
+    a.from.to_f64() + (at - a.to.to_f64()) * (b.from - a.from).to_f64() / (b.to - a.to).to_f64()
+}
+
+/// The last bend before `at` that has one after it.
+priv fn bend_near(bends: Vec<Bend>, at: f64, copy: bool) -> u64 {
+    let (lo, hi) = (0u64, bends.len() - 1)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if (if copy { bends[mid].to } else { bends[mid].from }).to_f64() <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn bends_valid(bends: Vec<Bend>) -> bool {
+    if bends.is_empty() { return true }
+    if bends.len() < 2 || bends.len() > MAX_PINS + MAX_TEMPOS * GLIDE_TURNS + 2 || bends[0].from != 0 || bends[0].to != 0 { return false }
+    for i in 1..bends.len() { if bends[i].from <= bends[i - 1].from || bends[i].to <= bends[i - 1].to || bends[i].from > MAX_FRAMES || bends[i].to > MAX_FRAMES { return false } }
+    true
+}
+
+pub fn pins_valid(pins: Vec<Pin>) -> bool {
+    if pins.len() > MAX_PINS { return false }
+    for i in 0..pins.len() {
+        if pins[i].at > MAX_FRAMES || !(pins[i].tick.abs() < 1e12) { return false }
+        if i > 0 && (pins[i].at <= pins[i - 1].at || !(pins[i].tick > pins[i - 1].tick)) { return false }
+    }
+    true
+}
+
+priv fn bends_near(a: Vec<Bend>, b: Vec<Bend>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if apart(a[i].from, b[i].from) > SAME_BEND || apart(a[i].to, b[i].to) > SAME_BEND { return false } }
+    true
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The tick of a frame of the recording, on the pins' own scale. Beside the pins the recording has the tempo `warp`.
+priv fn Clip.pin_tick(c: Clip, at: f64) -> f64 {
+    let per = PPQ.to_f64() / beat_at_bpm(c.warp)
+    if c.pins.is_empty() { return at * per }
+    let last = c.pins[c.pins.len() - 1]
+    if at <= c.pins[0].at.to_f64() { return c.pins[0].tick + (at - c.pins[0].at.to_f64()) * per }
+    if at >= last.at.to_f64() { return last.tick + (at - last.at.to_f64()) * per }
+    let k: u64 = 0
+    while c.pins[k + 1].at.to_f64() < at { k += 1 }
+    let (a, b) = (c.pins[k], c.pins[k + 1])
+    a.tick + (at - a.at.to_f64()) * (b.tick - a.tick) / (b.at - a.at).to_f64()
+}
+
+priv fn Clip.pin_frame(c: Clip, tick: f64) -> f64 {
+    let per = beat_at_bpm(c.warp) / PPQ.to_f64()
+    if c.pins.is_empty() { return tick * per }
+    let last = c.pins[c.pins.len() - 1]
+    if tick <= c.pins[0].tick { return c.pins[0].at.to_f64() + (tick - c.pins[0].tick) * per }
+    if tick >= last.tick { return last.at.to_f64() + (tick - last.tick) * per }
+    let k: u64 = 0
+    while c.pins[k + 1].tick < tick { k += 1 }
+    let (a, b) = (c.pins[k], c.pins[k + 1])
+    a.at.to_f64() + (tick - a.tick) * (b.at - a.at).to_f64() / (b.tick - a.tick)
+}
+
+/// Which frame of the recording a frame of the copy is, and the other way round, as the clip is shaped now.
+pub fn unshaped_frame(c: Clip, at: f64) -> f64 { if c.bends.is_empty() { at * UNSTRETCHED.to_f64() / c.stretch.to_f64() } else { unbent(c.bends, at) } }
+pub fn shaped_frame(c: Clip, at: f64) -> f64 { if c.bends.is_empty() { at * c.stretch.to_f64() / UNSTRETCHED.to_f64() } else { bent(c.bends, at) } }
+
+/// Whether a clip can have markers.
+pub fn can_pin(c: Clip) -> bool { c.takes.len() == 1 }
+
+/// Which frame of its recording a clip with one take plays at a frame of the timeline.
+pub fn recorded_at(c: Clip, frame: u64) -> f64 { unshaped_frame(c, c.file_frame(frame.to_f64() - c.start.to_f64())) }
+
+/// When it is heard, or would be if the clip went on.
+pub fn heard_at(c: Clip, at: f64) -> f64 { c.start.to_f64() + shaped_frame(c, at) - c.file_frame(0.0) }
+
+/// The frame of the copy that lies some frames after the clip's start.
+priv fn Clip.file_frame(c: Clip, after: f64) -> f64 { after + c.offset.to_f64() - c.takes[0].at.to_f64() + c.takes[0].src.to_f64() }
+
+/// The length of a clip's recording. It need not be among the sources.
+pub fn Session.recorded_frames(s: Session, c: Clip) -> u64 {
+    let source = c.takes[0].source
+    if s.source_named(recording_of(s.sources[source].file)) is .Some(ix) { return s.sources[ix].frames }
+    if !c.bends.is_empty() { return c.bends[c.bends.len() - 1].from }
+    std.f64.round(unshaped_frame(c, s.sources[source].frames.to_f64())).to_u64()
+}
+
+/// How a clip has to be stretched where it lies. One without pins under a single tempo is stretched evenly.
+pub fn Session.fit(s: Session, c: Clip) -> Fit {
+    if c.warp <= 0.0 { return Fit { stretch: UNSTRETCHED } }
+    let from = s.ticks_exact(c.start)
+    let first = recorded_at(c, c.start)
+    let last = recorded_at(c, c.end())
+    // The tick of the song at a frame of the recording is `base` more than the pins' scale has.
+    let base = from - c.pin_tick(first)
+    let steady = s.steady(tick_below(from), tick_below(base + c.pin_tick(last)))
+    if !can_pin(c) || (c.pins.is_empty() && steady) { return Fit { stretch: s.fitted(c) } }
+    let whole = s.recorded_frames(c)
+    let places: Vec<f64> = [p.at.to_f64() for p in c.pins if p.at > 0 && p.at < whole]
+    let (low, high) = (base + c.pin_tick(0.0), base + c.pin_tick(whole.to_f64()))
+    for tick in s.tempo_turns(low, high) { places.push(c.pin_frame(tick - base)) }
+    places.push(whole.to_f64())
+    places.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let zero = frames_over(s.bpm, s.tempos.view_of(), low)
+    let bends: Vec<Bend> = [Bend { from: 0, to: 0 }]
+    for at in places {
+        let to = std.f64.round(frames_over(s.bpm, s.tempos.view_of(), base + c.pin_tick(at)) - zero)
+        let was = bends[bends.len() - 1]
+        let b = Bend { from: std.f64.round(at).to_u64(), to: std.f64.max(to, 0.0).to_u64() }
+        if b.from == whole && bends.len() > 1 && was.from == whole { continue }
+        if b.from > was.from && b.to > was.to { bends.push(b) }
+    }
+    if bends.len() < 2 || bends[bends.len() - 1].from != whole { return Fit { stretch: s.fitted(c) } }
+    let end = bends[bends.len() - 1].to
+    let still = true
+    for b in bends { still = still && apart(b.from, b.to) <= 1 }
+    // Nothing moves: then it plays its recording.
+    if still { return Fit { stretch: UNSTRETCHED } }
+    if bends_near(bends, c.bends) { return Fit { stretch: c.stretch, bends: c.bends.clone() } }
+    // Pieces of one clip play one copy, so that a cut stays unheard.
+    let file = recording_of(s.sources[c.takes[0].source].file)
+    for o in s.clips { if o.link > 0 && o.link == c.link && o.reversed == c.reversed && o.sharp == c.sharp && o.takes.len() == 1 && same_pins(o.pins, c.pins) && bends_near(bends, o.bends) && recording_of(s.sources[o.takes[0].source].file) == file { return Fit { stretch: o.stretch, bends: o.bends.clone() } } }
+    Fit { stretch: std.num.clamp(std.f64.round(end.to_f64() / whole.to_f64() * UNSTRETCHED.to_f64()).to_u64(), STRETCH_MIN, STRETCH_MAX), bends }
+}
+
+/// The ticks between two at which the tempo is not what it was: its changes, and on the way of a glide as many places as it
+/// takes to come close to its curve. Those of a glide are the same whatever part of it is asked for.
+priv fn Session.tempo_turns(s: Session, low: f64, high: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at: u64 = 0
+    for m in s.tempos {
+        let step = std.num.max(PPQ / 4, (m.at - at + GLIDE_TURNS - 1) / GLIDE_TURNS)
+        let next = if m.ramp { at + step } else { m.at }
+        while next < m.at { if next.to_f64() > low && next.to_f64() < high { out.push(next.to_f64()) }; next += step }
+        if m.at.to_f64() > low && m.at.to_f64() < high { out.push(m.at.to_f64()) }
+        at = m.at
+    }
+    out
+}
+
+priv fn tick_below(x: f64) -> u64 { std.f64.floor(std.f64.max(x + 0.5, 0.0)).to_u64() }
+
+priv fn same_pins(a: Vec<Pin>, b: Vec<Pin>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].at != b[i].at { return false } }
+    true
+}
+
+/// The tick of the song at which a warped clip plays a frame of its recording.
+pub fn Session.song_tick(s: Session, c: Clip, at: f64) -> f64 { ticks_over(s.bpm, s.tempos.view_of(), heard_at(c, at)) }
+
+/// Makes a clip follow the tempo and leaves its sound as it is, whatever the tempo does under it.
+pub fn Session.warp_in_place(mut s: Session, ix: u64) {
+    let c = s.clips[ix].clone()
+    if c.warp > 0.0 || !can_pin(c) { return }
+    c.warp = std.f32.clamp(s.tempo_at(tick_below(s.ticks_exact(c.start))), WARP_MIN, WARP_MAX)
+    let (from, to) = (s.ticks_exact(c.start), s.ticks_exact(c.end()))
+    let marks = s.tempo_turns(from, to)
+    if !marks.is_empty() { marks.push(to) }
+    for m in marks {
+        let at = std.f64.round(recorded_at(c, std.f64.round(frames_over(s.bpm, s.tempos.view_of(), m)).to_u64())).to_u64()
+        let n = c.pins.len()
+        if c.pins.is_empty() { c.pins.push(Pin { at: std.f64.round(recorded_at(c, c.start)).to_u64(), tick: from }); n = 1 }
+        if at > c.pins[n - 1].at + PIN_APART && m > c.pins[n - 1].tick && n < MAX_PINS { c.pins.push(Pin { at, tick: m }) }
+    }
+    s.clips[ix] = c
+}
+
+/// Gives a warped clip other pins, and moves its start so that the frame `at` of its recording is heard at the song's `tick`.
+/// What would lie before the song is cut off.
+pub fn Session.set_pins(mut s: Session, ix: u64, move pins: Vec<Pin>, at: f64, tick: f64) {
+    let c = s.clips[ix].clone()
+    let bare = c.clone()
+    bare.pins = pins
+    let base = tick - bare.pin_tick(at)
+    if base + bare.pin_tick(recorded_at(c, c.start)) < 0.0 {
+        let first = heard_at(c, bare.pin_frame(-base))
+        if first >= c.end().to_f64() { return }
+        c.trim_start(std.f64.round(std.f64.max(first, 0.0)).to_u64())
+        bare = Clip { pins: bare.pins.clone(), ..c.clone() }
+    }
+    let start = frames_over(s.bpm, s.tempos.view_of(), base + bare.pin_tick(recorded_at(c, c.start)))
+    bare.start = std.f64.round(std.f64.max(start, 0.0)).to_u64()
+    s.clips[ix] = bare.clone()
+    let fit = s.fit(bare)
+    s.shape_to(ix, Shape { stretch: fit.stretch, ..bare.shape() }, fit.bends)
+}
+
+/// Pins a frame of the recording where it is heard now. Returns which pin it is, or nothing if another one is too near.
+pub fn Session.pin(mut s: Session, ix: u64, at: u64) -> Option<u64> {
+    if !can_pin(s.clips[ix]) { return .None }
+    s.warp_in_place(ix)
+    let c = s.clips[ix]
+    if at > s.recorded_frames(c) || c.pins.len() >= MAX_PINS { return .None }
+    for p in c.pins { if apart(p.at, at) < PIN_APART { return .None } }
+    let (own, tick) = (c.pin_tick(at.to_f64()), s.song_tick(c, at.to_f64()))
+    let pins = [p for p in c.pins if p.at < at]
+    let place = pins.len()
+    pins.push(Pin { at, tick: own })
+    for p in c.pins { if p.at > at { pins.push(p) } }
+    s.set_pins(ix, pins, at.to_f64(), tick)
+    .Some(place)
+}
+
+/// Takes a pin away. The others stay where they are.
+pub fn Session.unpin(mut s: Session, ix: u64, pin: u64) {
+    let c = s.clips[ix].clone()
+    let pins = [c.pins[i] for i in 0..c.pins.len() if i != pin]
+    // The nearest of the others holds the clip in place, or else what is heard first.
+    let hold = if pins.is_empty() { recorded_at(c, c.start) } else { pins[std.num.min(pin, pins.len() - 1)].at.to_f64() }
+    s.set_pins(ix, pins, hold, s.song_tick(c, hold))
+}
+
+/// Between which ticks of the song a pin can be moved.
+pub fn Session.pin_room(s: Session, ix: u64, pin: u64) -> (f64, f64) {
+    let c = s.clips[ix]
+    let base = s.song_tick(c, c.pins[pin].at.to_f64()) - c.pins[pin].tick
+    let per = PPQ.to_f64() / beat_at_bpm(c.warp) / PIN_STRETCH
+    let low = if pin > 0 { base + c.pins[pin - 1].tick + (c.pins[pin].at - c.pins[pin - 1].at).to_f64() * per } else { 0.0 }
+    let high = if pin + 1 < c.pins.len() { base + c.pins[pin + 1].tick - (c.pins[pin + 1].at - c.pins[pin].at).to_f64() * per } else { 1e11 }
+    (low, high)
+}
+
+/// Moves a pin to a tick of the song, as far as those beside it let it. They stay where they are.
+pub fn Session.move_pin(mut s: Session, ix: u64, pin: u64, tick: f64) {
+    let (low, high) = s.pin_room(ix, pin)
+    if low >= high { return }
+    let c = s.clips[ix].clone()
+    let at = c.pins[pin].at.to_f64()
+    let to = std.f64.clamp(tick, low, high)
+    c.pins[pin].tick += to - s.song_tick(c, at)
+    s.set_pins(ix, c.pins, at, to)
+}
+
+/// Pins what sounds at `onsets`, frames of the recording in order, to the lines that `line` finds near them, or with a
+/// `strength` below 1 only that much of the way. Earlier pins go. Of several near one line the nearest gets it. Returns how
+/// many there are now.
+pub fn Session.quantize_audio(mut s: Session, ix: u64, onsets: Vec<u64>, strength: f64, line: |f64| -> f64) -> u64 {
+    if !can_pin(s.clips[ix]) || onsets.is_empty() { return 0 }
+    s.warp_in_place(ix)
+    let c = s.clips[ix].clone()
+    let (first, last) = (recorded_at(c, c.start), recorded_at(c, c.end()))
+    // One more to either side, so that both halves of a cut clip agree about what lies between.
+    let (a, b) = (0u64, onsets.len())
+    for i in 0..onsets.len() {
+        if onsets[i].to_f64() < first { a = i }
+        if onsets[i].to_f64() > last && b == onsets.len() { b = i + 1 }
+    }
+    let pins: Vec<Pin> = []
+    let (taken, off) = (-1.0f64, 0.0f64)
+    let most = PPQ.to_f64() / beat_at_bpm(c.warp) * PIN_STRETCH
+    for i in a..b {
+        let was = s.song_tick(c, onsets[i].to_f64())
+        if was < 0.0 { continue }
+        let to = line(was)
+        let p = Pin { at: onsets[i], tick: was + (to - was) * strength }
+        if to == taken {
+            if (to - was).abs() >= off { continue }
+            let _ = pins.pop() ?? p
+        }
+        if !pins.is_empty() {
+            let q = pins[pins.len() - 1]
+            let per = (p.tick - q.tick) / (p.at - q.at).to_f64()
+            if per > most || per < most / (PIN_STRETCH * PIN_STRETCH) || pins.len() >= MAX_PINS { continue }
+        }
+        pins.push(p)
+        taken = to
+        off = (to - was).abs()
+    }
+    if pins.is_empty() { return 0 }
+    let count = pins.len()
+    let hold = pins[0]
+    s.set_pins(ix, pins, hold.at.to_f64(), hold.tick)
+    count
+}
+
+/// Chooses between the two ways of stretching. `sharp` keeps beats as they are, and otherwise tones stay smooth.
+pub fn Session.set_sharp(mut s: Session, ix: u64, sharp: bool) {
+    s.clips[ix].sharp = sharp
+    let c = s.clips[ix].clone()
+    s.shape_to(ix, c.shape(), c.bends)
+}

@@ -9,6 +9,7 @@ pub const MAX_PART_BARS: u64 = 512
 priv const MAX_PART_NOTES: u64 = 8192
 /// How many plans may be offered to choose from, and how much a plan may have the app do.
 pub const MAX_PLAN_VERSIONS: u64 = 3
+pub const MAX_PLAN_TRANSITIONS: u64 = 16
 priv const MAX_ORDERS: u64 = 8
 /// The longest question back, in bytes.
 priv const MAX_QUESTION: u64 = 500
@@ -25,6 +26,15 @@ pub struct PlanSignature { bar: f64 = 1.0, signature: str }
 /// is 0 each is a sixteenth.
 @derive(std.Json)
 pub struct PlanDrum { hit: str, steps: str, grid: f64 = 0.0 }
+
+/// A setting that moves while the part plays, by its name in `list_settings`: `beat value` with a `;` between, from beat
+/// 0 of the part, in the setting's own unit.
+@derive(std.Json)
+pub struct PlanMove { setting: str, points: str }
+
+/// What leads into `bar`, over the `bars` before it: a `riser`, a `reverse cymbal` or a `drum drop`.
+@derive(std.Json)
+pub struct PlanTransition { kind: str, bar: f64, bars: f64 = 1.0 }
 
 /// Chords for the chord track from `bar`, counted from 1: bars with | between, played `repeat` times.
 @derive(std.Json)
@@ -83,6 +93,18 @@ pub struct PlanPart {
     swing: f64 = 0.0
     notes: str = ""
     drums: Vec<PlanDrum> = []
+    /// A genre's drums. A line of `drums` for the same drum takes the place of its own.
+    beat: str = ""
+    /// How it is played: see `touch.blood`.
+    feel: str = ""
+    amount: f64 = 0.5
+    dynamics: str = ""
+    accents: str = ""
+    articulation: str = ""
+    vary: f64 = 0.0
+    fill: str = ""
+    seed: f64 = 0.0
+    automation: Vec<PlanMove> = []
     volume: Option<f64> = .None
     pan: Option<f64> = .None
     cutoff: Option<f64> = .None
@@ -109,6 +131,7 @@ pub struct Plan {
     signature: str = ""
     signatures: Vec<PlanSignature> = []
     parts: Vec<PlanPart> = []
+    transitions: Vec<PlanTransition> = []
     /// After the parts, so it may name tracks they made.
     mix: Vec<PlanMix> = []
     /// Tracks to take away, by name.
@@ -166,6 +189,11 @@ pub fn Plan.check(p: Plan) fails { BadPlan } {
     if p.key.trim() != "" && song_key_named(p.key).is_none() { fail BadPlan { why: "\"key\" must be such as D minor, F# major, A dorian or E minor pentatonic." } }
     if p.chords.len() > MAX_PARTS { fail BadPlan { why: "There are more than $MAX_PARTS entries in \"chords\"." } }
     for c in p.chords { let _ = c.read()? }
+    if p.transitions.len() > MAX_PLAN_TRANSITIONS { fail BadPlan { why: "There are more than $MAX_PLAN_TRANSITIONS transitions." } }
+    for t in p.transitions {
+        if t.kind != "riser" && t.kind != "reverse cymbal" && t.kind != "drum drop" { fail BadPlan { why: "A transition is a riser, a reverse cymbal or a drum drop, not \"${t.kind[0..t.kind.floor_char_boundary(40)]}\"." } }
+        if !within_plan(t.bars, 0.25, 16.0) || !within_plan(t.bar, 1.0 + t.bars, (MAX_BARS - MAX_PART_BARS).to_f64()) { fail BadPlan { why: "The \"bar\" of a transition is the one it leads into, and its \"bars\", up to 16, come before that." } }
+    }
     let named: Vec<str> = [x.signature.clone() for x in p.signatures]
     if p.signature != "" { named.push(p.signature.clone()) }
     for x in named { if signature_named(x).is_none() { fail BadPlan { why: "A signature is up to $MAX_BEATS beats over 2, 4, 8 or 16, such as 3/4 or 6/8." } } }
@@ -192,16 +220,27 @@ priv fn Plan.signature_for(p: Plan, part: PlanPart, there: Signature) -> Signatu
     found
 }
 
-priv fn Plan.has_music(p: Plan) -> bool { p.tempo.is_some() || !p.tempos.is_empty() || p.signature != "" || !p.signatures.is_empty() || p.key.trim() != "" || !p.chords.is_empty() || !p.parts.is_empty() || !p.mix.is_empty() || !p.remove.is_empty() }
+priv fn Plan.has_music(p: Plan) -> bool { p.tempo.is_some() || !p.tempos.is_empty() || p.signature != "" || !p.signatures.is_empty() || p.key.trim() != "" || !p.chords.is_empty() || !p.parts.is_empty() || !p.transitions.is_empty() || !p.mix.is_empty() || !p.remove.is_empty() }
 
 pub fn Plan.is_question(p: Plan) -> bool { p.ask.trim() != "" }
 
 /// What a part puts on the timeline: from which bar, from 0, for how many. `loop_len` is 0 unless it repeats.
-pub struct Rendered { bar: Option<u64>, bars: u64, len: u64, loop_len: u64, notes: Vec<Note> }
+pub struct Rendered { bar: Option<u64>, bars: u64, len: u64, loop_len: u64, notes: Vec<Note>, controls: Vec<Control> = [] }
+
+/// Whether the part says anything about how it is played, beside the marks of its notes.
+pub fn PlanPart.is_touched(p: PlanPart) -> bool { p.lyrics == "" && (!plays_plain(p.touch("", 0, Signature {})) || p.fill.trim() != "") }
+
+/// How the part is played, by what plays its track.
+pub fn PlanPart.touch(p: PlanPart, player: str, whole: u64, signature: Signature) -> Playing {
+    Playing { player: player.clone(), feel: p.feel.clone(), amount: p.amount, dynamics: p.dynamics.clone(), accents: p.accents.clone(), articulation: p.articulation.clone(), vary: p.vary, seed: seed_of(p.track, p.seed), whole, velocity: p.velocity, bar: signature.bar_ticks(), beat: pulse_of(signature) }
+}
+
+/// Whether the part is for drums.
+pub fn PlanPart.has_drums(p: PlanPart) -> bool { !p.drums.is_empty() || p.beat.trim() != "" }
 
 /// The part as notes, in ticks from its beginning, in bars of one signature. Those of one that follows the chord track need
-/// a session, see `follow_part`. `bar` is empty if the plan does not say where.
-pub fn PlanPart.render(p: PlanPart, signature: Signature = Signature {}) -> Rendered fails { BadPlan } {
+/// a session, see `follow_part`. `bar` is empty if the plan does not say where. `player` is what plays it, see `player_of`.
+pub fn PlanPart.render(p: PlanPart, signature: Signature = Signature {}, player: str = "") -> Rendered fails { BadPlan } {
     let name = p.track.trim()
     if name == "" || name.len() > 64 { fail BadPlan { why: "Every part needs the name of a track." } }
     if p.mode != "replace" && p.mode != "add" && p.mode != "clear" && p.mode != "keep" { fail BadPlan { why: "$name: mode must be replace, add, clear or keep." } }
@@ -211,24 +250,98 @@ pub fn PlanPart.render(p: PlanPart, signature: Signature = Signature {}) -> Rend
     if !within_plan(p.swing, 0.0, 1.0) { fail BadPlan { why: "$name: swing must be from 0 to 1." } }
     if p.follow != "" {
         if p.follow != "chords" { fail BadPlan { why: "$name: follow can only be \"chords\"." } }
-        if p.chords.trim() != "" || p.notes.trim() != "" || !p.drums.is_empty() { fail BadPlan { why: "$name: a part with follow has a style, and no chords, notes or drums of its own." } }
+        if p.chords.trim() != "" || p.notes.trim() != "" || p.has_drums() { fail BadPlan { why: "$name: a part with follow has a style, and no chords, notes or drums of its own." } }
     }
+    let trouble = touch_trouble(p.touch("", 0, signature))
+    if trouble != "" { fail BadPlan { why: "$name: $trouble." } }
+    if !within_plan(p.seed, 0.0, 1_000_000.0) { fail BadPlan { why: "$name: seed must be a number from 0." } }
     let bars = std.f64.ceil(p.bars).to_u64()
     let bar = signature.bar_ticks()
     let one = bars * bar
     let repeat = std.f64.round(p.repeat).to_u64()
+    let fills = fill_bars(p.fill, bars * repeat) ?? fail BadPlan { why: "$name: fill must be \"end\" or such as \"every 4\"." }
+    if !fills.is_empty() && !p.has_drums() && p.notes.trim() == "" { fail BadPlan { why: "$name: fill is for drums." } }
+    if p.automation.len() > MAX_AUTO_LANES { fail BadPlan { why: "$name: there are too many entries in automation." } }
+    for a in p.automation { let _ = a.read(name, one * repeat)? }
     let notes: Vec<Note> = []
+    let marked: Vec<Struck> = []
     if p.chords.trim() != "" {
         let chords = try { chords_of(p.chords, bars, bar)? } catch { BadChord { symbol } => fail BadPlan { why: "$name: \"$symbol\" is not a chord symbol." } }
-        play_chords(chords, p.style, p.octave, p.velocity, mut notes)
+        play_chords(chords, p.style, p.octave, p.velocity, mut notes, bar)
     }
-    read_notes(name, p.notes, p.velocity, one, mut notes)?
+    read_notes(name, p.notes, p.velocity, one, mut notes, mut marked)?
+    let shuffle = p.swing
+    if p.beat.trim() != "" {
+        let g = genre_of(p.beat) ?? fail BadPlan { why: "$name: beat must be one of $GENRES." }
+        let own: Vec<u32> = []
+        for d in p.drums { if drum_of(d.hit) is .Some(k) { own.push(k) } }
+        for d in fitted(g.drums, signature) { if !own.contains(drum_of(d.hit) ?? 0) { d.render(name, one, bar, p.velocity, mut notes)? } }
+        if shuffle == 0.0 { shuffle = g.swing }
+    }
     for d in p.drums { d.render(name, one, bar, p.velocity, mut notes)? }
     if notes.len() > MAX_PART_NOTES { fail BadPlan { why: "$name: there are too many notes." } }
-    if p.swing > 0.0 { swing(mut notes, p.swing) }
+    if shuffle > 0.0 { swing(mut notes, shuffle) }
     let from: Option<u64> = if p.bar >= 1.0 { .Some(std.f64.floor(p.bar).to_u64() - 1) } else { .None }
+    if p.lyrics == "" && p.follow == "" && (p.is_touched() || !marked.is_empty()) {
+        if notes.len() * repeat > MAX_PART_NOTES * 4 { fail BadPlan { why: "$name: there are too many notes for a part that is played with feel. Write fewer bars." } }
+        return p.played(notes, marked, from, bars, signature, repeat, player, fills)
+    }
     // With one round there is nothing to loop, and the chords of the track need not repeat.
     Rendered { bar: from, bars: bars * repeat, len: one * repeat, loop_len: if repeat > 1 && p.follow == "" { one } else { 0 }, notes }
+}
+
+/// The notes as the part's player plays them. No two rounds need be alike, so they are written out. A part whose single
+/// notes have marks, and nothing else, still loops.
+priv fn PlanPart.played(p: PlanPart, notes: Vec<Note>, marked: Vec<Struck>, from: Option<u64>, bars: u64, signature: Signature, repeat: u64, player: str, fills: Vec<u64>) -> Rendered {
+    let bar = signature.bar_ticks()
+    let one = bars * bar
+    let rounds = if p.is_touched() { repeat } else { 1 }
+    let whole = one * rounds
+    let drums = player == "drums" || p.has_drums()
+    let t = p.touch(if drums { "drums" } else { player.clone() }, whole, signature)
+    let all: Vec<Struck> = []
+    for k in 0..rounds {
+        for n in notes {
+            let marks: u32 = 0
+            for m in marked { if m.at == n.start && m.n.pitch == n.pitch { marks = marks | m.marks } }
+            // Swing has moved it already, by less than a sixteenth.
+            let sixteenth = PPQ / 4
+            let home = if (p.swing > 0.0 || p.beat != "") && n.start / sixteenth % 2 == 1 { n.start / sixteenth * sixteenth } else { n.start }
+            all.push(Struck { n: Note { start: n.start + k * one, ..n }, at: home + k * one, marks })
+        }
+    }
+    if drums { all = with_fills(all, t, fills) }
+    let played = touched(all, t, 0, whole)
+    let changes: Vec<u64> = []
+    for c in try { chords_of(p.chords, whole / bar, bar)? } catch { BadChord { .. } => [] } { changes.push(c.at) }
+    let controls = if drums { [] } else { touch_controls(played, p.articulation, changes, whole, bar) }
+    Rendered { bar: from, bars: bars * repeat, len: one * repeat, loop_len: if rounds < repeat { one } else { 0 }, notes: [x.n for x in played], controls }
+}
+
+/// Where a setting goes while the part plays: which one, in the words of the plan, and its points in ticks.
+pub fn PlanMove.read(a: PlanMove, name: str, whole: u64) -> Vec<(u64, f64)> fails { BadPlan } {
+    let said = a.setting[0..a.setting.floor_char_boundary(60)].clone()
+    let range = setting_range(a.setting) ?? fail BadPlan { why: "$name: \"$said\" is no setting that moves. There are volume, pan, cutoff, reverb, delay, and names such as Synth Resonance, EQ High gain, Delay Feedback, Reverb Mix or Send Aux 1." }
+    let out: Vec<(u64, f64)> = []
+    for item in a.points.replace("\n", ";").replace(",", " ").split(";") {
+        let w = words_of(item)
+        if w.is_empty() { continue }
+        let bad = BadPlan { why: "$name: the points of automation are \"beat value\" with ; between, in order, from beat 0 of the part to its end." }
+        if w.len() != 2 { fail bad }
+        let at = read_number(w[0]) ?? -1.0
+        let v = read_signed(w[1]) ?? fail bad
+        if !within_plan(at, 0.0, whole.to_f64() / PPQ.to_f64()) { fail bad }
+        let tick = std.f64.round(at * PPQ.to_f64()).to_u64()
+        if !out.is_empty() && tick < out[out.len() - 1].0 { fail bad }
+        if !within_plan(v, range.min.to_f64() - 0.0001, range.max.to_f64() + 0.0001) { fail BadPlan { why: "$name: $said goes from ${std.text.fmt_f32_fixed(range.min, 2)} to ${std.text.fmt_f32_fixed(range.max, 2)}." } }
+        out.push((tick, v))
+    }
+    if out.is_empty() || out.len() > 256 { fail BadPlan { why: "$name: automation of $said needs 1 to 256 points." } }
+    out
+}
+
+priv fn read_signed(text: str) -> Option<f64> {
+    if text.starts_with("-") { .Some(0.0 - (read_number(text[1..text.len()].clone()) ?? return .None)) } else { read_number(if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }) }
 }
 
 /// Moves every second sixteenth later, up to the triplet at 1.
@@ -246,10 +359,13 @@ priv fn swing(mut notes: Vec<Note>, by: f64) {
 priv fn read_number(text: str) -> Option<f64> { try { .Some(std.num.parse_f64(if text.starts_with(".") { "0$text" } else { text.clone() })?) } catch { _ => .None } }
 
 /// Reads `C4 0 1 96; E4 1.5 .5`. A pitch may be several, as in `C4+E4+G4`. What starts after the end is left out.
-priv fn read_notes(name: str, text: str, velocity: f64, one: u64, mut out: Vec<Note>) fails { BadPlan } {
+/// Marks such as `bend` may stand at the end.
+priv fn read_notes(name: str, text: str, velocity: f64, one: u64, mut out: Vec<Note>, mut marked: Vec<Struck>) fails { BadPlan } {
     for item in text.replace("\n", ";").replace(",", " ").split(";") {
         let w = words_of(item)
         if w.is_empty() { continue }
+        let marks: u32 = 0
+        while w.len() > 2 && note_mark(w[w.len() - 1]) is .Some(m) && std.text.lower(w[w.len() - 1]) != "pedal" { marks = marks | m; w.truncate(w.len() - 1) }
         if w.len() < 2 || w.len() > 4 { fail BadPlan { why: "$name: \"${item.trim()}\" is not a note. Write pitch, beat, length and velocity." } }
         let at = read_number(w[1]) ?? -1.0
         let len = if w.len() > 2 { read_number(w[2]) ?? -1.0 } else { 1.0 }
@@ -261,6 +377,7 @@ priv fn read_notes(name: str, text: str, velocity: f64, one: u64, mut out: Vec<N
             if start >= one || loud < 1.0 { continue }
             let ticks = std.num.clamp(std.f64.round(len * PPQ.to_f64()).to_u64(), MIN_TICKS, std.num.max(one - start, MIN_TICKS))
             out.push(Note { start, len: ticks, pitch, velocity: loud.to_u32() })
+            if marks != 0 { marked.push(Struck { n: out[out.len() - 1], at: start, marks }) }
         }
     }
 }

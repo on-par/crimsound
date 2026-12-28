@@ -12,10 +12,11 @@ pub const FX: u32 = 3
 pub const SYNTH: u32 = 4
 pub const PLUGIN: u32 = 5
 pub const LIMITER: u32 = 6
+pub const NOTE_FX: u32 = 7
 
 /// One setting of a strip. `param` is a return for `SEND`, a 32-bit word of `FxParams` or
 /// `SynthParams` for `FX` and `SYNTH`, and the plugin's own parameter id for `PLUGIN`.
-/// `LIMITER` is only on the master, with a word of `LimiterParams`.
+/// `LIMITER` is only on the master, with a word of `LimiterParams`. `NOTE_FX` is a word of a MIDI track's `NoteFx`.
 @derive(Copy, Eq)
 pub struct Target { kind: u32 = 0, slot: u32 = 0, param: u32 = 0 }
 
@@ -33,6 +34,7 @@ pub fn Target.unit(t: Target) -> Option<Unit> {
 /// Whether it is a setting of the amp.
 pub fn Target.amps(t: Target) -> bool { t.kind == FX && t.param >= AMP_DRIVE_IX && t.param <= AMP_LEVEL_IX }
 pub fn Target.synth(param: u32) -> Target { Target { kind: SYNTH, param } }
+pub fn Target.notes(param: u32) -> Target { Target { kind: NOTE_FX, param } }
 
 /// Words of `LimiterParams` that can be automated.
 pub const DRIVE_IX: u32 = 1
@@ -162,6 +164,7 @@ pub fn auto_value(kind: u32, param: u32, height: f32) -> f32 {
     if kind == FX { return fx_range(param).at(h) }
     if kind == SYNTH { return synth_range(param).at(h) }
     if kind == LIMITER { return limiter_range(param).at(h) }
+    if kind == NOTE_FX { let x = (note_fx_range(param) ?? UNIT).at(h); return if note_fx_whole(param) { std.f32.round(x) } else { x } }
     h
 }
 
@@ -260,4 +263,52 @@ pub fn SynthParams.changed(p: SynthParams, q: SynthParams) -> Option<u32> {
     if p.lfo_shape != q.lfo_shape || p.lfo_sync != q.lfo_sync { return .Some(if p.lfo_shape != q.lfo_shape { 27 } else { 28 }) }
     if p.kit != q.kit { return .Some(KIT_IX) }
     .None
+}
+
+/// Words of `NoteFx`. Those between are the switches and the arpeggiator's mode.
+pub const CHORD_IX: u32 = 1
+pub const ARP_RATE_IX: u32 = 8
+pub const ARP_GATE_IX: u32 = 9
+pub const ARP_OCTAVES_IX: u32 = 10
+pub const REPEAT_RATE_IX: u32 = 13
+pub const REPEAT_GATE_IX: u32 = 14
+pub const FORCE_IX: u32 = 16
+pub const NOTE_FX_WORDS: u32 = 19
+
+pub const CHORD_STEPS: Range = Range { min: -24.0, max: 24.0 }
+pub const RATE_IX: Range = Range { min: 0.0, max: 11.0 }
+pub const GATE: Range = Range { min: 0.05, max: 1.0 }
+pub const ARP_OCTAVES: Range = Range { min: 1.0, max: 4.0 }
+pub const FORCE_CENTRE: Range = Range { min: 1.0, max: 127.0 }
+pub const FORCE_SHAPE: Range = Range { min: -1.0, max: 1.0 }
+
+/// Nothing for a switch or a mode. Real-time safe.
+pub fn note_fx_range(param: u32) -> Option<Range> {
+    match param {
+        1 | 2 | 3 | 4 => .Some(CHORD_STEPS), 8 | 13 => .Some(RATE_IX), 9 | 14 => .Some(GATE), 10 => .Some(ARP_OCTAVES)
+        16 => .Some(FORCE_CENTRE), 17 => .Some(FORCE_SHAPE), 18 => .Some(UNIT)
+        _ => .None
+    }
+}
+
+/// Whether only whole numbers make sense.
+pub fn note_fx_whole(param: u32) -> bool { (param <= 10 && param != 9) || param == 13 || param == 16 }
+
+pub fn NoteFx.get(p: NoteFx, param: u32) -> f32 {
+    match param {
+        1 => p.chord.first, 2 => p.chord.second, 3 => p.chord.third, 4 => p.chord.fourth
+        8 => p.arp.rate, 9 => p.arp.span, 10 => p.arp.octaves, 13 => p.repeat.rate, 14 => p.repeat.span
+        16 => p.force.centre, 17 => p.force.shape, 18 => p.force.random
+        _ => 0.0
+    }
+}
+
+pub fn NoteFx.set(mut p: NoteFx, param: u32, value: f32) {
+    let x = if note_fx_whole(param) { std.f32.round(value) } else { value }
+    match param {
+        1 => p.chord.first = x, 2 => p.chord.second = x, 3 => p.chord.third = x, 4 => p.chord.fourth = x
+        8 => p.arp.rate = x, 9 => p.arp.span = x, 10 => p.arp.octaves = x, 13 => p.repeat.rate = x, 14 => p.repeat.span = x
+        16 => p.force.centre = x, 17 => p.force.shape = x, 18 => p.force.random = x
+        _ => {}
+    }
 }

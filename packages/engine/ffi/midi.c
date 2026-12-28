@@ -19,6 +19,7 @@ static const uint8_t instruments[] = {
 #pragma clang diagnostic pop
 
 #define MAX_SYNTH_WORDS 96
+#define MAX_FX_WORDS 24
 #define MAX_EVENTS 768 // per track and chunk
 #define RING 4096      // a power of two
 #define TAKE_RING 8192 // as well
@@ -60,6 +61,8 @@ typedef struct {
     _Atomic(Notes *) notes;
     _Atomic(void *) synth; // published once, freed at shutdown
     _Atomic uint32_t params[MAX_SYNTH_WORDS];
+    _Atomic uint32_t fx_params[MAX_FX_WORDS], fx_scale;
+    void *fx; // what its MIDI effects remember
     _Atomic uint32_t faults, deferred;
     _Atomic uint64_t sources; // which devices it listens to, a bit each
     _Atomic uint32_t channel; // the only one it listens to, from 1, or 0
@@ -117,6 +120,7 @@ typedef struct {
 
 static MidiTrack tracks[DAW_MAX_TRACKS];
 static Batch batches[DAW_MAX_TRACKS]; // what midi_collect found for midi_render
+static Batch before_fx; // midi_collect runs on one thread
 static Ring from_ui, from_devices;
 static _Atomic uint32_t live_track = DAW_LIVE;
 static _Atomic uint32_t lost_live, lost_take;
@@ -124,6 +128,8 @@ static _Atomic bool let_go; // of every live key: a queue was full, and the end 
 static _Atomic bool panic;
 static uint32_t synth_words;
 static uint64_t synth_bytes;
+static uint32_t fx_words;
+static uint64_t fx_bytes;
 static Notes *retired;
 
 // The take: events the audio thread stamped, for the UI thread to collect.
@@ -396,6 +402,7 @@ static void forget(MidiTrack *t, uint32_t track) {
     memset(t->rests, 0, sizeof t->rests);
     memset(t->sent, 0xff, sizeof t->sent); // UNKNOWN
     memset(t->set, 0xff, sizeof t->set);
+    if (t->fx) memset(t->fx, 0, fx_bytes);
     t->first_end = NONE;
     t->playing = t->sweep = t->chasing = t->starting = t->hush = false;
 }
@@ -831,6 +838,24 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
     }
 }
 
+// Between what the track plays and its instrument. All of a chunk has the settings from where it begins.
+static void run_note_fx(MidiTrack *t, const PluginTime *now, Batch *out, bool rests, uint32_t n) {
+    uint32_t params[MAX_FX_WORDS];
+    for (uint32_t i = 0; i < fx_words; i++) params[i] = GET(t->fx_params[i]);
+    const Autos *a = now->autos && now->autos->kinds & 1u << DAW_AUTO_NOTES ? now->autos : NULL;
+    for (uint32_t i = 0; a && i < a->count; i++) {
+        const DawLane *lane = &a->lanes[i];
+        if (lane->kind != DAW_AUTO_NOTES || lane->param >= fx_words) continue;
+        float value = daw_auto_value(DAW_AUTO_NOTES, lane->param, lane_height(a, lane, now->pos, now->rolling));
+        memcpy(&params[lane->param], &value, sizeof value);
+    }
+    before_fx.count = out->count;
+    memcpy(before_fx.events, out->events, out->count * sizeof *out->events);
+    double per_beat = DAW_SAMPLE_RATE * 60.0 / now->tempo;
+    out->count = (uint32_t)daw_note_fx(t->fx, params, GET(t->fx_scale), now->rolling ? now->beat : -1, per_beat, rests, before_fx.events, before_fx.count, out->events, MAX_EVENTS, n);
+    in_order(out);
+}
+
 void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n) {
     MidiTrack *t = &tracks[track];
     Batch *out = &batches[track];
@@ -861,9 +886,10 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n)
     }
 
     bool playing = now->rolling && !muted, jumped = playing && (!t->playing || t->next != now->pos);
+    bool rests = t->playing && (!playing || jumped);
     const Notes *list = playing ? atomic_load_explicit(&t->notes, memory_order_acquire) : NULL;
     uint64_t serial = list ? list->serial : 0;
-    if (t->playing && (!playing || jumped)) {
+    if (rests) {
         memset(t->clip, 0, sizeof t->clip);
         t->first_end = NONE;
         t->sweep = true;
@@ -898,6 +924,7 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n)
     t->note_from = list && t->note_at < list->count && list->notes[t->note_at].start < t->next ? list->notes[t->note_at].start : t->next;
     t->control_from = list && t->control_at < list->control_count && list->controls[t->control_at].frame < t->next ? list->controls[t->control_at].frame : t->next;
     in_order(out);
+    run_note_fx(t, now, out, rests, n);
     t->sounds = instrument;
 }
 
@@ -910,14 +937,24 @@ void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint
     else if (synth) play_synth(t, synth, now, batch, l, r, n);
 }
 
-int32_t midi_init(uint64_t state_bytes, uint64_t params_bytes) {
-    if (params_bytes > sizeof tracks[0].params || params_bytes % 4 != 0) {
-        daw_log("error", "midi.init", DAW_ERR_LIMIT, "synth settings do not fit MAX_SYNTH_WORDS");
+int32_t midi_init(const DawSizes *sizes) {
+    if (sizes->synth_params > sizeof tracks[0].params || sizes->synth_params % 4 != 0 || sizes->note_fx_params > sizeof tracks[0].fx_params || sizes->note_fx_params % 4 != 0) {
+        daw_log("error", "midi.init", DAW_ERR_LIMIT, "the settings of a synth or of MIDI effects do not fit MAX_SYNTH_WORDS or MAX_FX_WORDS");
         return DAW_ERR_LIMIT;
     }
-    synth_words = (uint32_t)(params_bytes / 4);
-    synth_bytes = state_bytes;
+    synth_words = (uint32_t)(sizes->synth_params / 4);
+    synth_bytes = sizes->synth;
+    fx_words = (uint32_t)(sizes->note_fx_params / 4);
+    fx_bytes = sizes->note_fx;
+    // Kept if the engine is started again, as in tests.
+    static void *fx_memory;
+    if (!fx_memory) fx_memory = malloc(fx_bytes * DAW_MAX_TRACKS);
+    if (!fx_memory) {
+        daw_log("error", "midi.init", DAW_ERR_NO_MEMORY, "no room for MIDI effects");
+        return DAW_ERR_NO_MEMORY;
+    }
     memset(tracks, 0, sizeof tracks); // written, so that the audio thread never page-faults
+    for (uint32_t i = 0; i < DAW_MAX_TRACKS; i++) tracks[i].fx = (uint8_t *)fx_memory + i * fx_bytes;
     for (uint32_t i = 0; i < DAW_MAX_TRACKS; i++) {
         atomic_store(&tracks[i].sources, UINT64_MAX);
         forget(&tracks[i], i);
@@ -1000,6 +1037,15 @@ void daw_midi_set_synth(uint32_t track, const void *params) {
     uint32_t words[MAX_SYNTH_WORDS];
     memcpy(words, params, synth_words * 4);
     for (uint32_t i = 0; i < synth_words; i++) atomic_store_explicit(&t->params[i], words[i], memory_order_relaxed);
+}
+
+void daw_midi_set_note_fx(uint32_t track, const void *params, uint32_t scale) {
+    MidiTrack *t = track_at("midi.note_fx", track);
+    if (!t) return;
+    uint32_t words[MAX_FX_WORDS];
+    memcpy(words, params, fx_words * 4);
+    for (uint32_t i = 0; i < fx_words; i++) atomic_store_explicit(&t->fx_params[i], words[i], memory_order_relaxed);
+    atomic_store_explicit(&t->fx_scale, scale, memory_order_relaxed);
 }
 
 static uint64_t fill_reach(const DawNote *notes, uint64_t *reach, uint64_t lo, uint64_t hi) {

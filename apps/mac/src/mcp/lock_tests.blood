@@ -1,0 +1,52 @@
+/// A locked track, and every way a program or a model has to change it.
+namespace daw
+
+test "a locked track survives every tool that could change it, and the reason is given" {
+    provide { std.sys.Host, Audio, ToolBench } {
+        assert ToolBench.prepare(engine_sizes()) == 0
+        let s = song_for_tools()
+        s.session.tracks[0].locked = true
+        forget_history(mut s)
+        let was = s.history.now.clone()
+        let calls: Vec<(str, str)> = [
+            ("write_music", r#"{"parts":[{"track":"Keys","bar":1,"bars":1,"chords":"Am"}]}"#), ("write_music", r#"{"parts":[{"track":"Keys","mode":"keep","volume":-9}]}"#)
+            ("set_mixer", r#"{"track":"Keys","volume":-6}"#), ("set_mixer", r#"{"track":"Keys","pan":0.5}"#), ("set_mixer", r#"{"track":"Keys","mute":true}"#), ("set_mixer", r#"{"track":"Keys","solo":true}"#)
+            ("set_setting", r#"{"track":"Keys","setting":"Reverb","value":true}"#), ("set_setting", r#"{"track":"Keys","setting":"Reverb Mix","value":0.5}"#), ("write_automation", r#"{"track":"Keys","setting":"volume","points":[{"bar":1,"value":0}]}"#)
+            ("edit_notes", r#"{"track":"Keys","transpose":1}"#), ("edit_clips", r#"{"track":"Keys","clips":[1],"action":"delete"}"#), ("edit_bars", r#"{"action":"insert","at_bar":1,"bars":1}"#), ("edit_bars", r#"{"action":"delete","from_bar":1,"to_bar":1}"#)
+            ("edit_tracks", r#"{"action":"remove","tracks":["Keys"]}"#), ("edit_tracks", r#"{"action":"rename","tracks":["Keys"],"name":"Organ"}"#), ("edit_tracks", r#"{"action":"color","tracks":["Keys"],"color":"red"}"#), ("edit_tracks", r#"{"action":"group","tracks":["Keys","Bass"],"name":"Band"}"#)
+        ]
+        for (name, args) in calls {
+            let said = does(mut s, name, args)
+            assert said.starts_with("REFUSED ") && s.history.now == was && session_text(s) == was
+            assert said.contains("A lock keeps \"Keys\" as it is")
+        }
+        // Nothing else is held back by it.
+        assert !does(mut s, "set_mixer", r#"{"track":"Bass","volume":-6}"#).starts_with("REFUSED") && !does(mut s, "write_music", r#"{"tempo":90,"parts":[{"track":"Bass","bar":1,"bars":1,"chords":"Am"}]}"#).starts_with("REFUSED")
+        assert !does(mut s, "edit_tracks", r#"{"action":"add_return","name":"Hall"}"#).starts_with("REFUSED") && !does(mut s, "edit_tracks", r#"{"action":"move","tracks":["Keys"],"place":3}"#).starts_with("REFUSED")
+        assert s.session.tracks[2].name == "Keys" && s.session.tracks[2].locked
+        // The person is not held back, at the Mac or with a remote control.
+        let uid = s.session.tracks[2].uid
+        assert carry_out(mut s, 0, "", .Control { command: .Mute { track: uid, on: true } }).is_none() && s.session.tracks[2].mute
+        assert carry_out(mut s, 7, "", .Control { command: .Mute { track: uid, on: false } }) == .Some(.Failed) && s.session.tracks[2].mute
+    }
+}
+
+test "a plan that would change a locked track goes back with the reason, and words are refused too" {
+    provide { std.sys.Host, Audio, ToolBench } {
+        assert ToolBench.prepare(engine_sizes()) == 0
+        let s = song_for_tools()
+        s.settings.compose_provider = "offline"
+        s.session.tracks[0].locked = true
+        forget_history(mut s)
+        let was = s.history.now.clone()
+        for answer in [r#"{"parts":[{"track":"keys","bar":1,"bars":1,"chords":"Am"}]}"#, r#"{"remove":["Keys"]}"#, r#"{"mix":[{"track":"Keys","volume":-9}]}"#, r#"{"versions":[{"tempo":90},{"parts":[{"track":"Keys","bar":1,"bars":1,"chords":"C"}]}]}"#] {
+            let why = try { let _ = checked_reply(s, answer)?; "" } catch { BadPlan { why } => why }
+            assert why.starts_with("A lock keeps \"Keys\"")
+        }
+        assert checked_reply(s, r#"{"tempo":90,"parts":[{"track":"Bass","bar":1,"bars":1,"chords":"Am"}]}"#)?.parts.len() == 1
+        for said in ["mute the keys", "the keys are too loud"] {
+            assert request_compose(mut s, .Bar, "", said).is_none()
+            assert s.compose.trouble && s.compose.reply.contains("A lock keeps") && session_text(s) == was
+        }
+    }
+}

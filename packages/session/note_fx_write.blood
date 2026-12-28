@@ -1,0 +1,119 @@
+/// Writing what a track's MIDI effects play into its clips.
+namespace daw
+
+/// The stretches it is worked out in, in ticks. A frame of the effects' clock is a tick here.
+priv const STRETCH: u64 = 480
+
+/// What a track's clips give its effects: no key is struck while it is down, as the engine sees to as well.
+priv fn keys_struck(sounds: Vec<Sound>, folded: bool) -> Vec<Sound> {
+    let all = [Sound { channel: if folded { 0 } else { x.channel }, ..x } for x in sounds if !x.mute && x.end > x.start]
+    all.sort_by { a, b => if a.channel != b.channel { a.channel.cmp(b.channel) } else if a.pitch != b.pitch { a.pitch.cmp(b.pitch) } else { a.start.cmp(b.start) } }
+    let out: Vec<Sound> = []
+    for x in all {
+        let n = out.len()
+        if n > 0 && out[n - 1].channel == x.channel && out[n - 1].pitch == x.pitch && out[n - 1].end > x.start {
+            // The key stays down until both have ended.
+            let end = std.num.max(out[n - 1].end, x.end)
+            if out[n - 1].start == x.start { out[n - 1].end = end; continue }
+            out[n - 1].end = x.start
+            out.push(Sound { end, ..x })
+            continue
+        }
+        out.push(x)
+    }
+    out
+}
+
+/// What the effects make of notes on the timeline, in ticks and by their beginnings. `scale` is the song's key, as for `note_fx`.
+/// What is latched goes on until the tick `until`.
+pub fn through_note_fx(sounds: Vec<Sound>, p: NoteFx, scale: u32, folded: bool, until: u64) -> Vec<Sound> {
+    let struck = keys_struck(sounds, folded)
+    let events: Vec<(u64, u32, u32, u32)> = []
+    let last: u64 = 0
+    for x in struck {
+        events.push((x.start * 2 + 1, 0x90 | x.channel, x.pitch, x.velocity))
+        events.push((x.end * 2, 0x80 | x.channel, x.pitch, 0))
+        last = std.num.max(last, x.end)
+    }
+    if p.arp.on && p.arp.hold { last = std.num.max(last, until) }
+    events.sort_by { a, b => a.0.cmp(b.0) }
+    let s = NoteFxState {}
+    let out: Vec<Sound> = []
+    // For each key of each channel, the place of its note in `out` counted from 1 while it sounds.
+    let open = Vec.filled<u64>(2048, 0)
+    let sounding: u64 = 0
+    let (next, at) = (0u64, 0u64)
+    while next < events.len() || at < last || sounding > 0 {
+        // The last arpeggio may be latched: the song ends here.
+        let over = at >= last + STRETCH
+        let now: Vec<MidiEvent> = []
+        while next < events.len() && events[next].0 / 2 < at + STRETCH {
+            let e = events[next]
+            now.push(MidiEvent { offset: (e.0 / 2 - at).to_u32(), status: e.1.to_u8(), a: e.2.to_u8(), b: e.3.to_u8() })
+            next += 1
+        }
+        let made = Vec.filled<MidiEvent>(now.len() * 12 + 1024, MidiEvent { offset: 0, status: 0, a: 0, b: 0 })
+        let count = note_fx(mut s, p, scale, at.to_f64() / PPQ.to_f64(), PPQ.to_f64(), over, now.view_of(), mut made, STRETCH)
+        // Ends first at one tick.
+        let order: Vec<(u64, u64)> = [(made[i].offset.to_u64() * 2 + if made[i].status.to_u32() & 0xf0 == 0x90 { 1 } else { 0 }, i) for i in 0..count]
+        order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+        for o in order {
+            let e = made[o.1]
+            let key = ((e.status.to_u32() & 15) * 128 + e.a.to_u32()).to_u64()
+            let tick = at + e.offset.to_u64()
+            if open[key] > 0 { out[open[key] - 1].end = std.num.max(tick, out[open[key] - 1].start + 1); open[key] = 0; sounding -= 1 }
+            if e.status.to_u32() & 0xf0 != 0x90 { continue }
+            out.push(Sound { start: tick, end: tick + 1, pitch: e.a.to_u32(), velocity: e.b.to_u32(), channel: e.status.to_u32() & 15 })
+            open[key] = out.len()
+            sounding += 1
+        }
+        at += STRETCH
+    }
+    out
+}
+
+pub fn Session.note_fx_on(s: Session, track: u64) -> bool { s.tracks[track].note_fx.any() }
+
+/// Whether automation moves a track's effects.
+pub fn Session.note_fx_moves(s: Session, track: u64) -> bool {
+    for a in s.tracks[track].autos { if a.target.kind == NOTE_FX && !a.points.is_empty() { return true } }
+    false
+}
+
+/// Whether a track has a clip to write into, which one that is muted is not.
+pub fn Session.has_notes_on(s: Session, track: u64) -> bool {
+    for c in s.midi_clips { if c.track == track && !c.mute { return true } }
+    false
+}
+
+/// Puts what a track's effects play into its clips, and switches them off: it sounds as before, and the notes are there to
+/// be edited. Clips that repeat are written out, those that followed the chords do so no longer, and muted notes and clips stay as
+/// they are. Returns how many notes there are now, or nothing if they would be too many.
+pub fn Session.write_note_fx(mut s: Session, track: u64, scale: u32) -> Option<u64> {
+    let p = s.tracks[track].note_fx
+    let sounds: Vec<Sound> = []
+    let until: u64 = 0
+    for c in s.midi_clips { if c.track == track && !c.mute { until = std.num.max(until, c.end()); for x in c.sounds() { sounds.push(x) } } }
+    let made = through_note_fx(sounds, p, scale, s.tracks[track].insert_in(INSTRUMENT_SLOT).is_none(), until)
+    if made.len() > MAX_SOUNDS { return .None }
+    for i in 0..s.midi_clips.len() {
+        if s.midi_clips[i].track != track || s.midi_clips[i].mute { continue }
+        let c = s.midi_clips[i].written_out()
+        c.follow = .None
+        c.notes = [n for n in c.notes if n.mute]
+        s.midi_clips[i] = c
+    }
+    let count: u64 = 0
+    for x in made {
+        let ix: Option<u64> = .None
+        for i in 0..s.midi_clips.len() { let c = s.midi_clips[i]; if c.track == track && !c.mute && x.start >= c.start && x.start < c.end() { ix = .Some(i) } }
+        // What still sounds after the last clip has no place to be.
+        let .Some(i) = ix else { continue }
+        let c = s.midi_clips[i]
+        s.midi_clips[i].notes.push(Note { start: x.start - c.start + c.offset, len: x.end - x.start, pitch: x.pitch, velocity: x.velocity, channel: x.channel })
+        count += 1
+    }
+    for i in 0..s.midi_clips.len() { if s.midi_clips[i].track == track && !s.midi_clips[i].mute { s.midi_clips[i].tidy() } }
+    s.tracks[track].note_fx = NoteFx { chord: ChordFx { on: false, ..p.chord }, scale: ScaleFx {}, arp: ArpFx { on: false, ..p.arp }, repeat: RepeatFx { on: false, ..p.repeat }, force: ForceFx { on: false, ..p.force } }
+    .Some(count)
+}

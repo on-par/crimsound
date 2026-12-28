@@ -1,0 +1,54 @@
+namespace daw
+
+priv fn long_words(n: u64) -> str {
+    let out = ""
+    while out.len() < n { out.push("wörds and ") }
+    out
+}
+
+test "the brief, the rules and the locks are in every request, in the tool rules and in what a tool says of the project" {
+    let s = Session.new()
+    assert brief_told(s) == "" && compose_tool_rules() == compose_tool_rules(brief_told(s))
+    s.brief = "A sad song in D minor,\nlike a late-night radio"
+    s.rules = ["Never change the drums", " "]
+    s.tracks[0].locked = true
+    s.tracks[0].name = "Lead \"1\""
+    let told = brief_told(s)
+    assert told.contains("A sad song in D minor, like a late-night radio\n") && told.contains("- Never change the drums\n") && !told.contains("- \n") && told.contains(r#""Lead \"1\"""#)
+    for notes in [true, false] { assert compose_request(s, Here { bar: 0 }, [], "more", notes).contains(told) }
+    assert compose_tool_rules(told).ends_with(told) && describe_project(s, Now {}).contains(told)
+}
+
+test "older turns become a line each, and the last ones stay whole" {
+    let (turns, older): (Vec<Turn>, str) = ([], "")
+    for i in 0u64..40 {
+        turns.push(Turn { said: "request $i ${long_words(1000)}", plan: "{\"say\": \"Did $i\", \"tempo\": 90}", note: if i == 0 { "The person took it back." } else { "" } })
+        fold_turns(mut turns, mut older)
+    }
+    assert turns.len() > 3 && turns.len() <= MAX_TURNS && turns[turns.len() - 1].said.starts_with("request 39 ")
+    let next = 40 - turns.len() - 1
+    assert older.len() <= OLDER_ROOM && older.contains("- request $next ") && older.contains("Did $next") && !older.contains("request 0 ")
+    let text = compose_request(Session.new(), Here { bar: 0 }, turns, "go on", true, older)
+    assert text.contains("Earlier, in short:\n$older") && text.contains(turns[0].said)
+    let (one, short): (Vec<Turn>, str) = ([Turn { said: "a", plan: "", note: "The person took it back." }, Turn { said: long_words(9000), plan: long_words(9000) }], "")
+    fold_turns(mut one, mut short)
+    assert one.len() == 1 && short == "- a -> The person took it back.\n"
+}
+
+test "the longest request stays under its limit" {
+    let s = Session.new()
+    s.tracks.clear()
+    for i in 0u64..64 { let t = new_track(.Midi, i + 1, s.auxes.len()); t.name = cut_text(long_words(60), 60); t.locked = true; s.tracks.push(t) }
+    for i in 0u64..64 { s.midi_clips.push(MidiClip { track: i, start: 0, len: BAR_TICKS * 100, notes: [Note { start: k * 60, len: 60, pitch: 60, velocity: 90 } for k in 0u64..1000] }) }
+    s.brief = long_words(MAX_BRIEF * 2)
+    s.rules = [long_words(MAX_RULE * 2) for _ in 0..MAX_RULES * 2]
+    let (turns, older): (Vec<Turn>, str) = ([], "")
+    for _ in 0u64..60 { turns.push(Turn { said: long_words(MAX_ASK), plan: long_words(20000) }); fold_turns(mut turns, mut older) }
+    let text = compose_request(s, Here { bar: 0 }, turns, cut_text(long_words(MAX_ASK * 2), MAX_ASK), true, older)
+    assert text.len() < MAX_REQUEST && text.len() > MAX_ASK + 24000
+}
+
+test "a wish that is to last is offered as a rule, and nothing else is" {
+    for (said, rule) in [("From now on, leave the drums alone.", "leave the drums alone."), ("never use a piano", "never use a piano"), ("Always keep it slow", "Always keep it slow"), ("Remember that Ann sings this", "Ann sings this"), ("No strings from now on.", "No strings")] { assert lasting_wish(said) == .Some(rule.clone()) }
+    for said in ["four bars of chords", "make it darker", "I never liked the bass", "from now on", "an always moving bass"] { assert lasting_wish(said).is_none() }
+}

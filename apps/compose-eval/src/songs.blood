@@ -1,0 +1,92 @@
+/// A whole song from one request, driven as the app does it: the outline, which is agreed to as it comes, and then a step
+/// at a time. What was answered so far is played through again for each step, so nothing has to be kept but the answers.
+namespace compose_eval
+
+/// What `scripts/eval-compose.py --song` writes.
+@derive(std.Json)
+pub struct SongTries { said: str, tries: Vec<Try> = [] }
+
+/// How far a song is, and what to ask next, if there is more to ask.
+pub struct SongSoFar { s: daw.Session = daw.Session.new(), ask: Step = Step { r#do: "done" }, run: daw.SongRun = daw.SongRun {}, rows: Vec<SongRow> = [], ended: str = "" }
+
+/// One step of it, with how often it was asked for.
+pub struct SongRow { name: str, asked: u64 = 0, seconds: f64 = 0.0, tokens_in: f64 = 0.0, tokens_out: f64 = 0.0, why: Vec<str> = [] }
+
+priv fn SongRow.add(mut r: SongRow, t: Try) { r.asked += 1; r.seconds += t.seconds; r.tokens_in += t.tokens_in; r.tokens_out += t.tokens_out }
+
+pub fn song_so_far(p: daw.Provider, model: str, url: str, f: SongTries) -> SongSoFar {
+    let out = SongSoFar {}
+    let at: u64 = 0
+    let first = daw.compose_request(out.s, daw.Here { bar: 0 }, [], daw.outline_ask(f.said, .None))
+    let request = first.clone()
+    let row = SongRow { name: "Outline" }
+    let outline: Option<daw.Outline> = .None
+    while outline.is_none() {
+        if at >= f.tries.len() { out.ask = step_of(daw.ask_of(p, model, url, daw.outline_rules(), request)); return out }
+        if at == 2 { out.ended = "There was no outline: ${std.text.join(row.why, "; ")}"; out.rows.push(row); return out }
+        row.add(f.tries[at])
+        let text = ""
+        try {
+            text = said_in(p, f.tries[at])?
+            let r = daw.read_outline(text)?
+            if r.ask == "" { outline = .Some(r.outline.clone()) } else { row.why.push("asked: ${r.ask}") }
+        } catch { daw.NoAnswer { why } => row.why.push(why.clone()), daw.BadPlan { why } => { row.why.push(why.clone()); request = daw.compose_again(first, text, why) } }
+        at += 1
+    }
+    out.rows.push(row)
+    let .Some(o) = outline else { return out }
+    out.s.song = .Some(daw.song_begun(out.s, f.said, o))
+    loop {
+        match out.run.next(out.s, 0) {
+            .Finished => { out.ended = "done"; return out }
+            .Rest { why } => { out.ended = why.clone(); return out }
+            .Write { song, plan } => { let _ = daw.plan_session(mut out.s, plan, song.from); out.s.song = .Some(song.clone()) }
+            .Ask { request: next } => {
+                if at >= f.tries.len() { out.ask = step_of(daw.ask_of(p, model, url, daw.compose_rules(), next)); return out }
+                let name = step_now(out.s)
+                if out.rows[out.rows.len() - 1].name != name { out.rows.push(SongRow { name: name.clone() }) }
+                let last = out.rows.len() - 1
+                out.rows[last].add(f.tries[at])
+                let failed = ""
+                let text = try { said_in(p, f.tries[at])? } catch { daw.NoAnswer { why } => { failed = why.clone(); "" } }
+                at += 1
+                out.run.requests += 1
+                match out.run.take(out.s, text, failed) {
+                    .Write { song, plan } => { let _ = daw.plan_session(mut out.s, plan, song.from); out.s.song = .Some(song.clone()) }
+                    .Again => out.rows[last].why.push(out.run.why.clone())
+                    .Skip { song } => { out.s.song = .Some(song.clone()); out.rows[last].why.push("skipped") }
+                    .Rest { song, why } => { out.s.song = .Some(song.clone()); out.ended = why.clone(); return out }
+                }
+            }
+        }
+    }
+}
+
+priv fn step_now(s: daw.Session) -> str { if s.song is .Some(w) { if w.next() is .Some(k) { return w.step_name(k) } }; "" }
+
+/// What was written, as a table: a section with what the outline said, and what plays in it.
+pub fn song_table(so: SongSoFar) -> str {
+    let out = ""
+    if so.s.song is .Some(w) {
+        out.push("${w.outline.said()}\n\n| Section | Bars | Energy | Chords | Notes of each track |\n|---|---|---|---|---|\n")
+        for ix in 0..w.outline.sections.len() {
+            let x = w.outline.sections[ix]
+            let (from, to) = w.outline.place(ix)
+            let plays: Vec<str> = []
+            for i in 0..so.s.tracks.len() { let n = daw.sounds_in(so.s, i, so.s.bar_tick(w.from + from), so.s.bar_tick(w.from + to)).len(); if n > 0 { plays.push("${so.s.tracks[i].name} $n") } }
+            out.push("| ${x.name} | ${w.from + from + 1}-${w.from + to} | ${x.energy} | ${x.chords.replace("|", "/")} | ${std.text.join(plays, ", ")} |\n")
+        }
+        out.push("\n")
+    }
+    out.push("| Step | Asked | Seconds | Tokens in / out | What was wrong |\n|---|---|---|---|---|\n")
+    let all = SongRow { name: "All" }
+    for r in so.rows {
+        out.push(r.line())
+        all.asked += r.asked; all.seconds += r.seconds; all.tokens_in += r.tokens_in; all.tokens_out += r.tokens_out
+    }
+    out.push(all.line())
+    out.push("\nIt ended: ${so.ended}")
+    out
+}
+
+priv fn SongRow.line(r: SongRow) -> str { "| ${r.name} | ${r.asked} | ${whole(r.seconds)} | ${whole(r.tokens_in)} / ${whole(r.tokens_out)} | ${std.text.join(r.why, "; ").replace("|", "/").replace("\n", " ")} |\n" }

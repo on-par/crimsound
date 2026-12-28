@@ -75,6 +75,37 @@ test "a project of the first version is read, and gets defaults for what came la
     assert write_project(read_project(once)?) == once
 }
 
+test "ten plugins on a strip and an instrument are written in version 32 and read back" {
+    let s = Session.new()
+    for slot in 0..4 { s.master.inserts.push(Insert { slot, id: "au:$slot", name: "Unit $slot" }) }
+    s.tracks[2].inserts.push(Insert { slot: INSTRUMENT_SLOT, id: "au:keys", name: "Keys", state: "a2V5cw==" })
+    s.tracks[2].autos.push(AutoLane { target: Target { kind: PLUGIN, slot: INSTRUMENT_SLOT.to_u32(), param: 5 }, name: "Cutoff" })
+    // As ever: older versions had four, and the instrument behind them.
+    let old = project_of(s)
+    assert old.version == PLAIN_VERSION && old.valid() && old.tracks[2].inserts[0].slot == 4 && old.tracks[2].autos[0].slot == 4
+    assert session_of(old).tracks[2].inserts[0].slot == INSTRUMENT_SLOT && session_of(old).tracks[2].autos[0].target.slot == INSTRUMENT_SLOT.to_u32()
+    for slot in 0..10 { s.tracks[2].inserts.push(Insert { slot, id: "au:$slot", name: "Unit $slot", bypass: slot == 7, state: "eA==" }) }
+    s.tracks[2].autos.push(AutoLane { target: Target { kind: PLUGIN, slot: 4, param: 5 }, name: "Mix" })
+    let text = write_project(project_of(s))
+    assert text.contains("\"version\":$SLOTS_VERSION")
+    let back = session_of(read_project(text)?)
+    assert [x.slot for x in back.tracks[2].inserts] == [x.slot for x in s.tracks[2].inserts] && back.tracks[2].inserts[8].bypass && back.tracks[2].inserts[8].name == "Unit 7"
+    assert [a.target for a in back.tracks[2].autos] == [a.target for a in s.tracks[2].autos]
+    assert write_project(project_of(back)) == text
+    // A mixer changes it without losing any.
+    let t = back.tracks[2].clone()
+    t.db = -6.0
+    assert session_of(read_project(with_strip(text, 2, t, back.limiter)?)?).tracks[2].inserts.len() == 11
+    // Sixteen and no more, and only a track that plays has the place for an instrument.
+    s.tracks[2].inserts.push(Insert { slot: INSERTS - 1, id: "au:last", name: "Last" })
+    assert project_of(s).valid()
+    s.tracks[2].inserts.push(Insert { slot: INSERTS + 1, id: "au:beyond", name: "Beyond" })
+    assert !project_of(s).valid()
+    s.tracks[2].inserts.clear()
+    s.tracks[0].inserts.push(Insert { slot: INSTRUMENT_SLOT, id: "au:keys", name: "Keys" })
+    assert !project_of(s).valid()
+}
+
 test "a project of a newer version is refused by its number, whatever else it holds" {
     let version = try { let _ = read_project("{\"version\":${PROJECT_VERSION + 1},\"tracks\":\"elsewhere\"}")?; 0 } catch { Newer { version } => version, _ => 0 }
     assert version == PROJECT_VERSION + 1

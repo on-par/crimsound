@@ -1,0 +1,127 @@
+/// Presets of plugins: those a plugin comes with, and the person's own, which are its settings saved under a name. They are for
+/// every project, and lie in `Plugin Presets` in CrimSound's own folder, in a folder for each plugin.
+namespace daw
+
+/// What the open list shows, and the name being typed for a new one. `loading` is the slot whose plugin was told to load one that
+/// it comes with, until that has settled.
+pub struct Presets {
+    own: Vec<str> = []
+    factory: Vec<str> = []
+    panel: Option<PresetNaming> = .None
+    loading: Option<(u64, u64)> = .None
+}
+
+pub struct PresetNaming { bus: u64, slot: u64, text: str = "" }
+
+/// A preset as its file has it. `plugin` is the plugin's id, and `name` is only for whoever looks into the file.
+@derive(std.Json)
+priv struct PresetFile { plugin: str, name: str, state: str }
+
+/// The folder for a plugin, whose ids have only letters, numbers and colons.
+pub fn State.preset_dir(s: State, id: str) -> str { "${s.support}/Plugin Presets/${template_name(id)}" }
+
+priv fn State.insert_at(s: State, bus: u64, slot: u64) -> Option<Insert> {
+    if !s.buses().contains(bus) { return .None }
+    if s.strip(bus).insert_in(slot) is .Some(ix) { .Some(s.strip(bus).inserts[ix].clone()) } else { .None }
+}
+
+/// The lines of the names that a running plugin gives its own presets.
+priv fn factory_presets(bus: u64, slot: u64) -> Vec<str> needs { Audio } {
+    let room: u64 = 16384
+    loop {
+        let bytes = Vec.filled<u8>(room, 0)
+        let n = Audio.plugin_presets(bus.to_u32(), slot.to_u32(), mut bytes.items.slice_mut(0, room))
+        if n <= 0 { return [] }
+        let len = n.to_u64()
+        if len <= room { return (std.text.from_utf8_slice(bytes.view_of()[0..len]) ?? "").split("\n") }
+        room = len + 1024
+    }
+}
+
+pub fn show_presets(mut s: State, bus: u64, slot: u64, at: ui.Rect) needs { Audio, std.sys.Fs } {
+    let .Some(x) = s.insert_at(bus, slot) else { return }
+    s.presets.own = if s.support == "" { [] } else { names_in(s.preset_dir(x.id)) }
+    s.presets.factory = if x.status == 0 { factory_presets(bus, slot) } else { [] }
+    open_menu(mut s, .Presets { bus, slot }, at)
+}
+
+pub fn State.preset_rows(s: State, bus: u64, slot: u64) -> Vec<MenuRow> {
+    let runs = if s.insert_at(bus, slot) is .Some(x) { x.status == 0 } else { false }
+    let rows = [MenuRow { text: "Save Preset...", picked: false, msg: .Plugins(.AskPreset { bus, slot }), off: !runs || s.support == "" }]
+    for i in 0..s.presets.own.len() { rows.push(MenuRow { text: s.presets.own[i].clone(), picked: false, msg: .Plugins(.LoadPreset { bus, slot, name: s.presets.own[i].clone() }), rule: i == 0, off: !runs }) }
+    for i in 0..s.presets.factory.len() { rows.push(MenuRow { text: if s.presets.factory[i] == "" { "Preset ${i + 1}" } else { s.presets.factory[i].clone() }, picked: false, msg: .Plugins(.LoadFactoryPreset { bus, slot, ix: i }), rule: i == 0, off: !runs }) }
+    if !s.presets.own.is_empty() { rows.push(MenuRow { text: "Show My Presets in Finder", picked: false, msg: .Plugins(.ShowPresetFolder { bus, slot }), rule: true }) }
+    rows
+}
+
+pub fn ask_preset(mut s: State, bus: u64, slot: u64) needs { std.sys.Fs } {
+    let .Some(x) = s.insert_at(bus, slot) else { return }
+    if x.status != 0 || s.support == "" { return }
+    s.presets.own = names_in(s.preset_dir(x.id))
+    s.presets.panel = .Some(PresetNaming { bus, slot })
+}
+
+/// Whether one of that name is there, which saving replaces.
+pub fn State.replaces_preset(s: State, p: PresetNaming) -> bool { has_name(s.presets.own, template_name(p.text)) }
+
+pub fn save_preset(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = s.presets.panel.clone() else { return }
+    let name = template_name(p.text)
+    if name == "" { return }
+    s.presets.panel = .None
+    let .Some(x) = s.insert_at(p.bus, p.slot) else { return }
+    let state = match insert_state(p.bus, p.slot) { .Ok(text) => text.clone(), .Err(_) => "" }
+    if state == "" { notice(mut s, "$name was not saved", "${x.name} does not say what its settings are."); return }
+    let dir = s.preset_dir(x.id)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/$name.json", std.bytes.of_str(std.json.encode(PresetFile { plugin: x.id.clone(), name: x.name.clone(), state })))?
+        s.message = "Saved the preset $name of ${x.name}"
+    } catch { e => {
+        log("error", "preset.save", "status=io $e $dir/$name.json")
+        notice(mut s, "$name was not saved", "Its file in ${s.home_text(dir)} could not be written.")
+    } }
+}
+
+/// The settings in a preset's file, or why they cannot be used.
+priv fn read_preset(path: str, id: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let file = std.json.decode<PresetFile>(std.sys.Fs.read_text(path)?)?
+        if file.plugin != id { return .Err("It is a preset of another plugin, ${file.name}.") }
+        .Ok(file.state.clone())
+    } catch {
+        std.sys.IoError { kind: why, .. } => { log("error", "preset.load", "status=io $why $path"); .Err("Its file could not be read.") }
+        std.Malformed { .. } => { log("error", "preset.load", "status=malformed $path"); .Err("Its file is not text.") }
+        std.json.Bad { .. } => { log("error", "preset.load", "status=json $path"); .Err("Its file is damaged.") }
+    }
+}
+
+/// Gives a running plugin the settings of a preset, as one step.
+pub fn load_preset(mut s: State, bus: u64, slot: u64, name: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(x) = s.insert_at(bus, slot) else { return }
+    if x.status != 0 { return }
+    let state = match read_preset("${s.preset_dir(x.id)}/$name.json", x.id) { .Ok(text) => text.clone(), .Err(why) => { notice(mut s, "$name was not loaded", why); return } }
+    keep_state(mut s, bus, slot)
+    s.history.label = "Load Preset"
+    let status = Audio.plugin_restore(bus.to_u32(), slot.to_u32(), std.bytes.of_str(state))
+    if status != 0 { notice(mut s, "$name was not loaded", "${x.name} refused it: ${status_text(status)}."); return }
+    if s.strip(bus).insert_in(slot) is .Some(ix) { collect_state(mut s, bus, ix, true) }
+    read_hands(mut s, bus, slot)
+    s.message = "${x.name}: $name"
+}
+
+/// Has a plugin load one of its own. Its settings are other ones only after it has played on: then `take_change` makes a step of it.
+pub fn load_factory_preset(mut s: State, bus: u64, slot: u64, ix: u64) needs { Audio, std.sys.Stdio } {
+    let .Some(x) = s.insert_at(bus, slot) else { return }
+    if x.status != 0 { return }
+    keep_state(mut s, bus, slot)
+    let status = Audio.plugin_load_preset(bus.to_u32(), slot.to_u32(), ix.to_u32())
+    let name = if ix < s.presets.factory.len() { s.presets.factory[ix].clone() } else { "Preset ${ix + 1}" }
+    if status != 0 { s.message = "${x.name} did not load $name: ${status_text(status)}"; return }
+    s.presets.loading = .Some((bus, slot))
+    s.message = "${x.name}: $name"
+}
+
+pub fn show_preset_folder(mut s: State, bus: u64, slot: u64) needs { Audio } {
+    if s.insert_at(bus, slot) is .Some(x) { Audio.app_reveal(std.bytes.of_str(s.preset_dir(x.id))) }
+}

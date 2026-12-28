@@ -721,6 +721,47 @@ static void vst3_show(Plugin *base, const PluginParam *param, double value) {
     refresh_sliders((Vst3 *)base);
 }
 
+#define MOST_PRESETS 1024
+
+// The parameter whose steps are the presets the plugin comes with. `steps` is one less than how many it has, or 0 if it
+// has no such parameter.
+typedef struct { uint32_t id, steps; } Programs;
+
+static Programs find_programs(Vst3 *p) {
+    IEditController *c = p->controller;
+    int32_t count = c ? c->v->get_parameter_count(c) : 0;
+    for (int32_t i = 0; i < count; i++) {
+        ParameterInfo info = {0};
+        if (c->v->get_parameter_info(c, i, &info) != kResultOk || !(info.flags & kIsProgramChange) || info.flags & kIsReadOnly || info.step_count < 1) continue;
+        return (Programs){info.id, (uint32_t)info.step_count};
+    }
+    return (Programs){0};
+}
+
+static NSArray<NSString *> *vst3_presets(Plugin *base) {
+    Vst3 *p = (Vst3 *)base;
+    Programs all = find_programs(p);
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (uint32_t i = 0; all.steps && i <= all.steps && i < MOST_PRESETS; i++) {
+        String128 text = {0};
+        tresult r = p->controller->v->get_string_by_value(p->controller, all.id, (double)i / all.steps, text);
+        NSString *name = r == kResultOk ? wide_text(text) : @"";
+        [names addObject:name.length ? name : [NSString stringWithFormat:@"Preset %u", i + 1]];
+    }
+    return names;
+}
+
+static OSStatus vst3_load_preset(Plugin *base, uint32_t ix) {
+    Vst3 *p = (Vst3 *)base;
+    Programs all = find_programs(p);
+    if (!all.steps || ix > all.steps) return DAW_ERR_LIMIT;
+    double at = (double)ix / all.steps;
+    if (!plugin_push_edit(base, all.id, at)) return DAW_ERR_BUSY; // for the sound
+    tresult r = p->controller->v->set_normalized(p->controller, all.id, at); // and for its editor
+    refresh_sliders(p);
+    return fine(r) ? noErr : failed(base->id, @"IEditController.setParamNormalized", r);
+}
+
 static void describe_params(Vst3 *p) {
     IEditController *c = p->controller;
     int32_t count = c ? c->v->get_parameter_count(c) : 0;
@@ -762,7 +803,7 @@ void vst3_poll(void) {
 }
 
 static const PluginKind VST3_KIND = {
-    .render = vst3_render, .midi = vst3_midi, .silence = vst3_silence, .save = vst3_save, .restore = vst3_restore, .get = vst3_get, .show = vst3_show,
+    .render = vst3_render, .midi = vst3_midi, .silence = vst3_silence, .save = vst3_save, .restore = vst3_restore, .presets = vst3_presets, .load_preset = vst3_load_preset, .get = vst3_get, .show = vst3_show,
     .latency = vst3_latency, .tail = vst3_tail, .reset = vst3_reset, .rests = true,
     .open_view = vst3_open_view, .close_view = vst3_close_view, .destroy = vst3_destroy,
 };

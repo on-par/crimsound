@@ -5,20 +5,39 @@ priv const LIST_H: f32 = 380.0
 priv const PICKER_W: f32 = 380.0
 priv const SLOT_GAP: f32 = 2.0
 
-pub fn slots_height(h: f32) -> f32 { INSERTS.to_f32() * (h + SLOT_GAP) - SLOT_GAP }
+/// Slots that are there even while they are empty, and how many the inspector shows at most before they scroll.
+pub const FEW_SLOTS: u64 = 4
+priv const MOST_SLOTS: u64 = 8
+
+pub fn slots_height(h: f32, count: u64) -> f32 { count.to_f32() * (h + SLOT_GAP) - SLOT_GAP }
+
+/// How many slots of a strip are shown: always one more than it needs, as long as it can have more.
+pub fn State.slot_rows(s: State, bus: u64) -> u64 {
+    let n = FEW_SLOTS
+    for x in s.strip(bus).inserts { if x.slot < INSERTS { n = std.num.max(n, x.slot + 2) } }
+    std.num.min(n, INSERTS)
+}
+
+/// How many of them there is room for without scrolling. In the mixer the faders of all strips stand side by side, so it is the same for each.
+pub fn State.slots_seen(s: State, bus: u64, mixer: bool) -> u64 { if mixer { FEW_SLOTS } else { std.num.min(s.slot_rows(bus), MOST_SLOTS) } }
 
 /// One row per slot, `h` high: a lamp that bypasses the plugin, its name, which opens its editor and by
 /// which it can be dragged to another slot, its format, and a button that removes it. Where there is room,
 /// also one for the editor, lit while that is open. In the `mixer` it can be dragged to other strips.
 pub fn draw_slots(s: State, bus: u64, w: f32, h: f32, mixer: bool, mut v: ui.View<Msg>) {
+    let rows = s.slot_rows(bus)
+    let seen = s.slots_seen(bus, mixer)
+    let frame = ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: slots_height(h, seen) }, gap: SLOT_GAP }
+    if rows > seen { v.scroll("slots", frame) { mut v => draw_slot_rows(s, bus, rows, w, h, mixer, mut v) } } else { v.col("slots", frame) { mut v => draw_slot_rows(s, bus, rows, w, h, mixer, mut v) } }
+}
+
+priv fn draw_slot_rows(s: State, bus: u64, rows: u64, w: f32, h: f32, mixer: bool, mut v: ui.View<Msg>) {
     let t = s.strip(bus)
-    v.col("slots", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: slots_height(h) }, gap: SLOT_GAP }) { mut v =>
-        for slot in 0..INSERTS {
-            let aimed = if s.carry is .Some(c) { c.to == .Some((bus, slot)) } else { false }
-            match t.insert_in(slot) {
-                .Some(ix) => draw_insert(s, bus, ix, Slot { w, h, mixer, aimed }, mut v)
-                .None => draw_free_slot(bus, slot, Slot { w, h, mixer, aimed }, mut v)
-            }
+    for slot in 0..rows {
+        let aimed = if s.carry is .Some(c) { c.to == .Some((bus, slot)) } else { false }
+        match t.insert_in(slot) {
+            .Some(ix) => draw_insert(s, bus, ix, Slot { w, h, mixer, aimed }, mut v)
+            .None => draw_free_slot(bus, slot, Slot { w, h, mixer, aimed }, mut v)
         }
     }
 }
@@ -72,10 +91,29 @@ priv fn draw_insert(s: State, bus: u64, ix: u64, at: Slot, mut v: ui.View<Msg>) 
         let text = if runs { x.name.clone() } else { "${x.name} (${status_text(x.status)})" }
         v.text_box("name", text, .Fill, .Fixed { pt: size + 4.0 }, v.style(ink(size, ui.FACE_MEDIUM, if runs { TEXT } else { AMBER }, .Left)))
         v.text("format", s.badge_of(x.id), v.style(ink(if at.mixer { 7.0 } else { 8.5 }, ui.FACE_MONO, MUTED, .Left)))
-        if !at.mixer && runs { draw_editor_icon(x, bus, mut v) }
+        if !at.mixer && runs { draw_editor_icon(x, bus, mut v); presets_button(s, bus, slot, 16.0, mut v) }
         let cross: f32 = if at.mixer { 10.0 } else { 16.0 }
         small_chip(mut v, "remove", "x", false, LIT, cross, cross, .Plugins(.RemoveInsert { bus, slot }))
         tip(mut v, "Remove ${x.name}")
+    }
+    v.on_input { move ev =>
+        if ev.kind is .Down { button, .. } && button == .Right { .Send(.Plugins(.ShowPresets { bus, slot, at: ui.Rect.new(ev.rect.x + ev.x, ev.rect.y + ev.y, 0.0, 0.0) })) } else { .Pass }
+    }
+}
+
+/// Opens the list of a plugin's presets.
+pub fn presets_button(s: State, bus: u64, slot: u64, w: f32, mut v: ui.View<Msg>) {
+    let open = s.menu_open(.Presets { bus, slot })
+    v.col("presets", ui.Box { justify: .Center, align: .Center, style: v.style(ui.Style { hover_bg: .Some(rgb(PRESSED)), radius: 3.0, pad: ui.Insets.zero() }), ..fixed(w, 16.0) }) { mut v =>
+        v.describe(if open { ui.EXPANDED } else { 0u8 }, "Presets: load one, or save the settings as they are")
+        v.system_symbol("icon", "chevron.down", 11.0, 9.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: rgb(if open { TEXT } else { FAINT }) })
+    }
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, .. } => if button == .Left { .Send(.Plugins(.ShowPresets { bus, slot, at: ev.rect })) } else { .Pass }
+            .Key { key, .. } => if !open && (key == .Enter || key == .Space || key == .Down) { .Send(.Plugins(.ShowPresets { bus, slot, at: ev.rect })) } else { .Pass }
+            _ => .Pass
+        }
     }
 }
 
@@ -111,26 +149,27 @@ priv fn drag_insert(s: State, bus: u64, slot: u64, at: Slot, ev: ui.DragEvent) -
 /// The slot under the pointer, if the insert can go there.
 priv fn aim(s: State, bus: u64, slot: u64, at: Slot, ev: ui.DragEvent) -> Option<(u64, u64)> {
     let row = std.f32.floor((ev.y - ev.rect.y) / (at.h + SLOT_GAP)) + slot.to_f32()
-    if row < 0.0 || row >= INSERTS.to_f32() { return .None }
+    if row < 0.0 { return .None }
     // The slots are 4 points in from the strip's edge.
     let dx = ev.x - ev.rect.x
     let beside: Option<u64> = if at.mixer { s.strip_beside(bus, dx + 4.0) } else if dx >= 0.0 && dx < at.w { .Some(bus) } else { .None }
     let .Some(to) = beside else { return .None }
+    if row.to_u64() >= s.slot_rows(to) { return .None }
     if s.takes_insert(bus, to, row.to_u64()) { .Some((to, row.to_u64())) } else { .None }
 }
 
-/// A dialog listing the installed effects, or instruments, by maker, narrowed by the search field.
+/// A dialog listing the installed effects, or instruments, narrowed by the search field: the favorites, the last used, and all by maker.
 pub fn draw_picker(s: State, mut v: ui.View<Msg>) {
     let .Some(at) = s.picker else { return }
     let what = if at.slot == INSTRUMENT_SLOT { "Instrument" } else { "Insert ${at.slot + 1}" }
-    ui.kit.dialog(mut v, "picker", true, "$what on ${s.strip(at.bus).name}", .Dark, Msg.Plugins(.ClosePicker), |mut v| { draw_search(s.plugins, at.slot, at.query, mut v) })
+    ui.kit.dialog(mut v, "picker", true, "$what on ${s.strip(at.bus).name}", .Dark, Msg.Plugins(.ClosePicker), |mut v| { draw_search(s, at.slot, at.query, mut v) })
 }
 
-priv fn draw_search(plugins: Vec<PluginInfo>, slot: u64, query: str, mut v: ui.View<Msg>) {
+priv fn draw_search(s: State, slot: u64, query: str, mut v: ui.View<Msg>) {
     v.field("search", "Search plugins", query, ui.FieldSpec { h: .Fixed { pt: 30.0 } }) { move text => Msg.Plugins(.SearchPlugins { query: text }) }
-    v.scroll("list", ui.Box { h: .Fixed { pt: LIST_H }, gap: 2.0 }) { mut v => draw_list(plugins, slot, query, mut v) }
+    v.scroll("list", ui.Box { h: .Fixed { pt: LIST_H }, gap: 2.0 }) { mut v => draw_list(s, slot, query, mut v) }
     let n: u64 = 0
-    for p in plugins { if p.fits(slot) { n += 1 } }
+    for p in s.plugins { if p.fits(slot) { n += 1 } }
     let count = "$n ${if slot == INSTRUMENT_SLOT { "instruments" } else { "effects" }} installed"
     v.row("foot", ui.Box { align: .Center }) { mut v =>
         v.text("count", count, v.style(ink(10.0, ui.FACE_REGULAR, MUTED, .Left)))
@@ -139,29 +178,55 @@ priv fn draw_search(plugins: Vec<PluginInfo>, slot: u64, query: str, mut v: ui.V
     }
 }
 
-priv fn draw_list(plugins: Vec<PluginInfo>, slot: u64, query: str, mut v: ui.View<Msg>) {
-    let maker = ""
-    let shown: u64 = 0
-    for i in 0..plugins.len() {
-        let p = plugins[i]
-        if !p.fits(slot) || !p.matches(query) { continue }
-        shown += 1
-        if p.maker != maker {
-            maker = p.maker.clone()
-            let head = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 6.0, bottom: 3.0 }, ..ink(10.0, ui.FACE_SEMIBOLD, MUTED, .Left) })
-            v.col_at("maker", i, ui.Box {}) { mut v => v.text("name", maker, head) }
+priv fn draw_list(s: State, slot: u64, query: str, mut v: ui.View<Msg>) {
+    let parts = s.catalog.book.sections(s.plugins, slot, query)
+    for k in 0..parts.len() {
+        let (name, all) = parts[k]
+        let head = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 6.0, bottom: 3.0 }, ..ink(10.0, ui.FACE_SEMIBOLD, MUTED, .Left) })
+        v.col("part$k", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("name", name, head)
+            for i in all { draw_choice(s.plugins[i], i, s.catalog.book.favorites.contains(s.plugins[i].id), mut v) }
         }
-        draw_choice(p, i, mut v)
     }
-    if shown == 0 { v.text("none", "No plugin matches", v.style(ink(12.0, ui.FACE_REGULAR, MUTED, .Left))) }
+    if parts.is_empty() { v.text("none", "No plugin matches", v.style(ink(12.0, ui.FACE_REGULAR, MUTED, .Left))) }
 }
 
-priv fn draw_choice(p: PluginInfo, i: u64, mut v: ui.View<Msg>) {
+priv fn draw_choice(p: PluginInfo, i: u64, favorite: bool, mut v: ui.View<Msg>) {
     let bg = rgb(PANEL_HI)
     let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(rgb(0x343943)), pressed_bg: .Some(rgb(LIT)), radius: 4.0, pad: ui.Insets.xy(8.0, 0.0) })
     v.row_ix(i, ui.Box { w: .Fixed { pt: PICKER_W - 12.0 }, h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0, style: st }) { mut v =>
         v.on_click(.Plugins(.AddInsert { plugin: i }))
+        v.stack("star", fixed(16.0, 16.0)) { mut v =>
+            clear_button(mut v, "favor", if favorite { "Remove from favorites" } else { "Add to favorites" }, .Plugins(.FavorPlugin { id: p.id.clone(), on: !favorite }))
+            tip(mut v, if favorite { "Take ${p.name} off the favorites" } else { "List ${p.name} first, among the favorites" })
+            v.col("face", ui.Box { h: .Fill }) { mut v =>
+                v.decorative()
+                v.system_symbol("icon", if favorite { "star.fill" } else { "star" }, 16.0, 10.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: rgb(if favorite { AMBER } else { FAINT }) })
+            }
+        }
         v.text_box("name", p.name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_MEDIUM, TEXT, .Left)))
         v.text_box("kind", p.kind, .Fixed { pt: 130.0 }, .Fixed { pt: 13.0 }, v.style(ink(10.0, ui.FACE_REGULAR, MUTED, .Right)))
+    }
+}
+
+pub fn preset_field_id() -> ui.Id { ui.key("root").child("preset").child("center").child("middle").child("panel").child("name") }
+
+/// The question under which name a plugin's settings are saved.
+pub fn draw_preset_name(s: State, mut v: ui.View<Msg>) {
+    let .Some(p) = s.presets.panel else { return }
+    let plugin = if s.strip(p.bus).insert_in(p.slot) is .Some(ix) { s.strip(p.bus).inserts[ix].name.clone() } else { "Plugin" }
+    ui.kit.dialog(mut v, "preset", true, "Save Preset", .Dark, Msg.Plugins(.ClosePreset), |mut v| { draw_preset_question(s, p, plugin, mut v) })
+}
+
+priv fn draw_preset_question(s: State, p: PresetNaming, plugin: str, mut v: ui.View<Msg>) {
+    let fine = template_name(p.text) != ""
+    if fine { v.key(ui.KeyIn.Enter, ui.Mods {}, .Plugins(.SavePreset)) }
+    page_text(mut v, "text", "The settings of $plugin as they are now, for every project.", MUTED, PAGE_W - 380.0, 12.0, ui.FACE_REGULAR)
+    let look = v.style(ui.Style { bg: .Some(rgb(CONTROL)), radius: 5.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.xy(8.0, 5.0), ..ink(12.0, ui.FACE_MEDIUM, if p.text == "" { FAINT } else { TEXT }, .Left) })
+    v.field("name", "Name, such as Warm Room", p.text, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: look }) { move text => Msg.Plugins(.TypePreset { text }) }
+    v.row("answers", ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+        v.space()
+        small_chip(mut v, "cancel", "Cancel", false, LIT, 74.0, 26.0, .Plugins(.ClosePreset))
+        small_chip(mut v, "save", if s.replaces_preset(p) { "Replace" } else { "Save" }, fine, CRIMSON, 74.0, 26.0, if fine { .Plugins(.SavePreset) } else { .Plugins(.FocusPreset) })
     }
 }

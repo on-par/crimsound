@@ -14,6 +14,21 @@ pub enum PluginsMsg {
     /// To another slot of the strip, where the plugins between make room, or to a free one of another.
     MoveInsert { bus: u64, slot: u64, to_bus: u64, to_slot: u64 }
     EditInsert { bus: u64, slot: u64 }
+    /// Offers a plugin first in the picker, by its id, or no longer.
+    FavorPlugin { id: str, on: bool }
+    /// Opens the list of a plugin's presets below a button.
+    ShowPresets { bus: u64, slot: u64, at: ui.Rect }
+    /// Asks under which name a plugin's settings are saved, and saves them for all projects.
+    AskPreset { bus: u64, slot: u64 }
+    TypePreset { text: str }
+    /// Gives the field the keyboard, once it is there.
+    FocusPreset
+    SavePreset
+    ClosePreset
+    /// Loads one that was saved, by its name, or one that the plugin comes with, by its place.
+    LoadPreset { bus: u64, slot: u64, name: str }
+    LoadFactoryPreset { bus: u64, slot: u64, ix: u64 }
+    ShowPresetFolder { bus: u64, slot: u64 }
     /// On the page in the settings: narrows the list, looks for plugins again, tries one again by its place, uses one that
     /// was switched off or no longer, and leaves one out of the lists by its id or no longer.
     SearchCatalog { query: str }
@@ -27,6 +42,9 @@ pub enum PluginsMsg {
 pub fn PluginsMsg.aside(m: PluginsMsg) -> bool {
     match m {
         .SearchPlugins { .. } | .CarryInsert { .. } | .SearchCatalog { .. } | .ScanPlugins | .CheckPlugin { .. } | .UsePlugin { .. } | .HidePlugin { .. } => true
+        .FavorPlugin { .. } | .ShowPresets { .. } | .AskPreset { .. } | .TypePreset { .. } | .FocusPreset | .SavePreset | .ClosePreset | .ShowPresetFolder { .. } => true
+        // What this does is a step once the plugin has settled.
+        .LoadFactoryPreset { .. } => true
         _ => false
     }
 }
@@ -39,6 +57,7 @@ pub fn PluginsMsg.step_name(m: PluginsMsg, _s: State) -> Option<str> {
         .RemoveInsert { .. } => "Remove Plugin"
         .BypassInsert { .. } => "Bypass Plugin"
         .MoveInsert { .. } => "Move Plugin"
+        .LoadPreset { .. } => "Load Preset"
         _ => return .None
     })
 }
@@ -46,7 +65,7 @@ pub fn PluginsMsg.step_name(m: PluginsMsg, _s: State) -> Option<str> {
 /// The strip whose plugins a message is about to change or show. Of two, the frozen one.
 priv fn PluginsMsg.strip_of(m: PluginsMsg, s: State) -> Option<u64> {
     match m {
-        .PickPlugin { bus, .. } | .EditInsert { bus, .. } | .RemoveInsert { bus, .. } | .BypassInsert { bus, .. } => .Some(bus)
+        .PickPlugin { bus, .. } | .EditInsert { bus, .. } | .RemoveInsert { bus, .. } | .BypassInsert { bus, .. } | .ShowPresets { bus, .. } | .AskPreset { bus, .. } | .LoadPreset { bus, .. } | .LoadFactoryPreset { bus, .. } => .Some(bus)
         .MoveInsert { bus, to_bus, .. } => .Some(if s.strip(bus).frozen != "" { bus } else { to_bus })
         _ => .None
     }
@@ -58,7 +77,20 @@ pub fn update_plugins(mut s: State, move m: PluginsMsg) needs { Audio, std.sys.F
         .PickPlugin { bus, slot } => s.picker = .Some(Picker { bus, slot })
         .SearchPlugins { query } => if s.picker is .Some(at) { s.picker = .Some(Picker { bus: at.bus, slot: at.slot, query }) }
         .ClosePicker => { s.picker = .None; s.targets = .None }
-        .AddInsert { plugin } => add_insert(mut s, plugin)
+        .AddInsert { plugin } => {
+            if s.picker.is_some() && plugin < s.plugins.len() { let id = s.plugins[plugin].id.clone(); note_picked(mut s, id) }
+            add_insert(mut s, plugin)
+        }
+        .FavorPlugin { id, on } => favor_plugin(mut s, id, on)
+        .ShowPresets { bus, slot, at } => show_presets(mut s, bus, slot, at)
+        .AskPreset { bus, slot } => ask_preset(mut s, bus, slot)
+        .TypePreset { text } => if s.presets.panel is .Some(p) { s.presets.panel = .Some(PresetNaming { text, ..p }) }
+        .FocusPreset => {}
+        .SavePreset => save_preset(mut s)
+        .ClosePreset => s.presets.panel = .None
+        .LoadPreset { bus, slot, name } => load_preset(mut s, bus, slot, name)
+        .LoadFactoryPreset { bus, slot, ix } => load_factory_preset(mut s, bus, slot, ix)
+        .ShowPresetFolder { bus, slot } => show_preset_folder(mut s, bus, slot)
         .RemoveInsert { bus, slot } => remove_insert(mut s, bus, slot)
         .BypassInsert { bus, slot } => bypass_insert(mut s, bus, slot)
         .CarryInsert { carry } => s.carry = carry

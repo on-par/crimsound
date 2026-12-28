@@ -21,13 +21,25 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 4. `read_plan` reads the answer. If it is no plan, the reason is sent back once.
 5. `apply_plan` puts it on the timeline, and then `do_acts` does what the plan's `do` says. Both are one step of undo. Whether it plays is [decided apart](#when-it-is-done).
 
-What was asked, what came of it and what it changed is in `Compose.log`, the last 24 exchanges, in memory only. **Log** in the bar shows it.
+What was asked, what came of it and what it changed is in `Compose.log`, the last 200 exchanges at most. **Log** in the bar shows it. An exchange also says which tracks and bars it changed (`Exchange.places`, found by comparing the session before and after). **Show** selects them, and **Undo This** takes them back while that is the last step; the model is told.
 
 ## A tempo that is named
 
 The rules tell a model to set a tempo that the request names. In a long request it may miss it, so the app looks too, for plans, for programs with tools and for songs. `tempo_said` reads the words: a number beside "BPM", "beats per minute" or "tempo", from 40 to 240. It counts only if it is certain. If several tempos are named, or one with a bar, a part of the song or a word such as "not" or "then speed up" beside it, the model has the say alone.
 
 `State.tempo_missed` then sets it, as part of the same step of undo, if the song still has the tempo it had when the request was made. A tempo the model has set itself stays, such as 70 for "140 BPM, half time", and so do changes of tempo later in the song. If the music begins behind such a change, nothing is set.
+
+## What stays with a song
+
+**The brief** is a short text of the person's on what the song is, and **rules** that hold for all of it. They are written on Compose's page in the settings, **Brief** in the bar opens it, and they are saved in `project.json` and undone like anything else. At most 1500 bytes and 12 rules of 200. They go with every request, before the conversation, into the rules of a program that works with tools, and into what `get_project` answers (`brief_told`).
+
+CrimSound offers a line, and adds it only when **Keep** is pressed: a rule after a request such as "from now on, no strings" or "never use a piano" (`lasting_wish`), and the request itself as the brief once a whole song has been written while the brief is empty.
+
+**A lock** on a track, in the menu of a right click, keeps it from everything but the person's own hand and remote control. `State.lock_refuses` in `door.blood` tries a plan or an edit on a copy of the session and compares the track; for one control it is enough which strip it is on. The reason goes back to the model, and `carry_out` refuses in any case. So a change of the chord track is refused while a locked part follows it, and so are bars that are inserted on all tracks. The rough mix leaves locked tracks alone. A locked track may still move in the list, and what it is heard through, a return, its group or the master, is not locked with it. Sections cannot be locked: there are none yet.
+
+**The conversation** is in `conversation.json` beside `project.json`, 512 KB at most, the oldest exchanges going first. It is written when the project is saved, and after an exchange if nothing else is unsaved. Opening the project brings back the log, the turns and what the versions were, though none of those can be chosen any more. One that cannot be read is renamed to `conversation.json.damaged`, and the project opens without it. **Clear** in the log empties it, **New** only begins a new conversation. Neither touches the brief.
+
+**What is sent of it** is cut by size (`fold_turns`): up to twelve of the last turns, 9000 bytes together, only the last with its whole plan. Of each before that a line stays, what was asked and what came of it, 2000 bytes in all. A request is below 72 000 bytes with all of that; the lyrics that Song and Lyrics add come on top.
 
 ## Listening
 
@@ -261,11 +273,12 @@ A built-in program that writes a plan is given its text and nothing else: as few
 
 ## What is sent, and what is kept
 
-- The provider gets the words, the last six requests with their plans, and the names, tempo, key, chords and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
-- Step by step it is sent the words, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. With `analyze` and `rough_mix` it is told numbers about the sound of the mix. Never audio or a path.
+- The provider gets the words, the brief with its rules, the last requests with their plans and a line for each older one, and the names, tempo, key, chords and MIDI notes of the project, cut short in a long one. Never audio, a file, a path, or the project's name.
+- Step by step it is sent the words, the brief with its rules, the last requests and the track names, and looks up the rest: notes, mixer, effects' settings, and the project's name too. With `analyze` and `rough_mix` it is told numbers about the sound of the mix. Never audio or a path.
 - Programs run as the user and use their own sign-in. The app starts them and does not read their credentials, and of what a sign-in check writes it keeps only whether somebody is signed in. The descriptions of Claude Code and Codex take `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` out of their environment, so that they use the plan and not a key.
 - A user's own program gets the same text as the others. What it does with it, only its maker knows.
 - Keys are in the login keychain. Blood code never gets one back: it writes `{key}` in a header, and `ask.m` puts it in. Services need HTTPS, except on this Mac, and redirects are not followed.
+- The conversation is kept on this Mac, in the project's folder. It holds what was asked, the answers, and plans with their notes, so whoever gets the folder can read it.
 - Speech recognition is refused if it would leave this Mac.
 
 ## Limits

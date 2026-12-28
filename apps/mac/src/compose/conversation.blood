@@ -1,4 +1,4 @@
-/// The conversation: what was asked for, from where, and what came of it. In memory only. The model remembers its turns
+/// The conversation: what was asked for, from where, and what came of it. `keeping.blood` saves it with the project. The model remembers its turns
 /// (`Compose.turns`); this is what people and devices see, and how a request is known that was sent twice. It also keeps
 /// the versions a request offered, and says when one may still take another's place.
 namespace daw
@@ -29,8 +29,14 @@ pub struct Exchange {
     mutes: Vec<PhraseAct> = []
     /// `History.now_id` before that step. Without a step it is the state the exchange ended in.
     base: u64 = 0
+    /// Where it changed something, for `show_change`.
+    places: Vec<ChangedAt> = []
 }
-pub const MAX_LOG: u64 = 24
+pub const MAX_LOG: u64 = 200
+
+/// Bars of a track that were changed, from 0 with the end exclusive, or with 0 and 0 only its sound or its settings.
+@derive(Copy, Eq, std.Json)
+pub struct ChangedAt { track: u64, from: u64, to: u64 }
 
 /// Begins an exchange, which is then the one in flight. With an empty `req` it gets one of this Mac's own.
 pub fn open_exchange(mut s: State, from: From, req: str, said: str) {
@@ -68,6 +74,8 @@ pub fn end_exchange(mut s: State, stage: Stage, before: u64, changed: str) {
         let run = s.compose.tools
         if run.step != 0 { s.compose.log[i].step = run.step; s.compose.log[i].base = run.base; s.compose.log[i].changed = run.changed.clone() }
     }
+    if s.exchange_now() is .Some(i) { mark_places(mut s, i) }
+    s.compose.unsaved = true
     s.compose.tools = ToolRun {}
     s.compose.job = .Plain
     s.compose.req = ""
@@ -92,6 +100,97 @@ pub fn State.exchange_of(s: State, req: str) -> Option<u64> {
 pub fn State.question(s: State) -> Option<u64> {
     let n = s.compose.log.len()
     if n == 0 || s.compose.fresh || s.compose.log[n - 1].stage != .Question { .None } else { .Some(n - 1) }
+}
+
+// Where it changed something
+
+/// What a session's text has of a track: its clips by their bars, and all the rest.
+priv struct TrackLook { uid: u64, rest: str, clips: Vec<(str, u64, u64)> }
+
+priv fn meter_of(text: str) -> Meter { try { session_of(std.json.decode<ProjectFile>(text)?).meter() } catch { _ => Meter {} } }
+
+priv fn looks_of(text: str) -> Vec<TrackLook> {
+    let p = try { std.json.decode<ProjectFile>(text)? } catch { _ => return [] }
+    let s = session_of(p)
+    let out: Vec<TrackLook> = []
+    for i in 0..s.tracks.len() {
+        let t = track_file(s.tracks[i])
+        let look = TrackLook { uid: s.tracks[i].uid, rest: std.json.encode(t), clips: [] }
+        for c in p.clips { if c.track == i { let one = c.clone(); one.track = 0; look.clips.push((std.json.encode(one), s.ticks_at(c.start), s.ticks_at(c.start + c.frames))) } }
+        for c in p.midi_clips { if c.track == i { let one = c.clone(); one.track = 0; look.clips.push((std.json.encode(one), c.start, c.start + c.len)) } }
+        out.push(look)
+    }
+    out
+}
+
+/// Which tracks and bars differ between two texts of a session. A track that is gone is nowhere.
+pub fn places_between(was: str, now: str) -> Vec<ChangedAt> {
+    let old = looks_of(was)
+    let bars = meter_of(now)
+    let out: Vec<ChangedAt> = []
+    for t in looks_of(now) {
+        let before = TrackLook { uid: t.uid, rest: "", clips: [] }
+        for o in old { if o.uid == t.uid { before = o.clone() } }
+        let (from, to) = (std.u64.MAX, 0u64)
+        for (a, b) in [(t.clips.clone(), before.clips.clone()), (before.clips.clone(), t.clips.clone())] {
+            for c in a {
+                let same = false
+                for d in b { same = same || c.0 == d.0 }
+                if !same { from = std.num.min(from, c.1); to = std.num.max(to, c.2) }
+            }
+        }
+        if to > 0 { out.push(ChangedAt { track: t.uid, from: bars.bar_place(from).bar, to: bars.bar_place(to - 1).bar + 1 }) }
+        else if t.rest != before.rest { out.push(ChangedAt { track: t.uid, from: 0, to: 0 }) }
+    }
+    out
+}
+
+/// Notes where the step of an exchange changed something, while the state before it is still known.
+priv fn mark_places(mut s: State, i: u64) {
+    s.compose.log[i].places.clear()
+    let e = s.compose.log[i]
+    let n = s.history.undo_ids.len()
+    if e.step == 0 || s.history.now_id != e.step || n == 0 || s.history.undo_ids[n - 1] != e.base { return }
+    let found = places_between(s.history.undo[n - 1], s.history.now)
+    s.compose.log[i].places = found
+}
+
+/// Selects what an exchange changed: its clips in those bars, or else its tracks.
+pub fn show_change(mut s: State, req: str) {
+    let .Some(i) = s.exchange_of(req) else { return }
+    let clips: Vec<ClipRef> = []
+    let tracks: Vec<u64> = []
+    let first = std.u64.MAX
+    for p in s.compose.log[i].places {
+        for k in 0..s.session.tracks.len() {
+            if s.session.tracks[k].uid != p.track { continue }
+            tracks.push(k)
+            let (from, to) = (s.session.bar_tick(p.from), s.session.bar_tick(p.to))
+            if from == to { continue }
+            first = std.num.min(first, from)
+            for c in 0..s.session.midi_clips.len() { let x = s.session.midi_clips[c]; if x.track == k && x.start < to && x.end() > from { clips.push(.Midi { ix: c }) } }
+            for c in 0..s.session.clips.len() { let x = s.session.clips[c]; if x.track == k && s.ticks_at(x.start) < to && s.ticks_at(x.end()) > from { clips.push(.Audio { ix: c }) } }
+        }
+    }
+    if tracks.is_empty() { s.message = "What it changed is not there any more"; return }
+    select_track(mut s, tracks[0])
+    if clips.is_empty() { s.arrange.beside = [t for t in tracks if t != tracks[0]] } else { select_clips(mut s, clips) }
+    reveal_track(mut s, tracks[0])
+    if first != std.u64.MAX { s.arrange.view_start = s.frames_of(first) }
+}
+
+/// Whether what an exchange did can still be taken back by itself: it is the last step.
+pub fn State.can_take_back(s: State, e: Exchange) -> bool { e.step != 0 && s.left_by(e) == .Some(.Replace) && !s.asks() && s.shut().is_none() && s.history.open.is_none() && s.drag is .Nothing && s.touch.is_none() && !s.writes_autos() }
+
+/// Takes back what an exchange did, and lets the model know.
+pub fn undo_change(mut s: State, req: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    flush_inserts(mut s)
+    commit(mut s)
+    let .Some(i) = s.exchange_of(req) else { return }
+    if !s.can_take_back(s.compose.log[i]) { s.message = "The song has changed since. Undo that first"; return }
+    step(mut s, false)
+    for t in mut s.compose.turns { if t.id == req { t.note = "The person took this back." } }
+    s.compose.unsaved = true
 }
 
 // Versions
@@ -155,6 +254,8 @@ priv fn note_version(mut s: State, i: u64, version: u64, changed: str) {
     s.compose.log[i].reply = s.compose.reply.clone()
     let req = s.compose.log[i].req.clone()
     for t in mut s.compose.turns { if t.id == req { t.note = "The person chose version $version." } }
+    mark_places(mut s, i)
+    s.compose.unsaved = true
 }
 
 /// The numbers of the steps begin anew with every song, so versions made for another one may not be chosen here.

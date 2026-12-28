@@ -87,7 +87,8 @@ static NSURL *ask_for(NSString *message, BOOL folders) {
     panel.prompt = @"Add";
     panel.canChooseDirectories = folders;
     UTType *onnx = [UTType typeWithFilenameExtension:@"onnx"];
-    if (onnx) panel.allowedContentTypes = @[onnx];
+    // A folder is no .onnx file: with that type alone the panel lets no folder be chosen, and Add stays grey.
+    if (onnx) panel.allowedContentTypes = folders ? @[onnx, UTTypeFolder] : @[onnx];
     return panel.runModal == NSModalResponseOK ? panel.URL : nil;
 }
 

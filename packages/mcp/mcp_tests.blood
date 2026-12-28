@@ -168,11 +168,11 @@ test "wrong types, missing fields and numbers out of range are refused with a re
     let wrong: Vec<(str, str)> = [
         ("get_project", r#"{"x":1}"#), ("get_notes", "{}"), ("get_notes", r#"{"track":3}"#), ("get_notes", r#"{"track":"K","from_bar":0}"#), ("get_notes", r#"{"track":"K","from_bar":1.5}"#)
         ("get_notes", r#"{"track":"K","from_bar":4,"to_bar":3}"#), ("get_notes", r#"{"track":"K","from_bar":1e300}"#), ("get_notes", r#"{"track":"K","from_bar":-1}"#), ("get_notes", r#"{"track":"K","bars":2}"#)
-        ("write_music", "{}"), ("write_music", r#"{"say":"hello"}"#), ("write_music", r#"{"parts":[{"track":"K","volumes":1}]}"#), ("write_music", r#"{"do":["record"],"tempo":90}"#), ("write_music", r#"{"parts":[3]}"#)
+        ("write_music", "{}"), ("write_music", r#"{"say":"hello"}"#), ("write_music", r#"{"parts":[{"track":"K","volumes":1}]}"#), ("write_music", r#"{"do":["record"],"tempo":90}"#), ("write_music", r#"{"parts":[3]}"#), ("write_music", r#"{"signature":"4/5"}"#), ("write_music", r#"{"signatures":[{"bar":0,"signature":"3/4"}]}"#)
         ("set_mixer", r#"{"track":"K"}"#), ("set_mixer", r#"{"volume":0}"#), ("set_mixer", r#"{"track":"K","volume":7}"#), ("set_mixer", r#"{"track":"K","pan":-1.1}"#), ("set_mixer", r#"{"track":"K","mute":"yes"}"#), ("set_mixer", r#"{"track":"K","arm":true}"#)
         ("list_settings", "{}"), ("set_setting", r#"{"track":"K","setting":"S"}"#), ("set_setting", r#"{"track":"K","setting":"S","value":null}"#), ("set_setting", r#"{"track":"K","setting":"S","value":[1]}"#)
         ("write_automation", r#"{"track":"K","setting":"volume","points":[]}"#), ("write_automation", r#"{"track":"K","setting":" ","points":[{"bar":1,"value":0}]}"#)
-        ("write_automation", r#"{"track":"K","setting":"pan","points":[{"bar":1,"value":2}]}"#), ("write_automation", r#"{"track":"K","setting":"pan","points":[{"bar":2,"value":0},{"bar":1,"value":0}]}"#), ("write_automation", r#"{"track":"K","setting":"pan","points":[{"bar":2,"beat":5,"value":0}]}"#)
+        ("write_automation", r#"{"track":"K","setting":"pan","points":[{"bar":1,"value":2}]}"#), ("write_automation", r#"{"track":"K","setting":"pan","points":[{"bar":2,"value":0},{"bar":1,"value":0}]}"#), ("write_automation", r#"{"track":"K","setting":"pan","points":[{"bar":2,"beat":33,"value":0}]}"#)
         ("locate", "{}"), ("locate", r#"{"bar":100001}"#), ("locate", r#"{"bar":1,"beat":0}"#), ("loop", "{}"), ("loop", r#"{"on":1}"#), ("loop", r#"{"on":true,"from_bar":2}"#), ("loop", r#"{"on":true,"from_bar":3,"to_bar":2}"#)
         ("play", r#"{"record":true}"#), ("record", "{}"), ("play", "[]"), ("play", "")
     ]
@@ -228,4 +228,13 @@ test "write_music refuses what only Compose's own model may answer with, and doe
     }
     let tools = mcp_tools_json()
     for key in ["ask", "do", "versions"] { assert !tools.contains("\"$key\":") }
+}
+
+test "bars and beats of a call are those of the project's signatures" {
+    let m = Meter { first: Signature { beats: 3, unit: 4 }, marks: [SignatureMark { bar: 2, beats: 6, unit: 8 }] }
+    assert read_mcp_tool("edit_clips", r#"{"track":"K","clips":[1],"action":"split","bar":3,"beat":4}"#, m)? is .EditClips { ask, .. } && ask.change is .Split { at } && at == 6 * PPQ + 3 * PPQ / 2
+    let late = try { let _ = read_mcp_tool("edit_clips", r#"{"track":"K","clips":[1],"action":"split","bar":1,"beat":4}"#, m)?; "" } catch { BadCall { why } => why }
+    assert late.contains("Bar 1 is in 3/4")
+    // The beats of notes are quarter notes from the first bar on.
+    assert read_mcp_tool("edit_notes", r#"{"track":"K","from_bar":3,"to_bar":3,"at":[1.5],"transpose":1}"#, m)? is .EditNotes { ask, .. } && ask.pick.from == 6 * PPQ && ask.pick.to == 9 * PPQ && ask.pick.starts == [6 * PPQ + 3 * PPQ / 2]
 }

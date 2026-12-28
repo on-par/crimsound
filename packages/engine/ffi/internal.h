@@ -118,19 +118,21 @@ void autos_poll(void);
 void autos_free(void);
 
 double tempo_at(uint64_t frame, double *beat); // below
+DawSignature signature_at(double beat);        // below
 
 // A place on the timeline as plugins and automation see it.
 typedef struct {
     uint64_t pos;
     bool rolling, offline;
-    double tempo, beat; // beats per minute there, and how many beats into the music it is
+    double tempo, beat; // quarter notes per minute there, and how many of them into the music it is
+    DawSignature bar;   // the bar it is in, from its own beginning
     const Autos *autos; // of the plugin's bus, or NULL
 } PluginTime;
 // The time of audio that is `lag` frames late.
 static inline PluginTime time_behind(const Clock *c, uint32_t lag, const Autos *autos) {
     Clock then = clock_behind(c, lag);
     double beat, tempo = tempo_at(then.pos, &beat);
-    return (PluginTime){then.pos, then.rolling, c->offline, tempo, beat, autos};
+    return (PluginTime){then.pos, then.rolling, c->offline, tempo, beat, signature_at(beat), autos};
 }
 
 // buses.c: strips, sends and meters
@@ -263,6 +265,8 @@ void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool releas
 #define CHUNK 512
 // tempo.c: the tempo at a frame, and the beat it is on. Real-time safe.
 double tempo_at(uint64_t frame, double *beat);
+// The bar that a beat is in: where it begins, and its signature. Real-time safe.
+DawSignature signature_at(double beat);
 void tempo_poll(void); // frees maps the renderer has let go of
 void tempo_free(void); // once nothing renders any more
 void engine_add_click(uint64_t pos, float gain, float *l, float *r, uint32_t frames);

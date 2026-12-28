@@ -182,7 +182,13 @@ typedef struct {
     uint64_t frame;
     double beat, bpm;
 } DawTempo;
-int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count);
+// The time signatures, in order, the first at beat 0: from `beat` on, bars have `beats` beats of a `unit`th note. `beat`
+// counts quarter notes, as in `DawTempo`, and is where a bar begins.
+typedef struct {
+    double beat;
+    uint32_t beats, unit;
+} DawSignature;
+int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count, const DawSignature *signatures, size_t signature_count);
 void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.

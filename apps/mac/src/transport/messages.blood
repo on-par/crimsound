@@ -17,6 +17,11 @@ pub enum TransportMsg {
     /// Puts a change of tempo at the bar line nearest to the playhead, or takes away the one it plays by.
     AddTempo
     RemoveTempo
+    /// Sets the time signature that holds at the playhead.
+    Signature { to: Signature }
+    /// The same for a change of it.
+    AddSignature
+    RemoveSignature
 }
 
 pub fn seek(mut s: State, frame: u64) needs { Audio } {
@@ -35,6 +40,28 @@ priv fn set_bpm(mut s: State, mark: Option<u64>, value: f32) needs { Audio, std.
     if mark is .Some(i) { if i < s.session.tempos.len() { s.session.tempos[i].bpm = bpm } } else { s.session.bpm = bpm }
     warp_to_tempo(mut s, was, marks)
     sync_tempo(s)
+}
+
+/// Sets the signature that holds at the playhead. Clips stay where they are, and the bars move beneath them.
+priv fn set_signature(mut s: State, to: Signature) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the time signature"; return }
+    if !to.valid() { return }
+    let bar = if s.session.signature_mark(s.session.bar_of(s.ticks_at(s.engine.position))) is .Some(i) { s.session.signatures[i].bar } else { 0 }
+    let _ = s.session.set_signature(bar, to)
+    sync_tempo(s)
+    s.message = "${to.format()} from bar ${bar + 1}"
+}
+
+/// The rows of the list that opens from the signature in the top bar.
+pub fn State.signature_rows(s: State) -> Vec<MenuRow> {
+    let now = s.signature_here()
+    let rows: Vec<MenuRow> = []
+    for x in SIGNATURES { rows.push(MenuRow { text: x.format(), picked: x == now, msg: .Transport(.Signature { to: x }) }) }
+    // One that Compose or a tool has set may be none of those.
+    if ![r.picked for r in rows].contains(true) { rows.push(MenuRow { text: now.format(), picked: true, msg: .Transport(.Signature { to: now }) }) }
+    rows.push(MenuRow { text: "Add Change at Playhead", picked: false, msg: .Transport(.AddSignature), rule: true })
+    rows.push(MenuRow { text: "Remove Change", picked: false, msg: .Transport(.RemoveSignature), off: s.session.signature_mark(s.session.bar_of(s.ticks_at(s.engine.position))).is_none() })
+    rows
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
@@ -60,6 +87,9 @@ pub fn TransportMsg.step_name(m: TransportMsg, s: State) -> Option<str> {
         .Bpm { .. } | .DragBpm { .. } => "Tempo"
         .AddTempo => "Add Tempo Change"
         .RemoveTempo => "Remove Tempo Change"
+        .Signature { .. } => "Time Signature"
+        .AddSignature => "Add Signature Change"
+        .RemoveSignature => "Remove Signature Change"
         .TogglePlay | .Stop | .Record => if s.engine.recording != 0 { "Record" } else { return .None }
         _ => return .None
     })
@@ -92,24 +122,43 @@ pub fn update_transport(mut s: State, move m: TransportMsg) needs { Audio, std.s
             set_bpm(mut s, s.dragged_mark, std.f32.round(s.dragged_bpm + by))
         }
         .AddTempo => {
-            let at = nearest(s.session.ticks_exact(s.engine.position), BAR_TICKS)
+            let bar = s.session.nearest_bar(s.session.ticks_exact(s.engine.position))
+            let at = s.session.bar_tick(bar)
             if recording { s.message = "Stop recording before changing the tempo" }
             else if at == 0 { s.message = "The project's own tempo counts from bar 1: put the playhead on a later bar" }
             else if !s.session.set_tempo(at, s.session.tempo_at(at)) { s.message = "$MAX_TEMPOS tempo changes is the limit" }
             else {
                 sync_tempo(s)
                 seek(mut s, s.frames_of(at))
-                s.message = "Tempo change at bar ${at / BAR_TICKS + 1}: drag the BPM to set it"
+                s.message = "Tempo change at bar ${bar + 1}: drag the BPM to set it"
             }
         }
         .RemoveTempo => if s.session.tempo_mark(s.ticks_at(s.engine.position)) is .Some(i) && !recording {
             let at = s.session.tempos[i].at
-            let bar = at / BAR_TICKS + 1
+            let bar = s.session.bar_of(at) + 1
             let marks = s.session.tempos.clone()
             s.session.tempos = [m for m in s.session.tempos if m.at != at]
             warp_to_tempo(mut s, s.session.bpm, marks)
             sync_tempo(s)
             s.message = "Removed the tempo change at bar $bar"
+        }
+        .Signature { to } => set_signature(mut s, to)
+        .AddSignature => {
+            let bar = s.session.nearest_bar(s.session.ticks_exact(s.engine.position))
+            if recording { s.message = "Stop recording before changing the time signature" }
+            else if bar == 0 { s.message = "The project's own time signature counts from bar 1: put the playhead on a later bar" }
+            else if !s.session.set_signature(bar, s.session.signature_at(bar)) { s.message = "$MAX_SIGNATURES changes of time signature is the limit" }
+            else {
+                sync_tempo(s)
+                seek(mut s, s.bar_start(bar))
+                s.message = "Signature change at bar ${bar + 1}: choose it in the top bar"
+            }
+        }
+        .RemoveSignature => if s.session.signature_mark(s.session.bar_of(s.ticks_at(s.engine.position))) is .Some(i) && !recording {
+            let bar = s.session.signatures[i].bar
+            s.session.signatures = [m for m in s.session.signatures if m.bar != bar]
+            sync_tempo(s)
+            s.message = "Removed the signature change at bar ${bar + 1}"
         }
     }
 }

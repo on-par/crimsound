@@ -15,7 +15,7 @@
 #define DAW_BUS_GROUP (DAW_BUS_AUX + DAW_MAX_AUX)
 #define DAW_BUS_MASTER (DAW_BUS_GROUP + DAW_MAX_GROUPS)
 #define DAW_BUSES (DAW_BUS_MASTER + 1)
-#define DAW_INSERTS 4 // effect plugin slots per bus
+#define DAW_INSERTS 16 // effect plugin slots per bus
 #define DAW_INSTRUMENT_SLOT DAW_INSERTS // one more slot, for the plugin instrument of a MIDI track
 #define DAW_NO_GROUP UINT32_MAX
 #define DAW_LIVE UINT32_MAX // as a track number: the one live input goes to, or none

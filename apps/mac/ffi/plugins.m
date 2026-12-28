@@ -771,6 +771,27 @@ int32_t daw_plugin_restore(uint32_t bus, uint32_t slot, const uint8_t *text, siz
     }
 }
 
+int64_t daw_plugin_presets(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        Plugin *p = live_at("plugin.presets", bus, slot);
+        if (!p) return 0;
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        for (NSString *name in p->kind->presets(p)) [lines addObject:[[name componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "]];
+        return give([[lines componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES], out, cap);
+    }
+}
+
+int32_t daw_plugin_load_preset(uint32_t bus, uint32_t slot, uint32_t ix) {
+    @autoreleasepool {
+        Plugin *p = live_at("plugin.load_preset", bus, slot);
+        if (!p) return DAW_ERR_NO_PLUGIN;
+        OSStatus st = p->kind->load_preset(p, ix);
+        if (st == noErr) plugin_stir(p, true);
+        plugin_log(st == noErr ? "info" : "warn", "plugin.load_preset", st, p->id, [NSString stringWithFormat:@"%u", ix]);
+        return st;
+    }
+}
+
 uint32_t daw_plugin_settled(uint32_t bus, uint32_t slot, uint32_t now) {
     @autoreleasepool {
         Plugin *p = live_at("plugin.settled", bus, slot);

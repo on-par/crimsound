@@ -21,9 +21,12 @@ pub struct Checked {
     plugins: Vec<PluginInfo> = []
 }
 
-/// `hidden` are the ids of plugins that the user does not want to be offered.
+/// `hidden` are the ids of plugins that the user does not want to be offered, `favorites` of those to be offered first, and `recent` of
+/// those picked last, the latest first.
 @derive(std.Json)
-pub struct PluginBook { checked: Vec<Checked> = [], hidden: Vec<str> = [] }
+pub struct PluginBook { checked: Vec<Checked> = [], hidden: Vec<str> = [], favorites: Vec<str> = [], recent: Vec<str> = [] }
+
+priv const MOST_RECENT: u64 = 12
 
 /// Something installed: an Audio Unit, whose `info` is complete, or a VST3 bundle, of which only the name is known.
 pub struct Installed { place: str, stamp: str, info: PluginInfo }
@@ -104,6 +107,31 @@ pub fn PluginBook.offered(b: PluginBook, installed: Vec<Installed>) -> Vec<Plugi
     }
     all.sort_by { x, y => x.sort_key().cmp(y.sort_key()) }
     all
+}
+
+/// Puts a plugin before the others that were picked.
+pub fn PluginBook.picked(mut b: PluginBook, id: str) {
+    let now: Vec<str> = []
+    now.push(id.clone())
+    for x in b.recent { if x != id && now.len() < MOST_RECENT { now.push(x.clone()) } }
+    b.recent = now
+}
+
+/// The list to pick from for a slot: the favorites, those picked last, and then all by maker, as places in `plugins` under a heading.
+pub fn PluginBook.sections(b: PluginBook, plugins: Vec<PluginInfo>, slot: u64, query: str) -> Vec<(str, Vec<u64>)> {
+    let shown = [i for i in 0..plugins.len() if plugins[i].fits(slot) && plugins[i].matches(query)]
+    let out: Vec<(str, Vec<u64>)> = [("Favorites", [i for i in shown if b.favorites.contains(plugins[i].id)])]
+    let last: Vec<u64> = []
+    for id in b.recent { for i in shown { if plugins[i].id == id { last.push(i) } } }
+    out.push(("Last Used", last))
+    let maker: Vec<u64> = []
+    for i in shown {
+        if !maker.is_empty() && plugins[maker[0]].maker != plugins[i].maker { out.push((plugins[maker[0]].maker.clone(), std.mem.take(mut maker))) }
+        maker.push(i)
+    }
+    if !maker.is_empty() { out.push((plugins[maker[0]].maker.clone(), maker)) }
+    out.retain { x => !x.1.is_empty() }
+    out
 }
 
 priv fn PluginInfo.sort_key(p: PluginInfo) -> str { in_lower("${p.maker}\t${p.name}\t${p.kind}") }
@@ -334,6 +362,18 @@ pub fn hide_plugin(mut s: State, id: str, on: bool) needs { Audio, std.sys.Fs, s
     s.catalog.book.hidden = [h.clone() for h in s.catalog.book.hidden if h != id]
     if on { s.catalog.book.hidden.push(id.clone()) }
     tell_plugins(mut s)
+    keep_book(mut s)
+}
+
+/// Offers a plugin before the others, or no longer.
+pub fn favor_plugin(mut s: State, id: str, on: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    s.catalog.book.favorites.retain { x => x != id }
+    if on { s.catalog.book.favorites.push(id.clone()) }
+    keep_book(mut s)
+}
+
+pub fn note_picked(mut s: State, id: str) needs { std.sys.Fs, std.sys.Stdio } {
+    s.catalog.book.picked(id)
     keep_book(mut s)
 }
 

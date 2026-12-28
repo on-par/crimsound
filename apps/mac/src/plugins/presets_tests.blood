@@ -1,0 +1,124 @@
+/// Presets through their files and through a plugin that every Mac has, Apple's AUDistortion.
+namespace daw
+
+priv extern service PresetBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv const DISTORTION: str = "au:61756678:64697374:6170706c"
+priv const DELAY: str = "au:61756678:64656c79:6170706c"
+
+/// Puts a plugin into a slot as if it had been picked there.
+priv fn start_in(mut s: State, bus: u64, slot: u64, id: str, name: str) needs { Audio } {
+    let x = Insert { slot, id: id.clone(), name: name.clone() }
+    x.status = start_insert(bus, x)
+    change_strip(mut s, bus) { mut t => t.inserts.push(x.clone()) }
+}
+
+test "a plugin's settings are saved as a preset and loaded, and its own are loaded, each as one step" {
+    provide { std.sys.Host, Audio, PresetBench } {
+        assert PresetBench.prepare(engine_sizes()) == 0
+        Audio.plugin_know_none()
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let s = State.new()
+        s.support = dir.path()
+        s.window_h = 1000.0
+        start_in(mut s, 1, 6, DISTORTION, "AUDistortion")
+        start_in(mut s, 1, 7, DELAY, "AUDelay")
+        assert s.strip(1).inserts[0].status == 0 && s.strip(1).inserts[1].status == 0
+        forget_history(mut s)
+        collect_states(mut s)
+        let at = ui.Rect.new(10.0, 10.0, 16.0, 16.0)
+        update(mut s, .Plugins(.ShowPresets { bus: 1, slot: 6, at }))
+        assert s.menu_open(.Presets { bus: 1, slot: 6 }) && s.presets.own.is_empty() && s.presets.factory.len() > 3
+        assert s.preset_rows(1, 6).len() == s.presets.factory.len() + 1 && s.preset_rows(1, 6)[1].rule
+        update(mut s, .Plugins(.AskPreset { bus: 1, slot: 6 }))
+        // Meanwhile the keys are for the name.
+        assert s.presets.panel.is_some() && !s.can(.Play)
+        update(mut s, .Plugins(.TypePreset { text: "Plain/one" }))
+        update(mut s, .Plugins(.SavePreset))
+        assert s.presets.panel.is_none() && s.ask.is_none() && !s.edited()
+        let plain = s.strip(1).inserts[0].state.clone()
+        assert plain != ""
+
+        update(mut s, .Plugins(.ShowPresets { bus: 1, slot: 6, at }))
+        assert s.presets.own == ["Plain-one"]
+        update(mut s, .Plugins(.LoadFactoryPreset { bus: 1, slot: 6, ix: 3 }))
+        flush_inserts(mut s)
+        let loud = s.strip(1).inserts[0].state.clone()
+        assert loud != plain && s.history.undo_names == ["Load Preset"]
+        update(mut s, .Plugins(.LoadPreset { bus: 1, slot: 6, name: "Plain-one" }))
+        assert s.history.undo_names == ["Load Preset", "Load Preset"] && s.strip(1).inserts[0].state != loud && s.ask.is_none()
+        let again = s.strip(1).inserts[0].state.clone()
+        update(mut s, .Undo)
+        assert s.strip(1).inserts[0].state == loud
+        update(mut s, .Redo)
+        assert s.strip(1).inserts[0].state == again
+
+        // Another plugin has none of them, and refuses one that got among its own.
+        update(mut s, .Plugins(.ShowPresets { bus: 1, slot: 7, at }))
+        assert s.presets.own.is_empty()
+        std.sys.Fs.make_dir_all(s.preset_dir(DELAY))?
+        std.sys.Fs.write_atomic("${s.preset_dir(DELAY)}/Stray.json", std.bytes.of_str(std.sys.Fs.read_text("${s.preset_dir(DISTORTION)}/Plain-one.json")?))?
+        let steps = s.history.undo.len()
+        update(mut s, .Plugins(.LoadPreset { bus: 1, slot: 7, name: "Stray" }))
+        assert s.ask is .Some(.Notice { .. }) && s.history.undo.len() == steps
+        s.ask = .None
+        update(mut s, .Plugins(.LoadPreset { bus: 1, slot: 7, name: "Gone" }))
+        assert s.ask is .Some(.Notice { .. })
+        for slot in [6u32, 7] { Audio.plugin_remove(1, slot) }
+    }
+}
+
+test "ten plugins on a strip come back with their project" {
+    provide { std.sys.Host, Audio, PresetBench } {
+        assert PresetBench.prepare(engine_sizes()) == 0
+        Audio.plugin_know_none()
+        let s = State.new()
+        for slot in 0..10 { start_in(mut s, 1, slot, DELAY, "AUDelay") }
+        for x in s.strip(1).inserts { assert x.status == 0 }
+        assert s.slot_rows(1) == 11 && s.slot_rows(0) == FEW_SLOTS && s.slots_seen(1, true) == FEW_SLOTS
+        forget_history(mut s)
+        collect_states(mut s)
+        let back = session_of(read_project(write_project(project_of(s.session)))?)
+        for slot in 0..10 { Audio.plugin_remove(1, slot.to_u32()) }
+        assert back.tracks[1].inserts.len() == 10
+        for x in back.tracks[1].inserts {
+            assert x.state != "" && start_insert(1, x) == 0
+            Audio.plugin_remove(1, x.slot.to_u32())
+        }
+        // The last slot has none after it.
+        change_strip(mut s, 1) { mut t => t.inserts[9].slot = INSERTS - 1 }
+        assert s.slot_rows(1) == INSERTS
+    }
+}
+
+test "the picker lists favorites first, then what was picked last, then all by maker" {
+    let b = PluginBook {}
+    let all: Vec<PluginInfo> = []
+    for (id, maker) in [("a", "Ada"), ("b", "Ada"), ("c", "Bob"), ("keys", "Bob")] { all.push(PluginInfo { id: id.clone(), name: "Unit $id", maker: maker.clone(), kind: "AUv2", plays: id == "keys", processes: id != "keys" }) }
+    assert b.sections(all, 0, "") == [("Ada", [0u64, 1]), ("Bob", [2u64])]
+    b.favorites.push("c")
+    for id in ["a", "gone", "b", "a", "keys"] { b.picked(id) }
+    assert b.recent == ["keys", "a", "b", "gone"]
+    assert b.sections(all, 0, "") == [("Favorites", [2u64]), ("Last Used", [0u64, 1]), ("Ada", [0u64, 1]), ("Bob", [2u64])]
+    assert b.sections(all, INSTRUMENT_SLOT, "") == [("Last Used", [3u64]), ("Bob", [3u64])]
+    assert b.sections(all, 0, "bob unit") == [("Favorites", [2u64]), ("Bob", [2u64])] && b.sections(all, 0, "zed").is_empty()
+    for i in 0..30 { b.picked("p$i") }
+    assert b.recent.len() == 12 && b.recent[0] == "p29"
+    // A book from before there were any.
+    assert std.json.decode<PluginBook>(r#"{"checked":[]}"#)?.favorites.is_empty()
+}
+
+test "the picker and the slots are drawn, with stars and a button for the presets" {
+    let s = State.new()
+    s.plugins = [PluginInfo { id: "a", name: "One", maker: "Ada", kind: "AUv2" }]
+    s.catalog.book.favorites.push("a")
+    s.picker = .Some(Picker { bus: 1, slot: 0 })
+    let w = ui.Scene.open<Msg>(8192, 1200.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_picker)
+    let list = ui.key("picker").child("center").child("middle").child("panel").child("list")
+    assert w.rect_of(list.child("part0")).is_some() && w.rect_of(list.child("part1")).is_some() && w.rect_of(list.child("part2")).is_none()
+}

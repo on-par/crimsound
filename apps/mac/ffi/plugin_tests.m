@@ -180,6 +180,38 @@ static void test_know(void) {
     plugins_free();
 }
 
+static NSString *read_text(int64_t (*ask)(uint32_t, uint32_t, uint8_t *, size_t), uint32_t slot) {
+    uint8_t text[4096];
+    int64_t n = ask(0, slot, text, sizeof text);
+    CHECK(n >= 0 && n <= (int64_t)sizeof text);
+    return [[NSString alloc] initWithBytes:text length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+}
+
+static void test_slots(void) {
+    know(ID(10), bundle(@"Fine"), 0);
+    for (uint32_t s = 0; s < DAW_INSERTS; s++) CHECK(put(ID(10), s) == 0 && daw_plugin_status(0, s) == 0);
+    CHECK(put(ID(10), DAW_INSTRUMENT_SLOT) == DAW_ERR_NO_PLUGIN); // it is an effect
+    CHECK(put(ID(10), DAW_INSERTS + 1) == DAW_ERR_LIMIT);
+    render();
+    plugins_free();
+}
+
+static void test_presets(void) {
+    know(ID(10), bundle(@"Fine"), 0);
+    CHECK(put(ID(10), 9) == 0);
+    CHECK([read_text(daw_plugin_presets, 9) isEqualToString:@"Soft\nPreset 2\nTwo lines"] && [read_text(daw_plugin_presets, 8) isEqualToString:@""]);
+    NSString *before = read_text(daw_plugin_state, 9);
+    CHECK(daw_plugin_settled(0, 9, 1) == 0);
+    CHECK(daw_plugin_load_preset(0, 9, 3) == DAW_ERR_LIMIT && daw_plugin_load_preset(0, 8, 0) == DAW_ERR_NO_PLUGIN && daw_plugin_settled(0, 9, 1) == 0);
+    CHECK(daw_plugin_load_preset(0, 9, 2) == 0);
+    render();
+    CHECK(daw_plugin_settled(0, 9, 1) == 2 && daw_plugin_changed(0, 9));
+    CHECK(![read_text(daw_plugin_state, 9) isEqualToString:before] && !daw_plugin_changed(0, 9));
+    NSData *text = [before dataUsingEncoding:NSUTF8StringEncoding];
+    CHECK(daw_plugin_restore(0, 9, text.bytes, text.length) == 0 && [read_text(daw_plugin_state, 9) isEqualToString:before]);
+    plugins_free();
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         folder = @(argv[1]);
@@ -203,6 +235,8 @@ int main(int argc, char **argv) {
         test_limits();
         test_notes();
         test_know();
+        test_slots();
+        test_presets();
         return 0;
     }
 }

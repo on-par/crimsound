@@ -165,7 +165,7 @@ INTERFACE(IAudioProcessor) {
     uint32_t (*get_tail)(void *self);
 };
 
-enum { kCanAutomate = 1 << 0, kIsReadOnly = 1 << 1, kIsHidden = 1 << 4 };
+enum { kCanAutomate = 1 << 0, kIsReadOnly = 1 << 1, kIsHidden = 1 << 4, kIsProgramChange = 1 << 15 };
 typedef struct {
     uint32_t id;
     String128 title, short_title, units;

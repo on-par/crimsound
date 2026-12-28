@@ -44,6 +44,8 @@ typedef struct {
     OSStatus (*render)(Plugin *p, const PluginTime *now, const float *const in[2], float *const out[2], uint32_t n);
     NSDictionary *(*save)(Plugin *p, OSStatus *status); // a property list
     OSStatus (*restore)(Plugin *p, NSDictionary *state);
+    NSArray<NSString *> *(*presets)(Plugin *p);     // the names of those it comes with
+    OSStatus (*load_preset)(Plugin *p, uint32_t ix);
     void (*open_view)(Plugin *p, PluginShowView show);
     void (*close_view)(Plugin *p);
     void (*destroy)(Plugin *p);

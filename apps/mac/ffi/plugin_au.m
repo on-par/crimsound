@@ -375,13 +375,54 @@ static NSDictionary *au_save(Plugin *p, OSStatus *status) {
     return *status == noErr && [state isKindOfClass:NSDictionary.class] ? state : nil;
 }
 
+// An open editor shows new values only if somebody tells it to.
+static void show_all(AudioUnit unit) {
+    AudioUnitParameter any = {unit, kAUParameterListener_AnyParameter, kAudioUnitScope_Global, 0};
+    AUParameterListenerNotify(NULL, NULL, &any);
+}
+
 static OSStatus au_restore(Plugin *p, NSDictionary *state) {
     CFPropertyListRef info = (__bridge CFPropertyListRef)state;
     AudioUnit unit = ((AuPlugin *)p)->unit;
     OSStatus st = AudioUnitSetProperty(unit, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &info, sizeof info);
-    // An open editor shows the new values only if somebody tells it to.
-    AudioUnitParameter any = {unit, kAUParameterListener_AnyParameter, kAudioUnitScope_Global, 0};
-    if (st == noErr) AUParameterListenerNotify(NULL, NULL, &any);
+    if (st == noErr) show_all(unit);
+    return st;
+}
+
+// `use` gets the unit's own presets, which last no longer than that. Most units have none.
+static void with_presets(AuPlugin *au, void (^use)(const AUPreset *const *all, CFIndex count)) {
+    CFArrayRef list = NULL;
+    UInt32 size = sizeof list;
+    OSStatus st = AudioUnitGetProperty(au->unit, kAudioUnitProperty_FactoryPresets, kAudioUnitScope_Global, 0, &list, &size);
+    if (st != noErr || !list) {
+        if (st != noErr && st != kAudioUnitErr_InvalidProperty) plugin_log("warn", "au.presets", st, au->base.id, @"taken for none");
+        return;
+    }
+    CFIndex count = CFArrayGetCount(list);
+    const AUPreset **all = calloc((size_t)count + 1, sizeof *all);
+    if (all) {
+        CFArrayGetValues(list, CFRangeMake(0, count), (const void **)all);
+        use(all, count);
+    }
+    free(all);
+    CFRelease(list);
+}
+
+static NSArray<NSString *> *au_presets(Plugin *p) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    with_presets((AuPlugin *)p, ^(const AUPreset *const *all, CFIndex count) {
+        for (CFIndex i = 0; i < count; i++) [names addObject:[(__bridge NSString *)all[i]->presetName copy] ?: @""];
+    });
+    return names;
+}
+
+static OSStatus au_load_preset(Plugin *p, uint32_t ix) {
+    __block OSStatus st = DAW_ERR_LIMIT;
+    AudioUnit unit = ((AuPlugin *)p)->unit;
+    with_presets((AuPlugin *)p, ^(const AUPreset *const *all, CFIndex count) {
+        if ((CFIndex)ix < count) st = AudioUnitSetProperty(unit, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, all[ix], sizeof(AUPreset));
+    });
+    if (st == noErr) show_all(unit);
     return st;
 }
 
@@ -459,7 +500,7 @@ static void au_destroy(Plugin *p) {
 }
 
 static const PluginKind AU_KIND = {
-    .render = au_render, .midi = au_midi, .save = au_save, .restore = au_restore, .get = au_get, .show = au_show,
+    .render = au_render, .midi = au_midi, .save = au_save, .restore = au_restore, .presets = au_presets, .load_preset = au_load_preset, .get = au_get, .show = au_show,
     .latency = au_latency, .tail = au_tail, .reset = au_reset, .silence = au_silence,
     .open_view = au_open_view, .close_view = au_close_view, .destroy = au_destroy,
 };

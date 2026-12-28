@@ -14,8 +14,9 @@ namespace daw
 /// that glide, version 23 names, colours and mutes for clips, and clips that are reversed or normalized, version 24
 /// MIDI effects, version 25 warp markers and a second way to stretch, version 26 frozen tracks, version 27
 /// punching in and pre-roll, version 28 markers and sections, version 29 samplers, version 30 drum pads, version 31
-/// MIDI tracks that play hardware. Every field they added has a default, so older projects still load.
-pub const PROJECT_VERSION: u64 = 31
+/// MIDI tracks that play hardware, version 32 more than four effect plugins on a strip. Every field they added has a default, so older projects still load.
+pub const PROJECT_VERSION: u64 = 32
+pub const SLOTS_VERSION: u64 = 32
 pub const OUT_VERSION: u64 = 31
 pub const PUNCH_VERSION: u64 = 27
 pub const PADS_VERSION: u64 = 30
@@ -46,7 +47,14 @@ pub const PLAIN_VERSION: u64 = 7
 @derive(Copy, std.Json)
 pub struct SendFile { db: f32, pre: bool = false }
 
-/// Slot `INSTRUMENT_SLOT` holds a MIDI track's plugin instrument. `state` is the plugin's own, a property list in base64. `name` is only for show.
+/// The slot that holds a MIDI track's plugin instrument in a file, which had four for effects once. Those past them come after it.
+pub const FILE_INSTRUMENT_SLOT: u64 = 4
+
+/// A slot of a strip as a file has it, and back.
+pub fn file_slot(slot: u64) -> u64 { if slot == INSTRUMENT_SLOT { FILE_INSTRUMENT_SLOT } else if slot >= FILE_INSTRUMENT_SLOT { slot + 1 } else { slot } }
+pub fn slot_in_file(slot: u64) -> u64 { if slot == FILE_INSTRUMENT_SLOT { INSTRUMENT_SLOT } else if slot > FILE_INSTRUMENT_SLOT { slot - 1 } else { slot } }
+
+/// `slot` is a `file_slot`. `state` is the plugin's own, a property list in base64. `name` is only for show.
 @derive(std.Json)
 pub struct InsertFile { slot: u64, id: str, name: str, bypass: bool = false, state: str = "" }
 
@@ -208,12 +216,12 @@ pub fn ProjectFile.valid(p: ProjectFile) -> bool {
         if t.input >= INPUT_CHANNELS || (t.stereo && t.input + 1 >= INPUT_CHANNELS) || monitor_named(t.monitor) is .None { return false }
         if t.group > p.groups.len() || (t.group > 0 && p.groups[t.group - 1].uid == 0) { return false }
         if !autos_valid(t.autos, 0) || mode_named(t.auto_mode) is .None { return false }
-        if !slots_valid(t.inserts, if t.kind == "midi" { INSTRUMENT_SLOT + 1 } else { INSERTS }) { return false }
+        if !slots_valid(t.inserts, t.kind == "midi") { return false }
     }
-    for t in p.auxes { if !slots_valid(t.inserts, INSERTS) || !autos_valid(t.autos, AUX_BUS) || mode_named(t.auto_mode) is .None { return false } }
-    for t in p.groups { if t.uid > MAX_FRAMES || !slots_valid(t.inserts, INSERTS) || !autos_valid(t.autos, GROUP_BUS) || mode_named(t.auto_mode) is .None { return false } }
+    for t in p.auxes { if !slots_valid(t.inserts, false) || !autos_valid(t.autos, AUX_BUS) || mode_named(t.auto_mode) is .None { return false } }
+    for t in p.groups { if t.uid > MAX_FRAMES || !slots_valid(t.inserts, false) || !autos_valid(t.autos, GROUP_BUS) || mode_named(t.auto_mode) is .None { return false } }
     if !autos_valid(p.master_autos, MASTER_BUS) || mode_named(p.master_auto_mode) is .None { return false }
-    slots_valid(p.master_inserts, INSERTS)
+    slots_valid(p.master_inserts, false)
 }
 
 priv fn ClipFile.valid(c: ClipFile) -> bool {
@@ -243,7 +251,7 @@ priv fn autos_valid(autos: Vec<AutoFile>, bus: u64) -> bool {
             FX => fx_name(a.param) != ""
             SYNTH => bus < AUX_BUS && synth_name(a.param) != ""
             NOTE_FX => bus < AUX_BUS && note_fx_name(a.param) != ""
-            PLUGIN => a.slot.to_u64() < INSERTS || (bus < AUX_BUS && a.slot.to_u64() == INSTRUMENT_SLOT)
+            PLUGIN => slot_valid(a.slot.to_u64(), bus < AUX_BUS)
             LIMITER => bus == MASTER_BUS && (a.param == DRIVE_IX || a.param == CEILING_IX)
             _ => false
         }
@@ -282,10 +290,13 @@ priv fn ControlFile.valid(controls: Vec<ControlFile>) -> bool {
     true
 }
 
-/// Every slot is below `count` and filled once.
-priv fn slots_valid(inserts: Vec<InsertFile>, count: u64) -> bool {
+/// A slot that a strip has, one that `plays` also that of the instrument.
+priv fn slot_valid(slot: u64, plays: bool) -> bool { slot <= INSERTS && (plays || slot != FILE_INSTRUMENT_SLOT) }
+
+/// Every slot is there and filled once.
+priv fn slots_valid(inserts: Vec<InsertFile>, plays: bool) -> bool {
     for i in 0..inserts.len() {
-        if inserts[i].slot >= count { return false }
+        if !slot_valid(inserts[i].slot, plays) { return false }
         for j in 0..i { if inserts[j].slot == inserts[i].slot { return false } }
     }
     true

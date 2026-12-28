@@ -246,6 +246,10 @@ void daw_plugin_set_bypass(uint32_t bus, uint32_t slot, uint32_t on);
 int64_t daw_plugin_state(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap);
 // Gives a running plugin a state that daw_plugin_state returned earlier.
 int32_t daw_plugin_restore(uint32_t bus, uint32_t slot, const uint8_t *state, size_t state_len);
+// The presets that a running plugin comes with: their names, one to a line. Returns the text's length, having written it only if it fits.
+int64_t daw_plugin_presets(uint32_t bus, uint32_t slot, uint8_t *out, size_t cap);
+// Loads one by its place. What that did is a change by the user: daw_plugin_settled tells once it has settled.
+int32_t daw_plugin_load_preset(uint32_t bus, uint32_t slot, uint32_t ix);
 // Not 0 once after something may have changed the plugin's state and is over: 1 if only the plugin says
 // so, 2 if the user did something in its editor. With `now`, without waiting for the end.
 uint32_t daw_plugin_settled(uint32_t bus, uint32_t slot, uint32_t now);

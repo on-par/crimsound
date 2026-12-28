@@ -1,0 +1,100 @@
+/// Writing a standard MIDI file of type 1: a track with the tempos and time signatures, then one per part.
+namespace daw
+
+/// An event on its way into a track: `rank` orders those at one time.
+priv struct Event { at: u64, rank: u32, ix: u64, status: u32, a: u32, b: u32 }
+
+priv fn push_length(mut out: std.bytes.Bytes, n: u64) {
+    let most = std.num.min(n, 0x0fff_ffff)
+    let shift: u64 = 21
+    while shift > 0 {
+        if most >> shift > 0 { out.push_byte(((most >> shift) & 127 | 128).to_u8()) }
+        shift -= 7
+    }
+    out.push_byte((most & 127).to_u8())
+}
+
+priv fn push_meta(mut out: std.bytes.Bytes, kind: u8, data: [u8]) {
+    out.push_byte(0xff)
+    out.push_byte(kind)
+    push_length(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn push_chunk(mut out: std.bytes.Bytes, id: str, data: std.bytes.Bytes) {
+    out.push_str(id)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data.view_of())
+}
+
+/// The file. Notes that sound on one key of a channel at a time end in the order they began, since a file cannot say
+/// which of them a release is for. Muted notes are left out.
+pub fn write_midi(song: MidiSong) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    head.push_u16_be(1)
+    head.push_u16_be((song.parts.len() + 1).to_u16())
+    head.push_u16_be(PPQ.to_u16())
+    push_chunk(mut out, "MThd", head)
+    let first = std.bytes.Bytes.new()
+    let last: u64 = 0
+    let (i, k) = (0u64, 0u64)
+    while i < song.tempos.len() || k < song.meters.len() {
+        if k < song.meters.len() && (i >= song.tempos.len() || song.meters[k].at <= song.tempos[i].at) {
+            let m = song.meters[k]
+            k += 1
+            push_length(mut first, m.at - last)
+            last = m.at
+            // The unit as a power of two, then how many of a beat's 24 clocks a click has, and thirty-seconds to a beat.
+            let power: u32 = 0
+            while (1u32 << power) < m.signature.unit { power += 1 }
+            push_meta(mut first, 0x58, [m.signature.beats.to_u8(), power.to_u8(), (96 / m.signature.unit).to_u8(), 8])
+        } else {
+            let m = song.tempos[i]
+            i += 1
+            push_length(mut first, m.at - last)
+            last = m.at
+            let us = us_of(m.bpm)
+            push_meta(mut first, 0x51, [(us >> 16 & 255).to_u8(), (us >> 8 & 255).to_u8(), (us & 255).to_u8()])
+        }
+    }
+    push_length(mut first, 0)
+    push_meta(mut first, 0x2f, [])
+    push_chunk(mut out, "MTrk", first)
+    for p in song.parts { push_chunk(mut out, "MTrk", part_bytes(p)) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn part_bytes(p: MidiPart) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if p.name != "" {
+        push_length(mut out, 0)
+        push_meta(mut out, 0x03, std.bytes.of_str(p.name))
+    }
+    if p.program is .Some(x) {
+        push_length(mut out, 0)
+        out.push_byte((0xc0 | (p.channel() ?? 0)).to_u8())
+        out.push_byte((x & 127).to_u8())
+    }
+    // A note ends before another begins, and a controller is set before the notes that it is for.
+    let all: Vec<Event> = []
+    for i in 0..p.controls.len() { let e = p.controls[i]; all.push(Event { at: e.at, rank: 1, ix: i, status: e.status | e.channel, a: e.a, b: e.b }) }
+    for i in 0..p.notes.len() {
+        let n = p.notes[i]
+        if n.mute { continue }
+        all.push(Event { at: n.start, rank: 2, ix: i, status: 0x90 | n.channel, a: n.pitch, b: n.velocity })
+        all.push(Event { at: n.start + n.len, rank: 0, ix: i, status: 0x80 | n.channel, a: n.pitch, b: 64 })
+    }
+    all.sort_by { x, y => if x.at != y.at { x.at.cmp(y.at) } else if x.rank != y.rank { x.rank.cmp(y.rank) } else { x.ix.cmp(y.ix) } }
+    let last: u64 = 0
+    for e in all {
+        push_length(mut out, e.at - last)
+        last = e.at
+        out.push_byte(e.status.to_u8())
+        out.push_byte(e.a.to_u8())
+        if e.status & 0xf0 != PRESSURE { out.push_byte(e.b.to_u8()) }
+    }
+    push_length(mut out, std.num.max(p.end, last) - last)
+    push_meta(mut out, 0x2f, [])
+    out
+}

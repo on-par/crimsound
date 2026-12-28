@@ -1,0 +1,153 @@
+namespace daw
+
+priv fn why_not(bytes: [u8]) -> str { try { let _ = read_midi(bytes)?; "" } catch { BadMidi { why } => why } }
+
+priv fn read_ok(bytes: [u8]) -> MidiSong { try { read_midi(bytes)? } catch { BadMidi { why } => { assert why == ""; MidiSong {} } } }
+
+/// A file of one kind and some tracks, each of which gets its header and its end.
+priv fn file_of(kind: u8, division: u16, tracks: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("MThd")
+    out.push_u32_be(6)
+    out.push_byte(0)
+    out.push_byte(kind)
+    out.push_u16_be(tracks.len().to_u16())
+    out.push_u16_be(division)
+    for t in tracks {
+        out.push_str("MTrk")
+        out.push_u32_be((t.len() + 4).to_u32())
+        out.push_bytes(t)
+        out.push_bytes([0u8, 0xff, 0x2f, 0])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn same_notes(a: Vec<Note>, b: Vec<Note>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn same_controls(a: Vec<Control>, b: Vec<Control>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].at != b[i].at || !a[i].same(b[i]) || a[i].a != b[i].a || a[i].b != b[i].b { return false } }
+    true
+}
+
+test "what is written is read again to the tick" {
+    let notes: Vec<Note> = []
+    for i in 0..500u64 { notes.push(Note { start: i * 37, len: 1 + i * 7 % 900, pitch: (20 + i * 5 % 100).to_u32(), velocity: (1 + i % 127).to_u32(), channel: (i % 3).to_u32() }) }
+    // No key is struck again while it sounds: a file could not say which of the two ends.
+    let last: Vec<u64> = Vec.filled<u64>(384, 0)
+    let kept: Vec<Note> = []
+    for n in notes { let k = (n.channel * 128 + n.pitch).to_u64(); if last[k] <= n.start { last[k] = n.start + n.len; kept.push(n) } }
+    assert kept.len() > 200
+    let controls: Vec<Control> = [
+        Control { at: 0, status: CONTROL_CHANGE, a: 7, b: 100 }
+        Control { at: 5, status: CONTROL_CHANGE, a: CC_PEDAL, b: 127, channel: 2 }
+        Control { at: 5, status: PITCH_BEND, a: 17, b: 80, channel: 1 }
+        Control { at: 700, status: PRESSURE, a: 64 }
+        Control { at: 700, status: CONTROL_CHANGE, a: CC_WHEEL, b: 3 }
+        Control { at: 70_000, status: CONTROL_CHANGE, a: CC_PEDAL, b: 0, channel: 2 }
+    ]
+    let song = MidiSong {
+        tempos: [TempoMark { at: 0, bpm: 97.3 }, TempoMark { at: BAR_TICKS, bpm: 140.0 }, TempoMark { at: BAR_TICKS + 1, bpm: 61.25 }]
+        parts: [MidiPart { name: "Flöte", program: .Some(73), notes: kept, controls, end: 80_000 }]
+    }
+    let back = read_ok(write_midi(song))
+    assert back.tempos == song.tempos && back.parts.len() == 1
+    let p = back.parts[0]
+    assert p.name == "Flöte" && p.program == .Some(73) && p.end == 80_000
+    assert same_notes(p.notes, song.parts[0].notes)
+    assert same_controls(p.controls, song.parts[0].controls)
+}
+
+test "a key struck again at the moment it is let go stays two notes" {
+    let p = MidiPart { notes: [Note { start: 0, len: 100, pitch: 60, velocity: 90 }, Note { start: 100, len: 50, pitch: 60, velocity: 80 }] }
+    let back = read_ok(write_midi(MidiSong { parts: [p] }))
+    assert back.parts[0].notes.len() == 2 && back.parts[0].notes[0].len == 100 && back.parts[0].notes[1].len == 50
+}
+
+test "running status, sysex, tempo changes and other beats are read" {
+    let t: Vec<u8> = [
+        0, 0xff, 0x51, 3, 0x07, 0xa1, 0x20   // 120
+        0, 0xf0, 5, 0x7e, 0x7f, 9, 1, 0xf7   // sysex
+        0, 0x90, 60, 100, 0, 64, 90          // a chord with running status
+        48, 60, 0, 48, 64, 0                 // and its end as velocity 0
+        0, 0xa0, 60, 5                       // pressure on a key, which is left out
+        0, 0xff, 0x51, 3, 0x0f, 0x42, 0x40   // 60
+        0, 0xc0, 33, 0, 0x90, 40, 70, 0x81, 0x40, 0x80, 40, 0
+    ]
+    let song = read_ok(file_of(1, 96, [t]))
+    assert song.tempos == [TempoMark { at: 0, bpm: 120.0 }, TempoMark { at: PPQ, bpm: 60.0 }]
+    let p = song.parts[0]
+    assert p.program == .Some(33) && p.controls.is_empty() && p.notes.len() == 3
+    assert p.notes[0] == (Note { start: 0, len: PPQ / 2, pitch: 60, velocity: 100 })
+    assert p.notes[1] == (Note { start: 0, len: PPQ, pitch: 64, velocity: 90 })
+    assert p.notes[2] == (Note { start: PPQ, len: 2 * PPQ, pitch: 40, velocity: 70 })
+}
+
+test "a file of type 0 becomes a part for each channel, with its own sound" {
+    let song = read_ok(file_of(0, 480, [[0u8, 0xc0, 4, 0, 0xc1, 33, 0, 0x90, 60, 90, 0, 0x91, 40, 90, 0, 0x99, 36, 90, 10, 0x80, 60, 0, 0, 0x81, 40, 0, 0, 0x89, 36, 0]]))
+    assert song.parts.len() == 3
+    assert song.parts[0].program == .Some(4) && song.parts[1].program == .Some(33) && song.parts[2].is_drums()
+}
+
+test "a note that is never let go ends with its track" {
+    let song = read_ok(file_of(1, 960, [[0u8, 0x90, 60, 90, 100, 0xb0, 1, 5]]))
+    assert song.parts[0].notes[0].len == 100
+}
+
+test "time in frames of a film is put at 120 beats per minute" {
+    // 25 frames of 40 parts are a millisecond each: 500 of them are a beat.
+    let song = read_ok(file_of(1, 0xe728, [[0u8, 0x90, 60, 90, 0x83, 0x74, 0x80, 60, 0]]))
+    assert song.parts[0].notes[0].len == PPQ && song.first_bpm() == 120.0
+}
+
+test "what is no file, or a damaged one, is refused with the reason" {
+    assert why_not([]) == "This is not a MIDI file"
+    assert why_not(std.bytes.of_str("RIFF....WAVEfmt and so on")) == "This is not a MIDI file"
+    assert why_not(file_of(2, 96, [])).contains("type 2")
+    assert why_not(file_of(1, 0, [])).contains("beats")
+    assert why_not(file_of(1, 96, [])).contains("no tracks")
+    // A value without a message, a length without an end, a message no file has, and a value that is none.
+    assert why_not(file_of(1, 96, [[0u8, 60, 100]])).contains("no message")
+    assert why_not(file_of(1, 96, [[0xffu8, 0xff, 0xff, 0xff, 0x7f, 0x90, 60, 1]])).contains("too long")
+    assert why_not(file_of(1, 96, [[0u8, 0xf2, 1, 1]])).contains("no file may have")
+    assert why_not(file_of(1, 96, [[0u8, 0x90, 60, 0x90]])).contains("not whole")
+    // A track, an event and a sysex that say they are longer than what is there.
+    let whole = file_of(1, 96, [[0u8, 0x90, 60, 100, 48, 60, 0]])
+    let long = whole.clone()
+    long[18] = 0x7f
+    assert why_not(long).contains("too early")
+    assert why_not(file_of(1, 96, [[0u8, 0xf0, 0xff, 0xff, 0xff, 0x7f, 1]])).contains("too early")
+    assert why_not(file_of(1, 96, [[0u8, 0xff, 0x01, 0xff, 0xff, 0xff, 0x7f]])).contains("too early")
+    for n in 0..whole.len() - 4 { assert why_not(whole.view_of()[0..n]) != "" }
+}
+
+test "a file with any byte changed is read or refused, and never holds more than it could" {
+    let song = MidiSong { tempos: [TempoMark { at: 0, bpm: 90.0 }], parts: [MidiPart { name: "Bass", program: .Some(33), notes: [Note { start: i * 240, len: 200, pitch: 40, velocity: 90 } for i in 0..12u64], controls: [Control { at: 7, status: PITCH_BEND, a: 1, b: 70 }] }] }
+    let whole = write_midi(song)
+    let read: u64 = 0
+    for i in 0..whole.len() {
+        for change in [0u8, 0x7f, 0x80, 0xff, 0xf0, 0x51] {
+            let bad = whole.clone()
+            bad[i] = change
+            try {
+                let got = read_midi(bad)?
+                read += 1
+                let events: u64 = got.tempos.len()
+                for p in got.parts { events += p.notes.len() + p.controls.len(); for n in p.notes { assert n.len > 0 && n.pitch < 128 && n.velocity > 0 && n.velocity < 128 } }
+                assert events <= whole.len()
+            } catch { BadMidi { why } => assert why != "" }
+        }
+    }
+    assert read > 0
+}
+
+test "a file that claims to be huge costs nothing" {
+    // 65535 tracks, of which one is there with a length of 4 GB.
+    let head: Vec<u8> = [0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0xff, 0xff, 0, 96, 0x4d, 0x54, 0x72, 0x6b, 0xff, 0xff, 0xff, 0xff, 0, 0]
+    assert why_not(head).contains("too early")
+    assert why_not(Vec.filled<u8>(MAX_MIDI_FILE + 1, 0)).contains("too large")
+}

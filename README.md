@@ -112,7 +112,7 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | Cmd+Right, Cmd+Left, Z | Zoom in, zoom out, zoom to fit |
 | 1, 2, 3, 4 | Pointer, scissors, fade and pencil tool |
 | Cmd+N, Cmd+O, Cmd+S, Shift+Cmd+S | New, Open, Save, Save As |
-| Shift+Cmd+I, Cmd+B | Import audio, export |
+| Shift+Cmd+I, Cmd+B | Import audio or MIDI, export |
 | Cmd+Z, Shift+Cmd+Z | Undo, redo |
 | Cmd+X, Cmd+C, Cmd+V, Cmd+D | Cut, copy, paste at the playhead, duplicate |
 | Cmd+A | Select all clips, or all notes with the piano roll open |
@@ -187,6 +187,10 @@ Recording over an audio clip adds a take to it, and recording with the loop on a
 **Pitch** beside it transposes the clip by up to 24 semitones either way, and its length stays; Option+Up and Option+Down go by one. Both work on all selected audio clips. The sound is worked out in the background each time you let go, and the clip is silent for that moment. The result is a file beside the recording, which itself is never changed; those no longer used stay in the project's `audio` folder. A clip is stretched evenly from end to end: a player who drifts goes on drifting, and where the tempo changes in the middle of a clip only its two ends are exact, so split the clip there. Takes recorded over a warped or transposed clip become clips of their own.
 
 **Import...** puts audio files (WAV, AIFF, MP3, M4A, FLAC) on the selected track at the playhead, and files dropped on a lane land where you drop them. They are copied into the project as 48 kHz WAV.
+
+**Import...** and dropping also take standard MIDI files (`.mid`), of type 0 and 1. Each track of the file becomes a MIDI track with a clip of its own, named as in the file, with its notes, pedal, wheels, bend and pressure; a file of type 0 gets a track per channel. CrimSound asks first whether to take the file's tempos and time signatures or keep the song's, and whether its tracks should sound like the file's: the nearest built-in sound for each General MIDI program, and a drum kit for channel 10. A file that is damaged is refused with the reason.
+
+**File > Export MIDI...** writes the selected clips, the selected tracks or the whole song as a `.mid` file of type 1, with the song's tempo changes. Loops are written out, and muted notes are left out. To give one clip to another program, drag it off CrimSound's window and drop it in the Finder or on that program.
 
 Scroll the timeline with the trackpad or wheel (Shift turns a wheel sideways). Pinch or Cmd+wheel zooms around the pointer. Hold what you drag near the left or right edge, or beyond it, and the view scrolls along, faster the further out; the piano roll does the same.
 

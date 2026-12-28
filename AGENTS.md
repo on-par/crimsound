@@ -47,7 +47,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/automation` | Lanes, recording them, what settings are called | |
 | `apps/mac/src/roll` | The piano roll | |
 | `apps/mac/src/midi` | Notes, controllers, takes, musical typing | `midi_input.m` |
-| `apps/mac/src/record` | Inputs, arming, monitoring, takes | `input.m`, `monitor.c`, `mac_input.h`; the recorder is the engine's |
+| `apps/mac/src/record` | Inputs, arming, monitoring, takes. `punch` says where a take begins and ends and what is kept of it | `input.m`, `monitor.c`, `mac_input.h`; the recorder is the engine's |
 | `apps/mac/src/synth` | The instrument's page in the rack | |
 | `apps/mac/src/rack` | The effects' controls and pictures. `scope` reads the sound before and after the EQ for the spectrum behind its curve, and `master_units_view` is the page for the bands and the width | |
 | `apps/mac/src/mixer` | Mixer, inspector, mastering, the song that the mix is compared with (`reference`), and the output device the master plays to (`output`) | |

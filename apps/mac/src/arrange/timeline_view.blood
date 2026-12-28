@@ -113,34 +113,36 @@ pub fn bar_lines(s: State, min_gap: f32) -> Vec<BarLine> {
     lines
 }
 
-/// The strip on top sets the loop region by dragging, the scale below it moves the playhead.
+/// The strips on top set the loop and the punch by dragging, the scale below them moves the playhead.
 priv fn draw_ruler(s: State, mut v: ui.View<Msg>) {
     let clip = v.style(ui.Style { clip_children: true, ..filled(PANEL) })
     v.stack("ruler", ui.Box { h: .Fill, style: clip }) { mut v =>
-        fill(mut v, 0.0, 0.0, s.arrange.lane_w, LOOP_H, rgb(WELL))
+        fill(mut v, 0.0, 0.0, s.arrange.lane_w, SCALE_TOP, rgb(WELL))
         draw_loop(s, mut v)
+        draw_punch(s, mut v)
         for l in bar_lines(s, 46.0) {
-            fill(mut v, l.x, LOOP_H, 1.0, SCALE_END - LOOP_H, rgb(0x4b515c))
-            write_at(mut v, "${l.bar + 1}", l.x + 4.0, LOOP_H + 3.0, 40.0, 10.0, rgb(MUTED))
+            fill(mut v, l.x, SCALE_TOP, 1.0, SCALE_END - SCALE_TOP, rgb(0x4b515c))
+            write_at(mut v, "${l.bar + 1}", l.x + 4.0, SCALE_TOP + 3.0, 40.0, 10.0, rgb(MUTED))
         }
         for m in s.session.tempos {
             let x = s.x_of(s.frames_of(m.at))
             if x < -80.0 || x > s.arrange.lane_w { continue }
-            fill(mut v, x, LOOP_H, 1.5, SCALE_END - LOOP_H, rgb(AMBER))
-            write_at(mut v, "${if m.ramp { "→ " } else { "" }}${std.text.fmt_f32_fixed(m.bpm, 0)} bpm", x + 24.0, LOOP_H + 4.0, 60.0, 9.0, rgb(AMBER))
+            fill(mut v, x, SCALE_TOP, 1.5, SCALE_END - SCALE_TOP, rgb(AMBER))
+            write_at(mut v, "${if m.ramp { "→ " } else { "" }}${std.text.fmt_f32_fixed(m.bpm, 0)} bpm", x + 24.0, SCALE_TOP + 4.0, 60.0, 9.0, rgb(AMBER))
         }
         for m in s.session.signatures {
             let x = s.x_of(s.bar_start(m.bar))
             if x < -80.0 || x > s.arrange.lane_w { continue }
-            fill(mut v, x, LOOP_H, 1.5, SCALE_END - LOOP_H, rgb(BLUE))
+            fill(mut v, x, SCALE_TOP, 1.5, SCALE_END - SCALE_TOP, rgb(BLUE))
             // Behind a tempo at the same bar.
-            write_at(mut v, m.signature().format(), x + if s.session.tempos_at(s.session.bar_tick(m.bar)) { 66.0 } else { 24.0 }, LOOP_H + 4.0, 40.0, 9.0, rgb(BLUE))
+            write_at(mut v, m.signature().format(), x + if s.session.tempos_at(s.session.bar_tick(m.bar)) { 66.0 } else { 24.0 }, SCALE_TOP + 4.0, 40.0, 9.0, rgb(BLUE))
         }
         let head = s.x_of(s.playhead)
-        for k in 0..5u64 { fill(mut v, head - 4.0 + k.to_f32(), LOOP_H + 1.5 * k.to_f32(), 9.0 - 2.0 * k.to_f32(), 1.5, rgb(CRIMSON)) }
-        fill(mut v, head, LOOP_H, 1.5, SCALE_END, rgb(CRIMSON))
+        for k in 0..5u64 { fill(mut v, head - 4.0 + k.to_f32(), SCALE_TOP + 1.5 * k.to_f32(), 9.0 - 2.0 * k.to_f32(), 1.5, rgb(CRIMSON)) }
+        fill(mut v, head, SCALE_TOP, 1.5, SCALE_END, rgb(CRIMSON))
         v.col("hit", ui.Box { h: .Fill }) { mut v =>
             draw_loop_hit(s, mut v)
+            draw_punch_hit(s, mut v)
             draw_scale_hit(s, mut v)
         }
     }
@@ -265,7 +267,8 @@ priv fn draw_lane(s: State, i: u64, mut v: ui.View<Msg>) {
         if live {
             v.stack("live", ui.Box { h: .Fill }) { mut v =>
                 v.decorative()
-                let w = s.live_wave()
+                let w = s.kept_wave()
+                if w.frames == 0 { return }
                 draw_clip_box(s, w.start, w.frames, "Recording", CRIMSON, false, mut v)
                 if s.session.tracks[i].is_midi() { for n in s.live_notes() { draw_note(s, n.start, n.end, n.pitch, 0.9, mut v) } }
                 if s.live_take(i) is .Some(ix) { draw_tiles(s, LANE_H, mut v) { tile, mut room, mut g => paint_wave(s, w, [], s.record.live[ix].wave, tile, mut room, mut g) } }
@@ -383,6 +386,14 @@ priv fn State.live_wave(s: State) -> Wave {
     if e.cycle_to <= e.cycle_from || e.rec_frames <= first { return Wave { start: e.rec_start, frames: e.rec_frames } }
     let done = (e.rec_frames - first) / (e.cycle_to - e.cycle_from) * (e.cycle_to - e.cycle_from)
     Wave { start: e.cycle_from, frames: e.rec_frames - first - done, src: first + done }
+}
+
+/// What of that will be kept.
+priv fn State.kept_wave(s: State) -> Wave {
+    let w = s.live_wave()
+    let .Some(p) = s.record.punch else { return w }
+    let .Some((from, to)) = p.keeps(w.start, w.frames, w.src == 0) else { return Wave { frames: 0, ..w } }
+    Wave { start: from, frames: to - from, src: w.src + from - w.start, ..w }
 }
 
 /// A row of canvases across the lanes, each as wide as its strokes allow. `paint` gets how many it has left.

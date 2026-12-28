@@ -1,5 +1,5 @@
-// What the UI package does not pass on: files dropped on the window and pinches on a trackpad. Also
-// the chooser for audio files. Everything waits here until the UI asks, and a pipe wakes it.
+// What the UI package does not pass on: files dropped on the window or dragged out of it, and pinches on a trackpad.
+// Also the chooser for audio and MIDI files. Everything waits here until the UI asks, and a pipe wakes it.
 #include "mac.h"
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -54,14 +54,9 @@ static DawPlace place_of(NSView *view, NSPoint in_window) {
     (void)point;
     return nil;
 }
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
-    (void)info;
-    return NSDragOperationCopy;
-}
-- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info {
-    (void)info;
-    return NSDragOperationCopy;
-}
+// What was dragged out of this window does not come back into it as a file.
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return info.draggingSource ? NSDragOperationNone : NSDragOperationCopy; }
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return info.draggingSource ? NSDragOperationNone : NSDragOperationCopy; }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
     NSArray<NSURL *> *urls = [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
     if (urls.count == 0) {
@@ -147,11 +142,14 @@ uint32_t daw_app_take_pinch(DawPinch *out) {
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 float blood_ui_ui_scale(uint64_t host);
 
+enum { UI_DOWN = 4, UI_UP = 5, UI_RIGHT = 1 << 16 }; // as its host/ui_host_abi.h and window/core.blood have them
+static uint64_t ui_window;
+
 void daw_app_take_right_clicks(uint64_t window) {
     static bool taken;
+    ui_window = window;
     if (taken) return;
     taken = true;
-    enum { DOWN = 4, UP = 5, RIGHT = 1 << 16 }; // as its host/ui_host_abi.h and window/core.blood have them
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
         if (e.type == NSEventTypeLeftMouseDown && !(e.modifierFlags & NSEventModifierFlagControl)) return e;
         NSView *view = app_view(e.window);
@@ -160,11 +158,57 @@ void daw_app_take_right_clicks(uint64_t window) {
         DawPlace at = place_of(view, e.locationInWindow);
         double unit = 16.0 / blood_ui_ui_scale(window);
         // Let go at once: a menu opens on the press, and nothing is dragged with this button.
-        for (uint64_t kind = DOWN; kind <= UP; kind++) {
-            if (!blood_ui_post_event(window, kind, RIGHT, lround(at.x * unit), lround(at.y * unit))) daw_log("warn", "app.click", 0, "a right click was lost");
+        for (uint64_t kind = UI_DOWN; kind <= UI_UP; kind++) {
+            if (!blood_ui_post_event(window, kind, UI_RIGHT, lround(at.x * unit), lround(at.y * unit))) daw_log("warn", "app.click", 0, "a right click was lost");
         }
         return nil;
     }];
+}
+
+@interface FileSource : NSObject <NSDraggingSource>
+@end
+@implementation FileSource
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point operation:(NSDragOperation)operation {
+    (void)session, (void)point;
+    daw_log("info", "app.drag", (int32_t)operation, operation == NSDragOperationNone ? "the file was dropped nowhere" : "the file was taken");
+    // macOS kept the release of the button, and the views still wait for it.
+    if (!blood_ui_post_event(ui_window, UI_UP, 0, 0, 0)) daw_log("warn", "app.drag", 0, "the end of a drag was lost");
+}
+@end
+
+int32_t daw_app_drag_file(const uint8_t *name, size_t name_len, const uint8_t *data, size_t len) {
+    @autoreleasepool {
+        static FileSource *source;
+        NSView *view = nil;
+        for (NSWindow *w in NSApp.windows) if (!view) view = app_view(w);
+        NSString *title = [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding];
+        if (!view || title.length == 0) return DAW_ERR_EMPTY_TAKE;
+        // The program that takes the file may read it later, so it stays until the system clears the folder.
+        NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"CrimSound-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        NSURL *file = [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:title]];
+        NSError *error = nil;
+        if (![NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:&error] ||
+            ![[NSData dataWithBytes:data length:len] writeToURL:file options:0 error:&error]) {
+            daw_log("error", "app.drag", (int32_t)error.code, "the file to drag could not be written");
+            return (int32_t)error.code ? (int32_t)error.code : -1;
+        }
+        // A frame of the display may have led here, and a drag can only begin with an event of the mouse.
+        NSEvent *event = NSApp.currentEvent;
+        if (event.type != NSEventTypeLeftMouseDragged || event.window != view.window)
+            event = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:view.window.mouseLocationOutsideOfEventStream modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                   windowNumber:view.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+        NSImage *icon = [NSWorkspace.sharedWorkspace iconForFile:file.path];
+        NSPoint at = [view convertPoint:event.locationInWindow fromView:nil];
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:file];
+        [item setDraggingFrame:NSMakeRect(at.x - 16, at.y - 16, 32, 32) contents:icon];
+        if (!source) source = [FileSource new];
+        [view beginDraggingSessionWithItems:@[item] event:event source:source];
+        return 0;
+    }
 }
 
 // Not modal, like the folder chooser.
@@ -176,9 +220,9 @@ void daw_app_choose_audio(void) {
         }
         panel = [NSOpenPanel openPanel];
         panel.allowsMultipleSelection = YES;
-        panel.allowedContentTypes = @[UTTypeAudio];
+        panel.allowedContentTypes = @[UTTypeAudio, UTTypeMIDI];
         panel.prompt = @"Import";
-        panel.message = @"Choose audio files to put on the selected track";
+        panel.message = @"Choose audio files to put on the selected track, or MIDI files for tracks of their own";
         [panel beginWithCompletionHandler:^(NSModalResponse answer) {
             if (answer == NSModalResponseOK) queue_files(panel.URLs, (DawPlace){0, 0, 0});
             else daw_log("debug", "app.import", (int32_t)answer, "no file was chosen");

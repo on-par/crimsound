@@ -1,0 +1,192 @@
+/// What of a session goes into a MIDI file, and a MIDI file into a session.
+namespace daw
+
+/// The notes of clips as they sound, repeats written out, in ticks from `from` on the timeline.
+priv fn part_of(clips: Vec<MidiClip>, from: u64) -> MidiPart {
+    let p = MidiPart {}
+    let changes: Vec<Change> = []
+    for c in clips {
+        for n in c.sounds() { if !n.mute && n.end > n.start && n.start >= from { p.notes.push(Note { start: n.start - from, len: n.end - n.start, pitch: n.pitch, velocity: n.velocity, channel: n.channel }) } }
+        for e in c.changes() { changes.push(e) }
+        p.end = std.num.max(p.end, c.end().saturating_sub(from))
+    }
+    let ranked: Vec<(u64, u64)> = [(p.notes[i].start, i) for i in 0..p.notes.len()]
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    p.notes = [p.notes[r.1] for r in ranked]
+    p.controls = [Control { at: e.at - from, ..e } for e in settled(changes) if e.at >= from]
+    p
+}
+
+/// Names a part after its track, and has it ask for a sound like the track's.
+priv fn dress(mut p: MidiPart, t: Track) {
+    p.name = t.name.clone()
+    // What a plugin sounds like is not known.
+    if t.insert_in(INSTRUMENT_SLOT).is_some() { return }
+    p.program = program_for(t.synth)
+    if t.synth.kit != 0 && p.channel() == .Some(0) { p.move_to(DRUM_CHANNEL) }
+}
+
+priv fn MidiPart.move_to(mut p: MidiPart, channel: u32) {
+    for n in mut p.notes { n.channel = channel }
+    for e in mut p.controls { e.channel = channel }
+}
+
+/// The most steps that a glide is written in.
+priv const GLIDE_STEPS: u64 = 128
+
+/// The tempo at `from`, and its changes after it as far as `to`. A file knows no glides, so one goes in sixteenths, or in
+/// longer steps if it is long, each as fast as the glide is in it on average: what follows comes when it should.
+priv fn tempos_from(s: Session, from: u64, to: u64) -> Vec<TempoMark> {
+    let out: Vec<TempoMark> = []
+    let at = from
+    loop {
+        let next: Option<TempoMark> = .None
+        for m in s.tempos { if m.at > at { next = .Some(m); break } }
+        let step: Option<u64> = if next is .Some(m) { if m.ramp && m.bpm != s.tempo_at(at) { .Some(std.num.max(PPQ / 4, (m.at - at + GLIDE_STEPS - 1) / GLIDE_STEPS)) } else { .None } } else { .None }
+        if step is .Some(by) && next is .Some(m) {
+            let t = at
+            while t < m.at && (t < to || t == from) {
+                let end = std.num.min(t + by, m.at)
+                let frames = frames_over(s.bpm, s.tempos.view_of(), end.to_f64()) - frames_over(s.bpm, s.tempos.view_of(), t.to_f64())
+                out.push(TempoMark { at: t - from, bpm: ((end - t).to_f64() / PPQ.to_f64() * SAMPLE_RATE * 60.0 / frames).to_f32() })
+                t = end
+            }
+        } else { out.push(TempoMark { at: at - from, bpm: s.tempo_at(at) }) }
+        let .Some(m) = next else { return out }
+        if m.at >= to { return out }
+        at = m.at
+    }
+}
+
+/// The time signature at `from`, and its changes after it as far as `to`.
+priv fn meters_from(s: Session, from: u64, to: u64) -> Vec<MidiMeter> {
+    let out = [MidiMeter { at: 0, signature: s.bar_place(from).signature }]
+    for m in s.signatures {
+        let at = s.bar_tick(m.bar)
+        if at > from && at < to { out.push(MidiMeter { at: at - from, signature: m.signature() }) }
+    }
+    out
+}
+
+/// Some MIDI clips, by their places, from the start of the first of them. Those of one track share a part.
+pub fn midi_of_clips(s: Session, chosen: Vec<u64>) -> MidiSong {
+    let song = MidiSong {}
+    let from = std.u64.MAX
+    let to: u64 = 0
+    for i in chosen { from = std.num.min(from, s.midi_clips[i].start); to = std.num.max(to, s.midi_clips[i].end()) }
+    if chosen.is_empty() { return song }
+    for t in 0..s.tracks.len() {
+        let clips = [s.midi_clips[i].clone() for i in chosen if s.midi_clips[i].track == t]
+        if clips.is_empty() { continue }
+        let p = part_of(clips, from)
+        dress(mut p, s.tracks[t])
+        song.parts.push(p)
+    }
+    song.tempos = tempos_from(s, from, to)
+    song.meters = meters_from(s, from, to)
+    apart(mut song)
+    song
+}
+
+/// All that these tracks play, from the first bar.
+pub fn midi_of_tracks(s: Session, chosen: Vec<u64>) -> MidiSong {
+    let song = MidiSong {}
+    for t in chosen {
+        let clips = [c.clone() for c in s.midi_clips if c.track == t]
+        if clips.is_empty() { continue }
+        let p = part_of(clips, 0)
+        dress(mut p, s.tracks[t])
+        song.parts.push(p)
+    }
+    song.tempos = tempos_from(s, 0, std.u64.MAX)
+    song.meters = meters_from(s, 0, std.u64.MAX)
+    apart(mut song)
+    song
+}
+
+/// Drawn notes are all on the first channel, where every track's sound would take the place of the one before. So each
+/// of several gets a channel of its own, as far as there are any. One that uses others keeps them.
+priv fn apart(mut song: MidiSong) {
+    if song.parts.len() < 2 { return }
+    let taken: Vec<u32> = [DRUM_CHANNEL]
+    for p in song.parts {
+        for n in p.notes { if n.channel != 0 && !taken.contains(n.channel) { taken.push(n.channel) } }
+        for e in p.controls { if e.channel != 0 && !taken.contains(e.channel) { taken.push(e.channel) } }
+    }
+    let next: u32 = 0
+    for p in mut song.parts {
+        if p.channel() != .Some(0) { continue }
+        while next < 16 && taken.contains(next) { next += 1 }
+        if next > 15 { return }
+        p.move_to(next)
+        next += 1
+    }
+}
+
+/// How a file is put into a session: whether its tempos and time signatures take the place of the song's from there on, and whether its
+/// tracks get the sounds that they ask for.
+@derive(Copy, Eq)
+pub struct MidiTaking { tempos: bool = true, sounds: bool = true }
+
+/// The tempo a file begins with. Without a word it is 120, as the standard has it.
+pub fn MidiSong.first_bpm(song: MidiSong) -> f32 { if !song.tempos.is_empty() && song.tempos[0].at == 0 { song.tempos[0].bpm } else { 120.0 } }
+
+/// The time signature a file begins with, 4/4 without a word.
+pub fn MidiSong.first_meter(song: MidiSong) -> Signature { if !song.meters.is_empty() && song.meters[0].at == 0 { song.meters[0].signature } else { Signature {} } }
+
+/// Counts bars as a file does from the first bar at `at` on. A change that would fall into a bar comes with the next one.
+priv fn take_meters(mut s: Session, song: MidiSong, at: u64, most: u64) {
+    let from = s.bar_after(at)
+    s.signatures = [m for m in s.signatures if m.bar < from]
+    if s.signature_at(from) != song.first_meter() { let _ = s.set_signature(from, song.first_meter()) }
+    for m in song.meters {
+        if m.at == 0 || at + m.at >= most { continue }
+        let bar = s.bar_after(at + m.at)
+        if bar <= MAX_BARS && s.signature_at(bar) != m.signature { let _ = s.set_signature(bar, m.signature) }
+    }
+}
+
+/// Adds the parts of a file from tick `at` on, each as a track of its own with one clip, and returns the places of the
+/// tracks and how many parts found no room. A clip begins at the first bar in which something sounds. What a project
+/// cannot hold because it would come too late is left out.
+pub fn add_midi(mut s: Session, song: MidiSong, at: u64, taking: MidiTaking) -> (Vec<u64>, u64) {
+    let new: Vec<u64> = []
+    let left: u64 = 0
+    let most = MAX_BARS * BAR_TICKS / 2
+    // Before the clips, which are as long as bars are.
+    if taking.tempos { take_meters(mut s, song, at, most) }
+    for p in song.parts {
+        if s.tracks.len() >= MAX_TRACKS { left += 1; continue }
+        let track = s.tracks.len()
+        let t = new_track(.Midi, s.next_number(.Midi), s.auxes.len())
+        if p.name != "" { t.name = p.name.clone() }
+        if taking.sounds {
+            if p.is_drums() { t.synth = preset(MAPLE_PRESET) } else if p.program is .Some(x) { t.synth = preset(preset_for_program(x)) }
+        }
+        s.tracks.push(t)
+        new.push(track)
+        // One channel in the file is a way to tell its tracks apart, which here they are by themselves.
+        let one = p.channel().is_some()
+        let c = MidiClip { track, start: at, len: PPQ }
+        for n in p.notes { if at + n.start < most { c.notes.push(Note { len: std.num.min(n.len, most), channel: if one { 0 } else { n.channel }, ..n }) } }
+        for e in p.controls { if at + e.at < most { c.controls.push(Control { channel: if one { 0 } else { e.channel }, ..e }) } }
+        sort_controls(mut c.controls)
+        c.tidy()
+        let first = if !c.notes.is_empty() { c.notes[0].start } else if !c.controls.is_empty() { c.controls[0].at } else { 0 }
+        c.start = std.num.max(s.bar_place(at + first).start, at)
+        c.offset = c.start - at
+        let end = std.num.min(p.end, most)
+        for n in c.notes { end = std.num.max(end, std.num.min(n.start + n.len, most)) }
+        c.len = std.num.max(s.bar_tick(s.bar_after(at + end)), s.bar_place(c.start).end()) - c.start
+        s.midi_clips.push(c)
+    }
+    number_tracks(mut s)
+    if taking.tempos {
+        // A glide that goes on here gets as far as it would have.
+        if at > 1 && !s.steady(at - 1, at) && !s.tempos_at(at) { let _ = s.set_tempo(at - 1, s.tempo_at(at - 1)) }
+        s.tempos = [m for m in s.tempos if m.at < at]
+        let _ = s.set_tempo(at, song.first_bpm())
+        for m in song.tempos { if m.at > 0 && at + m.at < most { let _ = s.set_tempo(at + m.at, m.bpm) } }
+    }
+    (new, left)
+}

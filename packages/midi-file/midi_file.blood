@@ -1,0 +1,303 @@
+/// A standard MIDI file as values, and reading one. The file may come from anywhere, so whatever is wrong with it is
+/// told as a reason, and what is kept of it never grows larger than the file itself allows.
+namespace daw
+
+/// The most bytes a MIDI file may have. A long song has some hundred thousand.
+pub const MAX_MIDI_FILE: u64 = 16_000_000
+/// The tracks that are looked at.
+priv const MAX_CHUNKS: u64 = 4096
+/// A time this far into a file, in its own ticks, is no music. It also keeps the arithmetic from overflowing.
+priv const MOST_FILE_TICKS: u64 = 1_000_000_000_000
+priv const MAX_NAME_BYTES: u64 = 128
+/// The channel, counted from 0, that has drums in General MIDI.
+pub const DRUM_CHANNEL: u32 = 9
+
+/// Why a file cannot be read, to be shown.
+pub struct BadMidi { why: str }
+
+/// One track of a file, in ticks of `PPQ` to a beat from the file's beginning. `program` is the General MIDI sound it
+/// asks for first, from 0. `end` is where the file ends the track, never before its last note.
+pub struct MidiPart { name: str = "", program: Option<u32> = .None, notes: Vec<Note> = [], controls: Vec<Control> = [], end: u64 = 0 }
+
+/// A time signature that counts from a tick on.
+@derive(Copy, Eq)
+pub struct MidiMeter { at: u64, signature: Signature }
+
+/// What a file holds: `tempos` and `meters` in order, of which one each may be at 0, and the tracks that have notes or
+/// controllers.
+pub struct MidiSong { tempos: Vec<TempoMark> = [], meters: Vec<MidiMeter> = [], parts: Vec<MidiPart> = [] }
+
+/// The only channel that a part uses, if it is one.
+pub fn MidiPart.channel(p: MidiPart) -> Option<u32> {
+    let found: Option<u32> = .None
+    for n in p.notes { if found is .Some(c) && c != n.channel { return .None }; found = .Some(n.channel) }
+    for e in p.controls { if found is .Some(c) && c != e.channel { return .None }; found = .Some(e.channel) }
+    found
+}
+
+pub fn MidiPart.is_drums(p: MidiPart) -> bool { p.channel() == .Some(DRUM_CHANNEL) }
+
+/// The bytes that are read, and how far. It fails before it reads past `end`.
+priv struct Bytes { all: [u8], at: u64, end: u64 }
+
+priv const CUT_OFF: str = "The MIDI file is damaged: it ends too early"
+
+priv fn Bytes.left(b: Bytes) -> u64 { b.end - b.at }
+
+priv fn Bytes.next(mut b: Bytes) -> u32 fails { BadMidi } {
+    if b.at >= b.end { fail BadMidi { why: CUT_OFF.clone() } }
+    b.at += 1
+    b.all[b.at - 1].to_u32()
+}
+
+priv fn Bytes.number(mut b: Bytes, bytes: u64) -> u64 fails { BadMidi } {
+    let n: u64 = 0
+    for _ in 0..bytes { n = n * 256 + b.next()?.to_u64() }
+    n
+}
+
+/// A number in groups of seven bits, of which a file has at most four.
+priv fn Bytes.length(mut b: Bytes) -> u64 fails { BadMidi } {
+    let n: u64 = 0
+    for _ in 0..4u64 {
+        let x = b.next()?
+        n = n * 128 + (x & 127).to_u64()
+        if x < 128 { return n }
+    }
+    fail BadMidi { why: "The MIDI file is damaged: a length in it is too long" }
+}
+
+/// Where the next `n` bytes begin, which are then behind.
+priv fn Bytes.take(mut b: Bytes, n: u64) -> u64 fails { BadMidi } {
+    if n > b.left() { fail BadMidi { why: CUT_OFF.clone() } }
+    b.at += n
+    b.at - n
+}
+
+/// How a file's ticks become ours: `ticks * times / by`.
+@derive(Copy)
+priv struct Scale { times: u64, by: u64, clock: bool = false }
+
+priv fn Scale.of(s: Scale, ticks: u64) -> u64 { (ticks * s.times + s.by / 2) / s.by }
+
+priv fn scale_of_division(division: u64) -> Scale fails { BadMidi } {
+    if division == 0 { fail BadMidi { why: "The MIDI file does not say how long its beats are" } }
+    if division < 0x8000 { return Scale { times: PPQ, by: division } }
+    // Frames of a film and parts of them, so its time does not follow a tempo: it is put at 120 beats per minute.
+    let parts = division & 255
+    let rate = 256 - division / 256
+    if parts == 0 || !(rate == 24 || rate == 25 || rate == 29 || rate == 30) { fail BadMidi { why: "The MIDI file counts time in a way that is not known" } }
+    // 29 stands for 30 frames that take 1.001 seconds.
+    if rate == 29 { Scale { times: 2 * PPQ * 1001, by: 30_000 * parts, clock: true } } else { Scale { times: 2 * PPQ, by: rate * parts, clock: true } }
+}
+
+/// The text of a name, whatever it is written in.
+priv fn name_text(bytes: [u8]) -> str {
+    let part = bytes[0..std.num.min(bytes.len(), MAX_NAME_BYTES)]
+    let text = std.text.from_utf8_slice(part) ?? ""
+    if text == "" {
+        // Older files have one byte per letter.
+        for b in part { text.push_char(std.text.Char(b.to_u32())) }
+    }
+    let out = ""
+    for ch in text.chars() { if ch >= 32 && ch != 127 { out.push_char(std.text.Char(ch)) } }
+    out.trim()
+}
+
+/// A tempo as people write it: the file has whole microseconds, which make 97.3 into 97.29993.
+priv fn bpm_of(us: u64) -> f32 {
+    let exact = 60_000_000.0 / us.to_f64()
+    let round = std.f64.round(exact * 100.0) / 100.0
+    if us_of(round.to_f32()) == us { round.to_f32() } else { exact.to_f32() }
+}
+
+/// The length of a beat in microseconds.
+pub fn us_of(bpm: f32) -> u64 { std.f64.round(60_000_000.0 / bpm.to_f64()).to_u64() }
+
+/// Notes that sound: for each key of each channel where the first of them is in the notes, and for each note the next
+/// one of its key. The first to start is the first to end.
+priv struct Held { first: Vec<u64>, last: Vec<u64>, next: Vec<u64> }
+
+priv const NOBODY: u64 = std.u64.MAX
+
+/// Reads the events of one track. `song` gets the tempos and time signatures it has, with their times.
+priv fn read_track(mut b: Bytes, scale: Scale, mut song: MidiSong) -> MidiPart fails { BadMidi } {
+    let p = MidiPart {}
+    let held = Held { first: Vec.filled<u64>(2048, NOBODY), last: Vec.filled<u64>(2048, NOBODY), next: [] }
+    let time: u64 = 0
+    let running: u32 = 0
+    while b.left() > 0 {
+        time += b.length()?
+        if time > MOST_FILE_TICKS { fail BadMidi { why: "The MIDI file is longer than a project may be" } }
+        let at = scale.of(time)
+        let first = b.next()?
+        if first == 0xff {
+            running = 0
+            let kind = b.next()?
+            let n = b.length()?
+            let from = b.take(n)?
+            match kind {
+                0x2f => { p.end = at; break }
+                0x03 => if p.name == "" { p.name = name_text(b.all[from..from + n]) }
+                0x51 => if n == 3 && !scale.clock {
+                    let us = b.all[from].to_u64() * 65536 + b.all[from + 1].to_u64() * 256 + b.all[from + 2].to_u64()
+                    if us > 0 { song.tempos.push(TempoMark { at, bpm: bpm_of(us) }) }
+                }
+                // The unit is told as a power of two. One that no project may have is passed over.
+                0x58 => if n >= 2 && !scale.clock && b.all[from + 1] < 5 {
+                    let signature = Signature { beats: b.all[from].to_u32(), unit: 1u32 << b.all[from + 1].to_u32() }
+                    if signature.valid() { song.meters.push(MidiMeter { at, signature }) }
+                }
+                _ => {}
+            }
+            continue
+        }
+        if first == 0xf0 || first == 0xf7 {
+            running = 0
+            let n = b.length()?
+            let _ = b.take(n)?
+            continue
+        }
+        if first > 0xf0 { fail BadMidi { why: "The MIDI file is damaged: it has a message that no file may have" } }
+        let status = if first >= 128 { first } else { running }
+        if status == 0 { fail BadMidi { why: "The MIDI file is damaged: it has values that belong to no message" } }
+        running = status
+        let kind = status & 0xf0
+        let channel = status & 15
+        let x = if first >= 128 { b.next()? } else { first }
+        let y = if kind == 0xc0 || kind == PRESSURE { 0u32 } else { b.next()? }
+        if x > 127 || y > 127 { fail BadMidi { why: "The MIDI file is damaged: a message in it is not whole" } }
+        match kind {
+            0x90 | 0x80 => {
+                let key = (channel * 128 + x).to_u64()
+                if kind == 0x90 && y > 0 {
+                    let ix = p.notes.len()
+                    p.notes.push(Note { start: at, len: 0, pitch: x, velocity: y, channel })
+                    held.next.push(NOBODY)
+                    if held.first[key] == NOBODY { held.first[key] = ix } else { held.next[held.last[key]] = ix }
+                    held.last[key] = ix
+                } else if held.first[key] != NOBODY {
+                    let ix = held.first[key]
+                    p.notes[ix].len = std.num.max(at - p.notes[ix].start, 1)
+                    held.first[key] = held.next[ix]
+                }
+            }
+            0xc0 => if p.program is .None { p.program = .Some(x) }
+            CONTROL_CHANGE => if x < CC_MODES { p.controls.push(Control { at, status: kind, channel, a: x, b: y }) }
+            PRESSURE | PITCH_BEND => p.controls.push(Control { at, status: kind, channel, a: x, b: y })
+            // Pressure on single keys, which a clip does not have.
+            _ => {}
+        }
+        p.end = at
+    }
+    // What is never let go sounds to the end of its track.
+    for n in mut p.notes {
+        if n.len == 0 { n.len = std.num.max(p.end - n.start, 1) }
+        p.end = std.num.max(p.end, n.start + n.len)
+    }
+    p
+}
+
+/// The parts of a file whose tracks lie in one, a part for each channel.
+priv fn by_channel(p: MidiPart, programs: [Option<u32>; 16]) -> Vec<MidiPart> {
+    let out: Vec<MidiPart> = []
+    for c in 0..16u32 {
+        let notes = [n for n in p.notes if n.channel == c]
+        let controls = [e for e in p.controls if e.channel == c]
+        if notes.is_empty() { continue }
+        out.push(MidiPart { name: if c == DRUM_CHANNEL { "Drums" } else { "Channel ${c + 1}" }, program: programs[c.to_u64()], notes, controls, end: p.end })
+    }
+    // With one instrument the track's name is its own.
+    if out.len() == 1 && p.name != "" { out[0].name = p.name.clone() }
+    out
+}
+
+/// The first program of every channel of a track that has been read without a fault.
+priv fn programs_of(mut b: Bytes) -> [Option<u32>; 16] fails { BadMidi } {
+    let out = [Option<u32>.None; 16]
+    let running: u32 = 0
+    while b.left() > 0 {
+        let _ = b.length()?
+        let first = b.next()?
+        if first >= 0xf0 {
+            running = 0
+            let kind = if first == 0xff { b.next()? } else { 0u32 }
+            let n = b.length()?
+            let _ = b.take(n)?
+            if kind == 0x2f { break }
+            continue
+        }
+        if first >= 128 { running = first }
+        let x = if first >= 128 { b.next()? } else { first }
+        let kind = running & 0xf0
+        if kind == 0xc0 { let c = (running & 15).to_u64(); if out[c] is .None { out[c] = .Some(x) } } else if kind != PRESSURE { let _ = b.next()? }
+    }
+    out
+}
+
+/// In order, of several at one time the last, and none that changes nothing.
+priv fn tidy_tempos(mut marks: Vec<TempoMark>) {
+    let ranked: Vec<(u64, u64)> = [(marks[i].at, i) for i in 0..marks.len()]
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<TempoMark> = []
+    for r in ranked {
+        let m = marks[r.1]
+        let n = out.len()
+        if n > 0 && out[n - 1].at == m.at { out[n - 1].bpm = m.bpm } else { out.push(m) }
+    }
+    let kept: Vec<TempoMark> = []
+    for m in out { if kept.is_empty() || kept[kept.len() - 1].bpm != m.bpm { kept.push(m) } }
+    marks = kept
+}
+
+/// The same for time signatures.
+priv fn tidy_meters(mut marks: Vec<MidiMeter>) {
+    let ranked: Vec<(u64, u64)> = [(marks[i].at, i) for i in 0..marks.len()]
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<MidiMeter> = []
+    for r in ranked {
+        let m = marks[r.1]
+        let n = out.len()
+        if n > 0 && out[n - 1].at == m.at { out[n - 1].signature = m.signature } else { out.push(m) }
+    }
+    let kept: Vec<MidiMeter> = []
+    for m in out { if kept.is_empty() || kept[kept.len() - 1].signature != m.signature { kept.push(m) } }
+    marks = kept
+}
+
+/// Reads a file of type 0 or 1.
+pub fn read_midi(bytes: [u8]) -> MidiSong fails { BadMidi } {
+    if bytes.len() > MAX_MIDI_FILE { fail BadMidi { why: "The MIDI file is too large" } }
+    let b = Bytes { all: bytes, at: 0, end: bytes.len() }
+    // Some are wrapped: RIFF, its length, RMID, data and that length.
+    if bytes.len() > 20 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' && bytes[8] == 'R' && bytes[9] == 'M' && bytes[10] == 'I' && bytes[11] == 'D' { b.at = 20 }
+    if b.left() < 14 || b.number(4)? != 0x4d546864 { fail BadMidi { why: "This is not a MIDI file" } }
+    let head = b.number(4)?
+    if head < 6 { fail BadMidi { why: CUT_OFF.clone() } }
+    let kind = b.number(2)?
+    let _ = b.number(2)?
+    let scale = scale_of_division(b.number(2)?)?
+    if kind > 1 { fail BadMidi { why: "A MIDI file of type $kind holds separate patterns, not a song: only types 0 and 1 can be read" } }
+    let _ = b.take(head - 6)?
+    let song = MidiSong {}
+    let chunks: u64 = 0
+    // A file may say that it has more or fewer tracks than it does, so what counts is what is there.
+    while b.left() >= 8 && chunks < MAX_CHUNKS {
+        chunks += 1
+        let id = b.number(4)?
+        let size = b.number(4)?
+        // Zeros after the last track, which some programs leave, are not one.
+        if id == 0 { break }
+        let from = b.take(size)?
+        if id != 0x4d54726b { continue }
+        let part = read_track(mut Bytes { all: bytes, at: from, end: from + size }, scale, mut song)?
+        if kind == 0 {
+            let programs = programs_of(mut Bytes { all: bytes, at: from, end: from + size })?
+            for p in move by_channel(part, programs) { song.parts.push(p) }
+        } else if !part.notes.is_empty() || !part.controls.is_empty() { song.parts.push(part) }
+    }
+    if chunks == 0 { fail BadMidi { why: "The MIDI file has no tracks" } }
+    tidy_tempos(mut song.tempos)
+    tidy_meters(mut song.meters)
+    song
+}

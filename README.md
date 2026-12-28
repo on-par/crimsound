@@ -89,7 +89,11 @@ A project is a folder with `project.json` and the WAV files it uses in `audio/`.
 2. Started from the repository, or any other folder with `projects/` in it: `projects/default` there. If it does not exist yet, the first save makes it.
 3. Otherwise the last project, if it still exists and **Open the last project** is on in the settings (Cmd+,), or else an empty one.
 
-**File** has New, New from [Template](#templates), Open, Open Recent, Save, Save As, Save Project as Template and Revert to Saved. New projects go to `~/Music/CrimSound/`, or to `projects/` when run from the repository.
+When nothing was opened, a **start page** offers a new project, a project to open, those that were open lately, and the demo song. It goes away with Escape or with the first thing you do. The transport and the Compose bar work beside it.
+
+**Open the Demo Song**, also in the **File** menu, opens a short piece with drums, bass, keys, a pad and a lead, on the built-in instruments alone. It has sections, a chord track, a group, automation and a tempo that slows down at the end. It opens as a project that has not been saved, so change what you like: opened again, it is as it was.
+
+**File** has New, New from [Template](#templates), Open, Open Recent, Open the Demo Song, Save, Save As, Save Project as Template and Revert to Saved. New projects go to `~/Music/CrimSound/`, or to `projects/` when run from the repository.
 
 - Saving replaces `project.json` in one step and keeps the one before as `project.json.bak`. If the file there is not the one you opened or saved last, CrimSound asks before it replaces it.
 - **Save As** makes a complete new project with copies of all its audio, and goes on there. A project it replaces goes to the Trash.
@@ -244,7 +248,7 @@ There can be 16 groups, and none inside another.
 
 A clip of more than 10 seconds is played from its file, read ahead of the playhead, so its length costs no memory; shorter ones are held in memory. Keep the files where they are while the project is open.
 
-Undo covers clips, notes, the mixer, racks, plugins in their slots and what is set in their windows, tempo and automation, and a whole drag is one step. The undo and redo buttons say what they would do, up to 500 steps back. It does not cover the transport or the loop. It never deletes a WAV file, and loading a project clears it.
+Undo covers clips, notes, the mixer, racks, plugins in their slots and what is set in their windows, tempo and automation, and a whole drag is one step. The undo and redo buttons say what they would do, up to 500 steps back. **Edit > Undo History...**, or a right click on either button, lists the steps by name with the present one ticked: a click goes back or forward to any of them. It does not cover the transport or the loop. It never deletes a WAV file, and loading a project clears it.
 
 ## Recording, meters and the output
 

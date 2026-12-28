@@ -119,3 +119,52 @@ test "joining forgets the plugin states of the step between, and only those" {
     work_step(mut s, 3, 101.0, "")
     assert s.history.states == ["first", "", "last", "new"]
 }
+
+test "any state can be gone to and back from, whatever lies between" {
+    let s = with_history()
+    let ids: Vec<u64> = []
+    ids.push(s.history.now_id)
+    for k in 0..5u64 {
+        s.session.bpm = 100.0 + k.to_f32()
+        s.history.label = "Step ${k + 1}"
+        commit(mut s)
+        ids.push(s.history.now_id)
+    }
+    let texts: Vec<str> = [t.clone() for t in s.history.undo]
+    texts.push(s.history.now.clone())
+    let names: Vec<str> = [x.1.clone() for x in s.history.states_known()]
+    assert names == ["", "Step 1", "Step 2", "Step 3", "Step 4", "Step 5"]
+    for from in 0..6u64 {
+        for to in 0..6u64 {
+            for goal in [from, to] {
+                let (forward, steps) = s.history.way_to(ids[goal]) ?? (false, 99)
+                turn(mut s.history, forward, steps)
+                // The state that was asked for, with all steps before it to undo and all after it to redo.
+                assert s.history.now_id == ids[goal] && s.history.now == texts[goal]
+                assert s.history.undo.len() == goal && s.history.redo.len() == 5 - goal
+                assert [x.0 for x in s.history.states_known()] == ids && [x.1.clone() for x in s.history.states_known()] == names
+            }
+        }
+    }
+}
+
+test "the list of steps ticks the present one and says which are undone" {
+    let s = with_history()
+    for bpm in [90.0f32, 91.0, 92.0] { work_step(mut s, 0, bpm, "") }
+    turn(mut s.history, false, 2)
+    let rows = s.history_rows()
+    assert [r.text.clone() for r in rows] == ["Before the first step", "Tempo", "Tempo", "Tempo"]
+    assert [r.picked for r in rows] == [false, true, false, false]
+    assert [r.note.clone() for r in rows] == ["", "", "undone", "undone"]
+    assert s.history.way_to(77).is_none()
+}
+
+test "a new step after going back takes the place of those that were undone" {
+    let s = with_history()
+    for bpm in [90.0f32, 91.0, 92.0] { work_step(mut s, 0, bpm, "") }
+    turn(mut s.history, false, 2)
+    s.session.bpm = 70.0
+    s.history.label = "Slower"
+    commit(mut s)
+    assert [x.1.clone() for x in s.history.states_known()] == ["", "Tempo", "Slower"]
+}

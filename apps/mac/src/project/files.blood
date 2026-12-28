@@ -16,6 +16,8 @@ pub struct Project {
     untitled: bool = false
     /// The mark of the `project.json` that was read or written last. 0 if there was none.
     seen: u64 = 0
+    /// Nothing has been opened yet: see `State.shows_start`.
+    start: bool = false
 }
 
 /// The scratch folder of a session: `dir` is empty without one, `lock` keeps other instances off it.
@@ -28,7 +30,7 @@ pub struct Scratch {
 }
 
 /// What goes on once the user has said what is to become of unsaved changes.
-pub enum Then { New, Template { name: str }, Open { dir: str }, Revert, Quit }
+pub enum Then { New, Demo, Template { name: str }, Open { dir: str }, Revert, Quit }
 
 pub enum Ask {
     Unsaved { then: Then }
@@ -116,6 +118,7 @@ pub fn start_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if s.project.seen == 0 && !(in_repo && named == "") { s.project = Project { dir: s.scratch.dir.clone(), untitled: s.scratch.dir != "" } }
     if s.project.dir == "" { s.project = Project {} }
     find_templates(mut s)
+    s.project.start = s.project.seen == 0
     find_recovery(mut s)
 }
 
@@ -315,6 +318,7 @@ priv fn carry_out_then(mut s: State, move then: Then) needs { Audio, std.sys.Fs,
     match then {
         .New => new_project(mut s)
         .Template { name } => start_from_template(mut s, name)
+        .Demo => open_demo(mut s)
         .Open { dir } => open_project(mut s, dir)
         .Revert => { let dir = s.project.dir.clone(); open_project(mut s, dir) }
         .Quit => s.quits = true
@@ -403,6 +407,19 @@ priv fn new_project(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     open_talk(mut s)
 }
 
+/// Opens the demo song as a project of its own that has not been saved, so nothing done to it can harm it.
+priv fn open_demo(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let text = write_project(project_of(demo_song()?))
+        let place = fresh_place(mut s)
+        let _ = load(mut s, text, place)?
+        settle_in(mut s, 0, "The demo song. It is yours to change: Save makes a project of it")
+    } catch { _ => {
+        log("error", "project.demo", "status=2 the demo song could not be read")
+        notice(mut s, "The demo song was not opened", "It could not be read.")
+    } }
+}
+
 /// Opens the project in a folder, or the one a `project.json` belongs to. If that fails, the session stays
 /// as it was, and the user learns why.
 priv fn open_project(mut s: State, path: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -424,8 +441,8 @@ priv fn open_project(mut s: State, path: str) needs { Audio, std.sys.Fs, std.sys
             log("error", "project.load", "status=io $kind $dir")
             if kind == .NotFound || kind == .NotDir {
                 forget_project(mut s, dir)
-                "There is no project here: ${home_text(s, dir)} has no project.json."
-            } else { "${home_text(s, dir)}/project.json could not be read ($kind)." }
+                "There is no project here: ${s.home_text(dir)} has no project.json."
+            } else { "${s.home_text(dir)}/project.json could not be read ($kind)." }
         }
         std.Malformed { .. } => { log("error", "project.load", "status=malformed $dir"); "Its project.json contradicts itself or is not text.$backup" }
         std.json.Bad { .. } => { log("error", "project.load", "status=json $dir"); "Its project.json is damaged.$backup" }
@@ -435,7 +452,7 @@ priv fn open_project(mut s: State, path: str) needs { Audio, std.sys.Fs, std.sys
 }
 
 /// A path as people read it, with ~ for the user's own folder.
-priv fn home_text(s: State, path: str) -> str {
+pub fn State.home_text(s: State, path: str) -> str {
     let user = if s.music == "" { "" } else { folder_of(folder_of(s.music)) }
     if user.len() > 1 && path.starts_with("$user/") { "~${path[user.len()..path.len()]}" } else { path.clone() }
 }
@@ -517,7 +534,7 @@ pub fn State.project_there(s: State) -> bool needs { std.sys.Fs } { s.project.un
 
 pub fn gone_notice(mut s: State) {
     s.after_save = .None
-    notice(mut s, "${s.project_name()} is not there any more", "Its folder was moved, renamed or deleted: ${home_text(s, s.project.dir)}. Put it back and go on. Save As would make a new project without the audio that is in it.")
+    notice(mut s, "${s.project_name()} is not there any more", "Its folder was moved, renamed or deleted: ${s.home_text(s.project.dir)}. Put it back and go on. Save As would make a new project without the audio that is in it.")
 }
 
 priv fn refuse_save(mut s: State) {
@@ -528,7 +545,7 @@ priv fn refuse_save(mut s: State) {
 priv fn save_failed(mut s: State, folder: str, detail: str, why: str) needs { std.sys.Stdio } {
     s.after_save = .None
     log("error", "project.save", "status=io $detail")
-    notice(mut s, "The project was not saved", "${home_text(s, folder)} could not be written to ($why). What was saved before is as it was. Choose File, Save As to save it elsewhere.")
+    notice(mut s, "The project was not saved", "${s.home_text(folder)} could not be written to ($why). What was saved before is as it was. Choose File, Save As to save it elsewhere.")
 }
 
 /// Asks for the place to save at.

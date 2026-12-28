@@ -7,8 +7,8 @@ namespace daw
 @derive(Copy, Eq)
 pub enum Act {
     About, Settings
-    New, Open, Save, SaveAs, SaveTemplate, Revert, Import, Vocal, Export, ExportMidi
-    Undo, Redo, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Markers, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
+    New, Open, Demo, Save, SaveAs, SaveTemplate, Revert, Import, Vocal, Export, ExportMidi
+    Undo, Redo, History, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Markers, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
     Freeze, BounceInPlace, TrackTemplate, SaveStrip
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mix, Before, Mute, Solo, Arm, Automation, Takes
     Play, Stop, Record, Rewind, Cycle, Punch, PreRoll, PostRoll, Click, CountIn, Compare, AddTempo, GlideTempo, RemoveTempo, AddSignature, RemoveSignature, AddMarker, NextMarker, LastMarker, Typing, Panic, Compose, Talk
@@ -22,11 +22,12 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 107] = [
+pub const COMMANDS: [Command; 109] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
     Command { act: .Open, id: "open", title: "Open...", menu: "File", key: "cmd+o" }
+    Command { act: .Demo, id: "demo", title: "Open the Demo Song", menu: "File" }
     Command { act: .Save, id: "save", title: "Save", menu: "File", key: "cmd+s", rule: true }
     Command { act: .SaveAs, id: "save-as", title: "Save As...", menu: "File", key: "cmd+shift+s" }
     Command { act: .SaveTemplate, id: "save-template", title: "Save Project as Template...", menu: "File" }
@@ -37,6 +38,7 @@ pub const COMMANDS: [Command; 107] = [
     Command { act: .ExportMidi, id: "export-midi", title: "Export MIDI...", menu: "File" }
     Command { act: .Undo, id: "undo", title: "Undo", menu: "Edit", key: "cmd+z" }
     Command { act: .Redo, id: "redo", title: "Redo", menu: "Edit", key: "cmd+shift+z" }
+    Command { act: .History, id: "undo-history", title: "Undo History...", menu: "Edit" }
     Command { act: .Cut, id: "cut", title: "Cut", menu: "Edit", key: "cmd+x", rule: true }
     Command { act: .Copy, id: "copy", title: "Copy", menu: "Edit", key: "cmd+c" }
     Command { act: .Paste, id: "paste", title: "Paste", menu: "Edit", key: "cmd+v" }
@@ -278,11 +280,12 @@ priv fn State.edits_notes(s: State) -> bool { s.roll.open && s.roll_clip().is_so
 pub fn State.applies(s: State, act: Act) -> bool {
     let recording = s.engine.recording != 0
     match act {
-        .New | .Open | .SaveAs | .Save | .SaveTemplate | .TrackTemplate | .SaveStrip | .Import | .Vocal | .Export => !recording
+        .New | .Open | .Demo | .SaveAs | .Save | .SaveTemplate | .TrackTemplate | .SaveStrip | .Import | .Vocal | .Export => !recording
         .ExportMidi => !recording && !s.session.midi_clips.is_empty()
         .Revert => !recording && !s.project.untitled && s.project.seen != 0
         .Undo => !recording && (!s.history.undo.is_empty() || s.history.open.is_some())
         .Redo => !recording && !s.history.redo.is_empty()
+        .History => !recording && !(s.history.undo.is_empty() && s.history.redo.is_empty() && s.history.open.is_none())
         .Cut | .Copy | .Duplicate => s.arrange.selected.is_some()
         .Paste => !s.arrange.board.audio.is_empty() || !s.arrange.board.midi.is_empty()
         .Loop => s.arrange.selected is .Some(.Midi { .. })
@@ -339,6 +342,9 @@ pub fn State.ticked(s: State, act: Act) -> bool {
     }
 }
 
+/// About where the button for Undo is.
+priv const HISTORY_X: f32 = 400.0
+
 /// What a command asks `update` for.
 pub fn State.message_for(s: State, act: Act) -> Msg {
     let track = s.selected_track
@@ -346,8 +352,8 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
     let bars = s.places.bars ?? (0, 0)
     match act {
         .About => .ShowAbout, .Settings => .Settings(.ToggleSettings)
-        .New => .Project(.NewProject), .Open => .Project(.OpenProject { dir: "" }), .Save => .Project(.Save), .SaveAs => .Project(.SaveAs), .SaveTemplate => .Templates(.AskName { kind: .Project, bus: 0 }), .Revert => .Project(.Load), .Import => .Tracks(.Import), .Vocal => .Tracks(.Vocal), .Export => .Export(.OpenExport), .ExportMidi => .Export(.OpenMidi)
-        .Undo => .Undo, .Redo => .Redo, .Cut => .Arrange(.CutClips), .Copy => .Arrange(.CopyClips), .Paste => .Arrange(.PasteClips), .Duplicate => .Arrange(.DuplicateClip), .Split => .Arrange(.SplitClip), .Loop => .Arrange(.LoopClip), .Warp => .Arrange(.ToggleWarp), .Markers => .Arrange(.ToggleMarkers), .PitchUp => .Arrange(.StepPitch { by: 1 }), .PitchDown => .Arrange(.StepPitch { by: -1 }), .Delete => .Delete
+        .New => .Project(.NewProject), .Open => .Project(.OpenProject { dir: "" }), .Demo => .Project(.OpenDemo), .Save => .Project(.Save), .SaveAs => .Project(.SaveAs), .SaveTemplate => .Templates(.AskName { kind: .Project, bus: 0 }), .Revert => .Project(.Load), .Import => .Tracks(.Import), .Vocal => .Tracks(.Vocal), .Export => .Export(.OpenExport), .ExportMidi => .Export(.OpenMidi)
+        .Undo => .Undo, .Redo => .Redo, .History => .Menu(.OpenMenu { kind: .History, at: ui.Rect.new(HISTORY_X, TOP_H, 0.0, 0.0) }), .Cut => .Arrange(.CutClips), .Copy => .Arrange(.CopyClips), .Paste => .Arrange(.PasteClips), .Duplicate => .Arrange(.DuplicateClip), .Split => .Arrange(.SplitClip), .Loop => .Arrange(.LoopClip), .Warp => .Arrange(.ToggleWarp), .Markers => .Arrange(.ToggleMarkers), .PitchUp => .Arrange(.StepPitch { by: 1 }), .PitchDown => .Arrange(.StepPitch { by: -1 }), .Delete => .Delete
         .RenameClip => .Arrange(.BeginClipName), .MuteClip => .Arrange(.MuteClips), .Reverse => .Arrange(.Reverse), .Normalize => .Arrange(.Normalize { db: -1.0, loudness: false }), .StripSilence => .Arrange(.ShowSilence { open: !s.arrange.silence.open }), .Consolidate => .Arrange(.Consolidate)
         .SelectAll => .SelectAllNotes, .Quantize => if s.edits_notes() { .Roll(.Quantize) } else { .Arrange(.QuantizeAudio { grid: 0 }) }, .MuteNotes => .Roll(.MuteNotes)
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)

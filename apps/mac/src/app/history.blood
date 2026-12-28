@@ -137,24 +137,82 @@ pub fn settle(mut s: State) {
 }
 
 /// Goes one step back, or with `forward` one ahead again.
-pub fn step(mut s: State, forward: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+pub fn step(mut s: State, forward: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } { if stand_still(mut s) { go(mut s, forward, 1) } }
+
+/// Goes back or ahead to the state with this number, over any number of steps at once.
+pub fn step_to(mut s: State, id: u64) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !stand_still(mut s) { return }
+    let .Some((forward, steps)) = s.history.way_to(id) else {
+        s.message = "That step is not there any more"
+        return
+    }
+    if steps > 0 { go(mut s, forward, steps) }
+}
+
+/// Ends whatever goes on, so that all that was done is a step. False if a recording is in the way.
+priv fn stand_still(mut s: State) -> bool needs { Audio, std.sys.Stdio } {
     if s.engine.recording != 0 {
         s.message = "Stop recording first"
-        return
+        return false
     }
     flush_inserts(mut s)
     release(mut s)
     finish_passes(mut s)
     s.drag = .Nothing
     commit(mut s)
+    true
+}
+
+/// Which way the state with this number lies, and how many steps away.
+pub fn History.way_to(h: History, id: u64) -> Option<(bool, u64)> {
+    if id == h.now_id { return .Some((false, 0)) }
+    for i in 0..h.undo_ids.len() { if h.undo_ids[i] == id { return .Some((false, h.undo_ids.len() - i)) } }
+    for i in 0..h.redo_ids.len() { if h.redo_ids[i] == id { return .Some((true, h.redo_ids.len() - i)) } }
+    .None
+}
+
+/// Every state there is, from the first on: its number, and the step that led to it. The first has no step.
+pub fn History.states_known(h: History) -> Vec<(u64, str)> {
+    let ids = h.undo_ids.clone()
+    ids.push(h.now_id)
+    let names: Vec<str> = [""]
+    for n in h.undo_names { names.push(n.clone()) }
+    for k in 0..h.redo_ids.len() {
+        ids.push(h.redo_ids[h.redo_ids.len() - 1 - k])
+        names.push(h.redo_names[h.redo_names.len() - 1 - k].clone())
+    }
+    [(ids[i], names[i].clone()) for i in 0..ids.len()]
+}
+
+/// Makes the state `steps` away the present one. Those between go over to the other side.
+pub fn turn(mut h: History, forward: bool, steps: u64) {
+    for _ in 0..steps {
+        if forward {
+            let text = last_of(mut h.redo) ?? return
+            h.undo.push(std.mem.replace(mut h.now, text))
+            h.undo_names.push(last_of(mut h.redo_names) ?? "")
+            h.undo_ids.push(h.now_id)
+            h.now_id = last_of(mut h.redo_ids) ?? 0
+        } else {
+            let text = last_of(mut h.undo) ?? return
+            h.redo.push(std.mem.replace(mut h.now, text))
+            h.redo_names.push(last_of(mut h.undo_names) ?? "")
+            h.redo_ids.push(h.now_id)
+            h.now_id = last_of(mut h.undo_ids) ?? 0
+        }
+    }
+}
+
+priv fn go(mut s: State, forward: bool, steps: u64) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let what = if forward { "redo" } else { "undo" }
-    let .Some(text) = (if forward { last_of(mut s.history.redo) } else { last_of(mut s.history.undo) }) else {
+    let there = if forward { s.history.redo.len() } else { s.history.undo.len() }
+    if there < steps {
         s.message = "Nothing to $what"
         return
     }
-    let name = (if forward { last_of(mut s.history.redo_names) } else { last_of(mut s.history.undo_names) }) ?? ""
-    let title = name.clone()
-    let id = (if forward { last_of(mut s.history.redo_ids) } else { last_of(mut s.history.undo_ids) }) ?? 0
+    let place = there - steps
+    let text = if forward { s.history.redo[place].clone() } else { s.history.undo[place].clone() }
+    let title = if forward { s.history.redo_names[place].clone() } else { s.history.undo_names[place].clone() }
     let was = parts_of(s)
     // Those that go need their latest settings when they come back.
     keep_leaving(mut s, text)
@@ -162,28 +220,41 @@ pub fn step(mut s: State, forward: bool) needs { Audio, std.sys.Fs, std.sys.Stdi
         restore(mut s, text)?
     } catch {
         std.json.Bad { .. } => {
+            if forward {
+                let _ = s.history.redo.remove(place) ?? ""
+                let _ = s.history.redo_names.remove(place) ?? ""
+                let _ = s.history.redo_ids.remove(place) ?? 0
+            } else {
+                let _ = s.history.undo.remove(place) ?? ""
+                let _ = s.history.undo_names.remove(place) ?? ""
+                let _ = s.history.undo_ids.remove(place) ?? 0
+            }
             log("error", "history.$what", "status=json a step could not be read and was dropped")
             s.message = "Could not $what"
             return
         }
     }
-    let old = std.mem.take(mut s.history.now)
-    if forward {
-        s.history.undo.push(old)
-        s.history.undo_names.push(name)
-        s.history.undo_ids.push(s.history.now_id)
-    } else {
-        s.history.redo.push(old)
-        s.history.redo_names.push(name)
-        s.history.redo_ids.push(s.history.now_id)
-    }
-    s.history.now_id = id
+    turn(mut s.history, forward, steps)
     s.history.label = ""
     if moved { sync_engine(s) } else { sync_changes(s, was) }
     let left = leave_write(mut s)
     // Not `text`: what could not be brought back is not there.
     rebase(mut s)
-    s.message = "${if forward { "Redone" } else { "Undone" }}${if title == "" { "" } else { ": $title" }}${if left { ". Write is now Read" } else { "" }}"
+    let how = if steps > 1 { " $steps steps" } else if title == "" { "" } else { ": $title" }
+    s.message = "${if forward { "Redone" } else { "Undone" }}$how${if left { ". Write is now Read" } else { "" }}"
+}
+
+/// The steps for a list, the present one ticked and those undone marked so.
+pub fn State.history_rows(s: State) -> Vec<MenuRow> {
+    let undone = false
+    let rows: Vec<MenuRow> = []
+    for (id, name) in s.history.states_known() {
+        let now = id == s.history.now_id
+        let text = if rows.is_empty() { "Before the first step" } else if name == "" { "Change" } else { name.clone() }
+        rows.push(MenuRow { text, picked: now, msg: .UndoTo { id }, note: if undone { "undone" } else { "" } })
+        undone = undone || now
+    }
+    rows
 }
 
 priv fn last_of<T>(mut steps: Vec<T>) -> Option<T> { try { .Some(steps.pop()?) } catch { std.NotFound {} => .None } }

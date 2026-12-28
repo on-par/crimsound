@@ -74,6 +74,7 @@ struct Plugin {
     bool instrument;
     bool offline;           // changes only while nothing renders
     _Atomic uint32_t gate;
+    _Atomic(void *) inside; // the thread that has it render
     uint64_t born;          // follows only automation newer than this
     // Audio thread only.
     float wet;              // 0 dry, 1 processed
@@ -106,6 +107,7 @@ void plugin_init(Plugin *p, const PluginKind *kind, const char *id, bool instrum
 
 const PluginParam *plugin_param(const Plugin *p, uint32_t id); // any thread; NULL if it has no such parameter
 bool plugin_push_edit(Plugin *p, uint32_t id, double value);   // any thread, never waits
+bool plugin_next_report(Plugin *p, PluginEdit *out);           // main thread: what it did by itself
 bool plugin_next_edit(Plugin *p, PluginEdit *out);             // audio thread
 // Audio thread: the lanes that may drive the plugin, or NULL. Not all of them do.
 const Autos *plugin_lanes(const Plugin *p, const PluginTime *now);
@@ -120,21 +122,30 @@ uint64_t plugin_now_ms(void);
 
 void plugin_log(const char *level, const char *op, OSStatus status, const char *id, NSString *detail);
 
-typedef struct {
-    NSString *id, *name, *maker, *kind, *role;
-} PluginEntry;
+// `place` is where it is: a VST3 bundle's path, or an Audio Unit's id. `stamp` changes with its version.
+@interface PluginEntry : NSObject
+@property NSString *id, *name, *maker, *kind, *role, *place, *stamp;
+@end
 
-typedef void (^PluginFound)(PluginEntry entry);
+typedef void (^PluginFound)(PluginEntry *entry);
 
 // Ids are `au:<type>:<subtype>:<manufacturer>` in hex and `vst3:<class id>` in hex.
 uint32_t au_scan(PluginFound found);   // returns how many Audio Units of any type are installed
 bool au_plays(const char *id, bool instrument); // whether it can be one, or an effect
 void au_create(const char *id, PluginCreated created);
-uint32_t vst3_scan(PluginFound found); // returns how many bundles were loaded
+uint32_t vst3_scan(PluginFound found); // finds bundles without loading them, so they have no ids yet. Returns how many
+bool vst3_bring(NSString *path, PluginFound found); // loads a bundle, once. False if that fails
 bool vst3_plays(const char *id, bool instrument); // true too if it is not installed
 void vst3_create(const char *id, bool instrument, PluginCreated created);
 void vst3_poll(void);  // what plugins asked for on some thread
 void vst3_unload(void);
+
+// plugin_note.m. Main thread, around loading a plugin, with NULL afterwards.
+void plugin_loading(const char *id);
+void plugin_note_close(void);
+const char *plugins_inside(void *thread); // whose plugin this thread is in now, or NULL. For the handler of a crash
+
+void plugin_checks_stop(void); // plugin_check.m
 
 int32_t plugin_window_open(Plugin *p, NSString *title);
 void plugin_window_close(Plugin *p);

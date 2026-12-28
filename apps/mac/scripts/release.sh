@@ -12,7 +12,7 @@ Usage: apps/mac/scripts/release.sh [--version X.Y.Z] [--build N] [--check]
   --version  CFBundleShortVersionString of the app. Without it: the one in apps/mac/scripts/Info.plist
   --build    CFBundleVersion. Without it: the number of commits up to HEAD
   --check    only looks whether the certificate and the notary's credentials are there
-SKIP_BUILD=1 takes build/crimsound and build/crimsound-mcp as they are.
+SKIP_BUILD=1 takes build/crimsound, build/crimsound-mcp and build/crimsound-plugin-check as they are.
 TEXT
 }
 

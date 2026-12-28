@@ -109,13 +109,14 @@ static void add_classes(IPluginFactory *factory, NSString *fallback_maker, Plugi
         memcpy(classes[class_count++].cid, c.cid, sizeof(TUID));
         NSMutableString *id = [NSMutableString stringWithString:@"vst3:"];
         for (size_t b = 0; b < sizeof(TUID); b++) [id appendFormat:@"%02x", (uint8_t)c.cid[b]];
-        found((PluginEntry){
-            .id = id,
-            .name = text_of(c.name, sizeof c.name),
-            .maker = c.vendor[0] ? text_of(c.vendor, sizeof c.vendor) : fallback_maker,
-            .kind = kinds.length ? [@"VST3 " stringByAppendingString:[kinds stringByReplacingOccurrencesOfString:@"|" withString:@" "]] : @"VST3 effect",
-            .role = instrument && effect ? @"both" : instrument ? @"instrument" : @"effect",
-        });
+        if (!found) continue;
+        PluginEntry *e = [PluginEntry new];
+        e.id = id;
+        e.name = text_of(c.name, sizeof c.name);
+        e.maker = c.vendor[0] ? text_of(c.vendor, sizeof c.vendor) : fallback_maker;
+        e.kind = kinds.length ? [@"VST3 " stringByAppendingString:[kinds stringByReplacingOccurrencesOfString:@"|" withString:@" "]] : @"VST3 effect";
+        e.role = instrument && effect ? @"both" : instrument ? @"instrument" : @"effect";
+        found(e);
     }
     let_go(second);
 }
@@ -153,11 +154,30 @@ static bool load_bundle(NSURL *url, PluginFound found) {
     return true;
 }
 
+bool vst3_bring(NSString *path, PluginFound found) {
+    static NSMutableSet<NSString *> *tried;
+    if (!modules) {
+        modules = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+        factories = CFArrayCreateMutable(NULL, 0, NULL);
+        vst3_warm_pool();
+        tried = [NSMutableSet set];
+    }
+    if ([tried containsObject:path]) return false;
+    [tried addObject:path];
+    return load_bundle([NSURL fileURLWithPath:path], found);
+}
+
+// A bundle is another one once its version or its program is.
+static NSString *stamp_of(NSURL *url) {
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:[url URLByAppendingPathComponent:@"Contents/Info.plist"] error:NULL];
+    NSString *program = [info[@"CFBundleExecutable"] isKindOfClass:NSString.class] ? info[@"CFBundleExecutable"] : @"";
+    NSString *path = [[url URLByAppendingPathComponent:@"Contents/MacOS"] URLByAppendingPathComponent:program].path;
+    NSDate *when = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL].fileModificationDate;
+    return [NSString stringWithFormat:@"%@ %.0f", info[@"CFBundleVersion"] ?: @"", when.timeIntervalSince1970];
+}
+
 uint32_t vst3_scan(PluginFound found) {
-    modules = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-    factories = CFArrayCreateMutable(NULL, 0, NULL);
-    vst3_warm_pool();
-    uint32_t loaded = 0;
+    uint32_t count = 0;
     NSArray<NSString *> *roots = @[[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Audio/Plug-Ins/VST3"], @"/Library/Audio/Plug-Ins/VST3"];
     for (NSString *root in roots) {
         BOOL folder = NO;
@@ -175,10 +195,18 @@ uint32_t vst3_scan(PluginFound found) {
         for (NSURL *url in each) {
             if ([url.pathExtension caseInsensitiveCompare:@"vst3"] != NSOrderedSame) continue;
             [each skipDescendants];
-            loaded += load_bundle(url, found);
+            PluginEntry *e = [PluginEntry new];
+            e.id = e.maker = @"";
+            e.name = url.lastPathComponent.stringByDeletingPathExtension;
+            e.kind = @"VST3";
+            e.role = @"both";
+            e.place = url.path;
+            e.stamp = stamp_of(url);
+            found(e);
+            count++;
         }
     }
-    return loaded;
+    return count;
 }
 
 void vst3_unload(void) {

@@ -63,13 +63,16 @@ uint32_t au_scan(PluginFound found) {
         NSString *full = component_name(c); // "Maker: Name" by convention
         NSRange split = [full rangeOfString:@": "];
         bool has_maker = split.location != NSNotFound;
-        found((PluginEntry){
-            .id = [NSString stringWithFormat:@"au:%08x:%08x:%08x", d.componentType, d.componentSubType, d.componentManufacturer],
-            .name = has_maker ? [full substringFromIndex:NSMaxRange(split)] : full,
-            .maker = has_maker ? [full substringToIndex:split.location] : @"Other",
-            .kind = [NSString stringWithFormat:@"%@ %@", au_format(d.componentFlags), instrument ? @"instrument" : music ? @"music effect" : @"effect"],
-            .role = instrument ? @"instrument" : @"effect",
-        });
+        UInt32 version = 0;
+        AudioComponentGetVersion(c, &version);
+        PluginEntry *e = [PluginEntry new];
+        e.id = e.place = [NSString stringWithFormat:@"au:%08x:%08x:%08x", d.componentType, d.componentSubType, d.componentManufacturer];
+        e.name = has_maker ? [full substringFromIndex:NSMaxRange(split)] : full;
+        e.maker = has_maker ? [full substringToIndex:split.location] : @"Other";
+        e.kind = [NSString stringWithFormat:@"%@ %@", au_format(d.componentFlags), instrument ? @"instrument" : music ? @"music effect" : @"effect"];
+        e.role = instrument ? @"instrument" : @"effect";
+        e.stamp = [NSString stringWithFormat:@"%x", version];
+        found(e);
     }
     return count;
 }

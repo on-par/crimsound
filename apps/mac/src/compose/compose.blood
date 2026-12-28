@@ -72,6 +72,8 @@ pub struct Compose {
     /// Where the request in flight has written first, in ticks, and what is told of the last one that is done.
     wrote_from: Option<u64> = .None
     finished: Option<Finished> = .None
+    /// The rough mix that runs, or what the last one came to.
+    mixing: Mixing = Mixing {}
     /// `History.last_id` as it was seen last: it only goes down when another song is opened.
     seen_id: u64 = 0
 }
@@ -83,6 +85,8 @@ pub fn State.asks(s: State) -> bool { s.compose.asked != "" }
 /// Runs after every message. What has arrived is only acted on with a tick, so never within another message.
 pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     keep_quiet(mut s, ticked)
+    serve_mixing(mut s)
+    watch_before(mut s)
     // Its tools would go on in a song that nobody asked about.
     if drop_old_versions(mut s) && s.asks() && (s.compose.tools.token != "" || s.compose.job == .Song) { drop_request(mut s) }
     if s.compose.foot != s.foot() { s.compose.foot = s.foot(); lay_out(mut s) }
@@ -109,6 +113,8 @@ pub fn cancel_compose(mut s: State) needs { Audio } {
 priv fn drop_request(mut s: State) needs { Audio } {
     if s.compose.job == .Song { stop_song(mut s); return }
     Audio.ask_cancel(ASK_SLOT)
+    // What it has done is taken back once the engine has stopped.
+    if s.mixes_for_request() { s.compose.mixing.req = ""; cancel_export(mut s) }
     // The words come back, to be changed and sent again.
     if s.asked_here() { s.compose.text = s.compose.asked.clone() }
     s.compose.asked = ""
@@ -152,6 +158,14 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     s.compose.writing_lyrics = here && s.compose.lyrics
     if heeds_song(mut s, words) { if here { s.compose.text = "" }; return }
     let acts = read_acts(said)
+    // Whoever can listen decides better what to do about the mix, and may know what an unknown name means.
+    let p = s.composer()
+    if p.wire != .Offline { for a in acts { if a.mixes() && (s.uses_tools(p) || (!(a is .MixAll { .. }) && !s.knows_strip(a))) { acts = []; break } } }
+    if acts.len() == 1 && acts[0] is .MixAll { groups, anew, master } {
+        if here { s.compose.text = "" }
+        if mix_asked(mut s, said, groups, anew, master) is .Some(why) { fail_request(mut s, why); if here && s.compose.text == "" { s.compose.text = said.clone() } }
+        return
+    }
     if !acts.is_empty() {
         if here { s.compose.text = "" }
         let before = s.history.now_id
@@ -163,7 +177,6 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
         return
     }
     s.compose.spoken = spoken
-    let p = s.composer()
     s.compose.bar = s.bar_here()
     if s.compose.writing_song {
         if p.wire == .Offline { fail_request(mut s, "Choose a Compose provider for songwriting, or press Edit… to write by hand."); return }
@@ -399,8 +412,13 @@ priv fn State.track_said(s: State, name: str) -> Option<u64> {
     .None
 }
 
+/// Whether what an act about the mix names is there.
+priv fn State.knows_strip(s: State, act: PhraseAct) -> bool {
+    match act { .Nudge { track, .. } | .Wash { track, .. } | .Place { track, .. } | .Apart { track } => !tracks_meant(s.session, track).is_empty(), _ => true }
+}
+
 /// How an act is done: by a remote control's command, which has its rules, or by a message where there is no command.
-pub enum ActWay { Command { command: RemoteCommand }, Send { msg: Msg }, Nothing, Cannot { why: str } }
+pub enum ActWay { Command { command: RemoteCommand }, Send { msg: Msg }, Edit { next: Session, name: str }, Nothing, Cannot { why: str } }
 
 pub fn State.way_of(s: State, act: PhraseAct) -> ActWay {
     let last = MAX_BARS / 2
@@ -421,6 +439,12 @@ pub fn State.way_of(s: State, act: PhraseAct) -> ActWay {
             let .Some(i) = s.track_said(track) else { return .Cannot { why: "There is no track called \"$track\"." } }
             .Command { command: .Solo { track: s.session.tracks[i].uid, on } }
         }
+        .MixAll { .. } => .Cannot { why: "Ask for the mix alone: it takes a moment." }
+        _ => {
+            let next = s.session.clone()
+            try { let _ = mix_by_words(mut next, act)? } catch { NoMix { why } => return .Cannot { why } }
+            .Edit { next, name: "Mix" }
+        }
     }
 }
 
@@ -433,6 +457,7 @@ priv fn do_acts(mut s: State, acts: Vec<PhraseAct>, name: str) -> (str, str) nee
             .Nothing => ""
             .Cannot { why } => why.clone()
             .Send { msg } => { update(mut s, msg.clone()); "" }
+            .Edit { next, name: what } => if carry_out(mut s, s.compose.work, if name == "" { what } else { name }, .Session { next: next.clone(), name: what.clone(), said: "" }).is_some() { "Nothing can be mixed while CrimSound records, asks something or exports." } else { "" }
             .Command { command } => match carry_out(mut s, s.compose.work, name, .Control { command }) {
                 .None => ""
                 .Some(refusal) => match refusal { .Recording => "Stop recording first.", .Busy => "Not while CrimSound asks something or exports.", _ => "That could not be done." }

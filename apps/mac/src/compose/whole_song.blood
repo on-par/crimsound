@@ -90,7 +90,7 @@ priv fn write_song(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if song.from + o.bars() > MAX_BARS / 2 { fail_request(mut s, "There is no room for it behind what is there."); return }
     if s.composer().wire == .Offline { fail_request(mut s, "Choose a Compose provider for a whole song."); return }
     begin_writing(mut s)
-    if carry_out(mut s, s.compose.work, "", .Song { song: song.with_step(0, STEP_DONE), plan: tracks_plan(song, s.session) }) is .Some(why) { rest_song(mut s, "The song cannot be written now: ${why.format()}."); return }
+    if song_step(mut s, .Song { song: song.with_step(0, STEP_DONE), plan: tracks_plan(song, s.session) }) is .Some(why) { rest_song(mut s, "The song cannot be written now: $why"); return }
     s.compose.whole.outline = .None
     write_on(mut s)
 }
@@ -115,12 +115,19 @@ priv fn begin_writing(mut s: State) {
     s.compose.whole.run = SongRun { most_requests: s.settings.compose_song_requests, most_ms: s.settings.compose_song_minutes * 60_000, since_ms: s.engine.now_ms }
 }
 
+/// Carries out a step, or says why not, as a sentence.
+priv fn song_step(mut s: State, wish: Wish) -> Option<str> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.lock_refuses(wish) is .Some(why) { return .Some(why) }
+    if carry_out(mut s, s.compose.work, "", wish) is .Some(why) { return .Some("${why.format()}.") }
+    .None
+}
+
 /// Does what needs no provider, and asks for the next step.
 priv fn write_on(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     match s.compose.whole.run.next(s.session, s.engine.now_ms) {
         .Finished => finish_song(mut s)
         .Rest { why } => rest_song(mut s, why)
-        .Write { song, plan } => if carry_out(mut s, s.compose.work, "", .Song { song: song.clone(), plan: plan.clone() }) is .Some(why) { rest_song(mut s, "The song cannot be written on now: ${why.format()}.") } else { write_on(mut s) }
+        .Write { song, plan } => if song_step(mut s, .Song { song: song.clone(), plan: plan.clone() }) is .Some(why) { rest_song(mut s, "The song cannot be written on now: $why") } else { write_on(mut s) }
         .Ask { request } => {
             s.compose.again = s.compose.whole.run.again
             s.compose.whole.step = if s.session.song is .Some(w) { w.next() ?? 0 } else { 0 }
@@ -145,7 +152,7 @@ priv fn song_came(mut s: State, answer: str, failed: str) needs { Audio, std.sys
     let how = match came { .Write { .. } => "written", .Again => "again", .Skip { .. } => "skipped", .Rest { .. } => "rests" }
     log(if how == "written" { "info" } else { "warn" }, "compose.song", "provider=${p.id} step=${s.compose.whole.step} seconds=$seconds $how")
     match came {
-        .Write { song, plan } => if carry_out(mut s, s.compose.work, "", .Song { song: song.clone(), plan: plan.clone() }) is .Some(why) { rest_song(mut s, "The song cannot be written on now: ${why.format()}."); return }
+        .Write { song, plan } => if song_step(mut s, .Song { song: song.clone(), plan: plan.clone() }) is .Some(why) { rest_song(mut s, "The song cannot be written on now: $why"); return }
         .Skip { song } => { let _ = carry_out(mut s, s.compose.work, "", .Song { song: song.clone(), plan: Plan {} }) }
         .Rest { song, why } => { let _ = carry_out(mut s, s.compose.work, "", .Song { song: song.clone(), plan: Plan {} }); rest_song(mut s, why); return }
         .Again => {}
@@ -198,7 +205,7 @@ priv fn take_back(mut s: State, ix: u64) needs { Audio, std.sys.Fs, std.sys.Stdi
     let .Some(w) = s.session.song.clone() else { fail_request(mut s, SONG_GONE); return }
     let before = s.history.now_id
     let (song, plan) = without_section(w, ix)
-    if carry_out(mut s, s.compose.work, "", .Song { song, plan }) is .Some(why) { fail_request(mut s, "Not now: ${why.format()}."); return }
+    if song_step(mut s, .Song { song, plan }) is .Some(why) { fail_request(mut s, "Not now: $why"); return }
     s.compose.reply = "\"${w.outline.sections[ix].name}\" is taken back. Go On writes it anew."
     if s.asked_here() { s.compose.text = "" }
     end_exchange(mut s, .Done, before, "${w.outline.sections[ix].name} taken back")

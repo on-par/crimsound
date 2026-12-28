@@ -31,6 +31,8 @@ pub fn draw_compose(s: State, mut v: ui.View<Msg>) {
         if c.whole.outline.is_some() || s.session.song.is_some() { chip(mut v, "outline", "Outline", s.shows_song(), if c.whole.outline.is_some() { AMBER } else { LIT }, 56.0, .Compose(.ShowSong { on: !s.shows_song() })) }
         if !c.log.is_empty() { chip(mut v, "log", "Log", c.shows_log, LIT, 36.0, .Compose(.ShowLog { on: !c.shows_log })) }
         if !c.turns.is_empty() && !s.asks() { chip(mut v, "new", "New", false, LIT, 40.0, .Compose(.Forget)) }
+        chip(mut v, "brief", "Brief", s.session.brief.trim() != "" || !s.session.rules.is_empty(), GREEN, 42.0, .Compose(.OpenPage))
+        tip(mut v, "What this song is, and rules for it. Goes with every request")
         chip(mut v, "with", s.composer().name, false, LIT, 104.0, .Compose(.OpenPage))
         tip(mut v, "Who composes. Click to choose")
         if s.offered() is .Some(p) { chip(mut v, "offer", "Use ${p.name}", true, AMBER, 116.0, .Compose(.Choose { provider: p.id.clone() })) }
@@ -70,7 +72,7 @@ priv const LOG_LINE_H: f32 = 15.0
 pub fn State.log_height(s: State) -> f32 {
     if s.shows_song() { return s.song_height() }
     if s.shows_talk() { return std.f32.floor(std.f32.clamp(s.window_h * 0.24, LOG_LEAST, LOG_MOST)) + 1.0 }
-    if s.question().is_some() { QUESTION_H + 1.0 } else { 0.0 }
+    if s.question().is_some() || s.compose.offer != "" { QUESTION_H + 1.0 } else { 0.0 }
 }
 
 priv fn State.shows_talk(s: State) -> bool { s.compose.shows_log && !s.compose.log.is_empty() }
@@ -78,6 +80,7 @@ priv fn State.shows_talk(s: State) -> bool { s.compose.shows_log && !s.compose.l
 pub fn draw_compose_log(s: State, mut v: ui.View<Msg>) {
     if s.shows_song() { draw_song(s, mut v); return }
     if s.shows_talk() { draw_talk(s, mut v); return }
+    if s.compose.offer != "" && s.question().is_none() { draw_offer(s, mut v); return }
     let .Some(i) = s.question() else { return }
     let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), pad: ui.Insets.xy(12.0, 0.0) })
     v.row("compose_question", ui.Box { h: .Fixed { pt: QUESTION_H }, gap: 8.0, align: .Center, style: st }) { mut v =>
@@ -90,7 +93,24 @@ pub fn draw_compose_log(s: State, mut v: ui.View<Msg>) {
 priv fn draw_talk(s: State, mut v: ui.View<Msg>) {
     let list = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), pad: ui.Insets.xy(12.0, 6.0) })
     v.scroll("compose_log", ui.Box { h: .Fixed { pt: s.log_height() - 1.0 }, gap: 8.0, style: list }) { mut v =>
+        if s.compose.offer != "" { draw_offer(s, mut v) }
+        if !s.asks() {
+            v.row("all", ui.Box { h: .Fixed { pt: 20.0 } }) { mut v =>
+                chip(mut v, "clear", "Clear", false, LIT, 44.0, .Compose(.ClearTalk))
+                tip(mut v, "Forget this conversation, in the project's folder too. The brief stays")
+            }
+        }
         for k in 0..s.compose.log.len() { draw_exchange(s, s.compose.log.len() - 1 - k, mut v) }
+    }
+}
+
+/// A line that the last request suggests for the brief.
+priv fn draw_offer(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row("compose_offer", ui.Box { h: .Fixed { pt: QUESTION_H }, gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.text_box("line", "${if s.compose.for_rules { "Keep as a rule for this song" } else { "Keep as this song's brief" }}: ${s.compose.offer}", .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        chip(mut v, "keep", "Keep", true, GREEN, 44.0, .Compose(.TakeOffer))
+        chip(mut v, "not", "No", false, LIT, 32.0, .Compose(.DropOffer))
     }
 }
 
@@ -104,14 +124,21 @@ priv fn draw_exchange(s: State, i: u64, mut v: ui.View<Msg>) {
     }
     let small = if e.changed == "" { "" } else { "Changed: ${e.changed}" }
     let heights = [log_lines("$who: ${e.said}", wide), log_lines(answer, wide), if small == "" { 0.0 } else { log_lines(small, wide) }]
-    let chips = !e.options.is_empty()
+    let chips = !e.options.is_empty() || !e.places.is_empty() || s.can_take_back(e)
     let h = heights[0] + heights[1] + heights[2] + if chips { 22.0 } else { 0.0 } + if e.fresh { 16.0 } else { 0.0 }
     v.col_ix(i, ui.Box { h: .Fixed { pt: h } }) { mut v =>
         if e.fresh { caption(mut v, "fresh", "A NEW CONVERSATION"); v.spacer("under", .Fill, .Fixed { pt: 3.0 }) }
         v.text_box("said", "$who: ${e.said}", .Fill, .Fixed { pt: heights[0] }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
         v.text_box("answer", answer, .Fill, .Fixed { pt: heights[1] }, v.style(ink(11.0, ui.FACE_REGULAR, color, .Left)))
         if small != "" { v.text_box("changed", small, .Fill, .Fixed { pt: heights[2] }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left))) }
-        if chips { v.row("pick", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v => draw_versions(s, i, mut v) } }
+        if chips { v.row("pick", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+            if !e.places.is_empty() {
+                chip(mut v, "show", "Show", false, LIT, 44.0, .Compose(.ShowChange { req: e.req.clone() }))
+                tip(mut v, "Select what this changed")
+            }
+            if s.can_take_back(e) { chip(mut v, "undo", "Undo This", false, LIT, 70.0, .Compose(.UndoChange { req: e.req.clone() })) }
+            draw_versions(s, i, mut v)
+        } }
     }
 }
 

@@ -4,14 +4,15 @@ namespace daw
 /// The most that is said of the notes there are, in bytes, so that a long song does not fill a model's memory.
 priv const NOTES_ROOM: u64 = 24_000
 priv const TRACK_ROOM: u64 = 5_000
-/// How many turns are remembered.
-pub const MAX_TURNS: u64 = 6
+/// How many turns are sent in full at most. `fold_turns` keeps a line of those before.
+pub const MAX_TURNS: u64 = 12
 /// The longest request, in bytes. Twenty minutes of talking are about as long, and what is longer is refused, not cut.
 pub const MAX_ASK: u64 = 16_000
 priv const PLAN_ROOM: u64 = 6_000
 
 /// One request and the plan that came of it, as it was answered. `note` is what has become of that since, such as which
 /// version was chosen, and `id` whose turn it was.
+@derive(std.Json)
 pub struct Turn { said: str, plan: str, id: str = "", note: str = "" }
 
 /// What holds for a plan and for tools.
@@ -69,8 +70,9 @@ A MIX changes how one track sits in the mix and none of its notes, audio tracks 
 }
 
 /// What a program is told that works with CrimSound's tools, step by step. The tools say themselves what they take.
-pub fn compose_tool_rules() -> str {
-    r#"You are the composer inside CrimSound, a music sequencer. The person says what they want to hear, often by voice, so expect words that were misheard. You work on the open project with CrimSound's tools, and have no others.
+/// `brief` is what `brief_told` says of the project.
+pub fn compose_tool_rules(brief: str = "") -> str {
+    let rules = r#"You are the composer inside CrimSound, a music sequencer. The person says what they want to hear, often by voice, so expect words that were misheard. You work on the open project with CrimSound's tools, and have no others.
 
 {advice}- Look first: get_project shows the tracks, tempo, key, chord track and what is where, describe what a part is like, and get_notes the notes and chords of the tracks you mean to work with. Do not guess what is there.
 - Write new parts with write_music, and change what is there with edit_notes, edit_clips, edit_bars and edit_tracks, the mixer and the settings. Give every new part its "bar". The request says which bar is "here": use it if the person names no place, or go on after what exists if they ask to continue.
@@ -88,6 +90,7 @@ pub fn compose_tool_rules() -> str {
 When you are done, answer with one short friendly sentence on what you did, as plain text. If something cannot be done, say so in that sentence. Only two answers are something else, and before either of them you change nothing:
 - If the request can mean two clearly different things, and the wrong one would be of no use, answer with {"ask": "one short question"} and nothing else. Never ask about what you can choose yourself, such as key, tempo, instrument or length, and do not ask twice in a row. If your last answer was a question, the request is the answer to it.
 - If the person asks for versions, options or variations to choose from, answer with {"say": "...", "versions": [PLAN, PLAN]} and nothing else: 2 or 3 plans, each an object with what write_music takes and a "say" on how it differs, all on the same tracks and bars."#.replace("{advice}", MUSIC_ADVICE)
+    if brief == "" { rules } else { "$rules\n\n$brief" }
 }
 
 /// Where a request is made from. `clip` is where the selected clip lies, in bars from 0, the end exclusive.
@@ -137,14 +140,14 @@ priv fn mix_told(s: Session, t: Track) -> str {
 
 /// The request with all a model needs to know, which is sent to the provider as it is. Without `notes` it says which
 /// tracks there are, and what is on them the model finds out with tools.
-pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str, notes: bool = true) -> str {
+pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str, notes: bool = true, older: str = "") -> str {
     let out = "PROJECT\nTempo ${fmt_bpm(s.bpm)} at bar 1"
     for m in s.tempos { out.push(", ${if m.ramp { "gliding to " } else { "" }}${fmt_bpm(m.bpm)} from bar ${s.bar_of(m.at) + 1}") }
     out.push(". Signature ${signatures_said(s)}. Here is bar ${here.bar + 1}.")
     if s.loop_on { out.push(" Bars ${s.loop_from + 1}-${s.loop_to} loop.") }
     if here.selected != "" { out.push(" The selected track is \"${here.selected}\".") }
     if here.clip is .Some(c) { out.push(" The clip at bars ${c.0 + 1}-${c.1} is selected.") }
-    out.push("\n${harmony_told(s)}${song_told(s)}Tracks:\n")
+    out.push("\n${harmony_told(s)}${brief_told(s)}${song_told(s)}Tracks:\n")
     for i in 0..s.tracks.len() {
         let t = s.tracks[i]
         out.push("- \"${t.name}\"")
@@ -158,16 +161,9 @@ pub fn compose_request(s: Session, here: Here, turns: Vec<Turn>, said: str, note
         let limit = std.num.min(out.len() + TRACK_ROOM, NOTES_ROOM)
         for c in s.midi_clips { if c.track == i { describe_clip(s, c, mut out, limit) } }
     }
-    if !turns.is_empty() {
-        out.push("\nCONVERSATION SO FAR\n")
-        for i in 0..turns.len() {
-            let t = turns[i]
-            // Only the last plan is worth its length. The notes above have the others.
-            let cut = t.plan.floor_char_boundary(if i + 1 == turns.len() { PLAN_ROOM } else { 400 })
-            out.push("Person: ${t.said}\nYou: ${t.plan[0..cut]}\n")
-            if t.note != "" { out.push("(${t.note})\n") }
-        }
-    }
+    if !turns.is_empty() || older != "" { out.push("\nCONVERSATION SO FAR\n") }
+    if older != "" { out.push("Earlier, in short:\n$older") }
+    for i in 0..turns.len() { out.push(turn_told(turns[i], i + 1 == turns.len())) }
     out.push("\nREQUEST\n${said[0..said.floor_char_boundary(MAX_ASK)]}")
     out
 }

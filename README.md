@@ -378,7 +378,11 @@ Say or type what you want to hear, and it is written as MIDI notes on tracks: "f
 
 When a composition is done, a green message over the timeline says so, with a button to play it. It does not play by itself, unless you say so, as in "a house beat, and play it", or turn on **Play what was composed as soon as it is done** in **Settings > Compose**.
 
-If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation. **Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
+If a request can mean two things, it asks back, and your next request is the answer. Ask for "three versions of the bass" and the bar has a button for each: they take each other's place in the song. **Log** shows the conversation, with what each request changed: **Show** selects it, **Undo This** takes back the last one. It is saved with the project, until **Clear**.
+
+**Brief** says what the song is, with rules such as "never change the drums", and goes with every request. After "from now on, no strings" CrimSound offers to keep that as a rule. To keep a track as it is, right-click it and choose **Lock Against Compose**: AI programs cannot change it either.
+
+**Read answers out** speaks the answers; they stay silent while you record, or while an audio track is armed.
 
 The bar also has **Lyrics**: describe a song, such as "a slow country song about leaving home", and it writes the words, to edit and put on a vocal track. **Song** writes words with a melody, or a melody for the words you have.
 

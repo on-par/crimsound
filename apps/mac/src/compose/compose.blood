@@ -43,6 +43,15 @@ pub struct Compose {
     reply: str = ""
     trouble: bool = false
     turns: Vec<Turn> = []
+    /// What `fold_turns` has kept of the turns before those.
+    older: str = ""
+    /// The conversation differs from the file beside the project: see keeping.blood.
+    unsaved: bool = false
+    /// A line that the last request suggests for the brief, or with `for_rules` as a rule. The person decides.
+    offer: str = ""
+    for_rules: bool = false
+    /// The rule that is being typed on the page.
+    rule: str = ""
     /// The chords written last, for a phrase such as "a bass under that".
     chords: str = ""
     accounts: Accounts = Accounts {}
@@ -91,6 +100,7 @@ pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.
     if drop_old_versions(mut s) && s.asks() && (s.compose.tools.token != "" || s.compose.job == .Song) { drop_request(mut s) }
     if s.compose.foot != s.foot() { s.compose.foot = s.foot(); lay_out(mut s) }
     if !ticked { return }
+    if s.compose.unsaved && !s.asks() && !s.edited() { write_talk(mut s) }
     if s.compose.editing_sheet { poll_lyrics(mut s) }
     watch_finished(mut s)
     if s.compose.listening { hear(mut s) }
@@ -200,7 +210,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     let at = Here { bar: s.compose.bar, selected: s.session.tracks[s.selected_track].name.clone(), clip: s.clip_bars() }
     if s.settings.compose_tools { find_helper(mut s) }
     // With tools it looks at the notes itself.
-    s.compose.request = compose_request(s.session, at, s.compose.turns, said, !s.uses_tools(p) && !s.compose.writing_lyrics)
+    s.compose.request = compose_request(s.session, at, s.compose.turns, said, !s.uses_tools(p) && !s.compose.writing_lyrics, s.compose.older)
     if s.compose.writing_song { s.compose.request = "${s.compose.request}\n${song_context(s)}" }
     if s.compose.writing_lyrics { s.compose.request = "${s.compose.request}${lyric_context(s)}" }
     if s.compose.job == .Outline { s.compose.request = compose_request(s.session, at, s.compose.turns, outline_ask(said, if s.compose.whole.changing { s.compose.whole.outline.clone() } else { .None }), false) }
@@ -303,6 +313,7 @@ priv fn finish_request(mut s: State, plan: Plan, said: str, answer: str) needs {
     }
     // Of versions the first is written, and the others wait for `choose_version`.
     let music = if plan.versions.is_empty() { plan.clone() } else { plan.versions[0].clone() }
+    if s.lock_refuses(.Write { plan: music.clone(), bar: .Some(s.compose.bar) }) is .Some(why) { fail_request(mut s, why); return }
     if !music.is_empty() {
         if carry_out(mut s, s.compose.work, "", .Write { plan: music.clone(), bar: .Some(s.compose.bar) }) is .Some(why) {
             fail_request(mut s, if why == .Recording { "Stop recording first." } else { "Nothing can be written while CrimSound asks something or exports." })
@@ -324,6 +335,7 @@ priv fn finish_request(mut s: State, plan: Plan, said: str, answer: str) needs {
     keep_turn(mut s, said, answer)
     keep_chords(mut s, music)
     offer_versions(mut s, plan, acts)
+    offer_line(mut s, said, music)
     end_exchange(mut s, .Done, before, both(plan_changes(music, s.compose.bar), changed))
     tell_finished(mut s, req, plays)
     speak(mut s, here)
@@ -349,7 +361,7 @@ pub fn finish_lyrics(mut s: State, l: Lyrics, said: str, answer: str) needs { Au
 priv fn keep_turn(mut s: State, said: str, answer: str) {
     if s.compose.fresh { return }
     s.compose.turns.push(Turn { said: said.clone(), plan: answer.clone(), id: s.compose.req.clone() })
-    while s.compose.turns.len() > MAX_TURNS { s.compose.turns.drop_front(1) }
+    fold_turns(mut s.compose.turns, mut s.compose.older)
 }
 
 priv fn keep_chords(mut s: State, plan: Plan) { for p in plan.parts { if p.chords.trim() != "" { s.compose.chords = p.chords.clone() } }; for c in plan.chords { s.compose.chords = c.chords.clone() } }
@@ -385,6 +397,11 @@ priv fn choose_version(mut s: State, req: str, version: u64) -> Option<RemoteRef
         }
     }
     s.compose.work = s.new_work()
+    if s.lock_refuses(.Write { plan: plan.clone(), bar: .Some(bar) }) is .Some(why) {
+        if way == .Replace { step(mut s, true) }
+        say_trouble(mut s, why)
+        return .Some(.Failed)
+    }
     if carry_out(mut s, s.compose.work, "", .Write { plan: plan.clone(), bar: .Some(bar) }) is .Some(why) {
         if way == .Replace { step(mut s, true) }
         return .Some(why)
@@ -457,11 +474,11 @@ priv fn do_acts(mut s: State, acts: Vec<PhraseAct>, name: str) -> (str, str) nee
             .Nothing => ""
             .Cannot { why } => why.clone()
             .Send { msg } => { update(mut s, msg.clone()); "" }
-            .Edit { next, name: what } => if carry_out(mut s, s.compose.work, if name == "" { what } else { name }, .Session { next: next.clone(), name: what.clone(), said: "" }).is_some() { "Nothing can be mixed while CrimSound records, asks something or exports." } else { "" }
-            .Command { command } => match carry_out(mut s, s.compose.work, name, .Control { command }) {
+            .Edit { next, name: what } => if s.lock_refuses(.Session { next: next.clone(), name: "", said: "" }) is .Some(why) { why } else if carry_out(mut s, s.compose.work, if name == "" { what } else { name }, .Session { next: next.clone(), name: what.clone(), said: "" }).is_some() { "Nothing can be mixed while CrimSound records, asks something or exports." } else { "" }
+            .Command { command } => if s.lock_refuses(.Control { command }) is .Some(why) { why } else { match carry_out(mut s, s.compose.work, name, .Control { command }) {
                 .None => ""
                 .Some(refusal) => match refusal { .Recording => "Stop recording first.", .Busy => "Not while CrimSound asks something or exports.", _ => "That could not be done." }
-            }
+            } }
         }
         if why == "" { done = both(done, act_changes(act)) } else if !wrong.contains(why) { wrong = if wrong == "" { why } else { "$wrong $why" } }
     }

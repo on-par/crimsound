@@ -36,6 +36,34 @@ pub fn State.shut(s: State) -> Option<RemoteRefusal> {
     .None
 }
 
+/// Which locked track a wish would change, as a sentence, or nothing. A lock is against models and programs, not against the
+/// person, whose remote control goes through the same door without a `work`.
+pub fn State.lock_refuses(s: State, wish: Wish) -> Option<str> {
+    let locked = [i for i in 0..s.session.tracks.len() if s.session.tracks[i].locked]
+    if locked.is_empty() { return .None }
+    let hit: Option<u64> = .None
+    match wish {
+        .Control { command } => {
+            let uid: u64 = match command { .Arm { track, .. } | .Mute { track, .. } | .Solo { track, .. } | .Fader { track, .. } | .Pan { track, .. } => track, _ => 0 }
+            for i in locked { if s.session.tracks[i].uid == uid { hit = .Some(i) } }
+        }
+        .Write { plan, bar } => {
+            for i in locked { if plan_removes(plan, s.session.tracks[i].name) { return .Some(lock_said(s.session.tracks[i].name)) } }
+            if locked_touched(s.session, planned(s, plan, bar ?? s.bar_here())) is .Some(name) { return .Some(lock_said(name)) }
+        }
+        .Song { song, plan } => if !plan.is_empty() && locked_touched(s.session, planned(s, plan, song.from)) is .Some(name) { return .Some(lock_said(name)) }
+        .Session { next, .. } => if locked_touched(s.session, next) is .Some(name) { return .Some(lock_said(name)) }
+        .Setting { bus, .. } | .Effects { bus, .. } | .Sidechain { bus, .. } | .Lane { bus, .. } => if locked.contains(bus) { hit = .Some(bus) }
+        .Limiter { .. } => {}
+        .Tracks { edit } => for i in locked {
+            // Where it stands in the list is no part of it, but which group it is in is.
+            let goes = match edit { .Remove { these } | .Group { these, .. } | .Ungroup { these } => these.contains(i), .Move { these, to, whole } => these.contains(i) && !whole && to.group != s.session.tracks[i].group }
+            if goes { hit = .Some(i) }
+        }
+    }
+    if hit is .Some(i) { .Some(lock_said(s.session.tracks[i].name)) } else { .None }
+}
+
 /// Why a request in words would not be taken now, or nothing.
 pub fn State.takes_request(s: State) -> Option<RemoteRefusal> {
     if s.compose.editing_sheet { return .Some(.Busy) }
@@ -82,9 +110,12 @@ pub fn cancel_request(mut s: State, req: str) -> bool needs { Audio } {
     true
 }
 
-/// The model forgets what was said, and the next exchange begins a new conversation. The log stays.
+/// The model forgets what was said, and the next exchange begins a new conversation. The log stays, and so does the brief.
 pub fn forget_conversation(mut s: State) {
     s.compose.turns.clear()
+    s.compose.older = ""
+    s.compose.offer = ""
+    s.compose.unsaved = true
     // It would be sent with the next request.
     s.compose.draft = ""
     s.compose.reply = ""
@@ -99,6 +130,8 @@ pub fn pick_version(mut s: State, req: str, version: u64) -> Option<RemoteRefusa
 /// for its own name.
 pub fn carry_out(mut s: State, work: u64, name: str, wish: Wish) -> Option<RemoteRefusal> needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let before = s.history.now_id
+    // Whoever has words for it has asked before.
+    if work != 0 && s.lock_refuses(wish) is .Some(_) { return .Some(.Failed) }
     match wish {
         .Control { command } => {
             let messages = try { s.messages_for(command)? } catch { why => return .Some(why) }

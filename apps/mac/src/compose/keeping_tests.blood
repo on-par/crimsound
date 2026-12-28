@@ -1,0 +1,127 @@
+namespace daw
+
+priv extern service TalkBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// A project in a folder, with a request that was answered.
+priv fn talked(dir: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let s = State.new()
+    s.settings.compose_provider = "offline"
+    s.project = Project { dir: dir.clone() }
+    s.session.brief = "A sad song"
+    forget_history(mut s)
+    let _ = request_compose(mut s, .Bar, "", "play Am F C G on strings")
+    s
+}
+
+test "a conversation opens again with its project, and a damaged one is put aside" {
+    provide { std.sys.Host, Audio, TalkBench } {
+        assert TalkBench.prepare(engine_sizes()) == 0
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/Song"
+        std.sys.Fs.make_dir_all("$dir/audio")?
+        let s = talked(dir)
+        keep_turn(mut s, "go on", "{}")
+        s.compose.older = "- before\n"
+        s.compose.log[0].options = [Plan { tempo: .Some(80.0) }, Plan { tempo: .Some(90.0) }]
+        s.compose.log[0].picked = 2
+        assert s.compose.log.len() == 1 && s.compose.log[0].stage == .Done && s.compose.unsaved
+        save_project(mut s, false)
+        let path = "$dir/conversation.json"
+        assert !s.compose.unsaved && std.sys.Fs.exists(path)?
+
+        let t = State.new()
+        open_project(mut t, dir)
+        assert t.compose.log.len() == 1 && t.compose.log[0].said == "play Am F C G on strings" && t.compose.log[0].stage == .Done && t.compose.log[0].places == s.compose.log[0].places
+        assert t.compose.older == "- before\n" && t.compose.turns.len() == s.compose.turns.len() && t.session.brief == "A sad song"
+        // What the versions were is known, but the steps they belong to are gone.
+        let req = t.compose.log[0].req.clone()
+        assert t.compose.log[0].picked == 2 && !t.has_version(t.compose.log[0]) && t.pick_way(req, 1) == .Refused { why: .Failed } && !t.can_take_back(t.compose.log[0])
+
+        for bad in ["{\"version\":1,\"log\":", "{\"version\":9}", ""] {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(bad))?
+            open_project(mut t, dir)
+            assert t.compose.log.is_empty() && t.session.brief == "A sad song" && t.message.contains("conversation could not be read") && !std.sys.Fs.exists(path)?
+        }
+        assert std.sys.Fs.read_text("$path.damaged")? == "{\"version\":1,\"log\":"
+        // Without one it opens as it always did, and what was talked about in another song is not there.
+        open_project(mut s, dir)
+        assert s.compose.log.is_empty() && s.compose.turns.is_empty() && !s.message.contains("conversation")
+        audio_done(mut s)
+    }
+}
+
+/// Nothing is loading any more.
+priv fn audio_done(mut s: State) needs { Audio } { Audio.sources_clear(); s.loaded.clear() }
+
+test "clearing forgets the conversation on disk too, and a long one loses its oldest part" {
+    provide { std.sys.Host, Audio, TalkBench } {
+        assert TalkBench.prepare(engine_sizes()) == 0
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/Song"
+        std.sys.Fs.make_dir_all("$dir/audio")?
+        let s = talked(dir)
+        save_project(mut s, false)
+        let long = ""
+        while long.len() < 9000 { long.push("words ") }
+        for i in 0u64..100 { open_exchange(mut s, .Bar, "", "$i $long"); end_exchange(mut s, .Done, s.history.now_id, "") }
+        write_talk(mut s)
+        let text = std.sys.Fs.read_text("$dir/conversation.json")?
+        assert text.len() <= MAX_TALK && text.len() > MAX_TALK - 20000
+        assert take_talk(mut s, text) && s.compose.log[s.compose.log.len() - 1].said.starts_with("99 ") && s.compose.log.len() < 60
+        clear_talk(mut s)
+        assert s.compose.log.is_empty() && s.session.brief == "A sad song" && std.sys.Fs.read_text("$dir/conversation.json")?.len() < 200
+    }
+}
+
+test "what an exchange changed is known by track and bars, can be shown, and taken back until something else changes" {
+    provide { std.sys.Host, Audio, TalkBench } {
+        assert TalkBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.settings.compose_provider = "offline"
+        forget_history(mut s)
+        let was = session_text(s)
+        assert request_compose(mut s, .Bar, "", "play Am F C G on strings").is_none()
+        let e = s.compose.log[0].clone()
+        let made = s.session.midi_clips[0].track
+        assert e.places.contains(ChangedAt { track: s.session.tracks[made].uid, from: 0, to: 4 })
+        select_clip(mut s, .None)
+        update(mut s, .Compose(.ShowChange { req: e.req.clone() }))
+        assert s.arrange.selected is .Some(.Midi { ix: 0 }) && s.selected_track == made
+        s.session.bpm = 99.0
+        commit(mut s)
+        assert !s.can_take_back(s.compose.log[0])
+        step(mut s, false)
+        assert s.can_take_back(s.compose.log[0])
+        update(mut s, .Compose(.UndoChange { req: e.req.clone() }))
+        assert session_text(s) == was && !s.can_take_back(s.compose.log[0]) && s.compose.turns[0].note.contains("took this back")
+    }
+}
+
+test "a line is offered for the brief, and only a click adds it" {
+    let s = State.new()
+    offer_line(mut s, "From now on, no strings", Plan {})
+    assert s.compose.offer == "no strings" && s.session.rules.is_empty()
+    take_offer(mut s)
+    assert s.session.rules == ["no strings"] && s.compose.offer == ""
+    offer_line(mut s, "from now on no strings", Plan {})
+    assert s.compose.offer == ""
+    let song = Plan { parts: [PlanPart { track: "a", bar: 1.0, bars: 8.0, repeat: 2.0 }, PlanPart { track: "b" }, PlanPart { track: "c" }] }
+    offer_line(mut s, "A slow  country song", song)
+    take_offer(mut s)
+    assert s.session.brief == "A slow country song"
+    offer_line(mut s, "Another song", song)
+    assert s.compose.offer == ""
+}
+
+test "where something changed is told in bars of the signature that holds there" {
+    let s = State.new()
+    s.session.signature = Signature { beats: 3, unit: 4 }
+    let was = std.json.encode(project_of(s.session))
+    s.session.midi_clips.push(MidiClip { track: 0, start: s.session.bar_tick(4), len: s.session.bar_tick(6) - s.session.bar_tick(4), notes: [Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }] })
+    let found = places_between(was, std.json.encode(project_of(s.session)))
+    assert found.len() == 1 && found[0].from == 4 && found[0].to == 6
+}

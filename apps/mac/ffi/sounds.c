@@ -63,7 +63,7 @@ static void read_info(AudioFileID file, DawSoundFacts *out) {
 static OSStatus hear(const char *path, DawSoundFacts *out, float *peaks, float *mono, size_t room, size_t *heard) {
     ExtAudioFileRef file = NULL;
     uint32_t channels = 1;
-    OSStatus st = shape_open(path, &file, &channels);
+    OSStatus st = shape_open(path, DAW_SAMPLE_RATE, &file, &channels);
     SInt64 whole = 0;
     UInt32 size = sizeof whole;
     if (!st) st = ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileLengthFrames, &size, &whole);
@@ -176,11 +176,11 @@ static void drop(Made *m) {
 }
 
 // The whole file, or its first minute, as interleaved stereo. A loop gets exactly as many frames as were asked for.
-static OSStatus read_stereo(const char *path, uint64_t want, uint32_t number, float **out, uint64_t *frames) {
+static OSStatus read_stereo(const char *path, int32_t hz, uint64_t want, uint32_t number, float **out, uint64_t *frames) {
     ExtAudioFileRef file = NULL;
     uint32_t channels = 1;
-    OSStatus st = shape_open(path, &file, &channels);
-    const uint64_t most = want ? want : (uint64_t)PREVIEW_SECONDS * DAW_SAMPLE_RATE;
+    OSStatus st = shape_open(path, hz, &file, &channels);
+    const uint64_t most = want ? want : (uint64_t)PREVIEW_SECONDS * (uint64_t)hz;
     uint64_t room = want ? want : 1u << 16, at = 0;
     float *all = st ? NULL : calloc(room, 2 * sizeof *all), piece[2 * PIECE];
     if (!st && !all) st = DAW_ERR_NO_MEMORY;
@@ -215,18 +215,18 @@ static OSStatus read_stereo(const char *path, uint64_t want, uint32_t number, fl
     return 0;
 }
 
-static void make(const char *path, double stretch, uint64_t frames, bool loops, uint32_t number) {
+static void make(const char *path, int32_t hz, double stretch, uint64_t frames, bool loops, uint32_t number) {
     if (atomic_load(&wanted) != number) return;
     float *stereo = NULL;
     uint64_t made = 0;
     OSStatus st;
-    if (stretch == 1) st = read_stereo(path, frames, number, &stereo, &made);
+    if (stretch == 1) st = read_stereo(path, hz, frames, number, &stereo, &made);
     else {
         char copy[PATH_MAX];
         const char *dir = getenv("TMPDIR");
         snprintf(copy, sizeof copy, "%s/crimsound-preview-%d-%u.wav", dir && dir[0] ? dir : "/tmp", getpid(), number);
-        st = shape_stretch(path, copy, frames, stretch);
-        if (!st) st = read_stereo(copy, frames, number, &stereo, &made);
+        st = shape_stretch(path, copy, frames, hz, stretch);
+        if (!st) st = read_stereo(copy, hz, frames, number, &stereo, &made);
         (void)unlink(copy);
     }
     if (atomic_load(&wanted) != number) {
@@ -247,16 +247,17 @@ static void make(const char *path, double stretch, uint64_t frames, bool loops, 
 
 int32_t daw_app_try_sound(const uint8_t *path, size_t len, double stretch, uint64_t frames, uint32_t loops) {
     static dispatch_queue_t queue;
-    if (!len || len >= PATH_MAX || !(stretch > 0.05 && stretch < 20) || (stretch != 1 && !frames) || frames > (uint64_t)PREVIEW_SECONDS * DAW_SAMPLE_RATE * 2) return DAW_ERR_LIMIT;
+    if (!len || len >= PATH_MAX || !(stretch > 0.05 && stretch < 20) || (stretch != 1 && !frames) || frames > (uint64_t)PREVIEW_SECONDS * (uint64_t)engine_rate() * 2) return DAW_ERR_LIMIT;
     if (!queue) queue = queue_of("CrimSound preview", QOS_CLASS_USER_INITIATED);
     char *name = strndup((const char *)path, len);
     if (!name) return DAW_ERR_NO_MEMORY;
     daw_audio_preview_stop();
     atomic_store(&trouble, 0);
     waits = true;
+    const int32_t hz = engine_rate();
     const uint32_t number = atomic_fetch_add(&wanted, 1) + 1;
     dispatch_async(queue, ^{
-        make(name, stretch, frames, loops != 0, number);
+        make(name, hz, stretch, frames, loops != 0, number);
         free(name);
     });
     return 0;

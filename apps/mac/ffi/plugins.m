@@ -188,7 +188,7 @@ const void *plugins_instrument(uint32_t track) { return atomic_load_explicit(&sl
 
 // Instruments
 
-#define HUSH_FRAMES 480 // over which an instrument fades out after a stop
+#define HUSH_FRAMES (engine_rate() / 100) // over which an instrument fades out after a stop
 #define CC_ALL_SOUND_OFF 120
 
 static OSStatus sound_off(Plugin *p) {
@@ -290,7 +290,7 @@ void plugins_play(uint32_t track, const PluginTime *now, const DawMidi *events, 
     if (st == noErr && !finite(out_l, out_r, n)) st = DAW_ERR_NOT_FINITE;
     if (st != noErr || refused != noErr) atomic_store_explicit(&p->fault, st != noErr ? st : refused, memory_order_relaxed);
     if (st != noErr) return;
-    float target = p->hushing || p->muted || p->parting ? 0 : 1, most = p->parting ? 1.0f / (float)n : 1.0f / HUSH_FRAMES;
+    float target = p->hushing || p->muted || p->parting ? 0 : 1, most = p->parting ? 1.0f / (float)n : 1.0f / (float)HUSH_FRAMES;
     for (uint32_t i = 0; i < n; i++) {
         p->level = fmaxf(target, p->level - most) * (target == 0) + fminf(target, p->level + most) * (target != 0);
         l[i] += out_l[i] * p->level;

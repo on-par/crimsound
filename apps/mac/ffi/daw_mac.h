@@ -76,7 +76,7 @@ void daw_app_vocals_setup(void);
 // Looks into an audio file, in the background, one at a time. `listen` is for its key and its peaks, of the first 30 seconds.
 enum { DAW_LOOK_IDLE, DAW_LOOK_RUNNING, DAW_LOOK_DONE };
 typedef struct {
-    uint64_t frames;   // at DAW_SAMPLE_RATE
+    uint64_t frames;   // at DAW_SAMPLE_RATE, whatever the project's
     int32_t status;
     uint32_t channels, once; // `once`: it says that it is no loop
     uint32_t beats;    // that it says it has, or 0

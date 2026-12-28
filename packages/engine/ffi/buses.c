@@ -72,7 +72,7 @@ static void raise_peak(_Atomic float *slot, float v) {
 void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames) {
     Meter *m = &meters[meter];
     const float *side[2] = {l, r};
-    float smooth = 1.0f - expf(-(float)frames / (0.1f * DAW_SAMPLE_RATE));
+    float smooth = 1.0f - expf(-(float)frames / (0.1f * engine_rate()));
     for (int s = 0; s < 2; s++) {
         float peak = 0, sum = 0;
         for (uint32_t i = 0; i < frames; i++) {
@@ -172,7 +172,7 @@ static void run_rack(const Plan *plan, uint32_t bus, const Clock *c, const Autos
             float value = daw_auto_value(DAW_AUTO_FX, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
             memcpy(&params[lane->param], &value, sizeof value);
         }
-        float reduction = daw_dsp_strip(b->state, params, DAW_SAMPLE_RATE, (float)now->tempo, space, space ? space_len : 0, l + from, to - from, r + from, to - from, seen ? heard : NULL, seen ? 2 * (to - from) : 0,
+        float reduction = daw_dsp_strip(b->state, params, engine_rate(), (float)now->tempo, space, space ? space_len : 0, l + from, to - from, r + from, to - from, seen ? heard : NULL, seen ? 2 * (to - from) : 0,
                                        comp ? comp + 2 * from : NULL, comp ? 2 * (to - from) : 0, gate_key ? gate_key + 2 * from : NULL, gate_key ? 2 * (to - from) : 0);
         if (seen) scope_add(heard, heard + (to - from), to - from);
         if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
@@ -197,7 +197,7 @@ void buses_greet(void) {
     float l[1] = {0}, r[1] = {0};
     uint32_t params[MAX_PARAM_WORDS];
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(buses[DAW_BUS_MASTER].params[i]);
-    if (nobodys) daw_dsp_strip(nobodys, params, DAW_SAMPLE_RATE, 120, NULL, 0, l, 1, r, 1, NULL, 0, NULL, 0, NULL, 0);
+    if (nobodys) daw_dsp_strip(nobodys, params, engine_rate(), 120, NULL, 0, l, 1, r, 1, NULL, 0, NULL, 0, NULL, 0);
 }
 
 static void run_fader(Bus *b, uint32_t least, float gain, float pan, float *l, float *r, uint32_t n) {

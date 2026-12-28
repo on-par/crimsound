@@ -300,7 +300,7 @@ void pool_set_group(void *workgroup, double block_seconds) {
 
 Pool *pool_now(bool is_offline) {
     if (is_offline) { // asked for once a chunk
-        const uint64_t worth = (uint64_t)(WORTH_OFFLINE * CHUNK * 1e9 / DAW_SAMPLE_RATE);
+        const uint64_t worth = (uint64_t)(WORTH_OFFLINE * CHUNK * 1e9 / engine_rate());
         if (atomic_exchange_explicit(&offline_ns, 0, memory_order_relaxed) > worth) offline_kept = KEPT_BLOCKS;
         else if (offline_kept) offline_kept--;
         return offline_kept ? offline : NULL;

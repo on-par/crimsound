@@ -296,7 +296,8 @@ static void close_input(void) {
         atomic_store(&levels[c].peak, 0);
     }
     stale = false;
-    if (!engine_wait_quiescent()) return daw_log("warn", "input.close", DAW_ERR_BUSY, "the renderer may still monitor it: its memory is kept");
+    // While the graph is detached nothing reads it.
+    if (!engine_detached() && !engine_wait_quiescent()) return daw_log("warn", "input.close", DAW_ERR_BUSY, "the renderer may still monitor it: its memory is kept");
     input_free(in);
 }
 
@@ -397,6 +398,13 @@ void input_poll(void) {
         close_input();
         if (again) open_input();
     } else if (wanted && (seen || now >= retry_ms)) open_input();
+}
+
+void input_rate_changed(void) {
+    bool again = wanted && input_is_open();
+    close_input();
+    monitor_forget(); // the next one may be where this one was
+    if (again) open_input();
 }
 
 Input *input_now(void) { return atomic_load(&live); }

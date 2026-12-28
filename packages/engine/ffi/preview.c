@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdlib.h>
 
-#define PREVIEW_FADE 240 // frames, 5 ms, over which one that is stopped ends
+#define PREVIEW_FADE (engine_rate() / 200) // frames, 5 ms, over which one that is stopped ends
 
 typedef struct Preview {
     uint64_t retired_at;
@@ -32,7 +32,7 @@ static struct {
 // How many of the next `n` frames go by before a bar begins, `n` if none does.
 static uint32_t frames_to_bar(uint64_t pos, uint32_t n) {
     double from, to;
-    double per_beat = DAW_SAMPLE_RATE * 60 / tempo_at(pos, &from);
+    double per_beat = engine_rate() * 60 / tempo_at(pos, &from);
     tempo_at(pos + n, &to);
     const DawSignature bar = signature_at(from);
     // A bar's first frame is a whole number, so it may lie just behind the bar.
@@ -65,7 +65,7 @@ void preview_mix(const Clock *c, float *l, float *r, uint32_t n) {
     const Preview *next = atomic_load_explicit(&live, memory_order_acquire);
     if (next != voice.now) {
         // The one before is still there: it is freed only after two blocks have begun without it.
-        if (voice.now && !voice.waits) add_voice(l, r, 0, n, 1.0f / PREVIEW_FADE);
+        if (voice.now && !voice.waits) add_voice(l, r, 0, n, 1.0f / (float)PREVIEW_FADE);
         voice.now = next;
         voice.at = 0;
         voice.waits = true;

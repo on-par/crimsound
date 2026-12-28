@@ -84,7 +84,8 @@ static void *software_transport(void *ctx) {
     uint64_t begun = AudioGetCurrentHostTime(), rendered = 0;
     while (atomic_load(&timer_on) && !atomic_load(&device_here)) {
         uint64_t now = AudioGetCurrentHostTime();
-        uint64_t due = AudioConvertHostTimeToNanos(now - begun) * (DAW_SAMPLE_RATE / 1000) / 1000000;
+        uint64_t ns = AudioConvertHostTimeToNanos(now - begun), hz = (uint64_t)engine_rate();
+        uint64_t due = ns / 1000000000 * hz + ns % 1000000000 * hz / 1000000000;
         if (due > rendered) engine_render(NULL, (uint32_t)(due - rendered), now);
         rendered = due;
         usleep(10000);
@@ -304,11 +305,11 @@ static OSStatus set_up(AudioDeviceID to, int32_t left) {
     if (AudioObjectGetPropertyData(device, &guard, 0, NULL, &size, &ahead) != noErr) ahead = 0;
     latency_ms = rate > 0 ? (float)((buffer + ahead + latency_of(device)) * 1000 / rate) : 0;
     atomic_store(&clock_of, device);
-    AudioStreamBasicDescription fmt = {DAW_SAMPLE_RATE, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked,
+    AudioStreamBasicDescription fmt = {engine_rate(), kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked,
                                        8, 1, 8, 2, 32, 0};
     AURenderCallbackStruct cb = {on_render, NULL};
     // As much as the device can ask for at once, converted from its rate to ours.
-    UInt32 most = rate > 0 ? (UInt32)(buffer * (DAW_SAMPLE_RATE / rate)) + 64 : 0;
+    UInt32 most = rate > 0 ? (UInt32)(buffer * (engine_rate() / rate)) + 64 : 0;
     if (most < 4096) most = 4096;
     st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, sizeof device);
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
@@ -376,7 +377,7 @@ static void open_device(const char *why) {
     seen_ms = 0;
     char line[200], place[40] = "";
     if (first >= 0) snprintf(place, sizeof place, ", channels %d and %d", first + 1, first + 2);
-    snprintf(line, sizeof line, "%s: 48000 Hz stereo on the %s output device%s, which runs at %.0f Hz with %u frames", why, output_is_chosen() ? "chosen" : "default", place, rate, buffer);
+    snprintf(line, sizeof line, "%s: %d Hz stereo on the %s output device%s, which runs at %.0f Hz with %u frames", why, engine_rate(), output_is_chosen() ? "chosen" : "default", place, rate, buffer);
     daw_log("info", "output.start", 0, line);
 }
 
@@ -502,6 +503,18 @@ int32_t daw_audio_output_frames(uint32_t frames) {
     wait_ms = 0;
     open_device("another buffer size");
     return status;
+}
+
+void output_rate_changed(void) {
+    daw_app_hush_sound(); // the one being made is at the rate before
+    input_rate_changed();
+    if (!started) return;
+    if (asleep || !unit) {
+        start_timer(); // which counts frames from when it began
+        return;
+    }
+    close_device();
+    open_device("the project's rate");
 }
 
 uint32_t daw_audio_output_setup(void) { return setup; }

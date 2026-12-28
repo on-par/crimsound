@@ -74,7 +74,7 @@ static void read_settings(uint32_t *words) {
 uint32_t master_latency(void) {
     uint32_t words[MAX_LIMITER_WORDS];
     read_settings(words);
-    return daw_limiter_latency(words, DAW_SAMPLE_RATE);
+    return daw_limiter_latency(words, engine_rate());
 }
 
 void daw_audio_set_limiter(const void *params) {
@@ -98,7 +98,7 @@ void master_limit(const PluginTime *now, float *l, float *r, uint32_t n) {
             float value = daw_auto_value(DAW_AUTO_LIMITER, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
             memcpy(&words[lane->param], &value, sizeof value);
         }
-        float cut = daw_limiter(limiter, words, DAW_SAMPLE_RATE, l + from, to - from, r + from, to - from);
+        float cut = daw_limiter(limiter, words, engine_rate(), l + from, to - from, r + from, to - from);
         if (isnan(cut)) atomic_fetch_add_explicit(&faults, 1, memory_order_relaxed);
         else db = fmaxf(db, cut);
     }
@@ -109,7 +109,7 @@ void master_limit(const PluginTime *now, float *l, float *r, uint32_t n) {
 // Audio thread.
 void master_listen(const float *l, const float *r, uint32_t n) {
     LoudnessBlock block;
-    if (!daw_loudness_tap(tap, DAW_SAMPLE_RATE, l, n, r, n, &block)) return;
+    if (!daw_loudness_tap(tap, engine_rate(), l, n, r, n, &block)) return;
     uint32_t at = atomic_load_explicit(&head, memory_order_relaxed);
     if (at - atomic_load_explicit(&tail, memory_order_acquire) == RING) {
         atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
@@ -170,6 +170,7 @@ void master_compare(const Clock *c, float *l, float *r, uint32_t n) {
     if (on && reference.blend > 0.9999f) reference.blend = 1;
 }
 
+// At one rate, whatever the engine's, which may change meanwhile.
 static int32_t measure_file(const char *path, Loudness *out) {
     enum { PIECE = 4096 };
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const uint8_t *)path, (CFIndex)strlen(path), false);

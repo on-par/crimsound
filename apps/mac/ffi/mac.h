@@ -13,6 +13,7 @@ void app_take_files(void); // before the UI starts: projects opened from the Fin
 // bend.c, for shape.c. Frames of the original count as it is played: backwards from its end if `reversed`.
 typedef struct {
     const char *from, *to;
+    double hz; // what the original is read at and the copy written
     const uint64_t *bends; // pairs, at least two
     size_t bend_count;
     const uint64_t *anchors;
@@ -21,9 +22,9 @@ typedef struct {
     bool reversed, sharp;
 } DawBend;
 OSStatus bend_file(const DawBend *job); // writes `to`, and leaves it there if it fails
-OSStatus shape_open(const char *path, ExtAudioFileRef *file, uint32_t *channels); // shape.c: reads as woven floats
+OSStatus shape_open(const char *path, double hz, ExtAudioFileRef *file, uint32_t *channels); // shape.c: reads as woven floats
 
-OSStatus shape_stretch(const char *from, const char *to, uint64_t frames, double stretch); // shape.c: writes a WAV with exactly so many frames
+OSStatus shape_stretch(const char *from, const char *to, uint64_t frames, double hz, double stretch); // shape.c: writes a WAV with exactly so many frames
 
 // For sounds.c: the key of a sound, in Blood. False if none is heard. Not for the audio thread, but it needs no memory.
 bool daw_sound_key(const float *mono, size_t frames, float rate, uint32_t *root, uint32_t *scale);
@@ -39,4 +40,6 @@ uint32_t daw_surface_bytes(uint32_t source, uint64_t host_time, const uint8_t *b
 void output_sleep(void);
 void output_wake(void);
 AudioDeviceID output_device(void);           // the one that is open, or kAudioObjectUnknown
+void input_rate_changed(void);               // input.m, for output_rate_changed
+void monitor_forget(void);                   // monitor.c, while nothing renders: the input it read is gone
 bool output_shares_clock(AudioDeviceID other); // the output is rendered by the clock of that device. Any thread that may block.

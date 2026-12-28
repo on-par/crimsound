@@ -17,9 +17,9 @@
 #define SPLICE 256 // frames over which one state of a track gives way to the next
 // Longer files are streamed. Ten seconds of stereo take 3.7 MB, not much more than what is read ahead of
 // a stream anyway, so nothing is gained by streaming less, and drum hits and loops never touch the disk.
-#define MOST_IN_MEMORY (10ull * DAW_SAMPLE_RATE)
-#define MOST_WHOLE (60ull * DAW_SAMPLE_RATE) // the longest sound for a sampler: 23 MB in stereo
-#define AHEAD (2ull * DAW_SAMPLE_RATE) // what is read ahead of the playhead
+#define MOST_IN_MEMORY (10ull * engine_rate())
+#define MOST_WHOLE (60ull * engine_rate()) // the longest sound for a sampler: 23 MB in stereo
+#define AHEAD (2ull * engine_rate()) // what is read ahead of the playhead
 #define HEAD 8192u // what has to be there before playback starts, jumps or gets new regions
 #define MOST_HEADS 512u // pages kept for the beginnings of regions far from the playhead
 #define PATIENCE_NS 150000000ull // how long the UI waits for a slow disk before it lets a gap happen
@@ -275,10 +275,10 @@ static void free_source(Source *s) {
     stream_free(s->stream);
 }
 
-void daw_audio_sources_clear(void) {
+bool clips_clear(void) {
     bool any = false;
     for (int s = 0; s < MAX_SOURCES; s++) any = any || sources[s].frames;
-    if (!any) return;
+    if (!any) return true;
     stream_hold();
     for (int t = 0; t < PLAYERS; t++) retire(atomic_exchange(&players[t].live, NULL));
     stream_release();
@@ -286,13 +286,16 @@ void daw_audio_sources_clear(void) {
     bool quiet = engine_wait_quiescent();
     if (!quiet) {
         daw_log("warn", "sources.clear", DAW_ERR_BUSY, "the renderer may still read them: they are kept until the next time");
-        return;
+        return false;
     }
     for (int s = 0; s < MAX_SOURCES; s++) {
         free_source(&sources[s]);
         sources[s] = (Source){0};
     }
+    return true;
 }
+
+void daw_audio_sources_clear(void) { (void)clips_clear(); }
 
 const float *clips_whole(int32_t id, uint64_t *frames, uint32_t *channels) {
     if (id < 0 || id >= MAX_SOURCES || !sources[id].frames) {
@@ -396,7 +399,7 @@ uint64_t daw_audio_source_peaks(int32_t id, float *out, size_t cap) {
 
 static AudioStreamBasicDescription float_format(uint32_t channels) {
     return (AudioStreamBasicDescription){
-        .mSampleRate = DAW_SAMPLE_RATE,
+        .mSampleRate = engine_rate(),
         .mFormatID = kAudioFormatLinearPCM,
         .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
         .mBytesPerPacket = 4 * channels,
@@ -470,7 +473,7 @@ int32_t daw_audio_source_measure(int32_t id, uint64_t from, uint64_t frames, flo
         add_source(&sources[id], from + done, g, true, l, r, n);
         most = fmaxf(most, fmaxf(clips_abs_peak(l, n), clips_abs_peak(r, n)));
         LoudnessBlock block;
-        if (loudness && daw_loudness_tap(tap, DAW_SAMPLE_RATE, l, n, r, n, &block)) daw_loudness_add(stats, &block);
+        if (loudness && daw_loudness_tap(tap, engine_rate(), l, n, r, n, &block)) daw_loudness_add(stats, &block);
         done += n;
     }
     Loudness read = {.integrated = -120};
@@ -570,7 +573,7 @@ int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out
     // The whole file is read once either way, for its peaks and its true length. Another sample rate
     // or a compressed format cannot be read from just anywhere with the same result, so a long file
     // of that kind is converted into a copy.
-    bool direct = src.mFormatID == kAudioFormatLinearPCM && src.mSampleRate == DAW_SAMPLE_RATE;
+    bool direct = src.mFormatID == kAudioFormatLinearPCM && src.mSampleRate == engine_rate();
     float *samples = NULL;
     Stream *stream = NULL;
     uint64_t frames = 0, cap = 0, total = 0;

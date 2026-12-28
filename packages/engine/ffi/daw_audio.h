@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define DAW_SAMPLE_RATE 48000
+#define DAW_SAMPLE_RATE 48000 // of the engine until daw_audio_set_rate is called
 #define DAW_MAX_TRACKS 64
 #define DAW_MAX_AUX 4
 #define DAW_MAX_GROUPS 16
@@ -297,7 +297,7 @@ typedef struct {
     int32_t status;
     float progress;    // 0 to 1
     uint32_t files;
-    uint64_t frames;   // the length of each file, at DAW_SAMPLE_RATE
+    uint64_t frames;   // the length of each file, at the engine's rate
     float speed;       // seconds of audio per second of work
     float gain_db;     // what normalizing added
     float momentary, short_term, integrated, true_peak, sample_peak, correlation; // of the first file, as written
@@ -323,6 +323,10 @@ int32_t daw_audio_set_autos(uint32_t bus, const DawLane *lanes, size_t lane_coun
 int32_t daw_audio_source_load(const uint8_t *path, size_t path_len, DawClip *out);
 // Forgets every source, and with them every track's regions.
 void daw_audio_sources_clear(void);
+// The rate at which everything is rendered: 44100, 48000, 88200 or 96000. Stops playback, clears the sources, and has the devices
+// opened again and the plugins started anew. Everything else that was given in frames has to be given again. DAW_ERR_BUSY during a
+// take or a bounce: then nothing has changed.
+int32_t daw_audio_set_rate(uint32_t rate);
 // Replaces what a track plays.
 int32_t daw_audio_set_regions(uint32_t track, const DawRegion *regions, size_t count, const DawRamp *ramps, size_t ramp_count);
 // Writes a bin per DAW_PEAK_FRAMES frames, which is an absolute peak for each channel in turn, and

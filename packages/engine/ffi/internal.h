@@ -126,6 +126,14 @@ static inline float lane_height(const Autos *a, const DawLane *lane, uint64_t at
 void autos_poll(void);
 void autos_free(void);
 
+// engine.c: how many frames are a second. Any thread. It changes only while nothing renders and there are no sources; what may run
+// beside that, such as a job on a file, reads it once.
+int32_t engine_rate(void);
+static inline uint64_t ns_of_frames(uint64_t frames) {
+    const uint64_t rate = (uint64_t)engine_rate();
+    return frames / rate * 1000000000 + frames % rate * 1000000000 / rate;
+}
+
 double tempo_at(uint64_t frame, double *beat); // below
 DawSignature signature_at(double beat);        // below
 
@@ -268,6 +276,8 @@ void record_quit(void);
 // bounce.c
 void bounce_poll(void);
 void bounce_stop(void);      // cancels and waits, for shutdown
+bool bounce_running(void);
+void bounce_silence(bool offline); // puts all that sounds back to silence, while nothing renders. Plugins are told what they render for next
 
 // midi.c
 int32_t midi_init(const DawSizes *sizes);
@@ -354,6 +364,7 @@ int32_t clips_add(uint64_t start, float *samples, uint64_t frames, uint32_t chan
 int32_t clips_adopt(const char *path, uint64_t start, uint64_t frames, uint32_t channels, Stream *made, DawClip *out);
 // Reads what long files need at a place, before playback gets there. Does nothing without any.
 void clips_prepare(uint64_t pos);
+bool clips_clear(void); // daw_audio_sources_clear. False if the renderer may still read them
 void clips_poll(void); // frees region lists the renderer has let go of
 void clips_free(void); // once nothing renders any more
 // All samples of a source, interleaved, for a sampler: valid until the sources are cleared. A long one is read into memory
@@ -410,6 +421,7 @@ bool app_mouse_down(void);  // the left button is held, anywhere on screen
 int32_t output_start(void);
 void output_stop(void);
 void output_watch(void); // main thread, often
+void output_rate_changed(void); // while the graph is detached: opens again what was open at another rate, the input too
 int32_t output_status(void);
 
 // Plugins
@@ -418,7 +430,7 @@ void plugins_begin_chunk(void); // audio thread, before each chunk
 // plugins are.
 void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n);
 uint32_t plugins_latency(uint32_t bus, uint32_t slot);
-// Both while nothing renders: puts every plugin back to silence, and says for what it renders next.
+// Both while nothing renders: puts every plugin back to silence, and says for what it renders next, at the engine's rate.
 void plugins_reset(bool offline);
 double plugins_tail(void);   // the longest that any plugin rings on, in seconds
 // Plays a track's plugin instrument, adding to `l` and `r`.

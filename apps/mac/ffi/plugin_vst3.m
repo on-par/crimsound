@@ -397,7 +397,7 @@ static void tell_time(Vst3 *p, const PluginTime *now) {
     if (cycling) tempo_at(from, &from_beat), tempo_at(to, &to_beat);
     c->state = kProjectTimeMusicValid | kBarPositionValid | kTempoValid | kTimeSigValid | kContTimeValid | (now->rolling ? kPlaying : 0)
              | (cycling ? kCycleActive | kCycleValid : 0) | (recording ? kRecording : 0) | (p->base.offline ? 0 : kSystemTimeValid);
-    c->sample_rate = DAW_SAMPLE_RATE;
+    c->sample_rate = engine_rate();
     c->project_samples = (int64_t)now->pos;
     c->system_time = p->base.offline ? 0 : (int64_t)AudioConvertHostTimeToNanos(AudioGetCurrentHostTime());
     c->project_beats = beats;
@@ -419,7 +419,7 @@ static OSStatus vst3_render(Plugin *base, const PluginTime *now, const float *co
     p->io[kOutput][0] = (AudioBusBuffers){p->channels, 0, to};
     move_params(p, now, n);
     tell_time(p, now);
-    for (int32_t i = 0; p->events && i < p->events->count; i++) p->events->events[i].beats = now->beat + (now->rolling ? (uint32_t)p->events->events[i].offset : 0) * now->tempo / 60 / DAW_SAMPLE_RATE;
+    for (int32_t i = 0; p->events && i < p->events->count; i++) p->events->events[i].beats = now->beat + (now->rolling ? (uint32_t)p->events->events[i].offset : 0) * now->tempo / 60 / engine_rate();
     ProcessData data = {
         .process_mode = base->offline ? kOffline : kRealtime,
         .samples = (int32_t)n,
@@ -455,12 +455,12 @@ static uint32_t vst3_latency(Plugin *base) {
 static double vst3_tail(Plugin *base) {
     IAudioProcessor *a = ((Vst3 *)base)->processor;
     uint32_t frames = a->v->get_tail(a);
-    return frames == UINT32_MAX ? HUGE_VAL : (double)frames / DAW_SAMPLE_RATE;
+    return frames == UINT32_MAX ? HUGE_VAL : (double)frames / engine_rate();
 }
 
 static OSStatus start(Vst3 *p, bool offline) {
     const char *id = p->base.id;
-    ProcessSetup setup = {.process_mode = offline ? kOffline : kRealtime, .max_samples = CHUNK, .sample_rate = DAW_SAMPLE_RATE};
+    ProcessSetup setup = {.process_mode = offline ? kOffline : kRealtime, .max_samples = CHUNK, .sample_rate = engine_rate()};
     tresult r = p->processor->v->setup_processing(p->processor, &setup);
     if (!fine(r)) return failed(id, @"IAudioProcessor.setupProcessing", r);
     r = p->component->v->set_active(p->component, 1);

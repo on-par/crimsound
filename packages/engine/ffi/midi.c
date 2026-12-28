@@ -56,13 +56,25 @@ typedef struct Notes {
 
 typedef uint64_t Keys[CHANNELS][2]; // a bit per pitch
 
-// A sound of your own that a track's synth plays. The samples are the source's.
+// The sounds of a track's pads, one after the other in stereo. Main thread: `users` are the `OwnSound`s that play them.
+#define PADS 16
+#define MOST_PAD (10u * DAW_SAMPLE_RATE)
+typedef struct {
+    uint32_t users;
+    DawPadPart parts[PADS];
+    uint32_t from[PADS], to[PADS];
+    size_t count;
+    float samples[];
+} PadSounds;
+
+// A sound of your own that a track's synth plays. The samples are the source's, or those of pads.
 typedef struct OwnSound {
     struct OwnSound *next_retired;
     uint64_t retired_at;
     DawOwnSound how;
     const float *samples;
     size_t count;
+    PadSounds *pads;
 } OwnSound;
 
 typedef struct {
@@ -72,6 +84,8 @@ typedef struct {
     _Atomic(OwnSound *) own;
     _Atomic uint32_t params[MAX_SYNTH_WORDS];
     _Atomic uint32_t fx_params[MAX_FX_WORDS], fx_scale;
+    bool sends; // in this chunk, and to which return
+    uint32_t aux;
     void *fx; // what its MIDI effects remember
     _Atomic uint32_t faults, deferred;
     _Atomic uint64_t sources; // which devices it listens to, a bit each
@@ -822,6 +836,8 @@ static void silence(MidiTrack *t, Batch *out, uint32_t channels) {
 
 // Plays the batch, which must be sorted, in stretches short enough for the synth's automation. After an
 // event, or a start between two steps, one ends at the next step, so the block size makes no difference.
+static float send_l[DAW_MAX_TRACKS][CHUNK], send_r[DAW_MAX_TRACKS][CHUNK];
+
 static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *batch, float *l, float *r, uint32_t n) {
     uint32_t params[MAX_SYNTH_WORDS];
     for (uint32_t i = 0; i < synth_words; i++) params[i] = GET(t->params[i]);
@@ -830,6 +846,10 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
     static const float nothing[1];
     const OwnSound *own = atomic_load_explicit(&t->own, memory_order_acquire);
     if (!own) own = &none;
+    float *sl = send_l[t - tracks], *sr = send_r[t - tracks];
+    t->sends = own->how.sends;
+    t->aux = own->how.aux;
+    if (t->sends) memset(sl, 0, n * sizeof *sl), memset(sr, 0, n * sizeof *sr);
     uint32_t next = 0;
     for (uint32_t from = 0, to; from < n; from = to) {
         to = autos_step(a, now->pos, now->rolling, from, n);
@@ -848,7 +868,7 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
         uint32_t first = next;
         for (; next < batch->count && (batch->events[next].offset < to || to == n); next++) batch->events[next].offset -= from;
         double beat = now->rolling ? now->beat + from * now->tempo / 60 / DAW_SAMPLE_RATE : -1;
-        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from))
+        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from, sl + from, t->sends ? to - from : 0, sr + from, t->sends ? to - from : 0))
             atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
     }
 }
@@ -923,6 +943,12 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n)
     t->playing = playing;
     t->next = now->pos + n;
 
+    // A sound that plays to its end whatever its key does would go on for as long as it is. After a jump, as in a loop, it may.
+    if (rests && !playing && instrument == DAW_SYNTH_INSTRUMENT) {
+        const OwnSound *own = atomic_load_explicit(&t->own, memory_order_acquire);
+        if (own && (own->pads || own->how.shot)) add(out, 0, 0xb0, 123, 0);
+    }
+
     bool all = sweep(t, out) && flush_rests(t, track, out, 0);
     if (all && t->chasing) {
         all = chase(t, list, out, now->pos);
@@ -941,6 +967,12 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n)
     in_order(out);
     run_note_fx(t, now, out, rests, n);
     t->sounds = instrument;
+    t->sends = false;
+}
+
+bool midi_sends(uint32_t track, float **l, float **r, uint32_t *aux) {
+    *l = send_l[track], *r = send_r[track], *aux = tracks[track].aux;
+    return tracks[track].sends && *aux < DAW_MAX_AUX;
 }
 
 void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint32_t n) {
@@ -984,6 +1016,11 @@ static void retire(Notes *old) {
     retired = old;
 }
 
+static void free_sound(OwnSound *old) {
+    if (old && old->pads && --old->pads->users == 0) free(old->pads);
+    free(old);
+}
+
 // Main thread.
 static void put_sound(MidiTrack *t, OwnSound *fresh) {
     OwnSound *old = atomic_exchange(&t->own, fresh);
@@ -1005,7 +1042,7 @@ static void free_sounds(uint64_t before) {
             continue;
         }
         *at = old->next_retired;
-        free(old);
+        free_sound(old);
     }
 }
 
@@ -1042,7 +1079,7 @@ void midi_free(void) {
         atomic_store(&tracks[i].instrument, DAW_NO_INSTRUMENT);
         free(atomic_exchange(&tracks[i].notes, NULL));
         free(atomic_exchange(&tracks[i].synth, NULL));
-        free(atomic_exchange(&tracks[i].own, NULL));
+        free_sound(atomic_exchange(&tracks[i].own, NULL));
     }
     free_sounds(UINT64_MAX);
     while (retired) {
@@ -1103,6 +1140,51 @@ int32_t daw_midi_set_own_sound(uint32_t track, const DawOwnSound *own, int32_t s
     }
     *fresh = (OwnSound){.how = *own, .samples = samples, .count = frames * channels};
     fresh->how.channels = channels;
+    put_sound(t, fresh);
+    return 0;
+}
+
+// Those a track has already if they are of the same parts, so that turning a pad's level copies nothing.
+static PadSounds *pad_sounds(const MidiTrack *t, const DawPadPart parts[PADS]) {
+    const OwnSound *now = atomic_load(&t->own);
+    if (now && now->pads && memcmp(now->pads->parts, parts, sizeof now->pads->parts) == 0) return now->pads;
+    size_t frames = 0;
+    for (int i = 0; i < PADS; i++) frames += parts[i].source < 0 ? 0 : parts[i].frames;
+    PadSounds *all = calloc(1, sizeof *all + frames * 2 * sizeof(float));
+    if (!all) return NULL;
+    memcpy(all->parts, parts, sizeof all->parts);
+    uint32_t at = 0;
+    for (int i = 0; i < PADS; i++) {
+        all->from[i] = all->to[i] = at;
+        if (parts[i].source < 0 || !clips_copy(parts[i].source, parts[i].from, parts[i].frames, all->samples + 2 * at)) continue;
+        all->to[i] = at += parts[i].frames;
+    }
+    all->count = 2 * (size_t)at;
+    return all;
+}
+
+int32_t daw_midi_set_pads(uint32_t track, const DawOwnSound *own, const DawPadPart *parts, size_t count) {
+    MidiTrack *t = track_at("midi.pads", track);
+    if (!t || count != PADS) return DAW_ERR_LIMIT;
+    DawPadPart fit[PADS];
+    memset(fit, 0, sizeof fit);
+    for (int i = 0; i < PADS; i++) {
+        fit[i].source = parts[i].frames && parts[i].frames <= MOST_PAD ? parts[i].source : -1;
+        if (fit[i].source >= 0) fit[i].frames = parts[i].frames, fit[i].from = parts[i].from;
+    }
+    OwnSound *fresh = malloc(sizeof *fresh);
+    PadSounds *sounds = fresh ? pad_sounds(t, fit) : NULL;
+    // The line is there before anything is sent through it. Without one the sends are early.
+    if (own->sends) line_prepare(&send_lines[track]);
+    if (!sounds) {
+        free(fresh);
+        daw_log("error", "midi.pads", DAW_ERR_NO_MEMORY, "no room for pads: the track keeps what it had");
+        return DAW_ERR_NO_MEMORY;
+    }
+    sounds->users++;
+    *fresh = (OwnSound){.how = *own, .samples = sounds->samples, .count = sounds->count, .pads = sounds};
+    fresh->how.channels = 2;
+    for (int i = 0; i < PADS; i++) fresh->how.pads[i].from = sounds->from[i], fresh->how.pads[i].to = sounds->to[i];
     put_sound(t, fresh);
     return 0;
 }

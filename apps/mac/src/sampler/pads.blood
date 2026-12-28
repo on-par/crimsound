@@ -1,0 +1,72 @@
+/// What a track's drum pads play, and how that is changed.
+namespace daw
+
+/// How a pad's bars run.
+pub const PAD_DB: Range = Range { min: DB_FLOOR, max: DB_TOP }
+pub const PAD_PAN: Range = Range { min: -1.0, max: 1.0 }
+pub const PAD_TUNES: Range = Range { min: -PAD_TUNE, max: PAD_TUNE }
+
+/// The value at a height of a bar, in so many steps to one, so that it can come back to exactly 0.
+pub fn pad_at(r: Range, x: f32, steps: f32) -> f32 { r.clamp(std.f32.round(r.at(x) * steps) / steps) }
+
+pub fn State.plays_pads(s: State, track: u64) -> bool {
+    let t = s.session.tracks[track]
+    t.synth.wave == PADS && t.synth.kit == 0 && t.insert_in(INSTRUMENT_SLOT).is_none()
+}
+
+pub fn change_pad(mut s: State, track: u64, pad: u64, change: (mut Pad) -> ()) needs { Audio } {
+    let .Some(p) = s.session.tracks[track].pads.clone() else { return }
+    if pad >= p.pads.len() { return }
+    let one = p.pads[pad].clone()
+    change(mut one)
+    p.pads[pad] = one
+    s.session.tracks[track].pads = .Some(p)
+    sync_sound(s, track)
+}
+
+/// Has the track play its pads, which it keeps while it plays something else.
+pub fn use_pads(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
+    if s.session.tracks[track].insert_in(INSTRUMENT_SLOT).is_some() { remove_insert(mut s, track, INSTRUMENT_SLOT) }
+    if s.session.tracks[track].pads.is_none() { s.session.tracks[track].pads = .Some(empty_pads()) }
+    if s.session.tracks[track].synth.wave != PADS || s.session.tracks[track].synth.kit != 0 { s.session.tracks[track].synth = pad_params() }
+    s.synth_page = .Sample
+    s.sampling.pad = 0
+    sync_sound(s, track)
+    let status = sync_instrument(s.session.tracks[track], track)
+    s.message = if status == 0 { "${s.session.tracks[track].name} plays drum pads: drop audio files on the track" } else { "No memory for a synth (status $status)" }
+}
+
+/// Puts a part of a source on a pad, which keeps its settings.
+pub fn take_pad(mut s: State, track: u64, pad: u64, source: u64, from: u64, to: u64) -> bool needs { Audio } {
+    let file = s.session.sources[source].file.clone()
+    if s.loaded[source].id < 0 { s.message = "$file has no readable audio"; return false }
+    let end = std.num.min(to, s.session.sources[source].frames)
+    let first = std.num.min(from, end)
+    let last = std.num.min(end, first + LONGEST_PAD)
+    change_pad(mut s, track, pad) { mut p =>
+        p.file = file.clone()
+        p.name = title_of(file)
+        p.from = first
+        p.to = last
+    }
+    s.message = "Pad ${pad + 1} plays $file${if last < end { ", its first ten seconds" } else { "" }}"
+    true
+}
+
+/// A file's name without what says its kind.
+pub fn title_of(file: str) -> str {
+    let end = file.len()
+    for i in 1..file.len() { if file.byte(i) == 46 { end = i } }
+    file[0..end].clone()
+}
+
+/// The return that hears what a track's pads send.
+pub fn State.pad_return_rows(s: State, track: u64) -> Vec<MenuRow> {
+    let now = if s.session.tracks[track].pads is .Some(p) { p.aux } else { 0 }
+    [MenuRow { text: s.session.auxes[a].name.clone(), picked: a == now, msg: .Sampler(.PadReturn { track, aux: a }) } for a in 0..s.session.auxes.len()]
+}
+
+pub fn choke_rows(s: State, track: u64, pad: u64) -> Vec<MenuRow> {
+    let now = if s.session.tracks[track].pads is .Some(p) { p.pads[pad].choke } else { 0 }
+    [MenuRow { text: if g == 0 { "No choke group" } else { "Choke group $g" }, picked: g == now, msg: .Sampler(.Choke { track, pad, group: g }), rule: g == 1 } for g in 0..CHOKES + 1]
+}

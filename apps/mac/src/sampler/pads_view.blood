@@ -1,0 +1,65 @@
+/// The page of a track's drum pads: all 16, and the settings of the one that was struck last.
+namespace daw
+
+priv const PADS_ACROSS: u64 = 8
+
+/// Takes seven columns of bars in two panels.
+pub fn draw_pads(s: State, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = s.session.tracks[track].pads ?? empty_pads()
+    let i = std.num.min(s.sampling.pad, PAD_COUNT - 1)
+    section(mut v, "grid", "Pads: click to play, drop files to fill from the lit one on", 4.0, w) { mut v => draw_pad_grid(s, track, 4.0 * w + 3.0 * GAP, mut v) }
+    let x = p.pads[i]
+    section(mut v, "pad", lit_pad_title(s, track), 3.0, w) { mut v =>
+        column(mut v, "sound", w) { mut v =>
+            pad_bar(track, i, .Level, "Level", gain_text(x.db), PAD_DB.ratio(x.db), PAD_DB.ratio(0.0), 0.0, w, mut v)
+            pad_bar(track, i, .Pan, "Pan", pan_text(x.pan), PAD_PAN.ratio(x.pan), 0.5, 0.5, w, mut v)
+            pad_bar(track, i, .Tune, "Tune", "${std.text.fmt_f32_fixed(x.tune, 1)} st", PAD_TUNES.ratio(x.tune), 0.5, 0.5, w, mut v)
+        }
+        column(mut v, "way", w) { mut v =>
+            pad_bar(track, i, .Send, "Send", "${db_text(x.send_db)} dB", PAD_DB.ratio(x.send_db), 0.0, 0.0, w, mut v)
+            dropdown(s, mut v, "return", "Return of all pads", if p.aux < s.session.auxes.len() { "to ${s.session.auxes[p.aux].name}" } else { "to no return" }, false, w, ROW_H, .PadReturn { track })
+            dropdown(s, mut v, "choke", "Choke group", if x.choke == 0 { "No choke" } else { "Choke ${x.choke}" }, false, w, ROW_H, .Choke { track, pad: i })
+        }
+        column(mut v, "all", w) { mut v =>
+            knob(s, track, Target.synth(LEVEL_IX), synth_name(LEVEL_IX), "All", w, synth_range(LEVEL_IX), 0.0, 0.0, mut v)
+            small_chip(mut v, "load", "Load...", false, LIT, w, ROW_H, .Sampler(.Choose { track }))
+            small_chip(mut v, "clear", "Clear", false, LIT, w, ROW_H, .Sampler(.ClearPad { track, pad: i }))
+        }
+    }
+}
+
+/// What is on the pad that is shown, or that its file is missing.
+pub fn lit_pad_title(s: State, track: u64) -> str {
+    let p = s.session.tracks[track].pads ?? empty_pads()
+    let i = std.num.min(s.sampling.pad, PAD_COUNT - 1)
+    let x = p.pads[i]
+    if x.file == "" { "Pad ${i + 1}: empty" } else if s.pad_there(x) { "Pad ${i + 1}: ${x.name}" } else { "Pad ${i + 1}: ${x.file} is missing" }
+}
+
+priv fn pad_bar(track: u64, pad: u64, bar: PadBar, name: str, text: str, ratio: f32, home: f32, from: f32, w: f32, mut v: ui.View<Msg>) {
+    value_bar(mut v, name, "Pad ${pad + 1} $name", name, text, Bar { ratio, home, from, w, h: ROW_H }) { x => Msg.Sampler(.TurnPad { track, pad, bar, x }) }
+}
+
+/// Whether a pad's file could be read.
+priv fn State.pad_there(s: State, p: Pad) -> bool { if s.session.source_named(p.file) is .Some(ix) { s.loaded[ix].id >= 0 } else { false } }
+
+priv fn draw_pad_grid(s: State, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let each = std.f32.floor((w - (PADS_ACROSS - 1).to_f32() * 4.0) / PADS_ACROSS.to_f32())
+    let h = std.f32.floor((wave_height(s) - 4.0) * 0.5)
+    v.col("rows", ui.Box { gap: 4.0 }) { mut v =>
+        // The first eight below, as on hardware.
+        for r in 0..2u64 {
+            v.row_ix(r, ui.Box { h: .Fixed { pt: h }, gap: 4.0 }) { mut v => for c in 0..PADS_ACROSS { draw_pad(s, track, (1 - r) * PADS_ACROSS + c, each, h, mut v) } }
+        }
+    }
+}
+
+priv fn draw_pad(s: State, track: u64, i: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let p = s.session.tracks[track].pads ?? empty_pads()
+    let x = p.pads[i]
+    let name = if x.file == "" { "${i + 1}" } else { x.name.clone() }
+    v.col_ix(i, fixed(w, h)) { mut v =>
+        small_chip(mut v, "strike", name, i == s.sampling.pad, if x.file != "" && !s.pad_there(x) { AMBER } else { GREEN }, w, h, .Sampler(.Strike { track, pad: i }))
+        tip(mut v, "Pad ${i + 1}, key ${root_text((FIRST_PAD + i.to_u32()).to_f32())}${if x.choke > 0 { ", choke group ${x.choke}" } else { "" }}")
+    }
+}

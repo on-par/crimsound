@@ -56,8 +56,8 @@ uint64_t daw_note_fx(void *state, const void *params, uint32_t scale, double bea
 
 // packages/dsp/synth.blood, called on the audio thread. Adds to `l` and `r`. False if it had to be reset.
 // `beat` is where the transport is at the first frame, or below 0 while it stands still. `sound` has the samples of a
-// sampler's sound, `own` how they are played.
-bool daw_synth_render(void *state, const void *params, const DawOwnSound *own, const float *sound, size_t sound_len, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, float *l, size_t l_len, float *r, size_t r_len);
+// sampler's sound, `own` how they are played. What pads send is added to `send_l` and `send_r`, which are empty for none.
+bool daw_synth_render(void *state, const void *params, const DawOwnSound *own, const float *sound, size_t sound_len, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, float *l, size_t l_len, float *r, size_t r_len, float *send_l, size_t send_l_len, float *send_r, size_t send_r_len);
 
 // packages/dsp/params.blood, called on the audio thread: a lane's height at a frame, from 0 to 1 (just before
 // that frame if `before`), and what such a height means to its target.
@@ -230,7 +230,7 @@ typedef struct {
 } Line;
 // `past_lines` and `feed_lines` hold what goes to the master and the returns while it waits for a stage's tracks, and then for its
 // groups; `hold_lines` what goes into a group that a later stage renders.
-extern Line pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_MASTER], key_lines[DAW_BUSES][DAW_KEYS], past_lines[STAGES][2],
+extern Line send_lines[DAW_MAX_TRACKS], pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_MASTER], key_lines[DAW_BUSES][DAW_KEYS], past_lines[STAGES][2],
     feed_lines[STAGES][2][DAW_MAX_AUX], hold_lines[STAGES][DAW_MAX_GROUPS], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
 bool line_prepare(Line *line);
 // Delays `n` <= CHUNK frames in place, crossfading if the delay has changed. A line that was never
@@ -269,6 +269,8 @@ void midi_free(void); // once nothing renders any more
 void midi_drop_sounds(void); // no track plays a source any more, two blocks from now
 // Audio thread: first the block, then each chunk of it, then each track. In a take, `pos` counts on
 // through the passes of the loop.
+// What the pads of a track sent in this chunk, and to which return. False if none does.
+bool midi_sends(uint32_t track, float **l, float **r, uint32_t *aux);
 void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time);
 void midi_begin_offline(uint32_t n); // instead of the two above: live events are ignored
 void midi_reset(void);         // to silence, while nothing renders
@@ -346,6 +348,8 @@ void clips_poll(void); // frees region lists the renderer has let go of
 void clips_free(void); // once nothing renders any more
 // All samples of a source, interleaved, for a sampler: valid until the sources are cleared. A long one is read into memory
 // whole. NULL if it is unknown, too long or cannot be read, which has been logged.
+// Adds up to `frames` of a source from `from` on to interleaved stereo. False if it could not be read, which has been logged.
+bool clips_copy(int32_t id, uint64_t from, uint32_t frames, float *stereo);
 const float *clips_whole(int32_t id, uint64_t *frames, uint32_t *channels);
 float clips_abs_peak(const float *samples, uint64_t count);
 // Raises `peaks`, one per channel, to those of interleaved samples.

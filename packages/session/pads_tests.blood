@@ -1,0 +1,55 @@
+namespace daw
+
+priv fn with_pads() -> Session {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, s.auxes.len())]
+    number_tracks(mut s)
+    let p = empty_pads()
+    p.pads[0] = Pad { file: "kick.wav", name: "Kick", to: 4800 }
+    p.pads[3] = Pad { file: "hat.wav", name: "Hat", from: 10, to: 900, db: -3.0, pan: 0.5, tune: -2.5, choke: 2, send_db: -12.0 }
+    p.pads[4] = Pad { file: "hat.wav", name: "Hat 2", to: 900 }
+    s.tracks[0].pads = .Some(p)
+    s.tracks[0].synth = pad_params()
+    s
+}
+
+test "drum pads are saved with their files, in version 30, and read back" {
+    let s = with_pads()
+    let file = project_of(s)
+    assert file.version == PADS_VERSION && file.heard_files() == ["kick.wav", "hat.wav"]
+    let again = session_of(read_project(write_project(file))?)
+    assert again.tracks[0].pads == s.tracks[0].pads && again.tracks[0].synth == s.tracks[0].synth && again.sources.len() == 2
+    assert s.sampled_by("hat.wav") == [0] && s.sampled_by("snare.wav") == []
+    assert project_template(file).tracks[0].pads.is_none()
+}
+
+test "pads that no app could have written are refused" {
+    let good = with_pads().tracks[0].pads ?? empty_pads()
+    assert good.valid() && empty_pads().valid() && !(Pads {}).valid() && !(Pads { aux: 4, pads: empty_pads().pads }).valid()
+    for bad in [Pad { file: "../a" }, Pad { from: 2, to: 1 }, Pad { to: LONGEST_PAD + 1 }, Pad { choke: 9 }, Pad { pan: 1.5 }, Pad { tune: std.f32.NAN }, Pad { db: 7.0 }, Pad { send_db: -61.0 }] {
+        let p = empty_pads()
+        p.pads[15] = bad.clone()
+        assert !p.valid()
+    }
+}
+
+test "keys are called what is on their pads, and a frozen track is made anew for another sound" {
+    let s = with_pads()
+    assert s.tracks[0].pad_name(36) == .Some("Kick") && s.tracks[0].pad_name(39) == .Some("Hat")
+    assert s.tracks[0].pad_name(37).is_none() && s.tracks[0].pad_name(35).is_none() && s.tracks[0].pad_name(52).is_none()
+    let was = s.frozen_name(0)
+    if s.tracks[0].pads is .Some(p) { let q = Pads { aux: p.aux, pads: p.pads.clone() }; q.pads[0].db = -6.0; s.tracks[0].pads = .Some(q) }
+    assert s.frozen_name(0) != was
+    s.tracks[0].synth = SynthParams {}
+    assert s.tracks[0].pad_name(36).is_none()
+}
+
+test "a pad's gains follow its level and place, and only pads with a sound send" {
+    let p = empty_pads()
+    p.pads[0] = Pad { file: "a.wav", to: 10, pan: -0.5, send_db: 0.0 }
+    p.pads[1] = Pad { send_db: 0.0 }
+    let o = p.sound()
+    assert o.pads[0].left == 1.0 && o.pads[0].right == 0.5 && o.pads[0].send == 1.0 && o.sends && o.pads[1].send == 0.0
+    p.pads[0].file = ""
+    assert !p.sound().sends
+}

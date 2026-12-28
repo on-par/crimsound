@@ -1,4 +1,4 @@
-/// Messages about a track's sampler: the third kind of instrument, which plays a sound of your own.
+/// Messages about a track's sampler and its drum pads: instruments that play sounds of your own.
 namespace daw
 
 @derive(Copy, Eq)
@@ -8,8 +8,12 @@ pub enum SampleSwitch { Shot, Loops, Reverse }
 @derive(Copy, Eq)
 pub enum SliceBy { Whole, Onsets, Beats { each: f64 } }
 
-/// What the pointer holds, and which track the file chooser was opened for, by its `uid`, or 0.
-pub struct Sampling { grip: SampleGrip = .From, choosing: u64 = 0 }
+/// What of a pad has a bar.
+@derive(Copy, Eq)
+pub enum PadBar { Level, Pan, Tune, Send }
+
+/// What the pointer holds, the pad that is shown, and which track the file chooser was opened for, by its `uid`, or 0.
+pub struct Sampling { grip: SampleGrip = .From, pad: u64 = 0, choosing: u64 = 0 }
 
 pub enum SamplerMsg {
     /// Plays the track's own sound again, or asks for one if it has none.
@@ -23,18 +27,27 @@ pub enum SamplerMsg {
     Slice { track: u64, by: SliceBy }
     /// Adds a clip that plays the slices in their old order.
     SliceClip { track: u64 }
+    /// Plays the track's pads.
+    UsePads { track: u64 }
+    /// Shows a pad and plays it.
+    Strike { track: u64, pad: u64 }
+    TurnPad { track: u64, pad: u64, bar: PadBar, x: f32 }
+    Choke { track: u64, pad: u64, group: u32 }
+    PadReturn { track: u64, aux: u64 }
+    ClearPad { track: u64, pad: u64 }
     /// The selected audio clip becomes the sound of a new track.
     OfClip
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
-pub fn SamplerMsg.aside(m: SamplerMsg) -> bool { m is .Choose { .. } }
+pub fn SamplerMsg.aside(m: SamplerMsg) -> bool { match m { .Choose { .. } | .Strike { .. } => true, _ => false } }
 
 /// The gesture a message is part of, if it comes in streams. The numbers are none of the synth's settings.
 pub fn SamplerMsg.gesture(m: SamplerMsg, _s: State) -> Option<Gesture> {
     match m {
         .Point { track, .. } => .Some(.Synth { track, param: 1000 })
         .Root { track, .. } => .Some(.Synth { track, param: 1001 })
+        .TurnPad { track, pad, bar, .. } => .Some(.Synth { track, param: 1100 + pad.to_u32() * 4 + match bar { .Level => 0, .Pan => 1, .Tune => 2, .Send => 3 } })
         _ => .None
     }
 }
@@ -43,7 +56,10 @@ pub fn SamplerMsg.gesture(m: SamplerMsg, _s: State) -> Option<Gesture> {
 pub fn SamplerMsg.step_name(m: SamplerMsg, _s: State) -> Option<str> {
     .Some(match m {
         .Use { .. } | .OfClip => "Sampler"
-        .Choose { .. } => return .None
+        .Choose { .. } | .Strike { .. } => return .None
+        .UsePads { .. } => "Drum Pads"
+        .TurnPad { .. } | .Choke { .. } | .PadReturn { .. } => "Pad"
+        .ClearPad { .. } => "Clear Pad"
         .Switch { which, .. } => match which { .Shot => "One-Shot", .Loops => "Loop Sample", .Reverse => "Reverse Sample" }
         .Root { .. } => "Root Note"
         .Point { .. } => "Sample Points"
@@ -63,6 +79,23 @@ pub fn update_sampler(mut s: State, move m: SamplerMsg) needs { Audio, std.sys.F
         .Point { track, begins, x } => drag_point(mut s, track, begins, x)
         .Slice { track, by } => slice_sound(mut s, track, by)
         .SliceClip { track } => add_slice_clip(mut s, track)
+        .UsePads { track } => use_pads(mut s, track)
+        .Strike { track, pad } => {
+            s.sampling.pad = pad
+            // It plays to its end, however soon the key is up again.
+            for (status, force) in [(0x90u32, 110u32), (0x80, 0)] { Audio.midi_send(track.to_u32(), status, FIRST_PAD + pad.to_u32(), force) }
+        }
+        .TurnPad { track, pad, bar, x } => change_pad(mut s, track, pad) { mut p =>
+            match bar {
+                .Level => p.db = pad_at(PAD_DB, x, 10.0)
+                .Pan => p.pan = pad_at(PAD_PAN, x, 100.0)
+                .Tune => p.tune = pad_at(PAD_TUNES, x, 10.0)
+                .Send => p.send_db = pad_at(PAD_DB, x, 10.0)
+            }
+        }
+        .Choke { track, pad, group } => change_pad(mut s, track, pad) { mut p => p.choke = std.num.min(group, CHOKES) }
+        .PadReturn { track, aux } => { if s.session.tracks[track].pads is .Some(p) { s.session.tracks[track].pads = .Some(Pads { aux, pads: p.pads.clone() }); sync_sound(s, track) } }
+        .ClearPad { track, pad } => change_pad(mut s, track, pad) { mut p => p = Pad {} }
         .OfClip => if s.audio_clip() is .Some(ix) { let _ = sample_clip(mut s, ix, .None) } else { s.message = "Select an audio clip first" }
     }
 }

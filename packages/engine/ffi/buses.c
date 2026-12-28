@@ -33,7 +33,7 @@ typedef struct {
     void *state;
     float cur_open, cur_l, cur_r, cur_direct, cur_group[DAW_MAX_GROUPS];
     float cur_pre[DAW_MAX_AUX], cur_post[DAW_MAX_AUX];
-    float cur_key_l, cur_key_r;
+    float cur_key_l, cur_key_r, cur_send;
 } Bus;
 
 typedef struct {
@@ -338,6 +338,8 @@ typedef struct {
     Pool *pool;
     const uint32_t *jobs; // the buses being worked on beside each other
     float track_l[DAW_MAX_TRACKS][CHUNK], track_r[DAW_MAX_TRACKS][CHUNK]; // behind the gate, before sends and fader
+    float *send_l[DAW_MAX_TRACKS], *send_r[DAW_MAX_TRACKS]; // what its pads send, or NULL
+    uint32_t send_to[DAW_MAX_TRACKS];
     float aux_l[DAW_MAX_AUX][CHUNK], aux_r[DAW_MAX_AUX][CHUNK], group_l[DAW_MAX_GROUPS][CHUNK], group_r[DAW_MAX_GROUPS][CHUNK];
 } Mix;
 
@@ -360,6 +362,10 @@ static void work_track(void *ctx, uint32_t job) {
     clips_mix(t, c->pos, c->rolling, c->offline, l, r, n);
     if (!c->offline) monitor_mix(t, c, l, r, n);
     midi_render(t, &now, l, r, n);
+    // What pads send goes past the rack and the plugins, and waits as long as they take.
+    uint32_t late = plan->faders[t] < MAX_DELAY ? plan->faders[t] : MAX_DELAY;
+    if (midi_sends(t, &m->send_l[t], &m->send_r[t], &m->send_to[t])) line_run(&send_lines[t], late, m->send_l[t], m->send_r[t], n);
+    else m->send_l[t] = NULL;
     line_run(&wait_lines[t], plan->waits[t], l, r, n);
     run_rack(plan, t, c, autos, l, r, n);
     if (plan->taps[t]) keep_key(plan, t, c, autos, l, r, n);
@@ -378,6 +384,8 @@ static void mix_track(Mix *m, uint32_t t) {
     float *l = m->track_l[t], *r = m->track_r[t];
     const PluginTime now = time_behind(m->c, m->plan->faders[t], autos_of(t));
     run_strip(b, &now, l, r, m->aux_l, m->aux_r, n);
+    // As a send after the fader does, without its pan: a pad has its own.
+    if (m->send_l[t]) add_ramped(m->aux_l[m->send_to[t]], m->aux_r[m->send_to[t]], m->send_l[t], m->send_r[t], &b->cur_send, m->heard.open[t] ? fmaxf(b->cur_l, b->cur_r) : 0, n);
     // Every way out has a gain of its own, so that a new route crossfades.
     const uint32_t route = m->heard.route[t];
     for (uint32_t g = 0; g < DAW_MAX_GROUPS; g++)
@@ -561,7 +569,7 @@ void buses_reset(void) {
         memset(b->state, 0, strip_bytes);
         b->cur_open = b->cur_l = b->cur_r = b->cur_direct = 0;
         memset(b->cur_group, 0, sizeof b->cur_group);
-        b->cur_key_l = b->cur_key_r = 0;
+        b->cur_key_l = b->cur_key_r = b->cur_send = 0;
         memset(b->cur_pre, 0, sizeof b->cur_pre);
         memset(b->cur_post, 0, sizeof b->cur_post);
         memset(meters[i].mean_sq, 0, sizeof meters[i].mean_sq);

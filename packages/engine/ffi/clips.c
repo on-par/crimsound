@@ -329,6 +329,24 @@ const float *clips_whole(int32_t id, uint64_t *frames, uint32_t *channels) {
     return s->whole = all;
 }
 
+bool clips_copy(int32_t id, uint64_t from, uint32_t frames, float *stereo) {
+    if (id < 0 || id >= MAX_SOURCES || !sources[id].frames || from >= sources[id].frames) return false;
+    (void)stream_offline_error();
+    float ones[CHUNK];
+    for (uint32_t f = 0; f < CHUNK; f++) ones[f] = 1;
+    if (frames > sources[id].frames - from) frames = (uint32_t)(sources[id].frames - from);
+    for (uint32_t done = 0; done < frames;) {
+        float l[CHUNK] = {0}, r[CHUNK] = {0};
+        uint32_t n = frames - done < CHUNK ? frames - done : CHUNK;
+        add_source(&sources[id], from + done, ones, true, l, r, n);
+        for (uint32_t f = 0; f < n; f++) stereo[2 * (done + f)] += l[f], stereo[2 * (done + f) + 1] += r[f];
+        done += n;
+    }
+    int32_t error = stream_offline_error();
+    if (error) daw_log("error", "source.copy", error, "a pad's sound could not be read");
+    return !error;
+}
+
 // Only for shutdown, once nothing renders any more.
 void clips_free(void) {
     stream_stop();

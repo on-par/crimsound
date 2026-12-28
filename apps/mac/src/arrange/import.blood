@@ -23,17 +23,21 @@ pub fn poll_window(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     commit(mut s)
     let sampler = if place.dropped == 0 { take_chosen(mut s) } else { s.sampler_under(place) }
     let (track, at) = landing(s, place)
-    let done: u64 = 0
+    let (done, sampled) = (0u64, 0u64)
     let song_at = if place.dropped == 0 { s.session.bar_place(s.ticks_at(at)).start } else { s.ticks_at(at) }
     while n > 0 {
         let path = std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? ""
         if is_midi_file(path) { take_midi_file(mut s, path, song_at) }
         else if sampler is .Some(t) {
+            if sampled > 0 { s.sampling.pad += 1 }
             sample_file(mut s, path, t)
+            sampled += 1
             s.history.label = "Sampler"
-            // It takes one sound. More files go on a track of their own.
-            sampler = .None
-            track = s.session.tracks.len()
+            // It takes one sound, and pads as many as follow the one that is shown. More files go on a track of their own.
+            if !s.plays_pads(t) || s.sampling.pad + 1 >= PAD_COUNT {
+                sampler = .None
+                track = s.session.tracks.len()
+            }
         }
         else if import_file(mut s, path, mut track, at) is .Some(end) {
             at = end
@@ -60,7 +64,9 @@ priv fn sample_file(mut s: State, path: str, track: u64) needs { Audio, std.sys.
     let from: u64 = 0
     for i in 0..path.len() { if path.byte(i) == 47 { from = i + 1 } }
     let .Some((source, frames)) = take_file(mut s, path, path[from..path.len()].clone()) else { return }
-    if take_sound(mut s, track, source, 0, frames) { select_track(mut s, track); s.synth_page = .Sample }
+    if s.plays_pads(track) { if !take_pad(mut s, track, s.sampling.pad, source, 0, frames) { return } } else if !take_sound(mut s, track, source, 0, frames) { return }
+    select_track(mut s, track)
+    s.synth_page = .Sample
 }
 
 /// The track and frame that files go to. The track is past the last one where they need a new one.

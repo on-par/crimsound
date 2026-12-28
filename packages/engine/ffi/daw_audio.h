@@ -337,15 +337,30 @@ int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument);
 void daw_midi_set_synth(uint32_t track, const void *params);
 // How a track's synth plays a sound of your own: `OwnSound` in packages/dsp/sampler.blood, with the same fields.
 typedef struct {
+    uint32_t from, to;
+    float left, right, send, tune;
+    uint32_t choke;
+} DawPadSound;
+typedef struct {
     uint64_t from, to, loop_from, loop_to;
     float root;
     bool loops, reverse;
     uint64_t channels;
     bool shot;
     uint32_t slices, cuts[65];
+    bool sends;
+    uint32_t aux;
+    DawPadSound pads[16];
 } DawOwnSound;
 // `source` is what daw_audio_source_load gave, or below 0 for none. The channels are those of the source.
 int32_t daw_midi_set_own_sound(uint32_t track, const DawOwnSound *own, int32_t source);
+// The same for 16 pads: `parts` says which part of which source each plays, ten seconds at most, and `own` all else.
+typedef struct {
+    int32_t source;
+    uint32_t frames;
+    uint64_t from;
+} DawPadPart;
+int32_t daw_midi_set_pads(uint32_t track, const DawOwnSound *own, const DawPadPart *parts, size_t count);
 // What happens to a track's notes before its instrument. `scale` has a bit per note of the octave from C in the song's key.
 void daw_midi_set_note_fx(uint32_t track, const void *params, uint32_t scale);
 // Replaces a track's notes and controllers, each sorted by time.

@@ -1,0 +1,60 @@
+/// A track's drum pads: 16 keys from `FIRST_PAD` on, each with a sound of its own. The sounds are `Source`s, as those of clips.
+namespace daw
+
+/// The longest part of a sound that a pad plays: ten seconds.
+pub const LONGEST_PAD: u64 = 480_000
+/// How many groups of pads there are that cut each other off, counted from 1.
+pub const CHOKES: u32 = 8
+pub const PAD_TUNE: f32 = 24.0
+
+/// What a pad plays: from frame `from` of a file up to `to`, or nothing without a file. `tune` is in semitones, `choke` 0 for none,
+/// and `send_db` how much of it goes to the return that the pads share.
+@derive(Eq, std.Json)
+pub struct Pad { file: str = "", name: str = "", from: u64 = 0, to: u64 = 0, db: f32 = 0.0, pan: f32 = 0.0, tune: f32 = 0.0, choke: u32 = 0, send_db: f32 = -60.0 }
+
+/// `aux` is the return that hears what the pads send.
+@derive(Eq, std.Json)
+pub struct Pads { aux: u64 = 1, pads: Vec<Pad> = [] }
+
+/// All of them empty.
+pub fn empty_pads() -> Pads { Pads { pads: [Pad {} for _ in 0..PAD_COUNT] } }
+
+/// Whether they can be used as they are in a file that somebody may have changed by hand.
+pub fn Pads.valid(p: Pads) -> bool {
+    if p.pads.len() != PAD_COUNT || p.aux >= MAX_AUXES { return false }
+    for x in p.pads {
+        if x.file.contains("/") || x.from > x.to || x.to > MAX_FRAMES || x.to - x.from > LONGEST_PAD || x.choke > CHOKES { return false }
+        if !(x.db >= DB_FLOOR && x.db <= DB_TOP && x.pan.abs() <= 1.0 && x.tune.abs() <= PAD_TUNE && x.send_db >= DB_FLOOR && x.send_db <= DB_TOP) { return false }
+    }
+    true
+}
+
+/// The files they play, each once.
+pub fn Pads.files(p: Pads) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.pads { if x.file != "" && !out.contains(x.file) { out.push(x.file.clone()) } }
+    out
+}
+
+/// For the synth, but for where the sounds are, which only the engine knows.
+pub fn Pads.sound(p: Pads) -> OwnSound {
+    let pads: [PadSound; 16] = [PadSound {}; 16]
+    let sends = false
+    for i in 0..std.num.min(p.pads.len(), PAD_COUNT) {
+        let gain = gain_of(p.pads[i].db)
+        let pan = p.pads[i].pan
+        let send = if p.pads[i].file == "" { 0.0 } else { gain_of(p.pads[i].send_db) }
+        // The same law as a track's pan: never louder than it was.
+        pads[i] = PadSound { left: gain * std.f32.min(1.0, 1.0 - pan), right: gain * std.f32.min(1.0, 1.0 + pan), send, tune: p.pads[i].tune, choke: p.pads[i].choke }
+        sends = sends || send > 0.0
+    }
+    OwnSound { sends, aux: p.aux.to_u32(), pads }
+}
+
+/// What a track's key is called by its pads, if it has a sound there and plays them.
+pub fn Track.pad_name(t: Track, key: u32) -> Option<str> {
+    if t.synth.wave != PADS || t.synth.kit != 0 || key < FIRST_PAD || key - FIRST_PAD >= PAD_COUNT.to_u32() { return .None }
+    let p = t.pads ?? return .None
+    let x = p.pads[(key - FIRST_PAD).to_u64()]
+    if x.file == "" { .None } else { .Some(x.name.clone()) }
+}

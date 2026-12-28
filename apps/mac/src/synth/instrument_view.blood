@@ -9,7 +9,7 @@ pub enum SynthPage { Presets, Sound, Motion, Drums, Effects, Sample }
 /// The page there is for a sound, where `picked` is the one that was asked for last.
 priv fn page_for(p: SynthParams, picked: SynthPage) -> SynthPage {
     if picked == .Effects { return picked }
-    if p.kit == 0 && p.wave == OWN_SOUND { return if picked == .Sound || picked == .Motion { picked } else { .Sample } }
+    if p.kit == 0 && (p.wave == OWN_SOUND || p.wave == PADS) { return if picked == .Sound || picked == .Motion { picked } else { .Sample } }
     if picked != .Sample && (p.kit != 0) == (picked == .Drums) { return picked }
     .Presets
 }
@@ -45,7 +45,7 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
     draw_synth_source(s, page, track, w, mut v)
     match page {
         .Presets => draw_presets(s, track, w, mut v)
-        .Sample => draw_sampler(s, track, w, mut v)
+        .Sample => if p.wave == PADS { draw_pads(s, track, w, mut v) } else { draw_sampler(s, track, w, mut v) }
         .Sound => {
             draw_first(s, p, track, w, mut v)
             draw_second(s, p, track, w, mut v)
@@ -65,8 +65,8 @@ pub fn draw_instrument(s: State, track: u64, wide: f32, last: f32, mut v: ui.Vie
 /// The instrument's choice, with the synth's pages beside it.
 priv fn draw_synth_source(s: State, page: SynthPage, track: u64, w: f32, mut v: ui.View<Msg>) {
     let t = s.session.tracks[track]
-    let sampled = t.synth.kit == 0 && t.synth.wave == OWN_SOUND
-    let name = if sampled { "Sampler" } else if t.synth.kit != 0 { kit_name(t.synth.kit) } else if t.synth.preset() is .Some(ix) { "Instrument: ${preset_name(ix)}" } else { "Instrument" }
+    let sampled = t.synth.kit == 0 && (t.synth.wave == OWN_SOUND || t.synth.wave == PADS)
+    let name = if sampled { if t.synth.wave == PADS { "Drum Pads" } else { "Sampler" } } else if t.synth.kit != 0 { kit_name(t.synth.kit) } else if t.synth.preset() is .Some(ix) { "Instrument: ${preset_name(ix)}" } else { "Instrument" }
     section(mut v, "source", name, 2.0, w) { mut v =>
         column(mut v, "choice", w) { mut v =>
             draw_choice_chips(t, track, .None, w, mut v)
@@ -79,7 +79,7 @@ priv fn draw_synth_source(s: State, page: SynthPage, track: u64, w: f32, mut v: 
                 small_chip(mut v, "drums", "Drums", page == .Drums, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Drums }))
                 return
             }
-            if sampled { small_chip(mut v, "sample", "Sample", page == .Sample, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Sample })) }
+            if sampled { small_chip(mut v, "sample", if t.synth.wave == PADS { "Pads" } else { "Sample" }, page == .Sample, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Sample })) }
             else { small_chip(mut v, "presets", "Presets", page == .Presets, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Presets })) }
             small_chip(mut v, "sound", "Osc + Filter", page == .Sound, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Sound }))
             small_chip(mut v, "motion", "Env + LFO", page == .Motion, LIT, w, ROW_H, .Synth(.ShowSynth { page: .Motion }))
@@ -102,15 +102,22 @@ priv fn effects_chip(mut v: ui.View<Msg>, open: bool, any: bool, w: f32) {
 }
 
 priv fn draw_choice_chips(t: Track, track: u64, own: Option<u64>, w: f32, mut v: ui.View<Msg>) {
-    let sampled = own.is_none() && t.synth.kit == 0 && t.synth.wave == OWN_SOUND
+    let built_in = own.is_none() && t.synth.kit == 0
+    let sampled = built_in && t.synth.wave == OWN_SOUND
+    let padded = built_in && t.synth.wave == PADS
     v.row("built_in", ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0 }) { mut v =>
         let half = std.f32.floor((w - 3.0) * 0.5)
-        small_chip(mut v, "synth", "Poly16", own.is_none() && !sampled, GREEN, half, ROW_H, .Synth(.UseSynth { track }))
+        small_chip(mut v, "synth", "Poly16", own.is_none() && !sampled && !padded, GREEN, half, ROW_H, .Synth(.UseSynth { track }))
         tip(mut v, "CrimSound Poly16, the built-in synth")
         small_chip(mut v, "sampler", "Sampler", sampled, GREEN, half, ROW_H, .Sampler(.Use { track }))
         tip(mut v, "Sampler: plays a sound of your own on the keys")
     }
-    small_chip(mut v, "unit", "Plugin...", own.is_some(), GREEN, w, ROW_H, .Plugins(.PickPlugin { bus: track, slot: INSTRUMENT_SLOT }))
+    v.row("others", ui.Box { h: .Fixed { pt: ROW_H }, gap: 3.0 }) { mut v =>
+        let half = std.f32.floor((w - 3.0) * 0.5)
+        small_chip(mut v, "pads", "Pads", padded, GREEN, half, ROW_H, .Sampler(.UsePads { track }))
+        tip(mut v, "Drum pads: 16 keys with a sound of your own each")
+        small_chip(mut v, "unit", "Plugin...", own.is_some(), GREEN, half, ROW_H, .Plugins(.PickPlugin { bus: track, slot: INSTRUMENT_SLOT }))
+    }
     let runs = if own is .Some(ix) { t.inserts[ix].status == 0 } else { false }
     if runs { small_chip(mut v, "edit", "Open Editor", false, LIT, w, ROW_H, .Plugins(.EditInsert { bus: track, slot: INSTRUMENT_SLOT })) }
 }

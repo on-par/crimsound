@@ -140,6 +140,54 @@ test "a project with a sampler opens again, and one whose file is gone says so" 
     }
 }
 
+test "pads take clips, are struck and turned, and give way to the sampler and come back" {
+    provide { std.sys.Host, Audio, SamplerBench } {
+        assert SamplerBench.prepare(engine_sizes()) == 0
+        let s = with_strokes("pads-test")?
+        update(mut s, .Sampler(.UsePads { track: 1 }))
+        assert s.plays_pads(1) && s.undo_label() == "Undo Drum Pads"
+        update(mut s, .Sampler(.Strike { track: 1, pad: 5 }))
+        assert s.sampling.pad == 5 && s.history.undo.len() == 1
+        assert sample_clip(mut s, 0, .Some(1)) && s.session.tracks[1].sampler.is_none()
+        let p = s.session.tracks[1].pads ?? empty_pads()
+        assert p.pads[5].file == "strokes.wav" && p.pads[5].name == "strokes" && p.pads[5].to == 96000 && s.session.tracks[1].pad_name(41) == .Some("strokes")
+        commit(mut s)
+        for x in [0.2f32, 0.5] { update(mut s, .Sampler(.TurnPad { track: 1, pad: 5, bar: .Tune, x })) }
+        update(mut s, .Mixer(.Release))
+        assert (s.session.tracks[1].pads ?? empty_pads()).pads[5].tune == 0.0
+        update(mut s, .Sampler(.Choke { track: 1, pad: 5, group: 3 }))
+        update(mut s, .Sampler(.PadReturn { track: 1, aux: 0 }))
+        let q = s.session.tracks[1].pads.clone()
+        assert q.is_some()
+        assert (s.session.tracks[1].pads ?? empty_pads()).pads[5].choke == 3 && (s.session.tracks[1].pads ?? empty_pads()).aux == 0 && page_says(mut s, 1, "Pad 6: strokes")
+        s.arrange.selected = .None
+        update(mut s, .Synth(.UseSynth { track: 1 }))
+        assert !s.plays_pads(1) && s.session.tracks[1].pads == q
+        update(mut s, .Sampler(.UsePads { track: 1 }))
+        assert s.plays_pads(1) && s.session.tracks[1].pads == q
+        update(mut s, .Sampler(.ClearPad { track: 1, pad: 5 }))
+        assert s.session.tracks[1].pads != q && s.undo_label() == "Undo Clear Pad"
+        update(mut s, .Undo)
+        assert s.session.tracks[1].pads == q
+    }
+}
+
+test "a project with pads opens again, and one whose sound is gone says which pad misses it" {
+    provide { std.sys.Host, Audio, SamplerBench } {
+        assert SamplerBench.prepare(engine_sizes()) == 0
+        let s = with_strokes("pads-open-test")?
+        update(mut s, .Sampler(.UsePads { track: 1 }))
+        assert sample_clip(mut s, 0, .Some(1))
+        s.session.clips = []
+        let text = write_project(project_of(s.session))
+        std.sys.Fs.remove("${s.project.dir}/audio/strokes.wav")?
+        let t = State.new()
+        assert load(mut t, text, Project { dir: s.project.dir.clone() })? == 1
+        assert t.session.tracks[1].pads == s.session.tracks[1].pads && page_says(mut t, 1, "missing")
+        assert write_project(project_of(t.session)) == text
+    }
+}
+
 priv fn draw_the_sampler(s: State, mut v: ui.View<Msg>) { v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_instrument(s, s.focus, 100.0, 100.0, mut v) } }
 
 /// Whether the instrument's page of a track says something.
@@ -149,5 +197,6 @@ priv fn page_says(mut s: State, track: u64, text: str) -> bool {
     let w = ui.Scene.open<Msg>(4096, 1400.0, 900.0)
     let shell = ui.FakeShell {}
     let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_the_sampler)
-    sample_title(s, track).contains(text) && w.node_count() > 20
+    let title = if s.plays_pads(track) { lit_pad_title(s, track) } else { sample_title(s, track) }
+    title.contains(text) && w.node_count() > 20
 }

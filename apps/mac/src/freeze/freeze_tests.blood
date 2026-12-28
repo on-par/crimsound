@@ -5,20 +5,24 @@ priv extern service FreezeBench {
     fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
 }
 
-/// Clicks on an audio track, tuned, echoed, automated and sent to the reverb, and notes on a MIDI track through a rack.
+/// What of a song is compared. All that is in it begins before that, and what is frozen of it ends later.
+const COMPARED: u64 = 120000
+
+/// Three seconds, as every test renders them many times: clicks on an audio track, tuned, echoed, automated and sent to the reverb, and notes on a MIDI track through a rack.
 priv fn song_to_freeze(name: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let s = with_file(name, loose_clicks())?
+    s.session.clips[0].frames = 144000
     s.session.tracks[0].fx.tune.on = true
     s.session.tracks[0].fx.delay.on = true
     s.session.tracks[0].db = -4.0
     s.session.tracks[0].pan = 0.3
     s.session.tracks[0].sends[1] = Send { db: -6.0 }
-    s.session.tracks[0].autos = [AutoLane { target: Target { kind: VOLUME }, name: "Volume", points: [AutoPoint { at: 0, value: 0.9 }, AutoPoint { at: 6 * PPQ, value: 0.4 }] }]
+    s.session.tracks[0].autos = [AutoLane { target: Target { kind: VOLUME }, name: "Volume", points: [AutoPoint { at: 0, value: 0.9 }, AutoPoint { at: 4 * PPQ, value: 0.4 }] }]
     s.session.tracks[2].fx.comp.on = true
     s.session.tracks[2].fx.comp.threshold_db = -30.0
     s.session.tracks[2].fx.reverb.on = true
-    s.session.tracks[2].autos = [AutoLane { target: Target.fx(DECAY_IX), name: "Reverb Decay", points: [AutoPoint { at: 0, value: 0.2 }, AutoPoint { at: 8 * PPQ, value: 0.6 }] }]
-    s.session.midi_clips = [MidiClip { track: 2, start: PPQ, len: 2 * BAR_TICKS, notes: [Note { start: k * PPQ, len: PPQ / 2, pitch: 50 + k.to_u32(), velocity: 100 } for k in 0..8u64] }]
+    s.session.tracks[2].autos = [AutoLane { target: Target.fx(DECAY_IX), name: "Reverb Decay", points: [AutoPoint { at: 0, value: 0.2 }, AutoPoint { at: 4 * PPQ, value: 0.6 }] }]
+    s.session.midi_clips = [MidiClip { track: 2, start: PPQ, len: BAR_TICKS, notes: [Note { start: k * PPQ / 2, len: PPQ / 4, pitch: 50 + k.to_u32(), velocity: 100 } for k in 0..8u64] }]
     s.arrange.selected = .None
     sync_engine(s)
     forget_history(mut s)
@@ -30,15 +34,15 @@ priv fn rendered(s: State, bus: u32, name: str) -> Vec<f32> needs { Audio, std.s
     let path = "${s.project.dir}/$name.wav"
     Audio.bounce_clear()
     assert Audio.bounce_add(bus, std.bytes.of_str(path)) == 0
-    assert Audio.bounce_start(BounceSpec { from: 0, to: 300000, bits: 32, tail: TAIL_NONE }) == 0
+    assert Audio.bounce_start(BounceSpec { from: 0, to: COMPARED, bits: 32, tail: TAIL_NONE }) == 0
     let now = BounceStatus { state: BOUNCE_RUNNING }
     let e = EngineStatus {}
     while now.state == BOUNCE_RUNNING { std.sys.Clock.sleep(std.time.millis(1)); Audio.poll(mut e); Audio.bounce_status(mut now) }
     assert now.state == BOUNCE_DONE
     let got = EngineClip {}
-    assert Audio.source_load(std.bytes.of_str(path), mut got) == 0 && got.frames == 300000
-    let out = Vec.filled<f32>(300000, 0.0)
-    assert Audio.source_outline(got.id, 0, 1, mut out.items.slice_mut(0, 300000)) == 0
+    assert Audio.source_load(std.bytes.of_str(path), mut got) == 0 && got.frames == COMPARED
+    let out = Vec.filled<f32>(COMPARED, 0.0)
+    assert Audio.source_outline(got.id, 0, 1, mut out.items.slice_mut(0, COMPARED)) == 0
     out
 }
 
@@ -132,11 +136,13 @@ test "a frozen track asks before it is changed, and its file is made again when 
         assert s.session.tracks[2].rests() && std.sys.Fs.exists(s.audio_path(file))?
 
         forget_history(mut s)
+        // Five beats, each 8000 frames longer.
+        let short = s.session.sources[s.session.source_named(file) ?? 0].frames
         s.session.bpm = 90.0
         commit(mut s)
         assert s.session.tracks[2].frozen != file
         work_off(mut s)
-        assert s.session.tracks[2].rests() && s.session.sources[s.session.source_named(s.session.tracks[2].frozen) ?? 0].frames > 8 * 32000
+        assert s.session.tracks[2].rests() && s.session.sources[s.session.source_named(s.session.tracks[2].frozen) ?? 0].frames > short + 5 * 8000 - 4000
     }
 }
 
@@ -160,9 +166,15 @@ test "what is bounced in place sounds the same on a track of its own, in one ste
             assert session_text(s) == was && furthest(mixed_down(s, "undone"), live) == 0.0
             forget_history(mut s)
         }
-        // Selected clips alone, without the effects: the recording as it is, from where it begins.
+    }
+}
+
+test "selected clips bounced without the effects are the recording as it is, from where it begins" {
+    provide { std.sys.Host, Audio, FreezeBench } {
+        assert FreezeBench.prepare(engine_sizes()) == 0
+        let s = song_to_freeze("bounce-clips-test")?
         let second = s.session.clips[0].clone()
-        second.start = 400000
+        second.start = 200000
         s.session.clips.push(second)
         s.arrange.selected = .Some(.Audio { ix: 1 })
         update(mut s, .Freeze(.OpenBounce { track: .None }))
@@ -172,10 +184,10 @@ test "what is bounced in place sounds the same on a track of its own, in one ste
         work_off(mut s)
         assert s.session.clips.len() == 2 && s.session.tracks.len() == 4 && s.session.tracks[0].fx.delay.on
         let c = s.session.clips[1]
-        assert c.track == 1 && c.start == 400000
-        let (a, b) = (Vec.filled<f32>(300000, 0.0), Vec.filled<f32>(300000, 0.0))
-        assert Audio.source_outline(s.loaded[s.session.clips[0].takes[0].source].id, 0, 1, mut a.items.slice_mut(0, 300000)) == 0
-        assert Audio.source_outline(s.loaded[c.takes[0].source].id, 0, 1, mut b.items.slice_mut(0, 300000)) == 0
+        assert c.track == 1 && c.start == 200000
+        let (a, b) = (Vec.filled<f32>(144000, 0.0), Vec.filled<f32>(144000, 0.0))
+        assert Audio.source_outline(s.loaded[s.session.clips[0].takes[0].source].id, 0, 1, mut a.items.slice_mut(0, 144000)) == 0
+        assert Audio.source_outline(s.loaded[c.takes[0].source].id, 0, 1, mut b.items.slice_mut(0, 144000)) == 0
         assert furthest(a, b) < 0.00001
     }
 }

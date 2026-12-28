@@ -27,6 +27,21 @@ pub enum ComposeMsg {
     ShowLog { on: bool }
     /// Puts a plan's parts on the timeline, those without a place at a bar, from 0.
     Apply { plan: Plan, bar: u64 }
+    /// The outline of a whole song: its page, agreeing to it, saying what to change, and giving it up.
+    ShowSong { on: bool }
+    Agree
+    ChangeOutline
+    DropOutline
+    SectionBars { ix: u64, more: bool }
+    SectionEnergy { ix: u64, more: bool }
+    DropSection { ix: u64 }
+    /// Writes what is missing of a song that was stopped.
+    GoOnSong
+    /// A step of writing one: how far the song is with it, and its music.
+    WriteSong { song: SongWork, plan: Plan }
+    /// What one stretch of writing may take, 0 for no limit.
+    SongMinutes { minutes: u64 }
+    SongRequests { requests: u64 }
     /// Its page in the settings.
     OpenPage
     Choose { provider: str }
@@ -59,9 +74,9 @@ pub enum ComposeMsg {
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
-pub fn ComposeMsg.aside(m: ComposeMsg) -> bool { match m { .SaveLyrics { .. } | .Apply { .. } => false, _ => true } }
+pub fn ComposeMsg.aside(m: ComposeMsg) -> bool { match m { .SaveLyrics { .. } | .Apply { .. } | .WriteSong { .. } => false, _ => true } }
 
-pub fn ComposeMsg.step_name(m: ComposeMsg, _s: State) -> Option<str> { match m { .SaveLyrics { .. } => .Some("Edit Lyrics and Melody"), .Apply { .. } => .Some("Compose"), _ => .None } }
+pub fn ComposeMsg.step_name(m: ComposeMsg, _s: State) -> Option<str> { match m { .SaveLyrics { .. } => .Some("Edit Lyrics and Melody"), .Apply { .. } => .Some("Compose"), .WriteSong { song, .. } => .Some("Compose ${song.outline.title}"), _ => .None } }
 
 pub fn update_compose(mut s: State, move m: ComposeMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     match m {
@@ -82,7 +97,7 @@ pub fn update_compose(mut s: State, move m: ComposeMsg) needs { Audio, std.sys.F
         .Show { on } => { s.settings.show_compose = on; s.compose.typing = false; if !on { cancel_compose(mut s) }; lay_out(mut s) }
         .Write => { s.settings.show_compose = true; s.compose.typing = true; lay_out(mut s) }
         .Type { text } => s.compose.text = text
-        .EndTyping => s.compose.typing = false
+        .EndTyping => { s.compose.typing = false; if s.compose.text.trim() == "" { s.compose.whole.changing = false } }
         .Talk { by_key } => talk(mut s, by_key)
         .Send => { let text = s.compose.text.clone(); let _ = request_compose(mut s, .Bar, "", text) }
         .Cancel => cancel_compose(mut s)
@@ -90,6 +105,17 @@ pub fn update_compose(mut s: State, move m: ComposeMsg) needs { Audio, std.sys.F
         .Pick { req, version } => { if pick_version(mut s, req, version) is .Some(why) { if why != .Failed { s.message = "No version can be chosen now: ${why.format()}" } } }
         .ShowLog { on } => { s.compose.shows_log = on; lay_out(mut s) }
         .Apply { plan, bar } => apply_plan(mut s, plan, bar)
+        .ShowSong { on } => { s.compose.whole.shown = on; lay_out(mut s) }
+        .Agree => agree_to_song(mut s)
+        .ChangeOutline => { s.compose.whole.changing = true; s.compose.typing = true }
+        .DropOutline => if !s.asks() { s.compose.whole = WholeSong {}; s.compose.reply = ""; lay_out(mut s) }
+        .SectionBars { ix, more } => if !s.asks() { change_section(mut s, ix, .Some(more), .None) }
+        .SectionEnergy { ix, more } => if !s.asks() { change_section(mut s, ix, .None, .Some(more)) }
+        .DropSection { ix } => if !s.asks() { drop_section(mut s, ix) }
+        .GoOnSong => song_goes_on(mut s)
+        .WriteSong { song, plan } => { let from = song.from; s.session.song = .Some(song); if !plan.is_empty() { apply_plan(mut s, plan, from) } }
+        .SongMinutes { minutes } => s.settings.compose_song_minutes = minutes
+        .SongRequests { requests } => s.settings.compose_song_requests = requests
         .OpenPage => open_settings(mut s, .Compose)
         .Choose { provider } => choose_provider(mut s, provider)
         .Model { text } => s.settings.compose_model = text

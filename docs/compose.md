@@ -4,11 +4,11 @@ Words become a plan, and a plan becomes notes. The model answers with a small JS
 
 | Where | What |
 |---|---|
-| `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`, `genre`), how a part is played (`touch`), settings that move and transitions (`moves`), phrases that need no model (`phrase`), parts that follow the chord track (`follow`), a tempo that a request names (`tempo_said`), for how long it may listen (`listening`), and a plan into a `Session` (`perform`) |
+| `packages/compose` | What a model is told (`prompt`), who can be asked and how (`provider`, and `program` for programs as descriptions), the plan and its checks (`plan`), chords, styles and voice leading (`theory`, `style`, `genre`), how a part is played (`touch`), settings that move and transitions (`moves`), phrases that need no model (`phrase`), parts that follow the chord track (`follow`), [whole songs](#a-whole-song) (`outline`, and `writing` for one step after the other), a tempo that a request names (`tempo_said`), for how long it may listen (`listening`), and a plan into a `Session` (`perform`) |
 | `apps/mac/ffi/ask.m` | Starts a program or posts to a service, with a time limit. The keys, in the keychain |
 | `apps/mac/ffi/speech.m` | Speech to text, on this Mac only, and answers read out |
 | `packages/listen/ffi/heard.h` | What was understood since listening began, for the `speech.m` of both apps. `make test-heard` |
-| `apps/mac/src/compose` | `finished` decides whether a composition plays, and tells that it is done. The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step, `tempo` sets a named tempo that was missed |
+| `apps/mac/src/compose` | `finished` decides whether a composition plays, and tells that it is done. The bar, the page in the settings, and waiting for all of these. `door` lets requests and changes in, `conversation` keeps the log and the versions, `asking` starts providers, `tools` is for working step by step, `whole_song` for writing a song from its outline, with `outline_view` as its page, `tempo` sets a named tempo that was missed |
 | `packages/mcp`, `apps/mcp`, `apps/mac/src/mcp` | The tools for that, which other AI programs can use too: see [mcp.md](mcp.md) |
 | `apps/compose-eval`, `evals/compose` | How well all of this does: see [Measuring it](#measuring-it) |
 | `apps/ios/src/compose` | The iPhone's page, which sends requests to the Mac: see [remote.md](remote.md) |
@@ -76,6 +76,22 @@ With **Work step by step** in **Settings > Compose**, a program is started with 
 | Copilot 1.0.18 | Not shown. `--available-tools` seems to do it, but the account's policy refuses every request |
 
 To look again, start the program against a server of your own in place of its model, and read the list of tools it sends.
+
+## A whole song
+
+One answer cannot hold a song. So a request for one gets an outline first, and then a request for each section.
+
+1. `asks_whole_song` reads the person's words: "write a whole song about rain", "make me a slow ballad", "outline a waltz". Only what is certain counts. While a song has an outline, **Outline** beside the bar shows its page.
+2. The provider is asked with `outline_rules` for an `Outline`: title, key, tempo, time signature, up to 16 tracks with their sounds and what they are for, and the sections, each with its bars, energy from 1 to 5, purpose, tracks and chords. Nothing is written yet. On the page, sections get longer or shorter, louder or quieter, or go; words change the rest ("make the bridge shorter and call it Break").
+3. **Compose It**, or "compose it", begins. The song stands behind all music there is. The first step needs no provider: `tracks_plan` makes the tracks and sets the tempo, the signature, the key and the chord track from the outline.
+4. Then `SongRun` asks for one section at a time, for the transitions, and for a rough mix. `step_request` has the outline, what the step is to write, and the project with what was written so far, so that a second verse can take up the first. `read_step` refuses a plan that writes outside the section's bars or on other tracks, and takes no tempo, chords or instruments from it, since the outline has settled them.
+5. It is done, or it rests: when somebody stops it, when it has used the minutes or requests of **Settings > Compose** (`compose_song_minutes`, 30, and `compose_song_requests`, 40), or when two steps in a row fail. **Go On** writes the rest.
+
+An answer that cannot be used is asked for once more with the reason, and then the step is skipped, and the page says so. Steps are always asked for as plans, also with **Work step by step** on.
+
+All of one stretch of writing is one step of undo. "Undo the bridge" takes back a single section, which Go On then writes anew.
+
+How far it is, is in `Session.song` (`SongWork`, project format 21): it is saved with the project and goes with undo, so a song goes on after the app was closed. `Session.song_places` is the one place that says where its sections are. They are the outline's own: inserting or cutting bars in the song does not move them.
 
 ## Mixing
 
@@ -205,6 +221,14 @@ make eval-compose PROVIDER=claude ARGS="--runs 1 --cases easy,edit-03 --name bef
 It asks as the app does, plans only: the same rules, the same request, once more if the answer is no plan. What the app adds by itself, such as [a tempo that was missed](#a-tempo-that-is-named), is not in it, nor is working step by step.
 
 `--judge` also asks the provider what no program can check, for the cases that have a `judge`: "Does this sound like bossa?", with the notes as text. The verdicts are in the table, and do not count.
+
+A whole song is written, and told as a table, with
+
+```sh
+make eval-compose PROVIDER=claude ARGS="--song 'Write a whole song: a slow waltz about snow'"
+```
+
+It agrees to the outline as it comes, and takes one request for each step. The numbers of notes and requests are facts, but whether the song is any good is for ears.
 
 To read what an answer wrote: `build/compose-eval show evals/compose CASE claude build/eval-compose/claude/CASE.1.json`.
 

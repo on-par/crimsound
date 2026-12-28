@@ -22,6 +22,7 @@ EVAL = os.path.join(ROOT, "build", "compose-eval")
 CASES = os.path.join(ROOT, "evals", "compose")
 TABLES = os.path.join(ROOT, "docs", "compose-evals.md")
 ASK_SECONDS = 240  # as in the app
+SONG_REQUESTS = 40  # as in the app, unless its settings say otherwise
 
 
 def ask_eval(*args):
@@ -106,6 +107,27 @@ def go(case, number, a, runs):
     print(f"  {case} {number}: {sum(t['seconds'] for t in run['tries']):.0f} s", file=sys.stderr, flush=True)
 
 
+def write_song(said, a, runs):
+    """A whole song from one request: the outline, and a request for each step. An answer is kept as soon as it is there."""
+    path = os.path.join(runs, "song.json")
+    song = {"said": said, "tries": []}
+    if a.go_on and os.path.exists(path):
+        with open(path) as f:
+            song = json.load(f)
+    while True:
+        with open(path, "w") as f:
+            json.dump(song, f)
+        step = json.loads(ask_eval("song", a.provider, a.model, a.url, path))
+        if step["do"] == "done":
+            break
+        if len(song["tries"]) >= SONG_REQUESTS:
+            print(f"It stops after {SONG_REQUESTS} requests.", file=sys.stderr)
+            break
+        song["tries"].append(carry_out(step))
+        print(f"  request {len(song['tries'])}: {song['tries'][-1]['seconds']:.0f} s", file=sys.stderr, flush=True)
+    print(ask_eval("sung", a.provider, a.model, a.url, path))
+
+
 def write_table(name, about, table):
     """Puts the table in the place of the last one of the same provider."""
     with open(TABLES) as f:
@@ -129,10 +151,14 @@ def main():
     p.add_argument("--name", default="", help="another folder in build/eval-compose for the answers, to compare two")
     p.add_argument("--go-on", action="store_true", help="keep the answers there are, and ask only for what is missing")
     p.add_argument("--keep", action="store_true", help="keep good answers as the recorded ones")
+    p.add_argument("--song", default="", help="write a whole song from these words instead, and say what came of it")
     a = p.parse_args()
     name = " ".join(filter(None, [os.path.basename(a.provider).removesuffix(".json"), a.model]))
     runs = os.path.join(ROOT, "build", "eval-compose", a.name or re.sub(r"[^\w.-]+", "-", name))
     os.makedirs(runs, exist_ok=True)
+    if a.song:
+        write_song(a.song, a, runs)
+        return
     cases = [c for c in ask_eval("list", CASES).split() if not a.cases or any(part in c for part in a.cases.split(","))]
     if not cases:
         sys.exit("No case has that in its name.")

@@ -45,3 +45,67 @@ test "a brief, its rules and locks are saved, and cut to their sizes" {
     let cut = session_of(p)
     assert cut.brief.len() <= MAX_BRIEF && cut.rules.len() == MAX_RULES && cut.rules[0].len() == MAX_RULE
 }
+
+/// Two tracks over twelve bars, of which the four in the middle are a locked chorus.
+priv fn with_chorus() -> Session {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, s.auxes.len()), new_track(.Audio, 1, s.auxes.len())]
+    number_tracks(mut s)
+    s.sources = [Source { file: "take-1.wav", frames: 1_200_000 }]
+    s.midi_clips = [MidiClip { track: 0, start: 0, len: 12 * BAR_TICKS, loop_len: BAR_TICKS, notes: [Note { start: 0, len: 960, pitch: 60, velocity: 90 }] }]
+    s.clips = [Clip.of(1, 0, 0, 0, 1_152_000)]
+    s.tracks[0].autos.push(AutoLane { target: Target { kind: VOLUME }, name: "Volume", points: [AutoPoint { at: 0, value: 0.5 }, AutoPoint { at: 6 * BAR_TICKS, value: 0.8 }, AutoPoint { at: 10 * BAR_TICKS, value: 0.2 }] })
+    s.chords = [ChordMark { at: 0, name: "Am" }, ChordMark { at: 9 * BAR_TICKS, name: "F" }]
+    let _ = s.set_section(4, 8, "Chorus")
+    s.sections[0].locked = true
+    s
+}
+
+test "a lock on a section is touched by what changes its bars, and by nothing around them" {
+    let s = with_chorus()
+    for k in 0u64..16 {
+        let n = s.clone()
+        let touches = match k {
+            0 => { n.midi_clips[0].notes[0].pitch = 61; true }
+            // Only behind it, and only before it.
+            1 => { delete_bars(mut n, 8, 10, [])?; false }
+            2 => { delete_bars(mut n, 0, 2, [])?; false }
+            3 => { insert_bars(mut n, 2, 1, [])?; false }
+            4 => { insert_bars(mut n, 6, 1, [])?; true }
+            5 => { delete_bars(mut n, 7, 8, [])?; true }
+            6 => { delete_bars(mut n, 4, 5, [0])?; true }
+            7 => { let _ = n.set_section(4, 8, ""); true }
+            8 => { let _ = n.set_section(4, 8, "Hook"); true }
+            9 => { n.sections[0].locked = false; true }
+            // How the tracks are set, and another tempo, are no part of it.
+            10 => { n.tracks[0].db = -9.0; n.bpm = 90.0; let _ = n.refit(); false }
+            11 => { n.tracks[0].autos[0].points.push(AutoPoint { at: 11 * BAR_TICKS, value: 0.9 }); false }
+            12 => { n.tracks[0].autos[0].points[1].value = 0.1; true }
+            13 => { n.set_chord(5 * BAR_TICKS, "G"); true }
+            14 => { n.set_chord(8 * BAR_TICKS, "G"); false }
+            // A track that is new plays in it, or elsewhere.
+            _ => { let i = n.add_named_track(.Midi, "Lead") ?? 0; n.midi_clips.push(MidiClip { track: i, start: 7 * BAR_TICKS, len: 2 * BAR_TICKS, notes: [Note { start: 0, len: 960, pitch: 72, velocity: 90 }] }); true }
+        }
+        assert locked_section_touched(s, n).is_some() == touches
+        assert lock_broken(s, n).is_some() == touches
+    }
+    let n = s.clone()
+    let i = n.add_named_track(.Midi, "Lead") ?? 0
+    n.midi_clips.push(MidiClip { track: i, start: 8 * BAR_TICKS, len: BAR_TICKS, notes: [Note { start: 0, len: 960, pitch: 72, velocity: 90 }] })
+    assert locked_section_touched(s, n).is_none()
+}
+
+test "a section keeps its lock under another name and when it moves, and a copy has none" {
+    let s = with_chorus()
+    let _ = s.set_section(4, 8, "Hook")
+    assert s.sections[0].name == "Hook" && s.sections[0].locked
+    copy_bars(mut s, 4, 8, 8, true, false, [])?
+    assert [x.locked for x in s.sections] == [true, false] && s.sections[1].name == "Hook 2"
+    copy_bars(mut s, 4, 8, 0, true, true, [])?
+    assert s.sections[0].from == 0 && s.sections[0].locked
+    let back = session_of(read_project(write_project(project_of(s)))?)
+    assert back.sections == s.sections
+    // Bars that are named anew are another section.
+    let _ = s.set_section(0, 2, "Intro")
+    assert !s.sections[0].locked && s.sections[1].locked
+}

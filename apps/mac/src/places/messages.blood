@@ -1,0 +1,75 @@
+/// Messages about the markers and the sections of the song and about whole bars, and what they do.
+namespace daw
+
+pub enum PlacesMsg {
+    /// The pointer on the lane: markers at its top, sections below.
+    Lane { p: Pointer }
+    /// Typing a name there.
+    FocusPlace
+    TypePlace { text: str }
+    EndPlace { keep: bool }
+    AddMarker
+    RenameMarker { at: u64 }
+    DropMarker { at: u64 }
+    /// To the next marker, or the one before.
+    JumpMarker { forward: bool }
+    /// Bars count from 0, and end before `to`.
+    PickBars { from: u64, to: u64 }
+    NameBars { from: u64, to: u64 }
+    ColorSection { from: u64, color: u32 }
+    /// Compose and AI programs may not change what is in a locked section.
+    LockSection { from: u64, on: bool }
+    /// Leaves the section's bars without a name.
+    DropSection { from: u64 }
+    InsertBars { at: u64, count: u64 }
+    DeleteBars { from: u64, to: u64 }
+    DuplicateBars { from: u64, to: u64 }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn PlacesMsg.aside(m: PlacesMsg) -> bool {
+    match m {
+        .FocusPlace | .TypePlace { .. } | .RenameMarker { .. } | .JumpMarker { .. } | .PickBars { .. } | .NameBars { .. } => true
+        .Lane { p } => p.kind != .Up
+        _ => false
+    }
+}
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the name.
+pub fn PlacesMsg.step_name(m: PlacesMsg, _s: State) -> Option<str> {
+    .Some(match m {
+        .AddMarker => "Add Marker"
+        .DropMarker { .. } => "Delete Marker"
+        .ColorSection { .. } => "Section Color"
+        .LockSection { on, .. } => if on { "Lock Section" } else { "Unlock Section" }
+        .DropSection { .. } => "Remove Section Name"
+        .InsertBars { .. } => "Insert Bars"
+        .DeleteBars { .. } => "Delete Bars"
+        .DuplicateBars { .. } => "Duplicate Bars"
+        _ => return .None
+    })
+}
+
+/// Whether what is being typed goes on after this.
+pub fn PlacesMsg.keeps_typing(m: PlacesMsg) -> bool { match m { .FocusPlace | .TypePlace { .. } | .EndPlace { .. } => true, .Lane { p } => p.kind == .Up, _ => false } }
+
+pub fn update_places(mut s: State, move m: PlacesMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .Lane { p } => places_pointer(mut s, p)
+        .FocusPlace => {}
+        .TypePlace { text } => if s.places.typed is .Some(t) { s.places.typed = .Some(PlaceTyped { text, ..t }) }
+        .EndPlace { keep } => end_place(mut s, keep)
+        .AddMarker => add_marker(mut s)
+        .RenameMarker { at } => type_marker(mut s, at)
+        .DropMarker { at } => delete_marker(mut s, at)
+        .JumpMarker { forward } => jump_marker(mut s, forward)
+        .PickBars { from, to } => pick_bars(mut s, from, to)
+        .NameBars { from, to } => type_section(mut s, from, to)
+        .ColorSection { from, color } => if s.session.section_at(from) is .Some(ix) { s.session.sections[ix].color = color }
+        .LockSection { from, on } => if s.session.section_at(from) is .Some(ix) { s.session.sections[ix].locked = on }
+        .DropSection { from } => unname_section(mut s, from)
+        .InsertBars { at, count } => insert_empty(mut s, at, count)
+        .DeleteBars { from, to } => take_bars(mut s, from, to)
+        .DuplicateBars { from, to } => place_bars(mut s, from, to, to, false)
+    }
+}

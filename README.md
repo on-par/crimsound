@@ -35,7 +35,7 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 - **Home** is where it begins: mix on this iPhone, control a Mac, or compose. **New Project** asks for a name and a place, and begins with the same tracks as on the Mac, to [record onto](#recording-on-the-iphone). **Try the Demo** opens the example in `apps/ios/example`, which plays the app's own instruments, and **Back to** the project from before.
 - **Mixer** mixes the open project without a Mac: see [Mixing on the iPhone](#mixing-on-the-iphone).
-- **Timeline** shows the tracks, clips and notes of the project, and opens, plays and saves it: drag to scroll, pinch to zoom. Changes of tempo and time signature are marked on its ruler.
+- **Timeline** shows the tracks, clips and notes of the project, and opens, plays and saves it: drag to scroll, pinch to zoom. Changes of tempo and time signature, markers and sections are on its ruler.
 - **Remote** controls CrimSound on a Mac in the same network. On the Mac, turn on remote control and choose **Pair a Device**, as under [Remote control](#remote-control). The Mac appears on the iPhone, which may first ask whether it may use the local network. **Enter Code**, once for each Mac. From then on it connects by itself, also after the connection was lost, until **Leave**. **Transport** has play, stop, record, position, loop, tempo, undo and a button to arm each track. **Mixer** has faders, pans, mute, solo and meters.
 - **Compose** sends the Mac what you say or type, such as "four bars of mellow chords in D minor", and shows the conversation: see [Compose](#compose). The Mac composes. **Hold to Talk** listens while you hold it. The iPhone turns speech into text itself and sends only that, once you press **Send**. If the connection is lost, the request goes on, and runs once.
 
@@ -121,6 +121,8 @@ Every command and its key is listed in **CrimSound > Settings > Shortcuts** (Cmd
 | Cmd+T, Cmd+L | Split the selected clips at the playhead; loop the selected MIDI clip |
 | Option+R, Shift+M, Option+J | Reverse the selected audio clips; mute the selected clips; make one clip of them |
 | Left, Right, Shift+Left, Shift+Right | With the piano roll closed: move the selected clips by the grid, or by a bar |
+| Shift+Option+M, Option+Right, Option+Left | Add a marker at the playhead; go to the next marker, or the one before |
+| Shift+Cmd+D | Duplicate the selected bars on all tracks |
 | Option+W, Option+Up, Option+Down | Warp the selected audio clips to the tempo; transpose them by a semitone |
 | Option+M | Show or hide the warp markers of the selected audio clip |
 | Option+Cmd+A, Option+Cmd+S | New audio track, new MIDI track |
@@ -220,7 +222,7 @@ Both show how far they are, with a button to cancel. Nothing can play or be chan
 
 **Track > Save Track as Template...** keeps a track with its instrument, rack, plugins and their settings, sends, automation, colour and input, without its clips. With a group selected it keeps the group and all its tracks. **New Track from Template** lists them and adds one behind the other tracks. Its sends go to the returns of the same names, and a return the song lacks is added. **Save Strip Settings...** keeps the rack and the plugins alone, and **Load Strip Settings** puts them on the strip whose rack is shown, a return or the master too, in the place of what it had. The right-click menu of a track or group has saving and loading as well. Each use is one undo step.
 
-**File > Save Project as Template...** keeps all tracks, groups and returns, the tempo, the time signature and the export settings, without clips, chords, automation and later changes of tempo or signature. **File > New from Template** begins a project with one. Singer and Guitar, Band, Beat and Podcast are built in; a template of your own with one of these names takes its place.
+**File > Save Project as Template...** keeps all tracks, groups and returns, the tempo, the time signature and the export settings, without clips, chords, markers, sections, automation and later changes of tempo or signature. **File > New from Template** begins a project with one. Singer and Guitar, Band, Beat and Podcast are built in; a template of your own with one of these names takes its place.
 
 Templates are yours, not a project's: plain files in the format of `project.json`, in `~/Library/Application Support/CrimSound/Templates/`. **New from Template > Show Templates Folder** opens it, to rename, delete or copy them. A plugin that is not installed keeps its slot, which says so, and a template from a newer CrimSound is refused.
 
@@ -377,13 +379,25 @@ A tempo jumps, or it glides there from the change before, evenly in time: **Tran
 
 **View > Tempo Lane** (T) shows the tempo as a line above the tracks. A click adds a change there, a drag moves it, a double click or Delete takes it away. An Option-click on a point lets the tempo glide there or jump again, and so does its right-click menu. Shift lets go of the grid and of whole beats per minute. The first point is the tempo the project begins with, and only goes up and down.
 
-The project format is at version 27. A project says the lowest version that has all it holds: 27 with a punch or a pre-roll, 26 with a frozen track, 25 with warp markers or a clip that is stretched the second way, 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 28. A project says the lowest version that has all it holds: 28 with a marker or a section, 27 with a punch or a pre-roll, 26 with a frozen track, 25 with warp markers or a clip that is stretched the second way, 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Time signatures
 
 A click on the signature in the top bar, beside the tempo, opens a list from 2/4 to 12/8. It sets the one that holds at the playhead. **Transport > Add Time Signature Change at Playhead** begins another at the nearest bar line, up to 256 of them, and **Remove Time Signature Change** takes away the one that holds at the playhead. The timeline's ruler marks each.
 
 The ruler, the grids, the loop, the count-in, the click and hosted plugins count in the signature of each bar, with the accent on its first beat. The tempo is always in quarter notes: at 120 BPM a bar of 6/8 lasts a second and a half. Notes, clips and automation stay where they are when a signature changes, and the bars move beneath them. The loop keeps its bar numbers.
+
+## Markers, sections and whole bars
+
+The lane above the timeline's ruler names places in the song. Its upper row has **markers**: **+ Marker**, or **Transport > Add Marker at Playhead** (Shift+Option+M), puts one at the nearest line of the grid, also while it plays or records. A click goes there, a double click renames it, a drag moves it, and Delete takes it away. Option+Right and Option+Left go to the next marker and the one before.
+
+The lower row has **sections**, such as Intro, Verse 1 or Chorus: drag over empty bars and type the name. Each kind has its colour, and a right click chooses another. A click selects the section's bars, a double click loops them. Drag an edge to make it longer or shorter. Delete takes only the name away. Shift-drag selects any bars, also across sections.
+
+Drag a section to move it with all its music, or with Option a copy of it. For the selected bars the Edit menu and a right click have **Duplicate Bars** (Cmd+Shift+D), **Insert Empty Bars** and **Delete Bars**, which closes the gap. With no bars selected, Insert Empty Bars puts one at the playhead. All of these work on every track at once and are one step of undo each. Clips are cut at the edges, and automation, tempo changes, time signatures, chords, markers, sections and the outline of a song go along. The copy of Verse 1 is called Verse 2.
+
+**Lock Against Compose** in the menu of a right click keeps Compose and AI programs from changing what is in a section.
+
+"Loop the chorus", "go to verse 2" and "play from the bridge" work at the Compose bar without a model. Whoever composes, and AI programs, are told the sections and can write into one by its name. The iPhone app shows both on its ruler.
 
 ## Auto-tuning
 

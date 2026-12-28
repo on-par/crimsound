@@ -1,0 +1,219 @@
+/// What the places of a song are called: markers, each at a tick, and sections, which are whole bars with a name and a colour.
+/// The edits of whole bars in `bars.blood` take both along, and the places of an outline that is written too.
+namespace daw
+
+/// A place with a name.
+@derive(Eq, std.Json)
+pub struct Marker { at: u64, name: str }
+
+/// The bars from `from` to before `to`, counted from 0, and what they are called. A color of 0 is that of its kind.
+/// What is in one that is `locked` only the person's own hand may change: see brief.blood.
+@derive(Eq, std.Json)
+pub struct Section { from: u64, to: u64, name: str, color: u32 = 0, locked: bool = false }
+
+pub const MAX_MARKERS: u64 = 1024
+pub const MAX_SECTIONS: u64 = 256
+pub const MAX_PLACE_NAME: u64 = 64
+
+/// In order, no two in one place, with names.
+pub fn markers_valid(all: Vec<Marker>) -> bool {
+    if all.len() > MAX_MARKERS { return false }
+    for i in 0..all.len() { if all[i].at > MAX_BARS * BAR_TICKS || !name_fits(all[i].name) || (i > 0 && all[i].at <= all[i - 1].at) { return false } }
+    true
+}
+
+/// In order, none over another, with names.
+pub fn sections_valid(all: Vec<Section>) -> bool {
+    if all.len() > MAX_SECTIONS { return false }
+    for i in 0..all.len() { if all[i].to <= all[i].from || all[i].to > MAX_BARS || all[i].color > 0xffffff || !name_fits(all[i].name) || (i > 0 && all[i].from < all[i - 1].to) { return false } }
+    true
+}
+
+priv fn name_fits(name: str) -> bool { name.trim() != "" && name.len() <= MAX_PLACE_NAME }
+
+/// A name as it is kept: on one line, and no longer than there is room for.
+pub fn place_name(text: str) -> str {
+    let flat = std.text.join([w.clone() for w in text.replace("\n", " ").replace("\t", " ").split(" ") if w != ""], " ")
+    flat[0..flat.floor_char_boundary(MAX_PLACE_NAME)].trim()
+}
+
+/// Names the place at a tick, or with no name takes its marker away. False if there are too many.
+pub fn Session.set_marker(mut s: Session, at: u64, name: str) -> bool {
+    let out = [m.clone() for m in s.markers if m.at != at]
+    let kept = place_name(name)
+    if kept != "" { out.push(Marker { at, name: kept }) }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    if !markers_valid(out) { return false }
+    s.markers = out
+    true
+}
+
+/// The marker at a tick, by its place in the list.
+pub fn Session.marker_at(s: Session, at: u64) -> Option<u64> {
+    for i in 0..s.markers.len() { if s.markers[i].at == at { return .Some(i) } }
+    .None
+}
+
+/// Takes a marker to another tick. One that is there gives way.
+pub fn Session.move_marker(mut s: Session, from: u64, to: u64) {
+    let .Some(ix) = s.marker_at(from) else { return }
+    if from == to { return }
+    let name = s.markers[ix].name.clone()
+    let _ = s.set_marker(from, "")
+    let _ = s.set_marker(to, name)
+}
+
+/// The first marker behind a tick, and the last one before it.
+pub fn Session.marker_after(s: Session, tick: u64) -> Option<u64> {
+    for m in s.markers { if m.at > tick { return .Some(m.at) } }
+    .None
+}
+
+pub fn Session.marker_before(s: Session, tick: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for m in s.markers { if m.at < tick { found = .Some(m.at) } }
+    found
+}
+
+/// The section that a bar is in, by its place in the list.
+pub fn Session.section_at(s: Session, bar: u64) -> Option<u64> {
+    for i in 0..s.sections.len() { if bar >= s.sections[i].from && bar < s.sections[i].to { return .Some(i) } }
+    .None
+}
+
+/// The sections without the bars from `from` to `to`. What sticks out on either side keeps its name.
+priv fn sections_cut(all: Vec<Section>, from: u64, to: u64) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for x in all {
+        if x.from < from { out.push(Section { to: std.num.min(x.to, from), ..x.clone() }) }
+        if x.to > to { out.push(Section { from: std.num.max(x.from, to), ..x.clone() }) }
+    }
+    out
+}
+
+/// Calls bars a section, in place of what they were in, or with no name leaves them in none. False if there are too many.
+/// Another name for the same bars, or other bars for the same name, leaves a lock where it is.
+pub fn Session.set_section(mut s: Session, from: u64, to: u64, name: str, color: u32 = 0) -> bool {
+    if to <= from { return false }
+    let out = sections_cut(s.sections, from, to)
+    let kept = place_name(name)
+    let locked = false
+    for x in s.sections { locked = locked || (x.locked && x.from < to && x.to > from && ((x.from == from && x.to == to) || std.text.lower(x.name) == std.text.lower(kept))) }
+    if kept != "" { out.push(Section { from, to, name: kept, color, locked }) }
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    if !sections_valid(out) { return false }
+    s.sections = out
+    true
+}
+
+/// A name without the number at its end: "Verse 2" is a "Verse".
+pub fn section_kind(name: str) -> str {
+    let n = name.len()
+    while n > 0 && name.byte(n - 1) >= 48 && name.byte(n - 1) <= 57 { n -= 1 }
+    if n < name.len() && n > 0 && name.byte(n - 1) == 32 { name[0..n].trim() } else { name.trim() }
+}
+
+/// What a copy of a section is called: the next number of its kind.
+pub fn Session.next_section_name(s: Session, name: str) -> str {
+    let kind = section_kind(name)
+    let most: u64 = 0
+    for x in s.sections {
+        if std.text.lower(section_kind(x.name)) != std.text.lower(kind) { continue }
+        let tail = x.name[section_kind(x.name).len()..x.name.len()].trim()
+        most = std.num.max(most, std.num.max(try { std.text.parse_u64(tail)? } catch { _ => 1 }, 1))
+    }
+    if most == 0 { kind } else { "$kind ${std.num.min(most, 9998) + 1}" }
+}
+
+/// The colour a section is shown in.
+pub fn Section.shown_color(x: Section) -> u32 {
+    if x.color != 0 { return x.color }
+    match std.text.lower(section_kind(x.name)) {
+        "intro" => 0x4c7f86
+        "verse" => 0x4a6fa5
+        "pre-chorus" | "prechorus" | "pre chorus" => 0x8a6bb0
+        "chorus" | "hook" | "refrain" => 0xb0553f
+        "bridge" | "middle eight" => 0x9a8440
+        "solo" | "break" | "breakdown" | "drop" => 0x4f8a5b
+        "outro" | "ending" | "coda" => 0x6b7280
+        _ => 0x5b6b8c
+    }
+}
+
+// What the edits of whole bars do to them
+
+/// Where a bar is after `count` bars have been put before bar `at`.
+priv fn bar_roomed(bar: u64, at: u64, count: u64) -> u64 { if bar >= at { bar + count } else { bar } }
+
+/// Where a bar is after those from `from` to `to` are gone.
+priv fn bar_closed(bar: u64, from: u64, to: u64) -> u64 { if bar <= from { bar } else if bar >= to { bar - (to - from) } else { from } }
+
+/// Makes room for bars: a section they are put into grows by them.
+pub fn Session.places_roomed(mut s: Session, at: u64, count: u64, tick: u64, by: u64) {
+    for x in mut s.sections { x.from = bar_roomed(x.from, at, count); x.to = if x.to > at { x.to + count } else { x.to } }
+    for m in mut s.markers { if m.at >= tick { m.at += by } }
+    s.outline_moved { p => SongPlace { from: bar_roomed(p.from, at, count), to: if p.to > at { p.to + count } else { p.to } } }
+}
+
+/// Takes bars away, with the markers in them, and closes the gap.
+pub fn Session.places_closed(mut s: Session, from: u64, to: u64, a: u64, b: u64) {
+    let left: Vec<Section> = []
+    for x in s.sections { let y = Section { from: bar_closed(x.from, from, to), to: bar_closed(x.to, from, to), ..x.clone() }; if y.to > y.from { left.push(y) } }
+    s.sections = left
+    s.markers = [Marker { at: if m.at >= b { m.at - (b - a) } else { m.at }, name: m.name.clone() } for m in s.markers if m.at < a || m.at >= b]
+    s.outline_moved { p => SongPlace { from: bar_closed(p.from, from, to), to: bar_closed(p.to, from, to) } }
+}
+
+/// The names in some bars, as if these were the first ones. `whole` is whether all of a section is there.
+pub struct PlacesHeld { sections: Vec<Section> = [], whole: Vec<bool> = [], markers: Vec<Marker> = [] }
+
+pub fn Session.places_in(s: Session, from: u64, to: u64, a: u64, b: u64) -> PlacesHeld {
+    let out = PlacesHeld {}
+    for x in s.sections {
+        if x.to <= from || x.from >= to { continue }
+        out.sections.push(Section { from: std.num.max(x.from, from) - from, to: std.num.min(x.to, to) - from, ..x.clone() })
+        out.whole.push(x.from >= from && x.to <= to)
+    }
+    for m in s.markers { if m.at >= a && m.at < b { out.markers.push(Marker { at: m.at - a, name: m.name.clone() }) } }
+    out
+}
+
+/// Leaves some bars without names.
+pub fn Session.places_dropped(mut s: Session, from: u64, to: u64, a: u64, b: u64) {
+    s.sections = sections_cut(s.sections, from, to)
+    s.markers = [m.clone() for m in s.markers if m.at < a || m.at >= b]
+}
+
+/// Puts names into the `len` ticks from bar `at` on, which begins at tick `goal`. A section that was copied whole gets the
+/// next number, unless it is only moved and keeps its name. A marker that is there already stays.
+pub fn Session.put_places(mut s: Session, held: PlacesHeld, at: u64, goal: u64, len: u64, same: bool) fails { BadEdit } {
+    for i in 0..held.sections.len() {
+        let x = held.sections[i]
+        let known = false
+        for y in s.sections { known = known || std.text.lower(y.name) == std.text.lower(x.name) }
+        let name = if !same && held.whole[i] && known { s.next_section_name(x.name) } else { x.name.clone() }
+        if !s.set_section(at + x.from, at + x.to, name, x.color) { fail bad("There would be too many sections.") }
+        // A copy is there to be changed.
+        if s.section_at(at + x.from) is .Some(k) { s.sections[k].locked = same && x.locked }
+    }
+    for m in held.markers {
+        let to = goal + std.num.min(m.at, len - 1)
+        if s.marker_at(to).is_none() && !s.set_marker(to, m.name) { fail bad("There would be too many markers.") }
+    }
+}
+
+/// Takes the sections of the outline along that lay in bars which went to bar `at`. `was` is the session before.
+pub fn Session.outline_taken(mut s: Session, was: Session, from: u64, to: u64, at: u64) {
+    let .Some(old) = was.song else { return }
+    let .Some(w) = s.song.clone() else { return }
+    let places = [w.place(i) for i in 0..w.outline.sections.len()]
+    for i in 0..places.len() {
+        let p = old.place(i)
+        if p.from < from || p.to > to || p.from == p.to { continue }
+        places[i] = SongPlace { from: at + p.from - from, to: at + p.to - from }
+        w.steps[i + 1] = old.steps[i + 1].clone()
+    }
+    w.places = places
+    w.from = w.span().from
+    s.song = .Some(w)
+}

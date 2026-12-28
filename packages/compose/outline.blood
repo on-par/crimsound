@@ -174,7 +174,7 @@ pub fn song_begun(s: Session, asked: str, o: Outline) -> SongWork {
     SongWork { asked: asked.clone(), outline: o.clone(), from: end, steps: ["" for _ in o.steps()] }
 }
 
-/// Tracks, sounds, tempo, key and the chord track, which the outline says and no model has to be asked for.
+/// Tracks, sounds, tempo, key, the chord track and the sections, which the outline says and no model has to be asked for.
 pub fn tracks_plan(w: SongWork, s: Session) -> Plan {
     let o = w.outline
     let bar = (w.from + 1).to_f64()
@@ -187,7 +187,8 @@ pub fn tracks_plan(w: SongWork, s: Session) -> Plan {
     if first || s.key.is_none() { p.key = o.key.clone() }
     for i in 0..o.sections.len() {
         let c = chords_filling(o.sections[i].chords, o.sections[i].bars)
-        c.bar = bar + o.place(i).0.to_f64()
+        c.bar = (w.place(i).from + 1).to_f64()
+        p.sections.push(PlanSection { name: o.sections[i].name.clone(), bar: c.bar, bars: (w.place(i).to - w.place(i).from).to_f64() })
         p.chords.push(c)
     }
     for t in o.tracks {
@@ -199,7 +200,7 @@ pub fn tracks_plan(w: SongWork, s: Session) -> Plan {
     p
 }
 
-priv fn bars_named(w: SongWork, ix: u64) -> str { let p = w.outline.place(ix); "bars ${w.from + p.0 + 1}-${w.from + p.1}" }
+priv fn bars_named(w: SongWork, ix: u64) -> str { let p = w.place(ix); "bars ${p.from + 1}-${p.to}" }
 
 priv fn outline_told(w: SongWork) -> str {
     let o = w.outline
@@ -230,16 +231,16 @@ pub fn step_request(s: Session, w: SongWork, k: u64) -> str {
     let ask = outline_told(w)
     if step is .Section { ix } {
         let x = o.sections[ix]
-        let (from, to) = (w.from + o.place(ix).0, w.from + o.place(ix).1)
+        let (from, to) = (w.place(ix).from, w.place(ix).to)
         bar = from
         // Of what is written, the section before this one and the last of its kind.
         let near: Vec<u64> = []
         if ix > 0 { near.push(ix - 1) }
         if like_before(w, ix) is .Some(i) && !near.contains(i) { near.push(i) }
         let kept: Vec<MidiClip> = []
-        for c in s.midi_clips { for i in near { let p = o.place(i); if c.start < s.bar_tick(w.from + p.1) && c.end() > s.bar_tick(w.from + p.0) { kept.push(c.clone()); break } } }
+        for c in s.midi_clips { for i in near { let p = w.place(i); if c.start < s.bar_tick(p.to) && c.end() > s.bar_tick(p.from) { kept.push(c.clone()); break } } }
         shown.midi_clips = kept
-        ask.push("\nNOW\nThe person has agreed to this outline, and it is written section by section. Write \"${x.name}\", ${bars_named(w, ix)} (${x.bars} bars), and nothing else.\n")
+        ask.push("\nNOW\nThe person has agreed to this outline, and it is written section by section. Write \"${x.name}\", ${bars_named(w, ix)} (${to - from} bars), and nothing else.\n")
         ask.push("- Every part has a \"bar\" from ${from + 1} on and is over by the end of bar $to. The whole section is to be filled, by one round, by \"repeat\", or by several parts of one track.\n")
         ask.push("- Write for each of: ${std.text.join(x.plays, ", ")}. Use these names, and no other track. They have their sounds, so leave \"instrument\" out.\n")
         ask.push("- The chord track has this section's chords already. Chords, pads and bass follow it with \"follow\"; a melody or riff has \"notes\" that fit them.\n")
@@ -268,14 +269,14 @@ priv const SUNG: str = r#"- {track} is sung. Write new words for "{name}" that g
 /// lacks something, since it is not asked for again.
 pub fn read_step(s: Session, w: SongWork, k: u64, answer: str, last: bool = false) -> Plan fails { BadPlan } {
     let o = w.outline
-    let p = read_plan(answer, true)?
+    let p = read_plan(answer, true)?.at_sections(s)?
     if p.is_question() || !p.versions.is_empty() { fail BadPlan { why: "The outline is agreed to: write this step, without questions or versions." } }
     let out = Plan { say: p.say.clone() }
     match o.steps()[k] {
         .Tracks => {}
         .Section { ix } => {
             let x = o.sections[ix]
-            let (from, to) = (w.from + o.place(ix).0, w.from + o.place(ix).1)
+            let (from, to) = (w.place(ix).from, w.place(ix).to)
             for part in p.parts {
                 if part.mode == "clear" { continue }
                 if !o.has_track(part.track) {
@@ -303,7 +304,8 @@ pub fn read_step(s: Session, w: SongWork, k: u64, answer: str, last: bool = fals
         .Links => {
             for t in p.transitions {
                 let bar = std.f64.floor(t.bar).to_u64()
-                if bar <= w.from + 1 || bar > w.from + o.bars() { if last { continue }; fail BadPlan { why: "The song is bars ${w.from + 1}-${w.from + o.bars()}: no transition leads to bar $bar." } }
+                let all = w.span()
+                if bar <= all.from + 1 || bar > all.to { if last { continue }; fail BadPlan { why: "The song is bars ${all.from + 1}-${all.to}: no transition leads to bar $bar." } }
                 out.transitions.push(t.clone())
             }
             if out.transitions.is_empty() && p.transitions.is_empty() && !p.parts.is_empty() { fail BadPlan { why: "Give \"transitions\", and no parts." } }
@@ -336,10 +338,10 @@ pub fn step_again(request: str, answer: str, why: str) -> str { if answer == "" 
 
 /// Empties a section again, and what leads into it: it was written into empty bars, so that is how it was before.
 pub fn without_section(w: SongWork, ix: u64) -> (SongWork, Plan) {
-    let (from, to) = w.outline.place(ix)
+    let (from, to) = (w.place(ix).from, w.place(ix).to)
     let p = Plan { say: "\"${w.outline.sections[ix].name}\" is taken back." }
     let names: Vec<str> = [t.track.clone() for t in w.outline.tracks]
-    for name in names { p.parts.push(PlanPart { track: name.clone(), mode: "clear", bar: (w.from + from + 1).to_f64(), bars: (to - from).to_f64() }) }
+    for name in names { p.parts.push(PlanPart { track: name.clone(), mode: "clear", bar: (from + 1).to_f64(), bars: (to - from).to_f64() }) }
     let out = w.clone()
     out.steps[ix + 1] = ""
     (out, p)

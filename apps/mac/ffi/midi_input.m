@@ -3,6 +3,7 @@
 #import <Cocoa/Cocoa.h>
 #include <CoreAudio/HostTime.h>
 #include <CoreMIDI/CoreMIDI.h>
+#include "midi_output.h"
 
 // A connected source keeps its place, which is its number on the audio thread, until it is unplugged.
 typedef struct {
@@ -27,11 +28,11 @@ static void on_packets(const MIDIPacketList *list, void *ctx, void *source) {
         daw_surface_bytes((uint32_t)(uintptr_t)source, packet->timeStamp ? packet->timeStamp : AudioGetCurrentHostTime(), packet->data, packet->length);
 }
 
-static NSString *source_name(MIDIEndpointRef source) {
+NSString *midi_endpoint_name(MIDIEndpointRef source) {
     CFStringRef name = NULL;
     OSStatus st = MIDIObjectGetStringProperty(source, kMIDIPropertyDisplayName, &name);
-    if (st != noErr) daw_log("warn", "midi.name", st, "a source has no name");
-    return CFBridgingRelease(name) ?: @"unnamed source";
+    if (st != noErr) daw_log("warn", "midi.name", st, "a source or destination has no name");
+    return CFBridgingRelease(name) ?: @"unnamed device";
 }
 
 static uint32_t place_of(MIDIEndpointRef source) {
@@ -71,7 +72,7 @@ static void connect_sources(void) {
             daw_log("warn", "midi.connect", (int32_t)count, "more sources than can be connected");
             break;
         }
-        NSString *name = source_name(source);
+        NSString *name = midi_endpoint_name(source);
         OSStatus st = MIDIPortConnectSource(port, source, (void *)(uintptr_t)at);
         daw_log(st == noErr ? "info" : "warn", "midi.connect", st, name.UTF8String);
         if (st != noErr) continue;
@@ -85,7 +86,10 @@ static void connect_sources(void) {
 static void on_setup(const MIDINotification *note, void *ctx) {
     (void)ctx;
     if (note->messageID != kMIDIMsgSetupChanged || !port) return;
-    @autoreleasepool { connect_sources(); }
+    @autoreleasepool {
+        connect_sources();
+        midi_out_setup();
+    }
 }
 
 void midi_input_start(void) {
@@ -97,13 +101,16 @@ void midi_input_start(void) {
             midi_input_stop();
             return;
         }
+        midi_out_start(client);
         connect_sources();
+        midi_out_setup();
         daw_log("info", "midi.start", 0, [NSString stringWithFormat:@"CoreMIDI ready, sources=%u", source_count].UTF8String);
     }
 }
 
 void midi_input_stop(void) {
     daw_midi_type_stop();
+    midi_out_stop();
     // Takes its port and connections along.
     OSStatus st = client ? MIDIClientDispose(client) : noErr;
     if (st != noErr) daw_log("warn", "midi.stop", st, "");

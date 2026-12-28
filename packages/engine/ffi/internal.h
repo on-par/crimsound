@@ -275,6 +275,9 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time);
 void midi_begin_offline(uint32_t n); // instead of the two above: live events are ignored
 void midi_reset(void);         // to silence, while nothing renders
 void midi_begin_chunk(uint32_t from);
+// Sends the hardware's clock for a chunk that is heard, with start, stop and the place in the song.
+void midi_clock(const Clock *c, uint32_t n);
+uint32_t midi_lateness(uint32_t track); // of the hardware it plays, in frames, or 0
 // In two steps: what the track's instrument is to be sent, one track after the other, since live players share a list, and
 // then its sound, which may be worked out beside that of other tracks.
 void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n);
@@ -427,6 +430,11 @@ int32_t input_status(void);
 void midi_input_start(void);
 void midi_input_stop(void); // also lets go of the keys of the computer's keyboard
 uint32_t midi_input_sources(void);
+// On the audio thread, or while nothing renders: what hardware is to hear, and when. The channel of `status` means nothing.
+// DAW_LIVE as the track sends what is for all that follow the clock. Never called for what is only rendered to a file.
+void midi_out_send(uint32_t track, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b);
+// Ends whatever a track, or with DAW_LIVE every one of them, holds down there.
+void midi_out_rest(uint32_t track);
 // On the audio thread: reads the input for a chunk, then adds it to a track that wants it.
 void monitor_begin_block(uint32_t frames, uint64_t host_time); // before the chunks of a block that is heard then
 void monitor_begin(const Clock *c, uint32_t n);

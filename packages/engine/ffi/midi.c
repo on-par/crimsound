@@ -7,6 +7,7 @@
 // wait on, and a key that nobody holds stays marked as down until its note-off has been sent.
 #include "internal.h"
 #include "host_time.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -79,6 +80,7 @@ typedef struct OwnSound {
 
 typedef struct {
     _Atomic uint32_t instrument;
+    _Atomic uint32_t lateness; // of its hardware
     _Atomic(Notes *) notes;
     _Atomic(void *) synth; // published once, freed at shutdown
     _Atomic(OwnSound *) own;
@@ -175,6 +177,10 @@ static uint32_t early_count;
 static struct { uint64_t at; uint32_t track; uint8_t source, status, a, b; } waiting[RING];
 static uint32_t waiting_count, seen_live = DAW_LIVE;
 static struct { uint64_t at; uint32_t rank; } latest[SOURCES];
+static uint64_t block_time_out; // when the block's first frame leaves the engine
+static uint32_t chunk_from;
+static bool offline;
+static struct { bool on; uint64_t next, tick; } ticker; // the clock for hardware
 static uint64_t block_clock = CHUNK, chunk_clock = CHUNK, last_frames;
 static int64_t lead; // how far ahead of us the device's time stamps are, in ns
 static bool lead_known, was_taking;
@@ -368,6 +374,8 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time) {
     block_clock += last_frames;
     chunk_clock = block_clock;
     last_frames = frames;
+    offline = false;
+    block_time_out = output_time;
     uint32_t left = 0;
     for (uint32_t i = 0; i < waiting_count; i++)
         if (waiting[i].track != TAKEN) waiting[left++] = waiting[i];
@@ -407,12 +415,50 @@ void midi_begin_block(uint64_t pos, uint32_t frames, uint64_t output_time) {
     drain(&from_devices, pos, frames, output_time, reference, taking, counting);
 }
 
-void midi_begin_chunk(uint32_t from) { chunk_clock = block_clock + from; }
+void midi_begin_chunk(uint32_t from) {
+    chunk_clock = block_clock + from;
+    chunk_from = from;
+}
+
+// When what is `offset` frames into the chunk is heard, less how late the hardware itself is.
+static uint64_t heard_at(uint32_t offset, uint32_t lateness) {
+    uint32_t total = plan_now()->total;
+    uint64_t frames = (uint64_t)chunk_from + offset + (total > lateness ? total - lateness : 0);
+    return block_time_out + AudioConvertNanosToHostTime(frames * 1000000 / (DAW_SAMPLE_RATE / 1000));
+}
+
+uint32_t midi_lateness(uint32_t track) { return atomic_load(&tracks[track].instrument) == DAW_HARDWARE_INSTRUMENT ? atomic_load(&tracks[track].lateness) : 0; }
+
+void midi_clock(const Clock *c, uint32_t n) {
+    if (ticker.on && (!c->rolling || c->pos != ticker.next)) {
+        midi_out_send(DAW_LIVE, heard_at(0, 0), 0xfc, 0, 0);
+        ticker.on = false;
+    }
+    if (!c->rolling) return;
+    double beat, tick = DAW_SAMPLE_RATE * 60.0 / tempo_at(c->pos, &beat) / 24;
+    if (!ticker.on) {
+        // Hardware can begin on a sixteenth only. It waits for the first tick, which comes there.
+        uint64_t sixteenth = (uint64_t)ceil(beat * 4 - 1e-6);
+        uint32_t place = sixteenth < 0x3fff ? (uint32_t)sixteenth : 0x3fff;
+        if (place) midi_out_send(DAW_LIVE, heard_at(0, 0), 0xf2, place & 127, (uint8_t)(place >> 7));
+        midi_out_send(DAW_LIVE, heard_at(0, 0), place ? 0xfb : 0xfa, 0, 0);
+        ticker.on = true;
+        ticker.tick = sixteenth * 6;
+    }
+    ticker.next = c->pos + n;
+    // One that the tempo has moved out of the chunk before this one comes at once: none is lost or sent twice.
+    for (;; ticker.tick++) {
+        double at = ((double)ticker.tick - beat * 24) * tick;
+        if (at > n - 0.5) return;
+        midi_out_send(DAW_LIVE, heard_at(at > 0 ? (uint32_t)lrint(at) : 0, 0), 0xf8, 0, 0);
+    }
+}
 
 void midi_begin_offline(uint32_t n) {
     block_clock += last_frames;
     chunk_clock = block_clock;
     last_frames = n;
+    offline = true;
 }
 
 // Forgets what is down. The instrument is to be silenced some other way.
@@ -445,6 +491,8 @@ void midi_reset(void) {
         t->seen_instrument = DAW_NO_INSTRUMENT;
         t->seen_unit = NULL;
     }
+    ticker.on = false;
+    midi_out_rest(DAW_LIVE);
     waiting_count = 0;
     lead_known = was_taking = false;
     // Keys pressed meanwhile are not played late.
@@ -902,6 +950,7 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n)
     const void *unit = instrument == DAW_PLUGIN_INSTRUMENT ? plugins_instrument(track) : NULL;
     if (instrument != t->seen_instrument || unit != t->seen_unit) {
         // The old instrument never hears the ends of its notes, so the new one starts from silence.
+        if (t->seen_instrument == DAW_HARDWARE_INSTRUMENT && !offline) midi_out_rest(track);
         t->seen_instrument = instrument;
         t->seen_unit = unit;
         t->fold = instrument == DAW_PLUGIN_INSTRUMENT ? CHANNELS - 1 : 0;
@@ -966,8 +1015,14 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n)
     t->control_from = list && t->control_at < list->control_count && list->controls[t->control_at].frame < t->next ? list->controls[t->control_at].frame : t->next;
     in_order(out);
     run_note_fx(t, now, out, rests, n);
-    t->sounds = instrument;
     t->sends = false;
+    if (instrument != DAW_HARDWARE_INSTRUMENT) {
+        t->sounds = instrument;
+        return;
+    }
+    // Here and not in midi_render, since several tracks may be there at once.
+    uint32_t late = plan_now()->slots[track][DAW_INSTRUMENT_SLOT];
+    for (uint32_t i = 0; !offline && i < out->count; i++) midi_out_send(track, heard_at(out->events[i].offset, late), out->events[i].status, out->events[i].a, out->events[i].b);
 }
 
 bool midi_sends(uint32_t track, float **l, float **r, uint32_t *aux) {
@@ -1107,8 +1162,16 @@ int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument) {
         memset(fresh, 0, synth_bytes); // written, not calloc'd: the audio thread must not page-fault
         atomic_store_explicit(&t->synth, fresh, memory_order_release);
     }
+    bool waited = midi_lateness(track) != 0;
     atomic_store(&t->instrument, instrument);
+    if (waited || midi_lateness(track)) plan_update();
     return 0;
+}
+
+void daw_midi_set_lateness(uint32_t track, uint32_t frames) {
+    MidiTrack *t = track_at("midi.lateness", track);
+    if (!t || atomic_exchange(&t->lateness, frames) == frames) return;
+    if (atomic_load(&t->instrument) == DAW_HARDWARE_INSTRUMENT) plan_update();
 }
 
 void daw_midi_set_synth(uint32_t track, const void *params) {

@@ -1,5 +1,5 @@
 // The Mac's side of the engine: what only its own files share. What it brings to the engine is declared at the end of
-// the engine's internal.h, and is in app.m, output.c, plugins.m, input.m, midi_input.m and monitor.c.
+// the engine's internal.h, and is in app.m, output.c, plugins.m, input.m, midi_input.m, midi_output.m and monitor.c.
 #pragma once
 #include "../../../packages/engine/ffi/internal.h"
 #include "daw_mac.h"

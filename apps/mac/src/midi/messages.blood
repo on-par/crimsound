@@ -9,6 +9,12 @@ pub enum MidiMsg {
     /// Which MIDI source, by name or "" for all, and which channel, from 1 or 0 for all, a track hears.
     MidiFrom { track: u64, from: str }
     MidiChannel { track: u64, channel: u32 }
+    /// The hardware a track plays, by name or "" for its own instrument, its channel from 1, and how late that is.
+    PlayOn { track: u64, to: str }
+    OutChannel { track: u64, channel: u32 }
+    Lateness { track: u64, ms: f32 }
+    /// Gives hardware the clock, or no longer.
+    Clock { to: str }
     /// Silences everything.
     Panic
     TypeKey { ix: u64 }
@@ -18,10 +24,13 @@ pub enum MidiMsg {
 /// True for messages that change nothing undo covers, or see to it themselves.
 pub fn MidiMsg.aside(m: MidiMsg) -> bool {
     match m {
-        .Panic | .TypeKey { .. } => true
+        .Panic | .TypeKey { .. } | .Clock { .. } => true
         _ => false
     }
 }
+
+/// The gesture a message is part of, if it comes in streams.
+pub fn MidiMsg.gesture(m: MidiMsg, _s: State) -> Option<Gesture> { if m is .Lateness { track, .. } { .Some(.Lateness { track }) } else { .None } }
 
 /// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
 /// name, or it only ends what an earlier one began.
@@ -29,6 +38,7 @@ pub fn MidiMsg.step_name(m: MidiMsg, _s: State) -> Option<str> {
     .Some(match m {
         .MidiTake { .. } => "Choose Take"
         .MidiFrom { .. } | .MidiChannel { .. } => "MIDI Input"
+        .PlayOn { .. } | .OutChannel { .. } | .Lateness { .. } => "MIDI Output"
         .ToggleLoopMerge => "Loop Recording"
         _ => return .None
     })
@@ -44,6 +54,10 @@ pub fn update_midi(mut s: State, move m: MidiMsg) needs { Audio, std.sys.Fs, std
         }
         .MidiFrom { track, from } => { s.session.tracks[track].midi_from = from; sync_filter(s.session.tracks[track], track) }
         .MidiChannel { track, channel } => { s.session.tracks[track].midi_channel = channel; sync_filter(s.session.tracks[track], track) }
+        .PlayOn { track, to } => play_on(mut s, track, to)
+        .OutChannel { track, channel } => set_out_channel(mut s, track, channel)
+        .Lateness { track, ms } => set_lateness(mut s, track, ms)
+        .Clock { to } => toggle_clock(mut s, to)
         .Panic => panic(mut s)
         .TypeKey { ix } => type_key(mut s, ix)
         .Octave { by } => {

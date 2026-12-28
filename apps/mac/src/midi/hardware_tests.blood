@@ -1,0 +1,108 @@
+/// Hardware that tracks play: what is sent where, without CoreMIDI.
+namespace daw
+
+@repr(C) @derive(Copy)
+priv struct SentOut { at: u64 = 0, place: u32 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
+
+priv extern service OutBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+    fn pretend(devices: u32) = "daw_midi_out_test"
+    /// What the engine has for a track, or for all that follow the clock.
+    fn push(track: u32, status: u32, a: u32, b: u32) = "daw_midi_out_push"
+    fn sent(mut out: [SentOut]) -> u64 = "daw_midi_out_sent"
+}
+
+/// As place, status and first value.
+priv fn wired() -> Vec<(u32, u32, u32)> needs { OutBench } {
+    let room = Vec.filled<SentOut>(4096, SentOut {})
+    let n = OutBench.sent(mut room.items.slice_mut(0, 4096))
+    [(room[i].place, room[i].status.to_u32(), room[i].a.to_u32()) for i in 0..n]
+}
+
+/// A MIDI track that plays Device 1 on channel 3.
+priv fn with_devices() -> (State, u64) needs { Audio, OutBench, std.sys.Fs, std.sys.Stdio } {
+    let _ = OutBench.prepare(engine_sizes())
+    OutBench.pretend(3)
+    let s = State.new()
+    forget_history(mut s)
+    s.midi_outputs = ["Device 0", "Device 1", "Device 2"]
+    let track: u64 = 0
+    for i in 0..s.session.tracks.len() { if s.session.tracks[i].is_midi() { track = i } }
+    assert s.session.tracks[track].is_midi()
+    update(mut s, .Midi(.PlayOn { track, to: "Device 1" }))
+    update(mut s, .Midi(.OutChannel { track, channel: 3 }))
+    let _ = wired()
+    (s, track)
+}
+
+test "a track plays its hardware on its channel, and notes end where they began" {
+    provide { std.sys.Host, Audio, OutBench } {
+        let (s, track) = with_devices()
+        let t = track.to_u32()
+        assert instrument_of(s.session.tracks[track]) == HARDWARE_INSTRUMENT
+        OutBench.push(t, 0x90, 60, 100)
+        OutBench.push(t, 0xb0, 64, 127)
+        assert wired() == [(1, 0x92, 60), (1, 0xb2, 64)]
+        // Another channel, then another device, while the key and the pedal are down.
+        update(mut s, .Midi(.OutChannel { track, channel: 4 }))
+        assert wired() == [(1, 0x82, 60), (1, 0xb2, 64)]
+        OutBench.push(t, 0x90, 62, 100)
+        assert wired() == [(1, 0x93, 62)]
+        update(mut s, .Midi(.PlayOn { track, to: "Device 2" }))
+        assert wired() == [(1, 0x83, 62)]
+        OutBench.push(t, 0x90, 65, 100)
+        OutBench.push(t, 0xe0, 0, 80)
+        OutBench.push(t, 0, 0, 0)
+        assert wired() == [(2, 0x93, 65), (2, 0xe3, 0), (2, 0x83, 65), (2, 0xe3, 0)]
+        // Its own instrument again.
+        OutBench.push(t, 0x90, 65, 100)
+        assert wired() == [(2, 0x93, 65)]
+        update(mut s, .Midi(.PlayOn { track, to: "" }))
+        assert wired() == [(2, 0x83, 65)] && instrument_of(s.session.tracks[track]) == SYNTH_INSTRUMENT
+        OutBench.push(t, 0x90, 65, 100)
+        assert wired().is_empty()
+    }
+}
+
+test "more than there is room for ends all notes" {
+    provide { std.sys.Host, Audio, OutBench } {
+        let (_, track) = with_devices()
+        for i in 0..9000u32 { OutBench.push(track.to_u32(), 0x90, i % 128, 100) }
+        let _ = wired()
+        // What did not fit in there is past; whatever comes now comes alone.
+        OutBench.push(track.to_u32(), 0, 0, 0)
+        assert wired().is_empty()
+    }
+}
+
+test "the clock goes to those that are to have it, and stops for one that is taken out" {
+    provide { std.sys.Host, Audio, OutBench } {
+        let (s, _) = with_devices()
+        OutBench.push(LIVE_TRACK, 0xfa, 0, 0)
+        assert wired().is_empty()
+        update(mut s, .Midi(.Clock { to: "Device 0" }))
+        update(mut s, .Midi(.Clock { to: "Device 2" }))
+        assert s.settings.midi_clocks == ["Device 0", "Device 2"] && s.history.undo.len() == 2
+        OutBench.push(LIVE_TRACK, 0xfa, 0, 0)
+        OutBench.push(LIVE_TRACK, 0xf8, 0, 0)
+        assert wired() == [(0, 0xfa, 0), (2, 0xfa, 0), (0, 0xf8, 0), (2, 0xf8, 0)]
+        update(mut s, .Midi(.Clock { to: "Device 0" }))
+        assert wired() == [(0, 0xfc, 0)]
+        OutBench.push(LIVE_TRACK, 0, 0, 0)
+        assert wired() == [(2, 0xfc, 0)]
+    }
+}
+
+test "what plays hardware is not frozen or bounced, and an instrument takes its place" {
+    provide { std.sys.Host, Audio, OutBench } {
+        let (s, track) = with_devices()
+        s.session.midi_clips = [MidiClip { track, start: 0, len: 1920, notes: [Note { start: 0, len: 480, pitch: 60, velocity: 90 }] }]
+        update(mut s, .Freeze(.Toggle { track }))
+        assert s.session.tracks[track].frozen == "" && s.message.contains("does not hear")
+        update(mut s, .Synth(.UseSynth { track }))
+        assert !s.session.tracks[track].plays_hardware()
+        s.midi_outputs = []
+        update(mut s, .Midi(.PlayOn { track, to: "Device 1" }))
+        assert s.out_missing(s.session.tracks[track]) && [r.text.clone() for r in s.out_rows(track)] == ["Its own instrument", "Device 1 (off)"]
+    }
+}

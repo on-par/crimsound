@@ -1,0 +1,122 @@
+namespace daw
+
+priv fn bar_of_notes(notes: Vec<(u64, u64, u32)>) -> MidiClip {
+    let c = MidiClip { track: 0, start: 0, len: BAR_TICKS, notes: [Note { start: n.0, len: n.1, pitch: n.2, velocity: 100 } for n in notes] }
+    c.tidy()
+    c
+}
+
+/// Values as ticks, rests below 0.
+priv fn lengths(c: MidiClip, signature: Signature = Signature {}) -> Vec<i64> {
+    [if x.is_rest() { -x.len.to_i64() } else { x.len.to_i64() } for x in engrave(c, BarPlace { bar: 0, start: 0, signature }, 0, .Treble)]
+}
+
+test "pitches are spelled as the key has them" {
+    assert key_sharps(.None) == 0 && key_sharps(.Some(SongKey { root: 2, scale: 1 })) == 2 && key_sharps(.Some(SongKey { root: 0, scale: 2 })) == -3 && key_sharps(.Some(SongKey { root: 1, scale: 2 })) == 4
+    assert spell(60, 0) == Spelled { step: MIDDLE_C, alter: 0 }
+    assert spell(66, 1) == Spelled { step: MIDDLE_C + 3, alter: 1 }
+    // B flat in F, and G sharp in A minor.
+    assert spell(70, -1) == Spelled { step: MIDDLE_C + 6, alter: -1 } && spell(68, 0) == Spelled { step: MIDDLE_C + 4, alter: 1 }
+    // C flat belongs to the octave above it, B sharp to that below.
+    assert spell(59, -5).step == MIDDLE_C && spell(60, 6).step == MIDDLE_C - 1
+    for sharps in -5..7i32 {
+        for pitch in 0..128u32 {
+            let x = spell(pitch, sharps)
+            let plain = key_alter(sharps, (x.step + 7) % 7)
+            if x.alter == plain && x.step >= 0 { assert pitch_of_step(x.step, sharps) == pitch }
+        }
+        // Each letter once for the seven notes of the key.
+        for step in 35..42i32 { let p = pitch_of_step(step, sharps); assert spell(p, sharps) == Spelled { step, alter: key_alter(sharps, step % 7) } }
+    }
+}
+
+test "a bar is filled with notes and rests of its values" {
+    assert lengths(bar_of_notes([])) == [-3840]
+    assert lengths(bar_of_notes([(0, 960, 72), (1920, 1920, 72)])) == [960, -960, 1920]
+    assert lengths(bar_of_notes([(0, 1440, 72), (1440, 480, 74), (1920, 1920, 72)])) == [1440, 480, 1920]
+    // Off the beat, and tied over the middle of the bar.
+    assert lengths(bar_of_notes([(0, 480, 72), (480, 960, 74), (1440, 960, 76), (2400, 1440, 72)])) == [480, 960, 480, 480, 1440]
+    assert lengths(bar_of_notes([(0, 720, 72), (960, 480, 74), (1920, 1920, 72)])) == [720, -240, 480, -480, 1920]
+    // Played as people do.
+    assert lengths(bar_of_notes([(12, 800, 72), (950, 700, 74), (1935, 930, 76), (2870, 900, 77)])) == [960, 960, 960, 960]
+}
+
+test "triplets and compound time are counted as they are" {
+    assert lengths(bar_of_notes([(0, 320, 72), (320, 320, 74), (640, 320, 76), (960, 2880, 72)])) == [320, 320, 320, 2880]
+    assert lengths(bar_of_notes([(0, 640, 72), (640, 320, 74), (960, 2880, 72)])) == [640, 320, 2880]
+    let six = Signature { beats: 6, unit: 8 }
+    assert lengths(bar_of_notes([(0, 480, 72), (480, 480, 72), (960, 480, 72), (1440, 1440, 72)]), six) == [480, 480, 480, 1440]
+    assert lengths(bar_of_notes([(0, 960, 72), (960, 480, 72), (1440, 480, 72)]), six) == [960, 480, 480, -960]
+}
+
+test "chords share a stem, and what moves under a held note has a voice of its own" {
+    let c = bar_of_notes([(0, 1920, 60), (0, 1920, 64), (0, 1920, 67), (1920, 1920, 72), (1920, 960, 60), (2880, 960, 62)])
+    let bar = BarPlace { bar: 0, start: 0, signature: Signature {} }
+    let own = [x.clone() for x in engrave(c, bar, 0, .Treble)]
+    assert own.len() == 4 && own[0].heads.len() == 3
+    assert own[1].voice == 0 && own[1].len == 1920 && own[1].up && own[2].voice == 1 && !own[2].up && !own[3].up
+    // On two staves the lower notes are under the upper ones.
+    let two = engrave(bar_of_notes([(0, 3840, 72), (0, 3840, 48)]), bar, 0, .Grand)
+    assert two.len() == 2 && two[0].staff == 0 && two[1].staff == 1
+}
+
+test "accidentals are written once in a bar, and a natural where one is taken back" {
+    let bar = BarPlace { bar: 0, start: 0, signature: Signature {} }
+    let signs = [x.heads[0].sign for x in engrave(bar_of_notes([(0, 960, 66), (960, 960, 66), (1920, 960, 65), (2880, 960, 67)]), bar, 0, .Treble)]
+    assert signs == [.Some(1), .None, .Some(0), .None]
+    let sharp = [x.heads[0].sign for x in engrave(bar_of_notes([(0, 1920, 66), (1920, 1920, 65)]), bar, 1, .Treble)]
+    assert sharp == [.None, .Some(0)]
+}
+
+test "beams go over a beat, and ties over the bar line" {
+    let bar = BarPlace { bar: 0, start: 0, signature: Signature {} }
+    let c = bar_of_notes([(0, 480, 72), (480, 240, 74), (720, 240, 76), (960, 480, 72), (1920, 2880, 72)])
+    let x = engrave(c, bar, 0, .Treble)
+    assert [n.beam for n in x] == [1, 1, 1, 0, 0, 0] && x[4].is_rest() && x[5].tied
+    let next = engrave(c, BarPlace { bar: 1, start: BAR_TICKS, signature: Signature {} }, 0, .Treble)
+    assert !next[0].first && next[0].len == 960 && !next[0].tied && next[1].is_rest()
+}
+
+test "whatever is played, a bar's voices are never longer than the bar" (seed: u64) {
+    for turn in 0..60u64 {
+        let notes: Vec<(u64, u64, u32)> = []
+        for k in 0..12u64 {
+            let roll = (loose(k * 131 + turn, 7, seed) + 1.0) * 2000.0
+            let len = (loose(k * 17 + turn, 9, seed) + 1.0) * 900.0
+            notes.push((roll.to_u64(), len.to_u64() + 1, 40 + ((k * 7 + turn * 5 + seed) % 50).to_u32()))
+        }
+        let c = bar_of_notes(notes)
+        for signature in [Signature {}, Signature { beats: 7, unit: 8 }, Signature { beats: 6, unit: 8 }, Signature { beats: 3, unit: 16 }] {
+            for n in 0..2u64 {
+                let bar = BarPlace { bar: n, start: n * signature.bar_ticks(), signature }
+                for staff in 0..2u64 {
+                    for voice in 0..2u64 {
+                        let at = bar.start
+                        for x in engrave(c, bar, 0, .Grand) {
+                            if x.staff != staff || x.voice != voice || x.is_rest() { continue }
+                            if !(x.len > 0 && x.start >= at && x.start + x.len <= bar.end()) { std.test.fail_msg("start ${x.start} len ${x.len} voice ${x.voice} at $at bar ${bar.start}-${bar.end()} turn $turn seed $seed") }
+                            assert x.len > 0 && x.start >= at && x.start + x.len <= bar.end()
+                            at = x.start + x.len
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "marks stand clear of the head and of the lines" {
+    let l = ScoreLook { space: 10.0, tops: [100.0, 200.0], loud_y: 180.0, staves: .Treble, sharps: 0 }
+    for pitch in [57u32, 60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 84] {
+        let c = bar_of_notes([(0, PPQ, pitch)])
+        c.notes[0].marks = MARK_STACCATO
+        let bar = BarPlace { bar: 0, start: 0, signature: Signature {} }
+        let out: Vec<Ink> = []
+        ink_bar(c, bar, engrave(c, bar, 0, .Treble), l, Spots { at: [(0, 50.0), (BAR_TICKS, 400.0)] }, 40.0, 400.0, mut out)
+        let head = l.y(spell(pitch, 0).step, 0)
+        let dots = [i.y for i in out if i.kind == .Line && (i.x1 - i.x - 0.1).abs() < 0.01 && (i.w - 4.2).abs() < 0.01]
+        assert dots.len() == 1 && (dots[0] - head).abs() > 9.0 && (dots[0] - head).abs() < 16.0
+        let line = (dots[0] - 100.0) / 10.0
+        assert line < -0.1 || line > 4.1 || (line - std.f32.round(line)).abs() > 0.4
+    }
+}

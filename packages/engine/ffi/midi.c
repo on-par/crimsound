@@ -31,7 +31,7 @@ static const uint8_t instruments[] = {
 #define TAKEN UINT32_MAX // the track of a waiting event that has been played
 
 // Controllers by number, and behind them the two that have a message of their own.
-enum { CC_WHEEL = 1, CC_PEDAL = 64, CC_SOSTENUTO = 66, CC_SOFT = 67, CC_MODES = 120, PRESSURE = 128, BEND, CONTROLS };
+enum { CC_WHEEL = 1, CC_EXPRESSION = 11, CC_PEDAL = 64, CC_SOSTENUTO = 66, CC_SOFT = 67, CC_MODES = 120, PRESSURE = 128, BEND, CONTROLS };
 #define UNKNOWN UINT16_MAX // as a controller's value
 
 // Those that a player lets go of. They go back to rest when whoever moved them stops or leaves; volume
@@ -747,7 +747,7 @@ static uint32_t add_held(uint32_t track, uint8_t source, uint32_t c, uint32_t ke
     return held_count++;
 }
 
-// Needs room for two.
+// Needs room for three.
 static void play_live(MidiTrack *t, uint32_t track, Batch *out, uint32_t offset, uint8_t source, uint8_t status, uint8_t a, uint8_t b) {
     uint32_t c = status & t->fold, kind = status & 0xf0;
     if (status == SOURCE_GONE || (kind == 0xb0 && a >= CC_MODES)) {
@@ -781,6 +781,9 @@ static void play_live(MidiTrack *t, uint32_t track, Batch *out, uint32_t offset,
             t->players[c][a]++;
             ADD(t->live, c, a);
         }
+        // The song may have stopped where it was soft. Not at the stop itself: what fades out then would get louder.
+        uint16_t left = t->set[c][CC_EXPRESSION];
+        if (!t->playing && left != UNKNOWN && left != 127 && t->sent[c][CC_EXPRESSION] == left) set_control(t, out, offset, c, CC_EXPRESSION, 127);
         key_down(t, out, offset, c, a, b);
         return;
     }
@@ -833,7 +836,7 @@ static bool play(MidiTrack *t, uint32_t track, const Notes *list, Batch *out, ui
         uint64_t clips = end < control ? end : control, others = note < live ? note : live;
         uint64_t next = clips < others ? clips : others;
         if (next >= n) return true;
-        if (!room(out, 2)) return false;
+        if (!room(out, 3)) return false;
         uint32_t offset = (uint32_t)next;
         if (end == next) {
             end_notes(t, out, offset, pos + offset);

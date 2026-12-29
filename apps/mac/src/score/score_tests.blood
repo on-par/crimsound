@@ -1,0 +1,287 @@
+namespace daw
+
+priv extern service ScoreBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// An empty clip of two bars, on staves.
+priv fn empty_score() -> State {
+    let s = State.new()
+    s.session.tracks = [new_track(.Midi, 1, 2)]
+    s.session.midi_clips = [MidiClip { track: 0, start: 0, len: 2 * BAR_TICKS }]
+    s.arrange.selected = .Some(.Midi { ix: 0 })
+    s.settings.notation = true
+    s.roll.open = true
+    s.roll.per_beat = 96.0
+    s
+}
+
+/// Where a pitch is on the page at a tick.
+priv fn spot(s: State, tick: u64, pitch: u32) -> (f32, f32) {
+    let l = s.score_look(s.session.midi_clips[0])
+    (s.roll_x(tick) + inset_of(l), l.y(spell(pitch, l.sharps).step, l.staff(pitch)))
+}
+
+priv fn page_press(mut s: State, at: (f32, f32), clicks: u32 = 1, shift: bool = false) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Score(.Page { p: Pointer { kind: .Down, x: at.0, y: at.1, clicks, shift } }))
+}
+priv fn page_drag_to(mut s: State, at: (f32, f32)) needs { Audio, std.sys.Fs, std.sys.Stdio } { update(mut s, .Score(.Page { p: Pointer { kind: .Move, x: at.0, y: at.1 } })) }
+priv fn page_release(mut s: State, at: (f32, f32)) needs { Audio, std.sys.Fs, std.sys.Stdio } { update(mut s, .Score(.Page { p: Pointer { kind: .Up, x: at.0, y: at.1 } })) }
+
+priv fn write_note(mut s: State, tick: u64, pitch: u32) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let at = spot(s, tick, pitch)
+    page_press(mut s, at)
+    page_release(mut s, at)
+}
+
+test "without the experiment there is no score, and what is written is played all the same" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        assert !(Settings {}).notation
+        s.settings.notation = false
+        update(mut s, .Score(.Toggle))
+        assert !s.shows_score()
+        update(mut s, .Score(.Dynamic { level: 2 }))
+        page_press(mut s, (100.0, 60.0))
+        assert s.session.midi_clips[0].dynamics.is_empty() && s.session.midi_clips[0].notes.is_empty()
+        update(mut s, .Settings(.ToggleNotation))
+        update(mut s, .Score(.Toggle))
+        assert s.shows_score()
+        write_note(mut s, 0, 72)
+        update(mut s, .Score(.Mark { mark: MARK_STACCATO }))
+        update(mut s, .Settings(.ToggleNotation))
+        assert !s.shows_score()
+        let (notes, _) = engine_notes(s.session, 0)
+        assert notes.len() == 1 && notes[0].end == s.frames_of(PPQ / 2)
+    }
+}
+
+test "notes are written on the staves with the chosen value, in the key" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        s.session.key = .Some(SongKey { root: 2, scale: 1 })
+        update(mut s, .Score(.Toggle))
+        forget_history(mut s)
+        write_note(mut s, 0, 74)
+        update(mut s, .Score(.Value { value: NoteValue { base: PPQ / 2 } }))
+        // The line of F is F sharp in D, and below middle C it is the lower staff.
+        write_note(mut s, PPQ, 78)
+        write_note(mut s, PPQ + PPQ / 2, 50)
+        let own = [(n.start, n.len, n.pitch) for n in s.session.midi_clips[0].notes]
+        assert own == [(0u64, PPQ, 74u32), (PPQ, PPQ / 2, 78), (PPQ * 3 / 2, PPQ / 2, 50)]
+        update(mut s, .Undo)
+        assert s.session.midi_clips[0].notes.len() == 2
+    }
+}
+
+test "heads are taken hold of, moved and deleted, and a sharp stays one when it only moves in time" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        update(mut s, .Score(.Toggle))
+        s.session.midi_clips[0].notes = [Note { start: 0, len: PPQ, pitch: 66, velocity: 100 }, Note { start: PPQ, len: PPQ, pitch: 72, velocity: 100 }]
+        s.session.midi_clips[0].tidy()
+        let (x, y) = spot(s, 0, 66)
+        page_press(mut s, (x, y))
+        assert s.session.midi_clips[0].notes[0].selected && !s.session.midi_clips[0].notes[1].selected
+        page_drag_to(mut s, (x + 2.0 * s.roll.per_beat, y))
+        page_release(mut s, (x + 2.0 * s.roll.per_beat, y))
+        assert [(n.start, n.pitch) for n in s.session.midi_clips[0].notes] == [(PPQ, 72u32), (2 * PPQ, 66)]
+        // Two lines up, to C.
+        let from = spot(s, 2 * PPQ, 66)
+        page_press(mut s, from)
+        page_drag_to(mut s, spot(s, 2 * PPQ, 72))
+        page_release(mut s, spot(s, 2 * PPQ, 72))
+        assert s.session.midi_clips[0].notes[1].pitch == 72 && s.session.midi_clips[0].notes[1].start == 2 * PPQ
+        page_press(mut s, spot(s, PPQ, 72), 2)
+        assert s.session.midi_clips[0].notes.len() == 1
+    }
+}
+
+priv fn picked(s: State) -> Vec<bool> { [n.selected for n in s.session.midi_clips[0].notes] }
+
+test "a box selects the notes whose heads are in it, not those that sound there" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        update(mut s, .Score(.Toggle))
+        // The third goes over the bar line, and has a head on either side of it.
+        s.session.midi_clips[0].notes = [Note { start: 0, len: 2 * PPQ, pitch: 72, velocity: 100 }, Note { start: 2 * PPQ, len: PPQ, pitch: 76, velocity: 100 }, Note { start: 3 * PPQ, len: 2 * PPQ, pitch: 74, velocity: 100 }]
+        s.session.midi_clips[0].tidy()
+        update(mut s, .Roll(.Tool { tool: .Select }))
+        let (_, top) = spot(s, 0, 84)
+        let (x, low) = spot(s, 2 * PPQ, 64)
+        page_press(mut s, (x - 12.0, top))
+        page_drag_to(mut s, (x + 12.0, low))
+        assert picked(s) == [false, true, false]
+        page_release(mut s, (x + 12.0, low))
+        let (tied, _) = spot(s, 4 * PPQ, 74)
+        page_press(mut s, (tied - 12.0, top))
+        page_drag_to(mut s, (tied + 12.0, low))
+        assert picked(s) == [false, false, true]
+        // Back out of it.
+        page_drag_to(mut s, (tied - 11.0, top))
+        assert picked(s) == [false, false, false]
+        page_release(mut s, (tied - 11.0, top))
+    }
+}
+
+test "slurs, dynamics and hairpins are heard at once and are one step each" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        update(mut s, .Score(.Toggle))
+        for i in 0..4u64 { write_note(mut s, i * PPQ, 72 + (i % 2).to_u32() * 2) }
+        update(mut s, .SelectAllNotes)
+        forget_history(mut s)
+        update(mut s, .Score(.Slur))
+        assert engine_notes(s.session, 0).0[0].end > engine_notes(s.session, 0).0[1].start && s.undo_label() == "Undo Slur"
+        update(mut s, .Score(.Dynamic { level: 2 }))
+        update(mut s, .Score(.Hairpin { louder: true }))
+        let heard = [n.velocity for n in engine_notes(s.session, 0).0]
+        assert heard[0] == 49 && heard[0] < heard[1] && heard[1] < heard[2] && heard[2] < heard[3] && heard[3] == 80
+        update(mut s, .Undo)
+        assert [n.velocity for n in engine_notes(s.session, 0).0] == [49, 49, 49, 49]
+        // A double click takes a dynamic away, and one without a selection goes where the playhead is.
+        let l = s.score_look(s.session.midi_clips[0])
+        page_press(mut s, (s.roll_x(0) + inset_of(l), l.loud_y), 2)
+        assert s.session.midi_clips[0].dynamics.is_empty()
+        s.session.midi_clips[0].select_only(.None)
+        s.engine.position = s.frames_of(2 * PPQ)
+        write_dynamic(mut s, 6)
+        assert s.session.midi_clips[0].dynamics == [DynamicMark { at: 2 * PPQ, level: 6 }]
+    }
+}
+
+test "a value is given to the selected notes with the Select tool only" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        update(mut s, .Score(.Toggle))
+        write_note(mut s, 0, 72)
+        let half = NoteValue { base: 2 * PPQ }
+        update(mut s, .Score(.Value { value: half }))
+        assert s.session.midi_clips[0].notes[0].len == PPQ && s.score_value() == half
+        update(mut s, .Roll(.Tool { tool: .Select }))
+        update(mut s, .Score(.Value { value: half }))
+        assert s.session.midi_clips[0].notes[0].len == 2 * PPQ
+    }
+}
+
+priv fn letter(mut s: State, l: i32, chord: bool = false) needs { Audio, std.sys.Fs, std.sys.Stdio } { update(mut s, .Score(.Letter { letter: l, chord })) }
+
+test "letters write notes one after the other, near to the last one" {
+    assert pitch_near(0, 67, false, 0) == 72 && pitch_near(4, 72, false, 0) == 67 && pitch_near(3, 72, false, 1) == 78
+    assert pitch_near(0, 60, true, 0) == 72 && pitch_near(2, 60, true, 0) == 64
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        s.score.on = true
+        letter(mut s, 0)
+        assert s.session.midi_clips[0].notes.is_empty()
+        update(mut s, .Score(.Write))
+        assert s.writes_notes()
+        update(mut s, .Score(.Value { value: NoteValue {} }))
+        letter(mut s, 0)
+        letter(mut s, 2, true)
+        update(mut s, .Score(.Rest))
+        letter(mut s, 6)
+        let c = s.session.midi_clips[0]
+        assert [(n.start, n.len, n.pitch) for n in c.notes] == [(0, PPQ, 72), (0, PPQ, 76), (2 * PPQ, PPQ, 71)]
+        assert s.score.caret == 3 * PPQ
+        // The last one goes, and the next is written in its place.
+        update(mut s, .Score(.Back))
+        assert s.session.midi_clips[0].notes.len() == 2 && s.score.caret == 2 * PPQ
+        // What is written over goes, but not what is on the other staff.
+        s.session.midi_clips[0].notes.push(Note { start: 2 * PPQ, len: PPQ, pitch: 48, velocity: 100 })
+        s.session.midi_clips[0].notes.push(Note { start: 2 * PPQ, len: PPQ, pitch: 90, velocity: 100 })
+        letter(mut s, 0)
+        assert s.session.midi_clips[0].notes.any(|n| n.pitch == 48) && !s.session.midi_clips[0].notes.any(|n| n.pitch == 90)
+        // It is heard, and falls silent by itself.
+        assert s.score.quiet_ms > 0
+        s.engine.now_ms = s.score.quiet_ms
+        hush_written(mut s)
+        assert s.score.quiet_ms == 0
+        // Each is a step of its own to undo.
+        let n = s.session.midi_clips[0].notes.len()
+        letter(mut s, 1)
+        update(mut s, .Undo)
+        assert s.session.midi_clips[0].notes.len() == n
+        // And the next goes where that one was.
+        let at = s.score.began
+        assert s.written_to(s.session.midi_clips[0]) == at
+        letter(mut s, 1)
+        assert s.session.midi_clips[0].notes.any(|x| x.start == at) && s.score.caret == at + PPQ
+        update(mut s, .Score(.Write))
+        assert !s.writes_notes()
+    }
+}
+
+test "a value chosen while writing is for the next note, with the Select tool too" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        update(mut s, .Score(.Toggle))
+        update(mut s, .Roll(.Tool { tool: .Select }))
+        update(mut s, .Score(.Write))
+        letter(mut s, 0)
+        update(mut s, .Score(.Value { value: NoteValue { base: 2 * PPQ } }))
+        letter(mut s, 1)
+        assert [(n.start, n.len) for n in s.session.midi_clips[0].notes] == [(0u64, PPQ), (PPQ, 2 * PPQ)]
+    }
+}
+
+test "while letters write, no command has their keys" {
+    let s = empty_score()
+    s.score.on = true
+    s.score.writing = true
+    let keys = s.score_keys()
+    for i in 0..keys.len() { for k in 0..i { assert keys[i].key != keys[k].key || keys[i].mods != keys[k].mods } }
+    assert s.is_score_key(Chord { key: .Char { ch: 'c' }, mods: ui.Mods {} }) && s.is_score_key(Chord { key: .Escape, mods: ui.Mods {} }) && !s.is_score_key(Chord { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+}
+
+test "how a track plays its marks is heard at once, and undone" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        s.score.on = true
+        s.session.midi_clips[0].notes = [Note { start: PPQ, len: PPQ, pitch: 72, velocity: 100, marks: MARK_STACCATO }]
+        s.session.midi_clips[0].tidy()
+        forget_history(mut s)
+        let p = PartPlaying {}
+        p.set_switch(2, .Some(SoundSwitch { sound: 2, a: 26 }))
+        update(mut s, .Score(.SetPlaying { playing: p }))
+        assert s.session.tracks[0].playing.switch_of(2).is_some()
+        let (notes, _) = engine_notes(s.session, 0)
+        assert notes.any(|n| n.pitch == 26)
+        update(mut s, .Undo)
+        assert s.session.tracks[0].playing == PartPlaying {}
+        // One that no project may have is refused.
+        update(mut s, .Score(.SetPlaying { playing: PartPlaying { transpose: 99 } }))
+        assert s.session.tracks[0].playing == PartPlaying {}
+    }
+}
+
+test "sheet music is written as PDF and as MusicXML" {
+    provide { std.sys.Host, Audio, ScoreBench } {
+        assert ScoreBench.prepare(engine_sizes()) == 0
+        let s = empty_score()
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/out"
+        s.export.settings.folder = dir.clone()
+        update(mut s, .Score(.OpenPrint))
+        update(mut s, .Score(.WritePrint))
+        assert s.score.print is .Some(p) && p.failed
+        s.session.midi_clips[0].notes = [Note { start: 0, len: PPQ, pitch: 72, velocity: 100 }]
+        s.session.midi_clips[0].tidy()
+        for (what, name) in [(PrintWhat.Score, "One.pdf"), (.Parts, "One - ${s.session.tracks[0].name}.pdf"), (.Xml, "One.musicxml")] {
+            update(mut s, .Score(.SetPrint { print: ScorePrint { what, title: "One" } }))
+            update(mut s, .Score(.WritePrint))
+            assert s.score.print is .Some(p) && !p.failed
+            assert std.sys.Fs.read("$dir/$name")?.len() > 400
+        }
+    }
+}

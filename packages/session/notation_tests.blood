@@ -1,0 +1,112 @@
+namespace daw
+
+/// Four quarters up from C4 at an even velocity.
+priv fn four_quarters() -> MidiClip {
+    let c = MidiClip { track: 0, start: 0, len: BAR_TICKS, notes: [Note { start: i * PPQ, len: PPQ, pitch: 60 + i.to_u32() * 2, velocity: 100 } for i in 0..4u64] }
+    c.tidy()
+    c
+}
+
+priv fn lens(c: MidiClip) -> Vec<u64> { [n.end - n.start for n in c.sounds()] }
+priv fn forces(c: MidiClip) -> Vec<u32> { [n.velocity for n in c.sounds()] }
+
+test "articulations change what is heard and not the notes" {
+    let c = four_quarters()
+    assert lens(c) == [960, 960, 960, 960] && forces(c) == [100, 100, 100, 100]
+    let was = c.notes.clone()
+    c.notes[0].selected = true
+    assert c.toggle_mark(MARK_STACCATO) == 1 && lens(c) == [480, 960, 960, 960]
+    let _ = c.toggle_mark(MARK_ACCENT)
+    assert forces(c) == [120, 100, 100, 100]
+    let _ = c.toggle_mark(MARK_MARCATO)
+    assert c.notes[0].marks == MARK_STACCATO | MARK_MARCATO && forces(c)[0] == 127
+    let _ = c.toggle_mark(MARK_STACCATO)
+    let _ = c.toggle_mark(MARK_MARCATO)
+    c.notes[0].selected = false
+    assert c.notes == was
+}
+
+test "a slur joins its notes and leaves the others" {
+    let c = four_quarters()
+    for n in mut c.notes { n.len = 900 }
+    c.select_only(.Some(0))
+    assert !c.toggle_slur()
+    for i in 0..3u64 { c.notes[i].selected = true }
+    assert c.toggle_slur() && c.slurs() == [(0, 2)]
+    assert lens(c) == [1020, 1020, 900, 900]
+    // The next one begins where this one ends.
+    c.select_only(.Some(2))
+    c.notes[3].selected = true
+    assert c.toggle_slur() && c.slurs() == [(0, 2), (2, 3)] && lens(c) == [1020, 1020, 1020, 900]
+    assert c.toggle_slur() && c.slurs() == [(0, 2)]
+    // The same key is let go before it is struck again.
+    c.notes[1].pitch = c.notes[0].pitch
+    assert lens(c)[0] == 960
+    // Without its last note it ends with the one before.
+    c.select_only(.Some(2))
+    c.delete_selected()
+    assert c.slurs() == [(0, 1)] && lens(c)[1] == 900
+}
+
+test "dynamics count until the next, and hairpins go there step by step" {
+    let c = four_quarters()
+    assert c.toggle_dynamic(PPQ, 2) && forces(c) == [100, 49, 49, 49]
+    assert c.toggle_dynamic(3 * PPQ, 6) && forces(c) == [100, 49, 49, 112]
+    assert c.toggle_hairpin(PPQ, 3 * PPQ, true) && forces(c) == [100, 49, 81, 112] && c.dynamics.len() == 2
+    assert c.toggle_hairpin(PPQ, 3 * PPQ, true) && forces(c) == [100, 49, 49, 112]
+    // Struck softer it stays softer.
+    c.notes[3].velocity = 50
+    assert forces(c)[3] == 56
+    assert c.toggle_dynamic(3 * PPQ, 6) && c.dynamics == [DynamicMark { at: PPQ, level: 2 }]
+    c.dynamics = []
+    assert c.toggle_hairpin(0, 3 * PPQ, false) && c.dynamics == [DynamicMark { at: 0, level: 4, swells: true }, DynamicMark { at: 3 * PPQ, level: 2 }]
+    // Also from where there is no louder and no softer.
+    for level in 0..DYNAMIC_LEVELS { for up in [true, false] { let e = four_quarters(); assert e.toggle_dynamic(0, level) && e.toggle_hairpin(0, PPQ, up) && dynamics_valid(e.dynamics) && (e.dynamics[1].level > e.dynamics[0].level) == up } }
+}
+
+test "a clip that is cut, trimmed or written out sounds as before" {
+    let c = four_quarters()
+    c.notes[2].marks = MARK_STACCATO
+    for i in 0..2u64 { c.notes[i].selected = true }
+    assert c.toggle_slur() && c.toggle_dynamic(0, 2) && c.toggle_dynamic(2 * PPQ, 6)
+    let heard = forces(c)
+    let left = c.clone()
+    let right = left.split(2 * PPQ)
+    assert forces(left) == [49, 49] && forces(right) == [112, 112] && lens(right) == [480, 960]
+    let early = c.clone()
+    early.start = BAR_TICKS
+    early.trim_start(BAR_TICKS - PPQ)
+    assert forces(early) == heard && early.dynamics[0].at == PPQ
+    let round = c.clone()
+    round.toggle_loop(2 * BAR_TICKS)
+    let out = round.written_out()
+    assert out.loop_len == 0 && forces(out) == forces(round) && [n.marks for n in out.notes][0..4] == [n.marks for n in c.notes][0..4]
+}
+
+test "what is written is saved, and only a project with it needs the new version" {
+    let s = Session.new()
+    s.tracks = [Track { name: "Violin", kind: .Midi }]
+    s.midi_clips = [four_quarters()]
+    assert project_of(s).version < NOTATION_VERSION
+    s.midi_clips[0].notes[0].marks = MARK_ACCENT
+    s.midi_clips[0].notes[1].marks = MARK_SLUR
+    s.midi_clips[0].notes[2].marks = MARK_SLUR_END
+    assert s.midi_clips[0].toggle_hairpin(0, PPQ, true)
+    let p = project_of(s)
+    assert p.version == NOTATION_VERSION && p.valid()
+    let back = session_of(read_project(write_project(p))?)
+    assert back.midi_clips[0].notes == s.midi_clips[0].notes && back.midi_clips[0].dynamics == s.midi_clips[0].dynamics
+    p.midi_clips[0].dynamics[0].level = 8
+    assert !p.valid()
+    p.midi_clips[0].dynamics[0].level = 1
+    p.midi_clips[0].notes[0].marks = 256
+    assert !p.valid()
+}
+
+test "each take has its own dynamics" {
+    let c = four_quarters()
+    assert c.toggle_dynamic(0, 2) && c.add_take(MidiTake { notes: c.notes.clone() })
+    assert c.dynamics.is_empty() && forces(c)[0] == 100
+    c.choose_take(0)
+    assert forces(c)[0] == 49 && c.is_marked()
+}

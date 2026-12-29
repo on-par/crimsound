@@ -300,3 +300,26 @@ test "a template is named by setting it up or by calling it one" {
     assert template_said("use the Lead Vocal template") == .Some("Lead Vocal") && template_said("start with my beat template, please") == .Some("beat")
     for t in ["play a band", "set the tempo", "set up", "use the template", "describe the band template", "band"] { assert template_said(t).is_none() }
 }
+
+priv fn heard_low(s: Session) -> Vec<(u64, u64, u32, u32)> {
+    let out: Vec<(u64, u64, u32, u32)> = []
+    for c in s.midi_clips { for n in c.sounds() { if n.pitch < 70 { out.push((n.start, n.end, n.pitch, n.velocity)) } } }
+    out
+}
+
+test "what is added to a clip with marks leaves them written, and what was there sounds as before" {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, 2)]
+    s.tracks[0].name = "Lead"
+    let c = MidiClip { track: 0, start: 0, len: BAR_TICKS, notes: [Note { start: i * PPQ, len: PPQ, pitch: 60, velocity: 100, marks: if i == 0 { MARK_STACCATO } else { 0 } } for i in 0..4u64], dynamics: [DynamicMark { at: 0, level: 2, swells: true }, DynamicMark { at: 3 * PPQ, level: 5 }] }
+    c.tidy()
+    // One that repeats and has no dynamics comes after it.
+    let next = MidiClip { track: 0, start: BAR_TICKS, len: BAR_TICKS, loop_len: PPQ * 2, notes: [Note { start: 0, len: PPQ, pitch: 62, velocity: 90 }] }
+    next.tidy()
+    s.midi_clips = [c, next]
+    let was = heard_low(s)
+    let _ = plan_session(mut s, read_plan(r#"{"parts":[{"track":"Lead","mode":"add","bar":1,"bars":2,"notes":"C6 0 1"}]}"#)?, 0)
+    assert s.midi_clips.len() == 1 && s.midi_clips[0].notes.any(|n| n.pitch >= 72)
+    assert heard_low(s) == was
+    assert s.midi_clips[0].notes[0].marks == MARK_STACCATO && s.midi_clips[0].notes[0].len == PPQ && s.midi_clips[0].dynamics[0] == DynamicMark { at: 0, level: 2, swells: true }
+}

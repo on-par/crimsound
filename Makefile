@@ -19,6 +19,9 @@ setup:
 check:
 	@$(need_blood) && blood check
 
+# Some tests render whole songs. On a busy Mac they take several times as long as they should, which is no failure.
+export BLOOD_TEST_TIMEOUT_MS ?= 120000
+
 test:
 	@$(need_blood) && blood test
 

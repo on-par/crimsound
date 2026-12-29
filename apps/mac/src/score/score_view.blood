@@ -1,0 +1,178 @@
+/// Draws the score in the place of the piano roll's rows. Time runs as it does there, so that the ruler, the playhead and
+/// the lane below fit to both.
+namespace daw
+
+/// The slanted letters of dynamics. Every Mac has the font; without it they would be upright.
+pub const FACE_DYNAMICS: u8 = ui.FACE_USER
+pub const DYNAMICS_FONT: str = "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf"
+priv const INK: u32 = TEXT
+priv const PAPER: u32 = 0x181b21
+priv const STAFF_INK: u32 = 0x59606c
+
+pub fn draw_score(s: State, c: MidiClip, w: f32, mut v: ui.View<Msg>) {
+    let l = s.score_look(c)
+    v.stack("over", ui.Box { h: .Fill }) { mut v =>
+        v.col("score", ui.Box { h: .Fill }) { mut v =>
+            draw_score_bar(s, c, mut v)
+            v.row("page", ui.Box { h: .Fill }) { mut v =>
+                draw_clefs(s, l, mut v)
+                draw_sheet(s, c, l, w, mut v)
+            }
+        }
+        if s.score.setup { draw_setup(s, c.track, w, mut v) }
+    }
+}
+
+priv fn draw_score_bar(s: State, c: MidiClip, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("tools", ui.Box { h: .Fixed { pt: SCORE_BAR_H }, gap: 3.0, align: .Center, style: st }) { mut v =>
+        let now = s.score_value()
+        let base = PPQ * 4
+        for (label, name) in [("1", "Whole note"), ("1/2", "Half note"), ("1/4", "Quarter note"), ("1/8", "Eighth note"), ("1/16", "Sixteenth note"), ("1/32", "Thirty-second note")] {
+            small_chip(mut v, "v$base", label, now.base == base, LIT, 30.0, 18.0, .Score(.Value { value: NoteValue { base, ..now } }))
+            tip(mut v, "$name: what is drawn next, and with the Select tool the selected notes")
+            base /= 2
+        }
+        small_chip(mut v, "dot", "Dot", now.dotted, LIT, 28.0, 18.0, .Score(.Value { value: NoteValue { base: now.base, dotted: !now.dotted } }))
+        tip(mut v, "Dotted: half as long again")
+        small_chip(mut v, "triplet", "3", now.triple, LIT, 22.0, 18.0, .Score(.Value { value: NoteValue { base: now.base, triple: !now.triple } }))
+        tip(mut v, "Triplet: three in the time of two")
+        space_by(mut v, "g1", 6.0)
+        for (mark, label, w) in [(MARK_STACCATO, "Stacc", 38.0f32), (MARK_TENUTO, "Ten", 30.0), (MARK_ACCENT, "Accent", 42.0), (MARK_MARCATO, "Marc", 34.0), (MARK_PIZZICATO, "Pizz", 30.0), (MARK_TREMOLO, "Trem", 34.0)] {
+            small_chip(mut v, "m$mark", label, c.selected_have(mark), AMBER, w, 18.0, .Score(.Mark { mark }))
+            tip(mut v, "${mark_name(mark)} on the selected notes")
+        }
+        small_chip(mut v, "slur", "Slur", c.selected_have(MARK_SLUR), AMBER, 32.0, 18.0, .Score(.Slur))
+        tip(mut v, "Slur: play the selected notes legato")
+        space_by(mut v, "g2", 6.0)
+        for level in 0..DYNAMIC_LEVELS {
+            small_chip(mut v, "d$level", dynamic_name(level), false, LIT, 26.0, 18.0, .Score(.Dynamic { level }))
+            tip(mut v, "${dynamic_name(level)} from the first selected note on, or from the playhead")
+        }
+        small_chip(mut v, "louder", "Cresc", false, LIT, 36.0, 18.0, .Score(.Hairpin { louder: true }))
+        tip(mut v, "Crescendo from the first selected note to the last")
+        small_chip(mut v, "softer", "Dim", false, LIT, 30.0, 18.0, .Score(.Hairpin { louder: false }))
+        tip(mut v, "Diminuendo from the first selected note to the last")
+        v.space()
+        small_chip(mut v, "write", "Write", s.score.writing, GREEN, 36.0, 18.0, .Score(.Write))
+        tip(mut v, "Write with the keys: A to G are notes, with Shift over the last one, 3 to 8 values, period dots, comma rests")
+        small_chip(mut v, "setup", "Playback", s.score.setup, LIT, 52.0, 18.0, .Score(.Setup))
+        tip(mut v, "Staves of this track, and how its instrument plays dynamics and articulations")
+        small_chip(mut v, "print", "Print", false, LIT, 34.0, 18.0, .Score(.OpenPrint))
+        tip(mut v, "Print: the score and its parts as PDF, or MusicXML")
+    }
+}
+
+/// Whether notes are selected and all of them have a mark.
+priv fn MidiClip.selected_have(c: MidiClip, mark: u32) -> bool {
+    let any = false
+    for n in c.notes { if n.selected { if n.marks & mark == 0 { return false }; any = true } }
+    any
+}
+
+priv fn color_of_ink(c: InkColor) -> ui.Color { rgb(match c { .Ink => INK, .Paper => PAPER, .Lit => CRIMSON, .Faint => STAFF_INK }) }
+
+/// Boxes and words. A line of less than a point would vanish between two rows of the screen. Blood paints nothing on a view that has got a child, so these come before `paint_strokes`.
+priv fn paint_ink(mut v: ui.View<Msg>, all: Vec<Ink>) {
+    for i in all {
+        if i.kind == .Box { fill(mut v, i.x, i.y, std.f32.max(i.x1 - i.x, 1.0), std.f32.max(i.y1 - i.y, 1.0), color_of_ink(i.color)) }
+        if i.kind != .Words { continue }
+        let face = match i.face { .Plain => ui.FACE_MEDIUM, .Bold => ui.FACE_SEMIBOLD, .Italic | .Loud => FACE_DYNAMICS, .Music => ui.FACE_REGULAR }
+        let align: ui.TextAlign = match i.side { .Left => .Left, .Center => .Center, .Right => .Right }
+        let wide = i.w * 6.0
+        let x = match i.side { .Left => i.x, .Center => i.x - wide * 0.5, .Right => i.x - wide }
+        // `y` is the baseline.
+        let _ = v.paint_text(i.text, ui.PaintText { at: ui.Rect.new(x, i.y - i.w * 0.98, wide, i.w * 1.3), color: color_of_ink(i.color), font: ui.Font.aligned(i.w, face, align) })
+    }
+}
+
+/// How many strokes a canvas has room for.
+priv const STROKES: u64 = 250
+
+/// Lines and curves, on as many canvases as they need.
+priv fn paint_strokes(mut v: ui.View<Msg>, key: str, all: Vec<Ink>, w: f32, h: f32) {
+    let own = [i.clone() for i in all if i.kind == .Line || i.kind == .Curve]
+    let from: u64 = 0
+    while from < own.len() {
+        let to = std.num.min(from + STROKES, own.len())
+        v.canvas_static("$key.$from", ui.Size { w, h }) { mut g =>
+            for i in own[from..to] {
+                let pen = ui.canvas.StrokeStyle { width: i.w, ink: color_of_ink(i.color), caps: 1u32 }
+                if i.kind == .Line { g.line(ui.canvas.Pt.new(i.x, i.y), ui.canvas.Pt.new(i.x1, i.y1), pen) } else { g.quad_bezier(ui.canvas.Pt.new(i.x, i.y), ui.canvas.Pt.new(i.x2, i.y2), ui.canvas.Pt.new(i.x1, i.y1), pen) }
+            }
+        }
+        from = to
+    }
+}
+
+/// The clefs, the key and the time signature, which stay where they are.
+priv fn draw_clefs(s: State, l: ScoreLook, mut v: ui.View<Msg>) {
+    let (h, sp) = (s.score_height(), l.space)
+    let out: Vec<Ink> = []
+    ink_staves(l, 0.0, KEY_W, mut out)
+    let from = sp * 3.1 + 2.0
+    let gap = std.f32.min(sp * 0.95, (KEY_W - sp * 2.4 - from) / std.f32.max(l.sharps.abs().to_f32(), 1.0))
+    for staff in 0..staff_count(l.staves) {
+        ink_clef(l, staff, 2.0, mut out)
+        ink_key(l, staff, from, gap, mut out)
+        ink_time(l, staff, s.roll_signatures().0, KEY_W - sp * 1.0, mut out)
+    }
+    if l.staves == .Grand { ink_box(mut out, 0.0, l.tops[0], 1.5, l.tops[1] + 4.0 * sp - l.tops[0]) }
+    v.stack("clefs", ui.Box { w: .Fixed { pt: KEY_W }, h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(PAPER) }) }) { mut v =>
+        paint_ink(mut v, out)
+        paint_strokes(mut v, "key", out, KEY_W, h)
+    }
+}
+
+priv fn draw_sheet(s: State, c: MidiClip, l: ScoreLook, w: f32, mut v: ui.View<Msg>) {
+    let h = s.score_height()
+    v.stack("staves", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(PAPER) }) }) { mut v =>
+        let lines: Vec<Ink> = []
+        ink_staves(l, 0.0, w, mut lines)
+        let foot = l.tops[staff_count(l.staves) - 1] + 4.0 * l.space
+        let near = s.roll.per_beat >= SCORE_LEAST
+        let bars = if near { s.score_bars(c) } else { [] }
+        // Time runs evenly here, whatever is in it.
+        let inset = inset_of(l)
+        let spots = Spots { at: [(0, s.roll_x(0) + inset), (PPQ * 4000, s.roll_x(PPQ * 4000) + inset)] }
+        let time = s.roll_signatures().0
+        let written: Vec<Vec<Ink>> = []
+        for bar in bars {
+            let x = s.roll_x(bar.start)
+            ink_box(mut lines, x, l.tops[0], 1.0, foot - l.tops[0], .Faint)
+            if bar.signature != time { ink_words(mut lines, bar.signature.format(), x + 3.0, l.tops[0] - 2.2 * l.space, 11.0) }
+            time = bar.signature
+            let own: Vec<Ink> = []
+            ink_bar(c, bar, engrave(c, bar, l.sharps, l.staves), l, spots, x, s.roll_x(bar.end()), mut own)
+            written.push(own)
+        }
+        let spans: Vec<Ink> = []
+        if near && !bars.is_empty() { ink_spans(c, l, spots, 0, std.u64.MAX, 0.0, w, (0.0, h), mut spans) }
+        paint_ink(mut v, lines)
+        for own in written { paint_ink(mut v, own) }
+        paint_ink(mut v, spans)
+        if !near { write_at(mut v, "Zoom in to read the notes", 10.0, 6.0, 300.0, 11.0, rgb(MUTED)) }
+        draw_outside(s, c, w, h, mut v)
+        if s.drag is .Marquee { from, pitch, to, to_pitch } {
+            let (a, b) = (pitch.to_u32(), to_pitch.to_u32())
+            let (y0, y1) = (l.y(spell(a, l.sharps).step, l.staff(a)), l.y(spell(b, l.sharps).step, l.staff(b)))
+            let (x0, x1) = (s.roll_x(std.f64.min(from, to).to_u64()) + inset, s.roll_x(std.f64.max(from, to).to_u64()) + inset)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, std.f32.min(y0, y1), x1 - x0, (y1 - y0).abs()), fill: rgb(LIT).with_alpha(0.18), border_w: 1.0, border_color: rgb(LIT) })
+        }
+        if s.writes_notes() { fill(mut v, s.roll_x(s.written_to(c)) + inset - 1.0, l.tops[0] - 2.0 * l.space, 2.0, foot - l.tops[0] + 4.0 * l.space, rgb(AMBER)) }
+        draw_playhead(s, c, h, mut v)
+        for i in 0..bars.len() { paint_strokes(mut v, "bar${bars[i].bar}", written[i], w, h) }
+        paint_strokes(mut v, "lines", spans, w, h)
+    }
+    v.on_input { move ev =>
+        if page_wheel(ev) is .Some(msg) { return .Send(msg) }
+        if pointer_of(s, ev) is .Some(p) { .Send(.Score(.Page { p })) } else { .Pass }
+    }
+}
+
+/// The wheel goes along the staves, and with Command zooms.
+priv fn page_wheel(ev: ui.InputEvent) -> Option<Msg> {
+    let .Wheel { dx, dy, .. } = ev.kind else { return .None }
+    if ev.mods.cmd { return wheel_of(ev, ev.x, 0.0) }
+    .Some(.Roll(.Scroll { dx: if dx.abs() >= dy.abs() { dx } else { dy }, dy: 0.0 }))
+}

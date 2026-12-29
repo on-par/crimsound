@@ -1,0 +1,359 @@
+/// The score: where notes lie on its staves, and what the pointer and its buttons do. It is an experiment that is switched
+/// on in the settings. The notes are those of the piano roll, whose drags, view and selection it uses.
+///
+/// What is written, such as a slur, belongs to the clip and is played whether the experiment is on or not.
+namespace daw
+
+/// `on` counts only while the experiment is, see `shows_score`.
+pub struct Score {
+    on: bool = false
+    /// Letters write notes at `caret`, in ticks of the clip's content. `latest` is what they are written near to, and `began`
+    /// where the last one is, for a chord.
+    writing: bool = false
+    caret: u64 = 0
+    latest: u32 = 67
+    began: u64 = 0
+    /// When a note that was written has been heard for long enough, in `EngineStatus.now_ms`, or 0.
+    quiet_ms: u64 = 0
+    /// How the track plays its marks, over the staves.
+    setup: bool = false
+    print: Option<ScorePrint> = .None
+}
+
+/// The buttons over the staves.
+pub const SCORE_BAR_H: f32 = 28.0
+/// Below this zoom, in points for a beat, notes would lie over each other.
+pub const SCORE_LEAST: f32 = 14.0
+priv const SCORE_ZOOM: f32 = 96.0
+
+pub fn State.shows_score(s: State) -> bool { s.settings.notation && s.score.on }
+
+pub fn toggle_score(mut s: State) needs { Audio } {
+    if !s.settings.notation { return }
+    s.score.on = !s.score.on
+    s.score.writing = false
+    s.score.setup = false
+    s.drag = .Nothing
+    s.roll.menu = .Closed
+    audition(mut s, .None)
+    if !s.score.on { return }
+    if s.roll.last_len == 0 || value_of(s.roll.last_len).is_none() { s.roll.last_len = PPQ }
+    if s.roll.per_beat < SCORE_ZOOM * 0.5 { zoom_roll(mut s, SCORE_ZOOM / s.roll.per_beat, 1.0, 0.0, 0.0) }
+}
+
+/// As large as the clip's highest and lowest notes allow.
+pub fn State.score_look(s: State, c: MidiClip) -> ScoreLook {
+    let staves = s.staves_of(c.track)
+    let sharps = key_sharps(s.session.key)
+    let two = staff_count(staves) == 2
+    let (above, below) = reach_of(c, 0, std.u64.MAX / 2, staves, sharps)
+    above = std.f32.min(above, 12.0)
+    below = std.f32.min(below, 13.0)
+    let between: f32 = 7.0
+    let all = above + below + if two { 8.0 + between } else { 4.0 }
+    let h = s.score_height()
+    let space = std.f32.clamp(h / all, 4.0, 10.0)
+    let top = std.f32.max((h - all * space) * 0.5, 0.0) + above * space
+    let loud_y = top + space * if two { 4.0 + between * 0.5 } else { 4.0 + below - 1.6 }
+    ScoreLook { space, tops: [top, top + (4.0 + between) * space], loud_y, staves, sharps }
+}
+
+/// The staves of a track on the screen. Unless it was given some it has both, so that there is room for whatever is written.
+pub fn State.staves_of(s: State, track: u64) -> Staves { staves_named(s.session.tracks[track].playing.staves) ?? .Grand }
+
+pub fn State.score_height(s: State) -> f32 { s.dock_height() - ROLL_CHROME - SCORE_BAR_H }
+
+/// How far heads lie to the right of their time, to be clear of the bar line.
+pub fn inset_of(l: ScoreLook) -> f32 { l.space * 1.7 }
+
+/// The line or space nearest to a height, on the staff that is nearer.
+priv fn step_under(l: ScoreLook, y: f32) -> i32 {
+    let staff: u64 = if l.staves == .Grand && y > l.loud_y { 1 } else { 0 }
+    middle_line(staff, l.staves) + 4 - std.f32.round((y - l.tops[staff]) / (l.space * 0.5)).to_i32()
+}
+
+/// The bars of the clip that are in view.
+pub fn State.score_bars(s: State, c: MidiClip) -> Vec<BarPlace> {
+    let out: Vec<BarPlace> = []
+    let (first, marks) = s.roll_signatures()
+    let (_, to) = c.region()
+    let bar = bar_over(first, marks.view_of(), s.roll.view.to_u64())
+    while s.roll_x(bar.start) < s.roll_width() && bar.start < to {
+        out.push(bar)
+        bar = bar_over(first, marks.view_of(), bar.end())
+    }
+    out
+}
+
+/// The note whose head is at a point of the page.
+priv fn head_at(s: State, c: MidiClip, l: ScoreLook, x: f32, y: f32) -> Option<(u64, i32)> {
+    let found: Option<(u64, i32)> = .None
+    let least: f32 = 1.0
+    for bar in s.score_bars(c) {
+        if s.roll_x(bar.start) > x + l.space || s.roll_x(bar.end()) + inset_of(l) < x - l.space { continue }
+        for k in engrave(c, bar, l.sharps, l.staves) {
+            for h in k.heads {
+                let far = std.f32.max((s.roll_x(k.start) + inset_of(l) - x).abs() / (l.space * 0.9), (l.y(h.step, k.staff) - y).abs() / (l.space * 0.6))
+                if far < least { least = far; found = .Some((h.ix, h.step)) }
+            }
+        }
+    }
+    found
+}
+
+/// A place in the piano roll with a pitch and a time of the score, for what goes on as it does there.
+priv fn on_rows(s: State, l: ScoreLook, p: Pointer, pitch: u32) -> Pointer { Pointer { x: p.x - inset_of(l), y: (s.roll.top - pitch.to_f32() - 0.5) * s.roll.row, ..p } }
+
+/// Drawing, selecting, moving and copying on the staves; a double click deletes a note or a dynamic.
+pub fn page_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    let l = s.score_look(s.session.midi_clips[ix])
+    match p.kind {
+        .Down => page_down(mut s, ix, l, p)
+        .Move => {
+            let pitch = pitch_of_step(step_under(l, p.y), l.sharps)
+            if s.drag is .MoveNotes { ix: i, .. } && s.roll_base.clip == ix {
+                // On its own line it keeps its accidental.
+                let own = s.roll_base.notes[i].pitch
+                if spell(own, l.sharps).step == step_under(l, p.y) { pitch = own }
+            }
+            grid_pointer(mut s, on_rows(s, l, p, pitch))
+            select_heads(mut s, ix, l)
+        }
+        .Up => grid_pointer(mut s, p)
+    }
+}
+
+/// Selects the notes whose heads are in the box that is drawn. In the piano roll it is how long they are that counts, which is
+/// not to be seen here.
+priv fn select_heads(mut s: State, ix: u64, l: ScoreLook) {
+    let .Marquee { from, to, pitch, to_pitch } = s.drag else { return }
+    let c = s.session.midi_clips[ix].clone()
+    let slack = l.space * 0.6
+    let left = s.roll_x(std.f64.max(std.f64.min(from, to), 0.0).to_u64()) - slack
+    let right = s.roll_x(std.f64.max(std.f64.max(from, to), 0.0).to_u64()) + slack
+    let (a, b) = (spell(pitch.to_u32(), l.sharps).step, spell(to_pitch.to_u32(), l.sharps).step)
+    let (low, high) = (std.num.min(a, b), std.num.max(a, b))
+    let steps = [spell(n.pitch, l.sharps).step for n in c.notes]
+    let inside = [s.roll_x(c.notes[i].start) > left && s.roll_x(c.notes[i].start) < right && steps[i] >= low && steps[i] <= high for i in 0..steps.len()]
+    // A note that is tied has more than one head.
+    for bar in s.score_bars(c) {
+        for k in engrave(c, bar, l.sharps, l.staves) {
+            if s.roll_x(k.start) <= left || s.roll_x(k.start) >= right { continue }
+            for h in k.heads { if h.step >= low && h.step <= high { inside[h.ix] = true } }
+        }
+    }
+    for i in 0..inside.len() { s.session.midi_clips[ix].notes[i].selected = inside[i] || s.roll_base.notes[i].selected }
+}
+
+priv fn page_down(mut s: State, ix: u64, l: ScoreLook, p: Pointer) needs { Audio, std.sys.Stdio } {
+    s.drag = .Nothing
+    s.point = .None
+    s.roll.menu = .Closed
+    let c = s.session.midi_clips[ix].clone()
+    if head_at(s, c, l, p.x, p.y) is .Some((i, _)) {
+        let n = c.notes[i]
+        if p.clicks == 2 {
+            s.session.midi_clips[ix].select_only(.Some(i))
+            let _ = delete_notes(mut s)
+            return
+        }
+        if p.shift && n.selected { s.session.midi_clips[ix].notes[i].selected = false; return }
+        if p.shift { s.session.midi_clips[ix].notes[i].selected = true } else if !n.selected { s.session.midi_clips[ix].select_only(.Some(i)) }
+        let q = on_rows(s, l, p, n.pitch)
+        s.drag = .MoveNotes { ix: i, grab: s.roll_tick(q.x) - n.start.to_f64(), from_x: q.x, from_y: q.y, moved: false, copy: p.opt }
+        hold_notes(mut s, ix)
+        audition(mut s, .Some(n.pitch))
+        return
+    }
+    for d in c.dynamics {
+        if (s.roll_x(d.at) + inset_of(l) - p.x).abs() > l.space * 1.6 || (l.loud_y - p.y).abs() > l.space * 1.2 { continue }
+        if p.clicks == 2 { s.session.midi_clips[ix].remove_dynamic(d.at); notes_changed(mut s, ix) }
+        return
+    }
+    let pitch = pitch_of_step(step_under(l, p.y), l.sharps)
+    let q = on_rows(s, l, p, pitch)
+    if s.roll.tool == .Select {
+        if !p.shift { s.session.midi_clips[ix].select_only(.None) }
+        hold_notes(mut s, ix)
+        let (tick, at) = (s.roll_tick(q.x), pitch.to_f32() + 0.5)
+        s.drag = .Marquee { from: tick, pitch: at, to: tick, to_pitch: at }
+        return
+    }
+    let value = s.score_value()
+    // A quarter can begin on every eighth, a triplet only among its own. Shift goes by sixteenths.
+    let step = if value.triple { value.ticks() } else if p.shift { PPQ / 4 } else { std.num.min(value.base, PPQ / 2) }
+    let (first, marks) = s.roll_signatures()
+    let (from, to) = c.region()
+    let start = std.num.max(nearest_line(first, marks.view_of(), s.roll_tick(q.x), step), from)
+    if start >= to && start - to < step { start = std.num.max(to.saturating_sub(step), from) }
+    s.roll.last_len = value.ticks()
+    draw_new(mut s, ix, start, pitch, q.x)
+}
+
+/// The value that is drawn.
+pub fn State.score_value(s: State) -> NoteValue { value_of(s.roll.last_len) ?? NoteValue {} }
+
+pub fn choose_value(mut s: State, value: NoteValue) needs { Audio, std.sys.Stdio } {
+    s.roll.last_len = value.ticks()
+    let .Some(ix) = s.roll_clip() else { return }
+    // While notes are written it is for the next one: the last one is selected, and stays as it is.
+    if s.writes_notes() || s.roll.tool != .Select || !s.session.midi_clips[ix].any_selected() { return }
+    for n in mut s.session.midi_clips[ix].notes { if n.selected { n.len = value.ticks() } }
+    s.session.midi_clips[ix].make_room(s.roll_bar())
+    notes_changed(mut s, ix)
+}
+
+pub fn mark_name(mark: u32) -> str {
+    match mark { MARK_STACCATO => "Staccato", MARK_TENUTO => "Tenuto", MARK_ACCENT => "Accent", MARK_MARCATO => "Marcato", MARK_PIZZICATO => "Pizzicato", _ => "Tremolo" }
+}
+
+pub fn mark_notes(mut s: State, mark: u32) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    if s.session.midi_clips[ix].toggle_mark(mark) == 0 { s.message = "Select the notes first"; return }
+    notes_changed(mut s, ix)
+}
+
+pub fn slur_notes(mut s: State) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    if !s.session.midi_clips[ix].toggle_slur() { s.message = "Select two or more notes, one after the other, to slur them"; return }
+    notes_changed(mut s, ix)
+}
+
+/// Where the selected notes begin: the first and the last of them.
+priv fn MidiClip.selected_span(c: MidiClip) -> Option<(u64, u64)> {
+    let span: Option<(u64, u64)> = .None
+    for n in c.notes { if n.selected { span = .Some((if span is .Some(x) { x.0 } else { n.start }, n.start)) } }
+    span
+}
+
+pub fn write_dynamic(mut s: State, level: u32) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    let c = s.session.midi_clips[ix]
+    let at = if c.selected_span() is .Some(x) { Option<u64>.Some(x.0) } else { c.content_at(s.ticks_at(s.engine.position)) }
+    let .Some(tick) = at else { s.message = "Select the note it begins at, or put the playhead in the clip"; return }
+    if !s.session.midi_clips[ix].toggle_dynamic(tick, level) { s.message = "There is no room for more dynamics in this clip"; return }
+    notes_changed(mut s, ix)
+}
+
+pub fn write_hairpin(mut s: State, louder: bool) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    let span = s.session.midi_clips[ix].selected_span() ?? (0, 0)
+    if !s.session.midi_clips[ix].toggle_hairpin(span.0, span.1, louder) { s.message = "Select the notes from where it begins to where it ends"; return }
+    notes_changed(mut s, ix)
+}
+
+// Writing with the keys
+
+/// Whether letters write notes now.
+pub fn State.writes_notes(s: State) -> bool { s.shows_score() && s.score.writing && s.roll.open && s.roll_clip().is_some() }
+
+/// Where the next note goes: at the caret, or back where the last one was, if that has been undone or deleted.
+pub fn State.written_to(s: State, c: MidiClip) -> u64 { if s.score.caret > s.score.began && !c.notes.any(|n| n.start == s.score.began) { s.score.began } else { s.score.caret } }
+
+pub fn toggle_writing(mut s: State) needs { Audio } {
+    if s.score.writing { s.score.writing = false; s.message = "Writing off"; return }
+    let .Some(ix) = s.roll_clip() else { return }
+    if s.typing { toggle_typing(mut s) }
+    let c = s.session.midi_clips[ix]
+    // After what is selected, or else at the playhead, or where the clip begins.
+    let after: Option<u64> = .None
+    for n in c.notes { if n.selected { after = .Some(std.num.max(after ?? 0, n.start + n.len)); s.score.latest = n.pitch } }
+    s.score.caret = after ?? c.content_at(s.ticks_at(s.engine.position)) ?? c.region().0
+    s.score.caret = nearest(s.score.caret.to_f64(), PPQ / 8)
+    s.score.began = s.score.caret
+    s.score.writing = true
+    s.message = "Writing: A to G write notes, 3 to 8 choose values, comma is a rest, Escape ends"
+}
+
+/// The pitch with this letter, from 0 for C, that is nearest to another, or the next one over it.
+pub fn pitch_near(letter: i32, to: u32, over: bool, sharps: i32) -> u32 {
+    let step = spell(to, sharps).step
+    let up = (letter - step % 7 + 7) % 7
+    if over { return pitch_of_step(step + if up == 0 { 7 } else { up }, sharps) }
+    pitch_of_step(if up > 3 { step + up - 7 } else { step + up }, sharps)
+}
+
+/// Writes a note where the caret is, and moves that on. With `chord` it goes over the last one instead.
+pub fn write_letter(mut s: State, letter: i32, chord: bool) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    if !s.writes_notes() { return }
+    // What was moved with the arrows since is what the next one is near to.
+    for n in s.session.midi_clips[ix].notes { if n.selected && n.start == s.score.began { s.score.latest = n.pitch } }
+    s.score.caret = s.written_to(s.session.midi_clips[ix])
+    let l = s.score_look(s.session.midi_clips[ix])
+    let pitch = pitch_near(letter, s.score.latest, chord, l.sharps)
+    let len = s.score_value().ticks()
+    let at = if chord { s.score.began } else { s.score.caret }
+    let (from, to) = s.session.midi_clips[ix].region()
+    if at < from || (s.session.midi_clips[ix].loop_len > 0 && at >= to) || at > MOST_TICKS { s.message = "That is outside the clip"; return }
+    if chord {
+        if s.session.midi_clips[ix].notes.any(|n| n.start == at && n.pitch == pitch) { return }
+    } else {
+        // It takes the place of what is written there on its staff.
+        let staff = l.staff(pitch)
+        s.session.midi_clips[ix].notes = [n for n in s.session.midi_clips[ix].notes if n.start < at || n.start >= at + len || l.staff(n.pitch) != staff]
+    }
+    // A chord stays selected as a whole, for its marks.
+    if !chord { s.session.midi_clips[ix].select_only(.None) }
+    s.session.midi_clips[ix].notes.push(Note { start: at, len, pitch, velocity: NEW_VELOCITY, selected: true })
+    s.session.midi_clips[ix].tidy()
+    s.session.midi_clips[ix].make_room(s.roll_bar())
+    s.score.latest = pitch
+    s.score.began = at
+    if !chord { s.score.caret = at + len }
+    audition(mut s, .None)
+    audition(mut s, .Some(pitch))
+    s.score.quiet_ms = s.engine.now_ms + HEARD_MS
+    notes_changed(mut s, ix)
+    show_caret(mut s)
+}
+
+/// How long a note is heard that was written with a key.
+priv const HEARD_MS: u64 = 300
+
+pub fn hush_written(mut s: State) needs { Audio } {
+    if s.score.quiet_ms == 0 || s.engine.now_ms < s.score.quiet_ms { return }
+    s.score.quiet_ms = 0
+    audition(mut s, .None)
+}
+
+/// Moves the caret by the value: a rest, where nothing is.
+pub fn write_rest(mut s: State) {
+    let .Some(ix) = s.roll_clip() else { return }
+    s.score.caret = s.written_to(s.session.midi_clips[ix]) + s.score_value().ticks()
+    s.score.began = s.score.caret
+    show_caret(mut s)
+}
+
+/// Takes away what was written last and goes back there.
+pub fn write_back(mut s: State) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    let l = s.score_look(s.session.midi_clips[ix])
+    let staff = l.staff(s.score.latest)
+    let last: Option<u64> = .None
+    for n in s.session.midi_clips[ix].notes { if n.start < s.score.caret && l.staff(n.pitch) == staff { last = .Some(n.start) } }
+    let .Some(at) = last else { return }
+    for n in mut s.session.midi_clips[ix].notes { n.selected = n.start == at && l.staff(n.pitch) == staff }
+    s.session.midi_clips[ix].delete_selected()
+    s.score.caret = at
+    s.score.began = at
+    notes_changed(mut s, ix)
+    show_caret(mut s)
+}
+
+priv fn show_caret(mut s: State) {
+    let x = s.roll_x(s.score.caret)
+    let w = s.roll_width()
+    if x < 0.0 || x > w - 60.0 { scroll_roll(mut s, x - w * 0.4, 0.0) }
+}
+
+// How the track plays it
+
+pub fn set_playing(mut s: State, playing: PartPlaying) needs { Audio, std.sys.Stdio } {
+    let .Some(ix) = s.roll_clip() else { return }
+    let track = s.session.midi_clips[ix].track
+    if !playing.valid() { return }
+    s.session.tracks[track].playing = playing.clone()
+    sync_notes(s, track)
+}

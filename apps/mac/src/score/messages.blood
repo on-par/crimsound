@@ -1,0 +1,86 @@
+/// Messages about the score, and what they do. It shows the clip of the piano roll, with that one's view, tools and
+/// selection.
+namespace daw
+
+pub enum ScoreMsg {
+    /// Shows notation in place of the piano roll's rows, or those again.
+    Toggle
+    /// Has letters write notes, or no longer.
+    Write
+    /// A note by its letter, from 0 for C, after the last or over it.
+    Letter { letter: i32, chord: bool }
+    Rest
+    /// Takes away the note that was written last.
+    Back
+    /// Opens or closes how the track plays its marks.
+    Setup
+    SetPlaying { playing: PartPlaying }
+    /// The dialog for paper and MusicXML.
+    OpenPrint
+    SetPrint { print: ScorePrint }
+    WritePrint
+    ClosePrint
+    /// The value that is drawn next. With the Select tool it is also given to the selected notes.
+    Value { value: NoteValue }
+    /// An articulation, by its bit in `Note.marks`, for the selected notes.
+    Mark { mark: u32 }
+    Slur
+    /// From the first selected note on, or from the playhead.
+    Dynamic { level: u32 }
+    /// A hairpin from the first selected note to the last.
+    Hairpin { louder: bool }
+    /// The pointer on the staves.
+    Page { p: Pointer }
+}
+
+/// True for messages that change nothing undo covers.
+pub fn ScoreMsg.aside(m: ScoreMsg) -> bool { m is .Toggle | .Write | .Rest | .Setup | .OpenPrint | .SetPrint { .. } | .WritePrint | .ClosePrint }
+
+pub fn ScoreMsg.gesture(m: ScoreMsg, _s: State) -> Option<Gesture> {
+    match m { .Page { p } => if p.kind == .Up { .None } else { .Some(.Pointer) }, _ => .None }
+}
+
+pub fn ScoreMsg.step_name(m: ScoreMsg, _s: State) -> Option<str> {
+    .Some(match m {
+        .Page { .. } => "Edit Notes"
+        .Value { .. } => "Note Value"
+        .Mark { mark } => mark_name(mark)
+        .Slur => "Slur"
+        .Dynamic { .. } => "Dynamics"
+        .Hairpin { .. } => "Hairpin"
+        .Letter { .. } => "Write Note"
+        .Back => "Delete Note"
+        .SetPlaying { .. } => "Playback of Marks"
+        _ => return .None
+    })
+}
+
+pub fn update_score(mut s: State, move m: ScoreMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .Toggle => toggle_score(mut s)
+        .OpenPrint => open_print(mut s)
+        .SetPrint { print } => s.score.print = .Some(print.clone())
+        .WritePrint => write_print(mut s)
+        .ClosePrint => s.score.print = .None
+        // What a list or a key still sends once it was switched off does nothing.
+        _ => if s.shows_score() { edit_score(mut s, m) }
+    }
+}
+
+priv fn edit_score(mut s: State, m: ScoreMsg) needs { Audio, std.sys.Stdio } {
+    match m {
+        .Value { value } => choose_value(mut s, value)
+        .Mark { mark } => mark_notes(mut s, mark)
+        .Slur => slur_notes(mut s)
+        .Dynamic { level } => write_dynamic(mut s, level)
+        .Hairpin { louder } => write_hairpin(mut s, louder)
+        .Page { p } => page_pointer(mut s, p)
+        .Write => toggle_writing(mut s)
+        .Letter { letter, chord } => write_letter(mut s, letter, chord)
+        .Rest => write_rest(mut s)
+        .Back => write_back(mut s)
+        .Setup => s.score.setup = !s.score.setup
+        .SetPlaying { playing } => set_playing(mut s, playing)
+        _ => {}
+    }
+}

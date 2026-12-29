@@ -364,6 +364,40 @@ In the piano roll, **Draw** adds a note of the last used length where you click 
 - Scroll with the wheel or two fingers, zoom in time with Command and in pitch with Option held. **View** has the same as buttons, and **Fit clip**.
 - **Follow** pages along with the playhead. It rests while you drag, and once you scroll away from the playhead until you click it or start playback again.
 
+### Notation
+
+This is an experiment and off at first: switch on **Settings > General > Experiments > Notation**. Then the piano roll has a **Score** button, which shows the clip on staves in place of its rows. The ruler, the playhead, the zoom, the velocities below, selecting, the arrow keys and undo are the same, and both show the same notes.
+
+- With **Draw**, choose a value, **Dot** or **3** for a triplet, and click on a line or a space. Notes are in the song's key: the line of F is F sharp in D major. The arrow keys go on from there by semitones. Notes snap to eighths, or with Shift to sixteenths. Drag a head to move it, with Option to copy it, and double-click it to delete it. With **Select**, a value is given to the selected notes.
+- **Stacc**, **Ten**, **Accent** and **Marc** mark the selected notes, and **Slur** plays them legato, each a little into the next. The same button takes the mark off again.
+- **ppp** to **fff** are written at the first selected note, or at the playhead if none is selected, and count until the next. **Cresc** and **Dim** write a hairpin from the first selected note to the last. The same button, or a double click on a dynamic, takes it away.
+- All of it is heard at once, also while the song plays, and in exports and MIDI files. The notes keep the length and velocity they have: a dynamic makes a note of velocity 100 as loud as it says, and one struck harder or softer keeps the difference. What is written is saved with the project and is played even with the experiment off.
+- **Pizz** and **Trem** are short plucked notes and fast repeated ones. An instrument that has these sounds plays its own.
+
+**Writing with the keys**: press **Write**. An amber line shows where the next note goes. While it is on, these keys write, and the commands that have them otherwise wait. **Escape** ends it.
+
+| Key | What it does |
+|---|---|
+| **A** to **G** | A note, the one nearest to the last. With Shift it goes over the last one, for a chord |
+| **3** to **8** | The value: thirty-second, sixteenth, eighth, quarter, half, whole |
+| **.** and **;** | Dotted, triplet |
+| **,** | A rest: moves on by the value |
+| **]** **[** **-** | Staccato, accent, tenuto on the last note |
+| Up and Down | The last note by a semitone, with Shift by an octave |
+| Delete | Takes the last note away and goes back to it |
+
+A note takes the place of what is on its staff there. What is on the other staff stays.
+
+**How a track plays it**: press **Playback**. It is set for each track and saved with the project.
+
+- **Dynamics** are played as velocities, or by a controller: Expression (11), the mod wheel (1) or Breath (2), whichever your instrument listens to. Then a hairpin swells under a held note. **Automatic** uses velocities, and Expression in clips where the dynamics change under a long note.
+- **Ordinary, Legato, Staccato, Tenuto, Accent, Marcato, Pizzicato** and **Tremolo** can each be chosen by a key of the instrument, a keyswitch, or by a controller and its value. Look up in the instrument's manual which. CrimSound presses that key just before the note. A click on the key's name goes up an octave, and **-** and **+** go by one. C4 is middle C here, but some libraries call it C3 or C5.
+- **Staves**: piano, treble, alto or bass. **Printed for** is for transposing instruments, such as B flat for a trumpet. The score in the app shows what sounds.
+
+**Print** above the score, or **File > Export Score...**, writes the score, each track's part, or MusicXML for Dorico, Sibelius, Finale and MuseScore, into the exports folder. The PDFs have the tempos, sections and markers of the song. A part counts its empty bars, and parts are always transposed. Drum kits are left out, and MusicXML cannot be read back in.
+
+What you played is not changed to be read: only the picture is put on a grid, of sixteenths, triplets or thirty-seconds, beat by beat. A staff shows two voices. There are no grace notes, trills, repeats or lyrics under the staves.
+
 ### Key and chords
 
 A song has a key and a chord track, the row under the timeline's ruler. The button at its left chooses the key, or finds it from the notes. Click in the row to type a chord, such as `Dm9`, `F/A` or `G7sus4`, or bars of them, such as `Am | F G`, and press Enter. A double click on a chord types it anew. Drag one to move it, with Option to copy it; Delete takes the selected one away. `NC` is silence until the next chord.

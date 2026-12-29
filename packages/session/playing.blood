@@ -1,0 +1,114 @@
+/// How the instrument of a track plays what is written at its notes: what does the dynamics, and which key or controller
+/// chooses the sound for an articulation, as libraries of recorded instruments have it. And how its part is written.
+namespace daw
+
+/// What plays dynamics: whichever fits the clip, the velocities, or a controller that also moves notes that are held.
+pub const PLAY_AUTO: u32 = 0
+pub const PLAY_VELOCITY: u32 = 1
+pub const PLAY_CONTROLLER: u32 = 2
+
+/// The sounds that an instrument can have for what is written, by their numbers in `SoundSwitch.sound`.
+pub const WRITTEN_SOUNDS: [str; 8] = ["Ordinary", "Legato", "Staccato", "Tenuto", "Accent", "Marcato", "Pizzicato", "Tremolo"]
+
+/// What chooses a sound: a key, `a`, that is held as long as the sound is played, or with `control` the controller `a` at `b`.
+@derive(Copy, Eq, std.Json)
+pub struct SoundSwitch { sound: u32, control: bool = false, a: u32, b: u32 = 127 }
+
+/// `controller` plays the dynamics where one does. `staves` is how the part is written, 0 for whatever fits its notes and
+/// else a `Staves` of `packages/notation`, and `transpose` how many semitones higher than it sounds.
+@derive(Eq, std.Json)
+pub struct PartPlaying { dynamics: u32 = 0, controller: u32 = 11, sounds: Vec<SoundSwitch> = [], staves: u32 = 0, transpose: i32 = 0 }
+
+pub const MOST_TRANSPOSED: i32 = 24
+pub const STAVES_KINDS: u32 = 5
+
+pub fn PartPlaying.valid(p: PartPlaying) -> bool {
+    if p.dynamics > PLAY_CONTROLLER || p.controller >= CC_MODES || p.staves >= STAVES_KINDS || p.transpose.abs() > MOST_TRANSPOSED { return false }
+    for i in 0..p.sounds.len() {
+        let x = p.sounds[i]
+        if x.sound.to_u64() >= WRITTEN_SOUNDS.len() || x.a > 127 || x.b > 127 || (x.control && x.a >= CC_MODES) { return false }
+        for k in 0..i { if p.sounds[k].sound == x.sound { return false } }
+    }
+    true
+}
+
+/// The sound that the marks of a note ask for. Of several the one that changes it most.
+pub fn sound_for(marks: u32) -> u32 {
+    if marks & MARK_PIZZICATO != 0 { 6 } else if marks & MARK_TREMOLO != 0 { 7 } else if marks & MARK_MARCATO != 0 { 5 } else if marks & MARK_STACCATO != 0 { 2 }
+    else if marks & MARK_ACCENT != 0 { 4 } else if marks & MARK_TENUTO != 0 { 3 } else if marks & (MARK_SLUR | MARK_SLUR_END) != 0 { 1 } else { 0 }
+}
+
+pub fn PartPlaying.switch_of(p: PartPlaying, sound: u32) -> Option<SoundSwitch> {
+    for x in p.sounds { if x.sound == sound { return .Some(x) } }
+    .None
+}
+
+/// Whether the instrument has a sound of its own for these marks. Legato is one that still needs its notes joined.
+pub fn PartPlaying.has_own(p: PartPlaying, marks: u32) -> bool { let sound = sound_for(marks); sound > 1 && p.switch_of(sound).is_some() }
+
+pub fn PartPlaying.set_switch(mut p: PartPlaying, sound: u32, to: Option<SoundSwitch>) {
+    p.sounds = [x for x in p.sounds if x.sound != sound]
+    if to is .Some(x) { p.sounds.push(SoundSwitch { sound, ..x }) }
+    p.sounds.sort_by { a, b => a.sound.cmp(b.sound) }
+}
+
+/// The same without the keys that choose sounds.
+pub fn PartPlaying.plain(p: PartPlaying) -> PartPlaying { let own = p.clone(); own.sounds = []; own }
+
+/// How long before its notes a sound is chosen, so that the instrument has changed when they begin.
+priv const SWITCH_AHEAD: u64 = PPQ / 64
+
+/// The sounds that a clip's notes ask for one after the other, from when on, for a track that has some to choose from.
+priv fn chosen_sounds(p: PartPlaying, sounds: Vec<Sound>, start: u64) -> Vec<(u64, SoundSwitch)> {
+    let out: Vec<(u64, SoundSwitch)> = []
+    if p.sounds.is_empty() { return out }
+    let order: Vec<(u64, u64)> = [(sounds[i].start, i) for i in 0..sounds.len() if !sounds[i].mute]
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let last: Option<u64> = .None
+    for x in order {
+        // One sound for all that begin together.
+        if last == .Some(x.0) { continue }
+        last = .Some(x.0)
+        let own = p.switch_of(sound_for(sounds[x.1].marks)) ?? p.switch_of(0) ?? continue
+        if !out.is_empty() && out[out.len() - 1].1 == own { continue }
+        out.push((std.num.max(x.0.saturating_sub(SWITCH_AHEAD), start), own))
+    }
+    out
+}
+
+/// What a clip plays on its track's instrument: its notes, and first among those of a tick the keys that choose their sound.
+pub fn Session.played(s: Session, c: MidiClip) -> Vec<Sound> {
+    let p = s.tracks[c.track].playing.clone()
+    let sounds = c.sounds_as(p)
+    let chosen = chosen_sounds(p, sounds, c.start)
+    let out: Vec<Sound> = []
+    for i in 0..chosen.len() {
+        let (at, x) = chosen[i]
+        // Held until the next, so that it is found from wherever playback begins.
+        let end = if i + 1 < chosen.len() { chosen[i + 1].0 } else { c.end() }
+        if !x.control && end > at { out.push(Sound { start: at, end, pitch: x.a, velocity: 100, channel: if sounds.is_empty() { 0 } else { sounds[0].channel } }) }
+    }
+    for n in sounds { out.push(n) }
+    out
+}
+
+/// All that the controllers of a track do: those of its clips, those that play dynamics, and those that choose sounds.
+pub fn Session.track_changes(s: Session, track: u64, clips: Vec<MidiClip>) -> Vec<Change> {
+    let p = s.tracks[track].playing.clone()
+    let out: Vec<Change> = []
+    let moved = clips.any(|c| c.dynamics_control(p).is_some())
+    for c in clips {
+        let controls = c.played_controls(p)
+        // What the dynamics of another clip left must not count here.
+        if moved && !controls.any(|e| e.status == CONTROL_CHANGE && e.a == p.controller) {
+            let channels: Vec<u32> = []
+            for n in c.notes { if !channels.contains(n.channel) { channels.push(n.channel) } }
+            for channel in channels { out.push(Change { c: Control { at: c.start, status: CONTROL_CHANGE, channel, a: p.controller, b: if p.controller == CC_EXPRESSION { 127 } else { 100 } }, entry: true }) }
+        }
+        for e in c.changes_of(controls) { out.push(e) }
+        if !p.sounds.any(|x| x.control) { continue }
+        let sounds = c.sounds_as(p)
+        for (at, x) in chosen_sounds(p, sounds, c.start) { if x.control { out.push(Change { c: Control { at, status: CONTROL_CHANGE, channel: sounds[0].channel, a: x.a, b: x.b } }) } }
+    }
+    out
+}

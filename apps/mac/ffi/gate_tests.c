@@ -154,9 +154,8 @@ static void talking(void) {
     CHECK(next(&again, &first) == 1 && first == 1 && again != link);
     // What it still wanted goes with it.
     put(fd, "y\nz\n");
-    usleep(50000);
     close(fd);
-    usleep(100000);
+    for (int i = 0; i < 300 && clients() > 0; i++) usleep(10000);
     CHECK(next(&link, &first) == -1 && link == again && daw_gate_next(&link, &first, room, sizeof room) == 0);
     daw_gate_stop();
 }

@@ -269,12 +269,13 @@ pub fn toggle_follow(mut s: State) {
 }
 
 /// The clip's notes in order again, and what the engine plays of them.
-priv fn changed(mut s: State, ix: u64) needs { Audio, std.sys.Stdio } {
+pub fn notes_changed(mut s: State, ix: u64) needs { Audio, std.sys.Stdio } {
     s.session.midi_clips[ix].tidy()
     sync_notes(s, s.session.midi_clips[ix].track)
 }
 
-priv fn begin(mut s: State, ix: u64) {
+/// Keeps the clip as it is when a drag begins.
+pub fn hold_notes(mut s: State, ix: u64) {
     s.roll_base = RollBase { clip: ix, len: s.session.midi_clips[ix].len, notes: s.session.midi_clips[ix].notes.clone(), controls: s.session.midi_clips[ix].controls.clone() }
 }
 
@@ -288,8 +289,8 @@ pub fn delete_notes(mut s: State) -> bool needs { Audio, std.sys.Stdio } {
     let .Some(ix) = s.roll_clip() else { return false }
     if !s.roll.open || !s.session.midi_clips[ix].any_selected() { return false }
     s.drag = .Nothing
-    s.session.midi_clips[ix].notes = [n for n in s.session.midi_clips[ix].notes if !n.selected]
-    changed(mut s, ix)
+    s.session.midi_clips[ix].delete_selected()
+    notes_changed(mut s, ix)
     true
 }
 
@@ -307,7 +308,7 @@ pub fn mute_notes(mut s: State) needs { Audio, std.sys.Stdio } {
         return
     }
     for n in mut s.session.midi_clips[ix].notes { if n.selected { n.mute = sounding } }
-    changed(mut s, ix)
+    notes_changed(mut s, ix)
 }
 
 /// Moves the selected notes by keys.
@@ -318,7 +319,7 @@ pub fn nudge(mut s: State, ticks: i64, rise: Rise) needs { Audio, std.sys.Stdio 
     let by = s.roll.fitting(s.session.midi_clips[ix].notes, rise)
     s.session.midi_clips[ix].notes = s.roll.moved(s.session.midi_clips[ix].notes, from, ticks, by, false)
     s.session.midi_clips[ix].make_room(s.roll_bar())
-    changed(mut s, ix)
+    notes_changed(mut s, ix)
 }
 
 /// The line of the grid nearest to `tick`, where every second one is late by the swing.
@@ -357,7 +358,7 @@ pub fn quantize(mut s: State) needs { Audio, std.sys.Stdio } {
         let start = (n.start.to_f64() + way).to_u64()
         n.start = if loops && n.start < to && start >= to { start - to } else { start }
     }
-    changed(mut s, ix)
+    notes_changed(mut s, ix)
     s.message = "Quantized $count note(s) to ${grid_name(step)}"
 }
 
@@ -366,7 +367,7 @@ pub fn change_feel(mut s: State, how: Feel) needs { Audio, std.sys.Stdio } {
     let .Some(ix) = s.roll_clip() else { return }
     let (first, marks) = s.roll_signatures()
     let count = s.session.midi_clips[ix].feel(how, first, marks.view_of())
-    changed(mut s, ix)
+    notes_changed(mut s, ix)
     s.message = if count == 0 { "There are no notes to change" } else { "Changed $count note(s)" }
 }
 
@@ -423,13 +424,13 @@ priv fn grid_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
         let left = p.x - x < std.f32.min(NOTE_EDGE, width * 0.25)
         let right = x + width - p.x < std.f32.min(NOTE_EDGE, width * 0.4)
         s.drag = if (left || right) && !p.opt { .SizeNotes { ix: i, left: !right, from_x: p.x, moved: false } } else { .MoveNotes { ix: i, grab: tick - n.start.to_f64(), from_x: p.x, from_y: p.y, moved: false, copy: p.opt } }
-        begin(mut s, ix)
+        hold_notes(mut s, ix)
         audition(mut s, .Some(pitch))
         return
     }
     if s.roll.tool == .Select && p.clicks < 2 {
         if !p.shift { s.session.midi_clips[ix].select_only(.None) }
-        begin(mut s, ix)
+        hold_notes(mut s, ix)
         let at = s.roll.top - p.y / s.roll.row
         s.drag = .Marquee { from: tick, pitch: at, to: tick, to_pitch: at }
         return
@@ -440,7 +441,7 @@ priv fn grid_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
 }
 
 /// Adds a note, which goes on to be stretched.
-priv fn draw_new(mut s: State, ix: u64, start: u64, pitch: u32, x: f32) needs { Audio, std.sys.Stdio } {
+pub fn draw_new(mut s: State, ix: u64, start: u64, pitch: u32, x: f32) needs { Audio, std.sys.Stdio } {
     let (from, to) = s.session.midi_clips[ix].region()
     if start < from || (s.session.midi_clips[ix].loop_len > 0 && start >= to) || start > MOST_TICKS {
         s.message = "That is outside the clip"
@@ -450,11 +451,11 @@ priv fn draw_new(mut s: State, ix: u64, start: u64, pitch: u32, x: f32) needs { 
     let len = if s.roll.last_len > 0 { s.roll.last_len } else { s.grid() }
     s.session.midi_clips[ix].notes.push(Note { start, len, pitch, velocity: NEW_VELOCITY, selected: true })
     s.session.midi_clips[ix].tidy()
-    begin(mut s, ix)
+    hold_notes(mut s, ix)
     for i in 0..s.roll_base.notes.len() { if s.roll_base.notes[i].selected { s.drag = .SizeNotes { ix: i, left: false, from_x: x, moved: false } } }
     s.session.midi_clips[ix].make_room(s.roll_bar())
     audition(mut s, .Some(pitch))
-    changed(mut s, ix)
+    notes_changed(mut s, ix)
 }
 
 priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdio } {
@@ -474,7 +475,7 @@ priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
             s.session.midi_clips[ix].len = s.roll_base.len
             s.session.midi_clips[ix].make_room(s.roll_bar())
             audition(mut s, s.roll.lift(anchor.pitch, rise))
-            changed(mut s, ix)
+            notes_changed(mut s, ix)
         }
         .SizeNotes { ix: i, left, from_x, moved } => {
             if !moved && (p.x - from_x).abs() <= DRAG_START { return }
@@ -497,7 +498,7 @@ priv fn grid_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.Stdi
             s.session.midi_clips[ix].notes = out
             s.session.midi_clips[ix].len = s.roll_base.len
             s.session.midi_clips[ix].make_room(s.roll_bar())
-            changed(mut s, ix)
+            notes_changed(mut s, ix)
         }
         .Marquee { from: began, pitch, .. } => {
             let to_pitch = s.roll.top - p.y / s.roll.row
@@ -534,7 +535,7 @@ pub fn velocity_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio }
         s.drag = .Nothing
         s.point = .None
         s.roll.menu = .Closed
-        begin(mut s, ix)
+        hold_notes(mut s, ix)
     }
     if s.roll.lane != .Velocity {
         if p.kind == .Down { control_down(mut s, ix, p) } else { control_move(mut s, ix, p) }
@@ -561,7 +562,7 @@ pub fn velocity_pointer(mut s: State, p: Pointer) needs { Audio, std.sys.Stdio }
         }
         _ => return
     }
-    changed(mut s, ix)
+    notes_changed(mut s, ix)
 }
 
 /// The notes that start between two places of the view, as the first and the one after the last.
@@ -665,7 +666,7 @@ priv fn control_down(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.S
         if p.clicks == 2 {
             let gone = s.session.midi_clips[ix].controls[i]
             s.session.midi_clips[ix].controls = [e for e in s.session.midi_clips[ix].controls if !(e.at == gone.at && e.same(gone))]
-            changed(mut s, ix)
+            notes_changed(mut s, ix)
         } else { s.drag = .MoveControl { ix: i, from_x: p.x, from_y: p.y, moved: false } }
         return
     }
@@ -699,7 +700,7 @@ priv fn control_move(mut s: State, ix: u64, p: Pointer) needs { Audio, std.sys.S
             out.push(now)
             sort_controls(mut out)
             s.session.midi_clips[ix].controls = out
-            changed(mut s, ix)
+            notes_changed(mut s, ix)
         }
         .DrawControl { at, value } => {
             let to = control_tick(s, ix, p)
@@ -744,7 +745,7 @@ priv fn draw_controls(mut s: State, ix: u64, at: u64, from: f32, to: u64, value:
     for e in line { out.push(e) }
     sort_controls(mut out)
     s.session.midi_clips[ix].controls = out
-    changed(mut s, ix)
+    notes_changed(mut s, ix)
 }
 
 /// Deletes the lane's controllers between two places of the view.
@@ -754,7 +755,7 @@ priv fn erase_controls(mut s: State, ix: u64, x0: f32, x1: f32) needs { Audio, s
     let to = s.roll_tick(x1)
     let count = s.session.midi_clips[ix].controls.len()
     s.session.midi_clips[ix].controls = [e for e in s.session.midi_clips[ix].controls if !lane.holds(e) || e.at.to_f64() < from || e.at.to_f64() > to]
-    if s.session.midi_clips[ix].controls.len() != count { changed(mut s, ix) }
+    if s.session.midi_clips[ix].controls.len() != count { notes_changed(mut s, ix) }
 }
 
 /// Moves the selected notes to the nearest that fits: on a beat to a note of the chord, and between beats to one of the
@@ -773,7 +774,7 @@ pub fn fit_to_chords(mut s: State) needs { Audio, std.sys.Stdio } {
         let pitch = fitted_pitch(s.session, c.start + along, n.pitch)
         if pitch != n.pitch { s.session.midi_clips[ix].notes[i].pitch = pitch; moved += 1 }
     }
-    changed(mut s, ix)
+    notes_changed(mut s, ix)
     s.message = if moved == 0 { "They fit already" } else { "Moved $moved note(s) to fit" }
 }
 

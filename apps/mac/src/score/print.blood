@@ -1,0 +1,127 @@
+/// Sheet music for others: the score or its parts as PDF, for paper, or as MusicXML for notation programs.
+namespace daw
+
+@derive(Copy, Eq)
+pub enum PrintWhat { Score, Parts, Xml }
+
+/// What the dialog shows. `chosen` takes only the selected tracks, and `sounding` writes a score as it sounds rather than as each
+/// player reads it. `note` is how it went, and `failed` that it did not go well.
+pub struct ScorePrint { what: PrintWhat = .Score, chosen: bool = false, sounding: bool = false, title: str = "", note: str = "", failed: bool = false }
+
+/// The chosen tracks that sheet music can be made of.
+priv fn State.chosen_parts(s: State) -> Vec<u64> { let all = sheet_tracks(s.session); [t for t in s.chosen_tracks() if all.contains(t)] }
+
+pub fn open_print(mut s: State) {
+    if !s.settings.notation { return }
+    s.score.print = .Some(ScorePrint { title: s.project_name() })
+}
+
+pub fn write_print(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = std.mem.take(mut s.score.print) else { return }
+    let tracks = if p.chosen { s.chosen_parts() } else { sheet_tracks(s.session) }
+    // A player always gets what the player reads.
+    let sheet = sheet_of(s.session, tracks, p.what == .Parts || !p.sounding, p.title.trim(), s.settings.score_composer.trim())
+    if sheet.bars.is_empty() {
+        s.score.print = .Some(ScorePrint { note: "There are no notes to write", failed: true, ..p })
+        return
+    }
+    let dir = s.export_dir()
+    let paper = if s.settings.score_letter { PAPER_LETTER } else { PAPER_A4 }
+    let base = file_name(p.title, "Score")
+    let (note, failed) = try {
+        std.sys.Fs.make_dir_all(dir)?
+        match p.what {
+            .Xml => {
+                let name = free_name(dir, base, "musicxml")?
+                std.sys.Fs.write("$dir/$name.musicxml", std.bytes.of_str(musicxml(sheet)))?
+                s.export.file = "$dir/$name.musicxml"
+                ("Exported $name.musicxml", false)
+            }
+            .Score => {
+                let name = free_name(dir, base, "pdf")?
+                if write_pdf(s, "$dir/$name.pdf", sheet, paper) { s.export.file = "$dir/$name.pdf"; ("Exported $name.pdf", false) } else { ("The PDF could not be written", true) }
+            }
+            .Parts => {
+                let good = true
+                for i in 0..sheet.parts.len() {
+                    let name = free_name(dir, "$base - ${file_name(sheet.parts[i].name, "Part")}", "pdf")?
+                    good = write_pdf(s, "$dir/$name.pdf", sheet.part(i), paper) && good
+                    s.export.file = "$dir/$name.pdf"
+                }
+                if good { ("Exported ${sheet.parts.len()} ${if sheet.parts.len() == 1 { "part" } else { "parts" }}", false) } else { ("Not every part could be written", true) }
+            }
+        }
+    } catch {
+        e => {
+            log("error", "export.score", "status=io $e")
+            ("The folder cannot be written to", true)
+        }
+    }
+    s.message = note.clone()
+    s.score.print = .Some(ScorePrint { note, failed, ..p })
+}
+
+priv fn write_pdf(_s: State, path: str, sheet: Sheet, paper: Paper) -> bool needs { Audio, std.sys.Stdio } {
+    let pages = pages_of(sheet, paper)
+    let code = Audio.app_write_pdf(std.bytes.of_str(path).view_of(), std.bytes.of_str(page_text_of(pages, paper)).view_of())
+    log(if code == 0 { "info" } else { "error" }, "export.score", "parts=${sheet.parts.len()} pages=${pages.len()} code=$code $path")
+    code == 0
+}
+
+/// The message that changes one thing in the dialog.
+priv fn print_with(p: ScorePrint, change: (mut ScorePrint) -> ()) -> Msg {
+    let next = ScorePrint { note: "", failed: false, title: p.title.clone(), ..p }
+    change(mut next)
+    .Score(.SetPrint { print: next })
+}
+
+pub fn draw_print(s: State, mut v: ui.View<Msg>) {
+    let .Some(p) = s.score.print else { return }
+    ui.kit.dialog(mut v, "print", true, "Export Score", .Dark, Msg.Score(.ClosePrint), |mut v| { draw_print_settings(s, p, mut v) })
+}
+
+priv fn draw_print_settings(s: State, p: ScorePrint, mut v: ui.View<Msg>) {
+    let tracks = s.chosen_parts().len()
+    setting(mut v, "what", "Write") { mut v =>
+        chip(mut v, "score", "Score PDF", p.what == .Score, CRIMSON, 82.0, print_with(p) { mut x => x.what = .Score })
+        chip(mut v, "parts", "Parts PDF", p.what == .Parts, CRIMSON, 82.0, print_with(p) { mut x => x.what = .Parts })
+        chip(mut v, "xml", "MusicXML", p.what == .Xml, CRIMSON, 82.0, print_with(p) { mut x => x.what = .Xml })
+    }
+    setting(mut v, "tracks", "Tracks") { mut v =>
+        chip(mut v, "all", "All", !p.chosen, CRIMSON, 82.0, print_with(p) { mut x => x.chosen = false })
+        if tracks > 0 { chip(mut v, "chosen", if tracks == 1 { "Selected track" } else { "$tracks tracks" }, p.chosen, CRIMSON, 92.0, print_with(p) { mut x => x.chosen = true }) }
+    }
+    if p.what != .Parts {
+        setting(mut v, "pitch", "Pitch") { mut v =>
+            chip(mut v, "written", "Transposed", !p.sounding, CRIMSON, 82.0, print_with(p) { mut x => x.sounding = false })
+            chip(mut v, "sounding", "As it sounds", p.sounding, CRIMSON, 92.0, print_with(p) { mut x => x.sounding = true })
+        }
+    }
+    if p.what != .Xml {
+        setting(mut v, "paper", "Paper") { mut v =>
+            chip(mut v, "letter", "Letter", s.settings.score_letter, CRIMSON, 82.0, .Settings(.SetScorePaper { letter: true }))
+            chip(mut v, "a4", "A4", !s.settings.score_letter, CRIMSON, 82.0, .Settings(.SetScorePaper { letter: false }))
+        }
+    }
+    hint(mut v, "about", "Drum kits are left out. Choose staves and transposition with Playback.")
+    print_field(mut v, "title", "Title", p.title) { move text => print_with(p) { mut x => x.title = text.clone() } }
+    print_field(mut v, "composer", "Composer", s.settings.score_composer) { move text => .Settings(.SetScoreComposer { name: text }) }
+    setting(mut v, "folder", "Folder") { mut v =>
+        v.text_box("path", s.export_dir(), .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, TEXT, .Left)))
+        chip(mut v, "choose", "Choose...", false, LIT, 66.0, .Export(.ChooseFolder))
+    }
+    if p.note != "" { v.text_box("note", p.note, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, if p.failed { AMBER } else { GREEN }, .Left))) }
+    v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if p.note != "" && !p.failed { chip(mut v, "reveal", "Show in Finder", false, LIT, 104.0, .Export(.RevealExport)) }
+        v.space()
+        chip(mut v, "close", "Close", false, LIT, 64.0, .Score(.ClosePrint))
+        chip(mut v, "write", "Export", true, CRIMSON, 74.0, .Score(.WritePrint))
+    }
+}
+
+priv fn print_field(mut v: ui.View<Msg>, key: str, label: str, value: str, change: |move str| -> Msg) {
+    v.row(key, ui.Box { h: .Fixed { pt: 28.0 }, gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: 84.0 }, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, MUTED, .Left)))
+        v.field("text", label, value, ui.FieldSpec { h: .Fixed { pt: 28.0 } }, change)
+    }
+}

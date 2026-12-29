@@ -19,20 +19,9 @@ pub fn vocal_score(s: State, clip: MidiClip) -> str {
     score
 }
 
-/// Sings the selected melody, or converts the selected audio, in its place. With neither it asks for a file, for the
-/// playhead.
-pub fn render_vocal(mut s: State) needs { Audio } {
-    if s.arrange.selected is .Some(.Midi { ix }) {
-        let score = vocal_score(s, s.session.midi_clips[ix])
-        if score.is_empty() {
-            s.message = "Select a single melody up to 30 seconds, 1–128 notes, each at least 50 ms"
-            return
-        }
-        let c = s.session.midi_clips[ix]
-        let at = s.frames_of(c.start)
-        let name = sung_name(s, c.track)
-        Audio.app_vocal(vocal_job(mut s, name, .Some(c.track), [VocalPlace { at, sings: at }]), std.bytes.of_str(score), std.bytes.of_str(""))
-    } else if s.arrange.selected is .Some(.Audio { ix }) {
+/// Converts the voice of the selected audio, in its place. Without any it asks for a file, for the playhead.
+pub fn convert_vocal(mut s: State) needs { Audio } {
+    if s.arrange.selected is .Some(.Audio { ix }) {
         let c = s.session.clips[ix]
         let runs = c.runs()
         if runs.len() != 1 || c.frames > 30 * s.session.rate.to_u64() || c.frames < s.session.as_long(9600) {
@@ -51,19 +40,93 @@ pub fn render_vocal(mut s: State) needs { Audio } {
     }
 }
 
+// What the song's voice sings
+
+/// The clips of a track that have words, in the order of the song.
+pub fn worded_clips(s: Session, track: u64) -> Vec<u64> {
+    let out = [i for i in 0..s.midi_clips.len() if s.midi_clips[i].track == track && s.midi_clips[i].lyrics.trim() != ""]
+    out.sort_by { a, b => s.midi_clips[a].start.cmp(s.midi_clips[b].start) }
+    out
+}
+
+/// The track that is sung: that of the selected clip or the selected track if it has words, else the one that the outline
+/// names, else the first with words.
+pub fn State.vocal_track(s: State) -> Option<u64> {
+    if s.arrange.selected is .Some(.Midi { ix }) { if ix < s.session.midi_clips.len() && s.session.midi_clips[ix].lyrics.trim() != "" { return .Some(s.session.midi_clips[ix].track) } }
+    if s.selected_track < s.session.tracks.len() && !worded_clips(s.session, s.selected_track).is_empty() { return .Some(s.selected_track) }
+    if s.session.song is .Some(w) { if w.outline.vocal != "" { for i in 0..s.session.tracks.len() { if s.session.tracks[i].is_midi() && same_name(s.session.tracks[i].name, w.outline.vocal) { return .Some(i) } } } }
+    for i in 0..s.session.tracks.len() { if !worded_clips(s.session, i).is_empty() { return .Some(i) } }
+    .None
+}
+
+/// One render: its notes and words, where its file goes in frames, and where its first note is.
+@derive(std.Json)
+pub struct VocalPhrase { score: str, words: str, frame: u64, sings: u64 }
+
+/// A sung clip in pieces of at most 30 seconds and 128 notes, or none if it cannot be sung. A piece ends where there is a
+/// breath, if there is one, and never within a held vowel. It begins a little early, for the consonants.
+pub fn vocal_phrases(s: State, c: MidiClip) -> Vec<VocalPhrase> {
+    let (words, written) = (syllables(c.lyrics), hyphened(c.lyrics))
+    let batch: Vec<VocalPhrase> = []
+    if words.is_empty() || words.len() != c.notes.len() { return [] }
+    let i: u64 = 0
+    while i < words.len() {
+        if words[i] == "+" { return [] }
+        let from = (c.start + c.notes[i].start).saturating_sub(PPQ / 4)
+        let frame = s.frames_of(from)
+        let j = i
+        while j < words.len() && j - i < 128 {
+            if s.frames_of(c.start + c.notes[j].start + c.notes[j].len) - frame > 30 * s.session.rate.to_u64() { break }
+            j += 1
+        }
+        if j < words.len() {
+            let (breath, word, held) = (i, i, i)
+            for k in i + 1..j + 1 {
+                if words[k] == "+" { continue }
+                held = k
+                if written[k - 1].ends_with("-") || (words[k - 1] == "+" && within_word(written, k)) { continue }
+                word = k
+                if c.notes[k].start >= c.notes[k - 1].start + c.notes[k - 1].len + PPQ / 2 { breath = k }
+            }
+            // A word is only cut if it is too long for one piece.
+            j = if breath > i { breath } else if word > i { word } else { held }
+        }
+        if j == i { return [] }
+        let last = c.notes[j - 1]
+        let piece = MidiClip { track: c.track, start: from, len: c.start + last.start + last.len - from }
+        for k in i..j { piece.notes.push(Note { start: c.start + c.notes[k].start - from, ..c.notes[k] }) }
+        piece.tidy()
+        let score = vocal_score(s, piece)
+        if score == "" { return [] }
+        batch.push(VocalPhrase { score, words: std.text.join([written[k].clone() for k in i..j], " "), frame, sings: s.frames_of(c.start + c.notes[i].start) })
+        i = j
+    }
+    batch
+}
+
+/// Whether the syllable goes on with a word that is held before it, as in to-+-day.
+priv fn within_word(written: Vec<str>, k: u64) -> bool {
+    let at = k
+    while at > 0 && written[at - 1].starts_with("+") { if written[at - 1].ends_with("-") { return true }; at -= 1 }
+    at > 0 && written[at - 1].ends_with("-")
+}
+
 /// Where a phrase goes, in frames: the start of its file, and of its first note.
 @derive(Copy)
 pub struct VocalPlace { at: u64, sings: u64 }
 
-/// What was asked of the singer: the name of the track it is for, the `uid` of the one it was asked on or 0, the place of each phrase, and the tempo it is sung to.
-pub struct VocalJob { id: u64, name: str, below: u64, places: Vec<VocalPlace>, bpm: f32, tempos: Vec<TempoMark> }
+/// What was asked of the singer: the name of the track it is for, the `uid` of the one it was asked on or 0, the place of each phrase, and the tempo it is sung to. `spans` are the frames that are sung anew: what was sung there before goes.
+pub struct VocalJob { id: u64, name: str, below: u64, places: Vec<VocalPlace>, spans: Vec<VocalSpan> = [], bpm: f32, tempos: Vec<TempoMark> }
+
+@derive(Copy)
+pub struct VocalSpan { from: u64, to: u64 }
 
 /// Notes a job and returns its number. `track` is the one it was asked on.
-pub fn vocal_job(mut s: State, name: str, track: Option<u64>, places: Vec<VocalPlace>) -> u64 {
+pub fn vocal_job(mut s: State, name: str, track: Option<u64>, places: Vec<VocalPlace>, spans: Vec<VocalSpan> = []) -> u64 {
     s.arrange.last_vocal += 1
     let id = s.arrange.last_vocal
     let below = if track is .Some(t) { s.session.tracks[t].uid } else { 0 }
-    s.arrange.vocals.push(VocalJob { id, name: name.clone(), below, places: places.clone(), bpm: s.session.bpm, tempos: s.session.tempos.clone() })
+    s.arrange.vocals.push(VocalJob { id, name: name.clone(), below, places: places.clone(), spans: spans.clone(), bpm: s.session.bpm, tempos: s.session.tempos.clone() })
     id
 }
 
@@ -88,10 +151,32 @@ pub fn sung_clips(job: VocalJob, files: Vec<Sung>) -> Vec<Clip> {
     out
 }
 
-/// The track that sung clips go to, and its name: the one of this name if they fit between its clips, else one with a
-/// number behind the name. It is past the last track if there is none yet.
+/// Whether the clip is audio that was sung under this name, on whatever track it is now.
+priv fn was_sung(s: Session, c: Clip, name: str) -> bool { let i = c.takes[0].source; i < s.sources.len() && s.sources[i].file.starts_with(file_name(name, "import")) }
+
+/// Makes room for what is sung anew: what an earlier render left in its spans goes, and what lies beside them ends where the
+/// new begins. Only audio that was sung under this name is touched.
+pub fn clear_sung(mut s: Session, job: VocalJob, clips: Vec<Clip>) {
+    if job.spans.is_empty() { return }
+    let kept: Vec<Clip> = []
+    for old in s.clips {
+        let c = old.clone()
+        if !was_sung(s, c, job.name) { kept.push(c); continue }
+        let middle = c.start + c.frames / 2
+        let gone = false
+        for x in job.spans { gone = gone || (middle >= x.from && middle < x.to) }
+        if gone { continue }
+        for n in clips { if n.start > c.start && n.start < c.end() { c.frames = n.start - c.start } }
+        if c.frames >= MIN_FRAMES { kept.push(c) }
+    }
+    s.clips = kept
+}
+
+/// The track that sung clips go to, and its name: the one that has what was sung under this name before, whatever it is
+/// called by now, or that has the name, if they fit between its clips, else one with a number behind the name. It is past the last track if there is none yet.
 pub fn sung_track(s: State, name: str, clips: Vec<Clip>) -> (u64, str) {
     let title = name.clone()
+    for c in s.session.clips { if was_sung(s.session, c, name) { title = s.session.tracks[c.track].name.clone(); break } }
     let k: u64 = 1
     while true {
         let at = s.session.tracks.len()
@@ -135,7 +220,7 @@ priv fn place_vocal(mut s: State, id: u64, parts: Vec<(u64, str)>) needs { Audio
         return
     }
     let j = s.arrange.vocals[ix]
-    let job = VocalJob { id, name: j.name.clone(), below: j.below, places: j.places.clone(), bpm: j.bpm, tempos: j.tempos.clone() }
+    let job = VocalJob { id, name: j.name.clone(), below: j.below, places: j.places.clone(), spans: j.spans.clone(), bpm: j.bpm, tempos: j.tempos.clone() }
     // Those before it were given up: there is one render at a time.
     s.arrange.vocals.drop_front(ix + 1)
     commit(mut s)
@@ -146,6 +231,14 @@ priv fn place_vocal(mut s: State, id: u64, parts: Vec<(u64, str)>) needs { Audio
         files.push(Sung { part, source, frames })
     }
     let clips = sung_clips(job, files)
+    let before = s.session.clips.len()
+    let was = parts_of(s)
+    clear_sung(mut s.session, job, clips)
+    // Clips are selected by their place in the list.
+    if s.session.clips.len() != before { if s.arrange.selected is .Some(.Audio { .. }) { select_clip(mut s, .None) }; s.arrange.also.clear() }
+    // And what is sung ends where an older one goes on behind it.
+    for n in mut clips { for c in s.session.clips { if !job.spans.is_empty() && was_sung(s.session, c, job.name) && c.start > n.start && c.start < n.end() { n.frames = c.start - n.start } } }
+    clips = [c.clone() for c in clips if c.frames >= MIN_FRAMES]
     let (track, name) = sung_track(s, job.name, clips)
     if track == s.session.tracks.len() {
         if track >= MAX_TRACKS {
@@ -156,6 +249,9 @@ priv fn place_vocal(mut s: State, id: u64, parts: Vec<(u64, str)>) needs { Audio
         let last = track - 1
         for i in 0..s.session.tracks.len() { if job.below != 0 && s.session.tracks[i].uid == job.below { last = i } }
         track = insert_audio_track(mut s, name, last)
+        was = parts_of(s)
+        // It takes over from the instrument that played the melody.
+        if !job.spans.is_empty() { for i in 0..s.session.tracks.len() { if job.below != 0 && s.session.tracks[i].uid == job.below { s.session.tracks[i].mute = true } } }
     }
     let first = s.session.clips.len()
     let whole = s.session.clone()
@@ -178,7 +274,7 @@ priv fn place_vocal(mut s: State, id: u64, parts: Vec<(u64, str)>) needs { Audio
     for c in s.session.clips { old.push(c.clone()) }
     s.session.clips = old
     fill_loaded(mut s)
-    sync_regions(s, track)
+    sync_changes(s, was)
     // The melody stays selected, to be changed and sung again.
     reveal_strip(mut s, track)
     s.message = if steady || s.session.bpm == job.bpm && s.session.tempos == job.tempos { "The vocal is on $name" } else { "The vocal is on $name, but the tempo has changed since: render it again" }

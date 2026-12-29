@@ -25,7 +25,15 @@ pub fn draw_song(s: State, mut v: ui.View<Msg>) {
             if work is .Some(w) {
                 if s.compose.job == .Song { chip(mut v, "stop_song", "Stop", true, CRIMSON, 52.0, .Compose(.Cancel)); tip(mut v, "Stop writing. What is there stays") }
                 else if w.next().is_some() { chip(mut v, "go_on", "Go On", true, CRIMSON, 56.0, .Compose(.GoOnSong)); tip(mut v, "Write what is still missing") }
+                if s.compose.job != .Song && w.outline.vocal != "" {
+                    chip(mut v, "edit_lyrics", "Lyrics...", false, LIT, 60.0, .Compose(.Lyrics { picked: false }))
+                    tip(mut v, "Read and change the words and their notes")
+                    chip(mut v, "sing", "Sing", true, GREEN, 42.0, .Compose(.Sing { picked: false }))
+                    tip(mut v, "Have the voice sing all of it anew, each section in its place")
+                }
             } else {
+                chip(mut v, "voice", "Vocals", o.vocal != "", GREEN, 52.0, .Compose(.SongVocal { on: o.vocal == "" }))
+                tip(mut v, if o.vocal != "" { "The song is sung in the sections marked Sung. Click for no vocals" } else { "Have it sung" })
                 chip(mut v, "discard", "Discard", false, LIT, 60.0, .Compose(.DropOutline))
                 chip(mut v, "change", "Change...", s.compose.whole.changing, AMBER, 70.0, .Compose(.ChangeOutline))
                 tip(mut v, "Say or type what should be different")
@@ -34,7 +42,7 @@ pub fn draw_song(s: State, mut v: ui.View<Msg>) {
             chip(mut v, "hide_song", "x", false, LIT, 20.0, .Compose(.ShowSong { on: false }))
             tip(mut v, "Hide the outline")
         }
-        v.text_box("tracks", std.text.join(["${t.track} (${t.instrument}${if t.track == o.vocal { ", sung" } else { "" }})" for t in o.tracks], ", "), .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+        v.text_box("tracks", std.text.join(["${t.track} (${t.instrument}${if same_name(t.track, o.vocal) { ", sung" } else { "" }})" for t in o.tracks], ", "), .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
         v.scroll("song_sections", ui.Box { h: .Fixed { pt: s.song_height() - 1.0 - 12.0 - 24.0 - 15.0 - 12.0 } }) { mut v =>
             for i in 0..o.sections.len() { draw_section(s, o, work, i, mut v) }
             if work is .Some(w) { for k in [0u64, o.sections.len() + 1, o.sections.len() + 2] { v.row_ix(100 + k, ui.Box { h: .Fixed { pt: SONG_ROW_H }, gap: 8.0, align: .Center }) { mut v =>
@@ -46,11 +54,29 @@ pub fn draw_song(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+/// A section's words as one reads them, its lines side by side.
+pub fn read_words(lyrics: str) -> str {
+    let lines = [std.text.join([w.clone() for w in line.replace("-", "").split(" ") if w != "" && w != "+"], " ") for line in lyrics.split("\n") if line.trim() != "" && heading_of(line) == ""]
+    std.text.join(lines, " / ")
+}
+
 priv fn draw_section(s: State, o: Outline, work: Option<SongWork>, i: u64, mut v: ui.View<Msg>) {
+    let words = if o.sings(i) { read_words(o.sections[i].lyrics) } else { "" }
+    let tall = if words == "" { 0.0 } else { log_lines(words, s.window_w - 24.0 - 104.0) + 3.0 }
+    v.col_ix(i, ui.Box { h: .Fixed { pt: SONG_ROW_H + tall } }) { mut v =>
+        draw_section_row(s, o, work, i, mut v)
+        if words != "" { v.row("sung", ui.Box { h: .Fixed { pt: tall } }) { mut v =>
+            v.spacer("before", .Fixed { pt: 104.0 }, .Fixed { pt: 1.0 })
+            v.text_box("words", words, .Fill, .Fixed { pt: tall - 3.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+        } }
+    }
+}
+
+priv fn draw_section_row(s: State, o: Outline, work: Option<SongWork>, i: u64, mut v: ui.View<Msg>) {
     let x = o.sections[i]
     let (from, to) = if work is .Some(w) { (w.place(i).from, w.place(i).to) } else { o.place(i) }
     let small = v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left))
-    v.row_ix(i, ui.Box { h: .Fixed { pt: SONG_ROW_H }, gap: 8.0, align: .Center }) { mut v =>
+    v.row("row", ui.Box { h: .Fixed { pt: SONG_ROW_H }, gap: 8.0, align: .Center }) { mut v =>
         let came = ""
         if work is .Some(w) {
             let (mark, color) = s.step_mark(w, i + 1)
@@ -64,6 +90,10 @@ priv fn draw_section(s: State, o: Outline, work: Option<SongWork>, i: u64, mut v
         v.stack("energy", fixed(50.0, 8.0)) { mut v => for k in 0..5u64 { fill(mut v, k.to_f32() * 10.0, 0.0, 8.0, 8.0, rgb(if k < x.energy { AMBER } else { WELL }), 2.0) } }
         tip(mut v, "Energy ${x.energy} of 5")
         if work.is_none() { chip(mut v, "livelier", "+", false, LIT, 18.0, .Compose(.SectionEnergy { ix: i, more: true })) }
+        if o.vocal != "" {
+            if work.is_none() { chip(mut v, "sings", "Sung", o.sings(i), GREEN, 40.0, .Compose(.SectionSings { ix: i, on: !o.sings(i) })); tip(mut v, if o.sings(i) { "${o.vocal} sings here. Click to leave the voice out" } else { "Have ${o.vocal} sing here" }) }
+            else { v.text_box("sings", if o.sings(i) { "Sung" } else { "" }, .Fixed { pt: 40.0 }, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_MEDIUM, GREEN, .Left))) }
+        }
         v.text_box("plays", std.text.join(x.plays, ", "), .Fixed { pt: 190.0 }, .Fixed { pt: 15.0 }, small)
         v.text_box("chords", x.chords, .Fixed { pt: 190.0 }, .Fixed { pt: 15.0 }, small)
         v.text_box("purpose", if came == "" { x.purpose.clone() } else { came.clone() }, .Fill, .Fixed { pt: 15.0 }, v.style(ink(11.0, ui.FACE_REGULAR, if came == "" { TEXT } else { AMBER }, .Left)))

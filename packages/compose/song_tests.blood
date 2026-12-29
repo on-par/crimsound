@@ -14,3 +14,34 @@ test "a singer is told which syllables belong together" {
     assert std.text.join(hyphened(text), " ") == "Mem- o- ries of to- +- day +"
     assert hyphened(text).len() == syllables(text).len()
 }
+
+priv fn in_sections() -> Session {
+    let s = Session.new()
+    s.sections = [Section { name: "Intro", from: 0, to: 4 }, Section { name: "Verse", from: 4, to: 8 }, Section { name: "Chorus", from: 8, to: 12 }]
+    s
+}
+
+priv fn vocal_no(s: Session, answer: str) -> str { try { let _ = vocal_plan(s, read_plan(answer, true)?, "Vocal", 0)?; "" } catch { BadPlan { why } => why } }
+
+test "a vocal takes the whole of each section that it is for" {
+    let s = in_sections()
+    let p = vocal_plan(s, read_plan(r#"{"parts": [{"track": "Voice", "section": "chorus", "bars": 1, "lyrics": "[Chorus]\nCome home", "notes": "C4 0 1; D4 1 2"}]}"#, true)?, "Lead", 0)?
+    assert p.parts.len() == 1 && p.parts[0].track == "Lead" && p.parts[0].bar == 9.0 && p.parts[0].bars == 4.0
+    let part = r#"{"track": "V", "section": "Verse", "bars": 1, "lyrics": "Come home", "notes": "C4 0 1; D4 1 2"}"#
+    assert vocal_no(s, "{\"parts\": [$part, $part]}").contains("one part for each section")
+    assert vocal_no(s, "{\"parts\": [$part, ${part.replace("\"section\": \"Verse\", ", "")}]}").contains("Give every part its")
+    assert vocal_no(s, "{\"parts\": [${part.replace("Verse", "Bridge")}]}").contains("Bridge")
+    assert vocal_no(s, "{\"parts\": [${part.replace("Come home", "Come")}]}").contains("one note per syllable")
+}
+
+test "words and notes become a clip for each section, with silence between" {
+    let s = in_sections()
+    let notes = [Note { start: s.bar_tick(4) + k * PPQ, len: PPQ, pitch: 60, velocity: 90 } for k in 0..2]
+    notes.push(Note { start: s.bar_tick(9), len: PPQ, pitch: 64, velocity: 90 })
+    let all = stanza_clips(s, 2, "[Verse]\nCome home\n[Chorus]\nStay", notes)
+    assert [(c.start, c.len, c.lyrics.clone()) for c in all] == [(s.bar_tick(4), 4 * BAR_TICKS, "[Verse]\nCome home"), (s.bar_tick(8), 4 * BAR_TICKS, "[Chorus]\nStay")]
+    assert all[1].notes[0].start == BAR_TICKS
+    // Without sections a clip is as long as its bars.
+    let bare = stanza_clips(Session.new(), 2, "Come home stay", notes)
+    assert bare.len() == 1 && bare[0].start == s.bar_tick(4) && bare[0].end() == s.bar_tick(10)
+}

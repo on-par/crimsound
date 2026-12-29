@@ -23,7 +23,7 @@ static LocalKit *vocals_kit(void) {
     kit.missing = @"Local vocals are not set up yet";
     kit.ready = @"Local vocals are ready";
     kit.goes_on = @"Everything is installed. Go on with the vocal you wanted to render?";
-    kit.how = @"Select a MIDI melody and choose File > Render Local Vocal to hear it sung.";
+    kit.how = @"Turn on Vocals in the Compose bar and press Sing, or select a melody and choose File > Sing or Convert Vocals.";
     return kit;
 }
 

@@ -1,4 +1,8 @@
-"""Offline, short monophonic previews. No model downloads during rendering."""
+"""Sings the phrases of a song, or gives a recording another voice. Offline: nothing is downloaded while rendering.
+
+It reads job.json in the folder it is given. To sing: {"voice", "middle", "phrases": [{"score", "words"}]}. To convert:
+{"voice", "wav", "part"}. What comes of it are 1.wav, 2.wav and so on, one for each phrase."""
+import json
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,23 +11,24 @@ import numpy as np
 import onnxruntime as ort
 import parselmouth
 import soundfile as sf
-from parselmouth.praat import call
 from scipy.signal import resample_poly
 
 HOME = Path(__file__).resolve().parent
 RATE = 48000
 
-# Ways for one singer to sound: what the model is told (OpenUtau's gender, breath and tension, for -100 to 100), then
-# how far the resonances of the throat move, and by how many semitones it sings lower or higher.
-# ffi/vocals_voices.m has their names.
+# Ways for one singer to sound: what the model is told, OpenUtau's breath and tension, from -100 to 100.
+# ffi/vocals_voices.m has their names. None moves the pitch or the throat: that garbles the words.
 TIMBRES = {
-    "natural": ({}, 1, 0),
-    "soft": (dict(brec=60, tenc=-60), 1, 0),
-    "powerful": (dict(tenc=80, brec=-40), 1, 0),
-    "bright": (dict(gender=-60, tenc=20), 1.12, 0),
-    "deep": (dict(gender=60), 0.88, 0),
-    "baritone": (dict(gender=80, tenc=20), 0.82, -12),
+    "natural": {},
+    "soft": dict(brec=60, tenc=-60),
+    "powerful": dict(tenc=80, brec=-40),
 }
+
+# Men's voices, as BANK:MODE. They sing an octave lower if the middle of the whole vocal lies above this pitch, middle C.
+LOW = {"Lem:Quoll"}
+LOW_TOP = 60
+
+LOUDNESS, PEAK = -20.0, 0.9
 
 
 def sung_words(lyrics, known):
@@ -58,37 +63,37 @@ def sung_words(lyrics, known):
     return out
 
 
-def guide(score, lyrics, bank="Chiaki", timbre="natural", mode=None):
+def guide(score, lyrics, bank="Chiaki", timbre="natural", mode=None, shift=0):
     from warble.g2p.arpabet import ArpabetG2p
     from warble.score import Note, Score, Track
     from warble.sing import sing
+    from warble.tuning.auto import run
 
     rows = [list(map(int, line.split())) for line in score.splitlines()]
     dictionary = ArpabetG2p().dict
     words = sung_words(lyrics, lambda w: dictionary.query(w) is not None) or ["la"] * len(rows)
     if len(words) != len(rows):
-        raise ValueError(f"Enter {len(rows)} syllables separated by spaces, or leave blank.")
-    controls, throat, transpose = TIMBRES[timbre]
-    track = Track("Vocal", bank=str(HOME / "bank" / bank), lang="en", voice=mode)
+        raise ValueError(f"There are {len(words)} syllables for {len(rows)} notes.")
+    folder = HOME / "bank" / bank
+    track = Track("Vocal", bank=str(folder), lang="en", voice=mode)
     # At 120 BPM, Warble's 480 ticks per beat give exactly 50 project frames per tick.
     for (start, end, pitch), word in zip(rows, words):
         pos = round(start / 50)
         if word.startswith("+") and track.notes:
             # Warble only goes on with a word where its last note ends, so a word is sung through its rests.
             track.notes[-1].duration = pos - track.notes[-1].position
-        note = Note(word, pitch + transpose, pos, round(end / 50) - pos)
-        note.controls.update(controls)
+        note = Note(word, pitch + shift, pos, round(end / 50) - pos)
+        note.controls.update(TIMBRES[timbre])
         track.notes.append(note)
+    whole = Score(tracks=[track])
+    if not (folder / "dspitch").is_dir():
+        # A singer that has not learned how pitch moves would hold every note dead straight, like a robot.
+        run(whole, "rule")
     with TemporaryDirectory() as tmp:
         wav = str(Path(tmp) / "guide.wav")
-        report = sing(Score(tracks=[track]), wav, sample_rate=RATE, seed=42, use_cache=False)
+        report = sing(whole, wav, sample_rate=RATE, seed=42, use_cache=False)
         audio, rate = sf.read(wav)
-    audio = audio[round(report["score_offset_ms"] * rate / 1000):]
-    if throat != 1:
-        # Keeps the pitch, the timing and the length.
-        sound = parselmouth.Sound(audio, sampling_frequency=rate)
-        audio = call(sound, "Change gender", 60, 1100, throat, 0, 1, 1).values[0]
-    return audio
+    return audio[round(report["score_offset_ms"] * rate / 1000):]
 
 
 def convert(audio, model):
@@ -129,26 +134,53 @@ def dry(path, part):
         return resample_poly(audio, RATE, wav.samplerate)
 
 
-def render(folder, score, lyrics, voice, wav):
-    # "sing:BANK:TIMBRE:MODE", where MODE is one of the bank's own and may be empty, or the path of a converter.
-    if wav:
-        audio = dry(wav, score)
-    elif voice.startswith("sing:"):
-        _, bank, timbre, mode = voice.split(":", 3)
-        audio = guide(score, lyrics, bank, timbre, mode or None)
-    else:
-        audio = guide(score, lyrics)
-    if voice and not voice.startswith("sing:"):
-        audio = convert(audio, Path(voice))
-    peak = np.max(np.abs(audio))
+def even(parts):
+    """All phrases by one gain, so that a soft line stays softer than a loud one."""
+    whole = np.concatenate(parts)
+    peak = np.max(np.abs(whole))
     if not np.isfinite(peak) or peak < 1e-6:
         raise ValueError("No usable vocal was generated.")
-    sf.write(folder / "Vocal.wav", audio * (0.8 / peak), RATE, subtype="PCM_24")
+    gain = PEAK / peak
+    if len(whole) >= RATE // 2:
+        import pyloudnorm
+        loud = pyloudnorm.Meter(RATE).integrated_loudness(whole)
+        if np.isfinite(loud):
+            gain = min(gain, 10 ** ((LOUDNESS - loud) / 20))
+    return [part * gain for part in parts]
+
+
+def takes(job):
+    """What each phrase comes to, one after the other."""
+    voice = job["voice"]
+    singer = voice.startswith("sing:")
+    if job.get("wav"):
+        yield convert(dry(job["wav"], job.get("part")), Path(voice))
+        return
+    # "sing:BANK:TIMBRE:MODE", where MODE is one of the bank's own and may be empty, or the path of a converter.
+    _, bank, timbre, mode = voice.split(":", 3) if singer else ("", "Chiaki", "natural", "")
+    shift = -12 if f"{bank}:{mode}" in LOW and job.get("middle", 0) > LOW_TOP else 0
+    for phrase in job["phrases"]:
+        audio = guide(phrase["score"], phrase["words"], bank, timbre, mode or None, shift)
+        yield audio if singer else convert(audio, Path(voice))
+
+
+def render(folder):
+    parts, failed = [], None
+    try:
+        for audio in takes(json.loads((folder / "job.json").read_text())):
+            parts.append(audio)
+    except Exception as exc:
+        failed = exc
+    # What was sung before a failure is still good.
+    for i, audio in enumerate(even(parts) if parts else []):
+        sf.write(folder / f"{i + 1}.wav", audio, RATE, subtype="PCM_24")
+    if failed:
+        raise failed
 
 
 if __name__ == "__main__":
     try:
-        render(Path(sys.argv[1]), *sys.argv[2:])
+        render(Path(sys.argv[1]))
     except Exception as exc:
         print(str(exc)[:600], file=sys.stderr)
         sys.exit(1)

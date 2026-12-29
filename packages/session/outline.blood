@@ -9,9 +9,9 @@ pub const MOST_VOICES: u64 = 16
 pub const MOST_SECTION_BARS: u64 = 64
 
 /// A section: how long it is, how much it has of energy, from 1 to 5, what it is for, which tracks play, and its chords,
-/// bars with | between that go round until it is full.
+/// bars with | between that go round until it is full. `lyrics` are its words, if the vocal is among what plays.
 @derive(Eq, std.Json)
-pub struct SongSection { name: str, bars: u64 = 8, energy: u64 = 3, purpose: str = "", plays: Vec<str> = [], chords: str = "" }
+pub struct SongSection { name: str, bars: u64 = 8, energy: u64 = 3, purpose: str = "", plays: Vec<str> = [], chords: str = "", lyrics: str = "" }
 
 @derive(Eq, std.Json)
 pub struct SongVoice { track: str, instrument: str = "", role: str = "" }
@@ -113,6 +113,43 @@ pub fn Session.song_places(s: Session) -> Vec<(str, u64, u64)> {
 pub fn Outline.has_track(o: Outline, name: str) -> bool {
     for t in o.tracks { if std.text.lower(t.track).trim() == std.text.lower(name).trim() { return true } }
     false
+}
+
+/// Whether a section is sung: the vocal is among what plays there.
+pub fn Outline.sings(o: Outline, ix: u64) -> bool {
+    if o.vocal == "" { return false }
+    for t in o.sections[ix].plays { if std.text.lower(t).trim() == std.text.lower(o.vocal).trim() { return true } }
+    false
+}
+
+/// Has a section sung, or not. Its words stay, in case it is sung after all. A voice that is all alone there stays.
+pub fn Outline.set_sings(mut o: Outline, ix: u64, on: bool) {
+    if o.vocal == "" || o.sings(ix) == on || (!on && o.sections[ix].plays.len() < 2) { return }
+    if on { o.sections[ix].plays.push(o.vocal.clone()) } else {
+        o.sections[ix].plays = [t.clone() for t in o.sections[ix].plays if std.text.lower(t).trim() != std.text.lower(o.vocal).trim()]
+    }
+}
+
+/// Gives the song a voice, which sings where voices usually do, or takes it away. False if there is no room for its track, or
+/// if it is all that plays somewhere.
+pub fn Outline.set_voice(mut o: Outline, on: bool) -> bool {
+    if on == (o.vocal != "") { return true }
+    if !on {
+        for i in 0..o.sections.len() { if o.sings(i) && o.sections[i].plays.len() < 2 { return false } }
+        for i in 0..o.sections.len() { o.set_sings(i, false) }
+        o.tracks = [t.clone() for t in o.tracks if std.text.lower(t.track).trim() != std.text.lower(o.vocal).trim()]
+        o.vocal = ""
+        return true
+    }
+    if !o.has_track("Vocal") {
+        if o.tracks.len() >= MOST_VOICES { return false }
+        o.tracks.push(SongVoice { track: "Vocal", instrument: "Flute", role: "the lead, sung" })
+    }
+    o.vocal = "Vocal"
+    let any = false
+    for i in 0..o.sections.len() { let sung = sung_by_name(o.sections[i].name) || o.sections[i].lyrics != ""; o.set_sings(i, sung); any = any || o.sings(i) }
+    if !any { for i in 0..o.sections.len() { o.set_sings(i, true) } }
+    true
 }
 
 /// "2:05".

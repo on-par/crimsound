@@ -7,7 +7,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 NSURL *vocals_home(void); // vocals_setup.m
-NSPopUpButton *vocals_voice_menu(NSRect frame); // both are for vocals.m, and the first for song.m
+NSPopUpButton *vocals_voice_menu(NSRect frame); // for song.m, and the others for vocals.m
 NSString *vocals_voice(void);
 NSString *vocals_add_converter(void);
 
@@ -44,21 +44,26 @@ static void add_item(NSMenu *menu, NSString *title, NSString *voice) {
     [menu addItem:item];
 }
 
+// As render.py's TIMBRES.
+static NSArray<NSString *> *timbre_names(void) { return @[@"natural", @"soft", @"powerful"]; }
+
+// As render.py's LOW: a man's voice, which sings a high melody an octave lower.
+static NSString *title_of(NSString *singer, NSString *mode) {
+    BOOL low = [singer isEqualToString:@"Lem"] && [mode isEqualToString:@"Quoll"];
+    return [NSString stringWithFormat:low ? @"%@: %@ (male, low)" : @"%@: %@", singer, mode];
+}
+
 static void fill(NSPopUpButton *button) {
     NSMenu *menu = [NSMenu new];
-    // As render.py's TIMBRES.
-    NSArray<NSArray<NSString *> *> *timbres = @[
-        @[@"CHiAKi: Natural", @"natural"], @[@"CHiAKi: Soft and breathy", @"soft"], @[@"CHiAKi: Powerful", @"powerful"],
-        @[@"CHiAKi: Bright", @"bright"], @[@"CHiAKi: Deep", @"deep"], @[@"CHiAKi: Baritone, an octave lower", @"baritone"]
-    ];
-    for (NSArray<NSString *> *t in timbres) add_item(menu, t[0], [NSString stringWithFormat:@"sing:Chiaki:%@:", t[1]]);
+    NSArray<NSString *> *timbres = @[@"CHiAKi: Natural", @"CHiAKi: Soft and breathy", @"CHiAKi: Powerful"];
+    for (NSUInteger i = 0; i < timbres.count; i++) add_item(menu, timbres[i], [NSString stringWithFormat:@"sing:Chiaki:%@:", timbre_names()[i]]);
     NSURL *banks = [vocals_home() URLByAppendingPathComponent:@"bank"];
     for (NSString *name in names_in(banks)) {
         NSURL *singer = [banks URLByAppendingPathComponent:name];
         if ([name isEqualToString:@"Chiaki"] || [name containsString:@":"] || !is_singer(singer)) continue;
         NSArray<NSString *> *modes = modes_of(singer);
         if (modes.count < 2) add_item(menu, name, [NSString stringWithFormat:@"sing:%@:natural:", name]);
-        else for (NSString *mode in modes) add_item(menu, [NSString stringWithFormat:@"%@: %@", name, mode], [NSString stringWithFormat:@"sing:%@:natural:%@", name, mode]);
+        else for (NSString *mode in modes) add_item(menu, title_of(name, mode), [NSString stringWithFormat:@"sing:%@:natural:%@", name, mode]);
     }
     NSURL *converters = [vocals_home() URLByAppendingPathComponent:@"voices"];
     for (NSString *name in names_in(converters))
@@ -71,11 +76,11 @@ static void fill(NSPopUpButton *button) {
     [button selectItemAtIndex:MAX(at, 0)];
 }
 
-// The voice chosen last, if it is still there.
+// The voice chosen last, if it is still there and still has that way to sound.
 NSString *vocals_voice(void) {
     NSString *voice = [NSUserDefaults.standardUserDefaults stringForKey:CHOICE];
     NSArray<NSString *> *parts = [voice componentsSeparatedByString:@":"];
-    if ([voice hasPrefix:@"sing:"]) return parts.count == 4 && is_singer([[vocals_home() URLByAppendingPathComponent:@"bank"] URLByAppendingPathComponent:parts[1]]) ? voice : FIRST;
+    if ([voice hasPrefix:@"sing:"]) return parts.count == 4 && [timbre_names() containsObject:parts[2]] && is_singer([[vocals_home() URLByAppendingPathComponent:@"bank"] URLByAppendingPathComponent:parts[1]]) ? voice : FIRST;
     return voice && [NSFileManager.defaultManager fileExistsAtPath:voice] ? voice : FIRST;
 }
 

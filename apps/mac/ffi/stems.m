@@ -18,6 +18,7 @@ void app_wake_ui(void); // window.m
 
 static NSTask *task;
 static _Atomic pid_t running; // it, for the end of the app
+static NSURL *work; // its folder
 static int32_t percent;
 static NSMutableArray<SplitSong *> *songs; // not collected yet
 
@@ -41,14 +42,16 @@ static LocalKit *stems_kit(void) {
     return kit;
 }
 
-static void stop_split(void) {
-    pid_t pid = running;
-    if (pid > 0) kill(pid, SIGTERM);
-}
-
 static void drop_folder(NSURL *folder) {
     NSError *error = nil;
     if (![NSFileManager.defaultManager removeItemAtURL:folder error:&error]) daw_log("warn", "stems.folder", (int32_t)error.code, "what was split so far stays in the temporary folder");
+}
+
+static void stop_split(void) {
+    pid_t pid = running;
+    if (pid <= 0) return;
+    kill(pid, SIGTERM);
+    drop_folder(work);
 }
 
 static void failed(NSString *reason) {
@@ -129,6 +132,7 @@ static void start_split(uint64_t job, NSString *path) {
         return;
     }
     task = t;
+    work = folder;
     percent = 0;
     running = t.processIdentifier;
     if (!t.running) running = 0; // it ended before we could say so

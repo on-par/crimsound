@@ -4,9 +4,10 @@ namespace daw
 /// The most notes a track may play.
 pub const MAX_SOUNDS: u64 = 100_000
 
-/// `start` counts from the start of the clip's content, `channel` from 0. A muted note is silent.
+/// `start` counts from the start of the clip's content, `channel` from 0. A muted note is silent. `marks` is what is written
+/// at it, see notation.blood.
 @derive(Copy, Eq)
-pub struct Note { start: u64, len: u64, pitch: u32, velocity: u32, selected: bool = false, channel: u32 = 0, mute: bool = false }
+pub struct Note { start: u64, len: u64, pitch: u32, velocity: u32, selected: bool = false, channel: u32 = 0, mute: bool = false, marks: u32 = 0 }
 
 /// A controller, pitch bend or channel pressure at `at` ticks into the content. `a` and `b` are the
 /// message's two bytes: number and value, or for a bend its low and high seven bits. Pressure has only `a`.
@@ -14,7 +15,7 @@ pub struct Note { start: u64, len: u64, pitch: u32, velocity: u32, selected: boo
 pub struct Control { at: u64, status: u32, channel: u32 = 0, a: u32, b: u32 = 0 }
 
 /// One recording of a clip, in the clip's content time.
-pub struct MidiTake { notes: Vec<Note> = [], controls: Vec<Control> = [] }
+pub struct MidiTake { notes: Vec<Note> = [], controls: Vec<Control> = [], dynamics: Vec<DynamicMark> = [] }
 
 /// A window of `len` ticks at `start` on the timeline onto `notes` and `controls`, which it enters at
 /// `offset`. With `loop_len` above 0 the content's first `loop_len` ticks repeat to fill the window.
@@ -35,8 +36,10 @@ pub struct MidiClip {
     ends: Vec<u64> = []
     /// By `at`.
     controls: Vec<Control> = []
-    /// Alternatives for the whole content, empty if there is only one. The one that plays is in `notes`
-    /// and `controls`, and its place here, at `take`, is empty.
+    /// By `at`.
+    dynamics: Vec<DynamicMark> = []
+    /// Alternatives for the whole content, empty if there is only one. The one that plays is in `notes`,
+    /// `controls` and `dynamics`, and its place here, at `take`, is empty.
     takes: Vec<MidiTake> = []
     take: u64 = 0
     /// Set for a clip that follows the chord track. Its places are those of the content.
@@ -45,7 +48,7 @@ pub struct MidiClip {
 
 /// A note as heard, in ticks on the timeline.
 @derive(Copy)
-pub struct Sound { start: u64, end: u64, pitch: u32, velocity: u32, channel: u32 = 0, mute: bool = false }
+pub struct Sound { start: u64, end: u64, pitch: u32, velocity: u32, channel: u32 = 0, mute: bool = false, marks: u32 = 0 }
 
 /// A controller as heard, `c.at` in ticks on the timeline. `entry` marks what the clip finds already set
 /// where it begins, and `leave` what goes back to rest because it ends.
@@ -205,19 +208,30 @@ pub fn MidiClip.end(c: MidiClip) -> u64 { c.start + c.len }
 /// The part of the content that can be heard, as `from` and `to`.
 pub fn MidiClip.region(c: MidiClip) -> (u64, u64) { if c.loop_len > 0 { (0, c.loop_len) } else { (c.offset, c.offset + c.len) } }
 
-/// Everything the clip plays, repeats included, at most `MAX_SOUNDS`.
-pub fn MidiClip.sounds(c: MidiClip) -> Vec<Sound> {
+/// Every time through the content: its ticks from and to, and where on the timeline the first is.
+pub fn MidiClip.rounds(c: MidiClip) -> Vec<(u64, u64, u64)> { [(p.from, p.to, p.place) for p in c.passes_between(c.start, c.end())] }
+
+/// Everything the clip plays, repeats included, at most `MAX_SOUNDS`: as long and as loud as what is written at the notes
+/// has them played, by any instrument. What the track's own does with it is `Session.played`.
+pub fn MidiClip.sounds(c: MidiClip) -> Vec<Sound> { c.sounds_as(PartPlaying { dynamics: PLAY_VELOCITY }) }
+
+pub fn MidiClip.sounds_as(c: MidiClip, p: PartPlaying) -> Vec<Sound> { c.sounds_of(c.performed(p)) }
+
+/// The same with the notes as they are written.
+pub fn MidiClip.written(c: MidiClip) -> Vec<Sound> { c.sounds_of(c.notes) }
+
+priv fn MidiClip.sounds_of(c: MidiClip, notes: Vec<Note>) -> Vec<Sound> {
     let out: Vec<Sound> = []
     let last = c.offset + c.len
     let round = if c.loop_len > 0 { c.offset / c.loop_len * c.loop_len } else { 0 }
-    while round < last && out.len() < MAX_SOUNDS && !c.notes.is_empty() {
-        for n in c.notes {
+    while round < last && out.len() < MAX_SOUNDS && !notes.is_empty() {
+        for n in notes {
             if c.loop_len > 0 && n.start >= c.loop_len { continue }
             let from = round + n.start
             if from < c.offset || from >= last { continue }
             let to = std.num.min(from + n.len, last)
             if c.loop_len > 0 { to = std.num.min(to, round + c.loop_len) }
-            out.push(Sound { start: c.start + from - c.offset, end: c.start + to - c.offset, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute })
+            out.push(Sound { start: c.start + from - c.offset, end: c.start + to - c.offset, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute, marks: n.marks })
         }
         if c.loop_len == 0 { break }
         round += c.loop_len
@@ -227,19 +241,21 @@ pub fn MidiClip.sounds(c: MidiClip) -> Vec<Sound> {
 
 /// What the clip's controllers do, repeats included. Each pass over the content begins with what is set
 /// before it and leaves nothing moved, so neither a trimmed clip nor a repeat hangs a pedal.
-pub fn MidiClip.changes(c: MidiClip) -> Vec<Change> {
+pub fn MidiClip.changes(c: MidiClip) -> Vec<Change> { c.changes_of(c.controls) }
+
+pub fn MidiClip.changes_of(c: MidiClip, controls: Vec<Control>) -> Vec<Change> {
     let out: Vec<Change> = []
     let last = c.offset + c.len
     let at = c.offset
-    while at < last && out.len() < MAX_SOUNDS && !c.controls.is_empty() {
+    while at < last && out.len() < MAX_SOUNDS && !controls.is_empty() {
         let from = if c.loop_len > 0 { at % c.loop_len } else { at }
         let to = if c.loop_len > 0 { std.num.min(c.loop_len, from + last - at) } else { last }
         // Where the content's beginning would be on the timeline, plus `from` so that it is never below 0.
         let place = c.start + at - c.offset
         let latest: Vec<Control> = []
-        for e in c.controls { if e.at < from { keep_latest(mut latest, e) } }
+        for e in controls { if e.at < from { keep_latest(mut latest, e) } }
         for e in latest { out.push(Change { c: Control { at: place, ..e }, entry: true }) }
-        for e in c.controls {
+        for e in controls {
             if e.at < from || e.at >= to { continue }
             out.push(Change { c: Control { at: place + e.at - from, ..e } })
             keep_latest(mut latest, e)
@@ -273,10 +289,11 @@ pub fn settled(all: Vec<Change>) -> Vec<Control> {
 
 /// Changes the content of every take.
 priv fn MidiClip.each_take(mut c: MidiClip, change: (mut MidiTake) -> ()) {
-    let own = MidiTake { notes: std.mem.take(mut c.notes), controls: std.mem.take(mut c.controls) }
+    let own = MidiTake { notes: std.mem.take(mut c.notes), controls: std.mem.take(mut c.controls), dynamics: std.mem.take(mut c.dynamics) }
     change(mut own)
     c.notes = std.mem.take(mut own.notes)
     c.controls = std.mem.take(mut own.controls)
+    c.dynamics = std.mem.take(mut own.dynamics)
     for t in mut c.takes { change(mut t) }
     c.tidy()
 }
@@ -289,7 +306,7 @@ pub fn MidiClip.choose_take(mut c: MidiClip, take: u64) {
     // The chords are those of one take's notes.
     c.follow = .None
     let next = std.mem.replace(mut c.takes[take], MidiTake {})
-    c.takes[c.take] = MidiTake { notes: std.mem.replace(mut c.notes, next.notes.clone()), controls: std.mem.replace(mut c.controls, next.controls.clone()) }
+    c.takes[c.take] = MidiTake { notes: std.mem.replace(mut c.notes, next.notes.clone()), controls: std.mem.replace(mut c.controls, next.controls.clone()), dynamics: std.mem.replace(mut c.dynamics, next.dynamics.clone()) }
     c.take = take
     c.tidy()
 }
@@ -302,12 +319,13 @@ pub fn MidiClip.add_take(mut c: MidiClip, t: MidiTake) -> bool {
         if c.notes.is_empty() && c.controls.is_empty() {
             c.notes = t.notes.clone()
             c.controls = t.controls.clone()
+            c.dynamics = t.dynamics.clone()
             c.tidy()
             return true
         }
         c.takes.push(MidiTake {})
     }
-    c.takes.push(MidiTake { notes: t.notes.clone(), controls: t.controls.clone() })
+    c.takes.push(MidiTake { notes: t.notes.clone(), controls: t.controls.clone(), dynamics: t.dynamics.clone() })
     c.choose_take(c.takes.len() - 1)
     true
 }
@@ -340,7 +358,7 @@ pub fn MidiClip.split(mut c: MidiClip, tick: u64) -> MidiClip {
     for k in 0..c.take_count() {
         let t = whole.clone()
         t.choose_take(k)
-        for n in t.sounds() { rolls = rolls || (n.start < tick && n.end > tick) }
+        for n in t.written() { rolls = rolls || (n.start < tick && n.end > tick) }
     }
     if rolls { right.unroll(whole, tick) }
     right
@@ -351,8 +369,10 @@ priv fn MidiTake.cut(mut t: MidiTake, from: u64, at: u64) {
     for i in 0..t.notes.len() {
         let n = t.notes[i]
         if n.start < from || n.start >= at || n.start + n.len <= at { continue }
+        let (first, second) = cut_marks(n.marks)
         t.notes[i].len = at - n.start
-        t.notes.push(Note { start: at, len: n.start + n.len - at, selected: false, ..n })
+        t.notes[i].marks = first
+        t.notes.push(Note { start: at, len: n.start + n.len - at, selected: false, marks: second, ..n })
     }
 }
 
@@ -366,14 +386,16 @@ pub fn MidiClip.unroll(mut c: MidiClip, whole: MidiClip, tick: u64) {
         right.choose_take(k)
         before.choose_take(k)
         let t = MidiTake {}
-        for n in before.sounds() { if n.start < tick && n.end > tick { t.notes.push(Note { start: 0, len: n.end - tick, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute }) } }
-        for n in right.sounds() { t.notes.push(Note { start: n.start - tick, len: n.end - n.start, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute }) }
+        for n in before.written() { if n.start < tick && n.end > tick { t.notes.push(Note { start: 0, len: n.end - tick, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute, marks: cut_marks(n.marks).1 }) } }
+        for n in right.written() { t.notes.push(Note { start: n.start - tick, len: n.end - n.start, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute, marks: n.marks }) }
         for e in right.changes() { if e.c.at < right.end() { t.controls.push(Control { at: e.c.at - tick, ..e.c }) } }
+        t.dynamics = [DynamicMark { at: d.at - tick, ..d } for d in right.dynamics_heard()]
         takes.push(t)
     }
     let own = std.mem.replace(mut takes[c.take], MidiTake {})
     c.notes = own.notes.clone()
     c.controls = own.controls.clone()
+    c.dynamics = own.dynamics.clone()
     c.takes = if c.takes.is_empty() { [] } else { takes }
     c.offset = 0
     c.loop_len = 0
@@ -395,6 +417,7 @@ pub fn MidiClip.trim_start(mut c: MidiClip, tick: u64) {
         c.each_take() { mut t =>
             for n in mut t.notes { n.start += by }
             for e in mut t.controls { e.at += by }
+            for d in mut t.dynamics { d.at += by }
         }
         if c.follow is .Some(f) {
             let own = f.clone()
@@ -429,6 +452,11 @@ pub fn MidiClip.toggle_loop(mut c: MidiClip, room: u64) {
         for e in mut set { e.at = 0 }
         for e in t.controls { if e.at >= from && e.at < to { set.push(Control { at: e.at - from, ..e }) } }
         t.controls = set
+        let kept: Vec<DynamicMark> = []
+        for d in t.dynamics {
+            if d.at <= from { kept = [DynamicMark { at: 0, ..d }] } else if d.at < to { kept.push(DynamicMark { at: d.at - from, ..d }) }
+        }
+        t.dynamics = kept
     }
     if from > 0 { c.follow = .None }
     c.offset = 0

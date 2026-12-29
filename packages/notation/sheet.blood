@@ -1,0 +1,114 @@
+/// A session as sheet music: one part for each of its tracks, with all that is written in its clips, in bars from the first
+/// one on. `pages_of` lays it out on paper, and `musicxml` writes it for other programs.
+namespace daw
+
+/// The part of a track. Its clip holds the whole song, transposed as the part is written: `transpose` semitones higher than it
+/// sounds, in a key of `sharps`.
+pub struct SheetPart { name: str, clip: MidiClip, staves: Staves, sharps: i32, transpose: i32 = 0 }
+
+/// What is written over the bars at a tick: a tempo, "rit.", or the name of a place in a box.
+@derive(Eq)
+pub enum SheetWord { Tempo { bpm: f32 }, Moves { text: str }, Place { name: str } }
+
+pub struct Sheet { title: str = "", composer: str = "", parts: Vec<SheetPart> = [], bars: Vec<BarPlace> = [], words: Vec<(u64, SheetWord)> = [] }
+
+/// How many sharps the key has in which a part is written that is written higher than it sounds.
+pub fn sharps_written(sharps: i32, transpose: i32) -> i32 {
+    let n = ((sharps + transpose * 7) % 12 + 12) % 12
+    if n > 6 { n - 12 } else { n }
+}
+
+/// The tracks that sheet music can be made of: those with notes, but no drum kits, whose keys are no pitches.
+pub fn sheet_tracks(s: Session) -> Vec<u64> {
+    [t for t in 0..s.tracks.len() if s.tracks[t].is_midi() && s.tracks[t].synth.kit == 0 && s.midi_clips.any(|c| c.track == t && !c.mute && c.notes.any(|n| !n.mute))]
+}
+
+/// The notes of a track's clips as one clip from the beginning of the song. Notes keep no selection, muted ones are left out, and
+/// what is held where the same key is struck again ends there.
+priv fn song_of(s: Session, track: u64, transpose: i32) -> MidiClip {
+    let out = MidiClip { track, start: 0, len: 0 }
+    let own = [i for i in 0..s.midi_clips.len() if s.midi_clips[i].track == track && !s.midi_clips[i].mute]
+    own.sort_by { a, b => s.midi_clips[a].start.cmp(s.midi_clips[b].start) }
+    for i in own { take_written(s.midi_clips[i], 0, s.midi_clips[i].end(), false, mut out) }
+    out.notes = [Note { pitch: std.num.clamp(n.pitch.to_i32() + transpose, 0, 127).to_u32(), selected: false, ..n } for n in out.notes if !n.mute]
+    out.dynamics.sort_by { a, b => a.at.cmp(b.at) }
+    out.tidy()
+    for n in out.notes { out.len = std.num.max(out.len, n.start + n.len) }
+    out
+}
+
+/// The sheet music of some tracks. With `written` each part is in the key its player reads, otherwise as it sounds.
+pub fn sheet_of(s: Session, tracks: Vec<u64>, written: bool, title: str, composer: str) -> Sheet {
+    let out = Sheet { title: title.clone(), composer: composer.clone() }
+    let sharps = key_sharps(s.key)
+    let end: u64 = 0
+    for t in tracks {
+        let p = s.tracks[t].playing
+        // An octave is written so in a score that is not transposed, too.
+        let by = if written || p.transpose % 12 == 0 { p.transpose } else { 0 }
+        let clip = song_of(s, t, by)
+        for n in clip.notes { end = std.num.max(end, n.start + 1) }
+        for n in clip.notes { if value_of(n.len).is_some() { end = std.num.max(end, n.start + n.len) } }
+        let staves = staves_named(p.staves) ?? staves_for(clip)
+        out.parts.push(SheetPart { name: s.tracks[t].name.clone(), clip, staves, sharps: sharps_written(sharps, by), transpose: by })
+    }
+    if end == 0 { return out }
+    let bar = s.bar_place(0)
+    while bar.start < end { out.bars.push(bar); bar = s.bar_place(bar.end()) }
+    let last = out.bars[out.bars.len() - 1].end()
+    out.words.push((0, .Tempo { bpm: s.tempo_at(0) }))
+    for m in s.tempos {
+        if m.at >= last { continue }
+        if m.ramp {
+            let from: u64 = 0
+            for o in s.tempos { if o.at < m.at { from = std.num.max(from, o.at) } }
+            let was = s.tempo_at(from)
+            if (m.bpm - was).abs() >= 1.0 { out.words.push((from, .Moves { text: if m.bpm > was { "accel." } else { "rit." } })) }
+        }
+        if m.at > 0 && (m.bpm - s.tempo_at(m.at.saturating_sub(1))).abs() >= 0.5 || m.ramp && m.at > 0 { out.words.push((m.at, .Tempo { bpm: m.bpm })) }
+    }
+    for x in s.sections { let at = s.bar_tick(x.from); if at < last { out.words.push((at, .Place { name: x.name.clone() })) } }
+    for x in s.markers { if x.at < last && !out.words.any(|w| w.0 == x.at && w.1 == .Place { name: x.name.clone() }) { out.words.push((x.at, .Place { name: x.name.clone() })) } }
+    let ranked: Vec<(u64, u64)> = [(out.words[i].0, i) for i in 0..out.words.len()]
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    out.words = [(r.0, out.words[r.1].1.clone()) for r in ranked]
+    out
+}
+
+/// One part by itself, as its player gets it.
+pub fn Sheet.part(s: Sheet, ix: u64) -> Sheet {
+    let p = s.parts[ix]
+    Sheet {
+        title: s.title.clone(), composer: s.composer.clone(), bars: s.bars.clone(), words: [(w.0, w.1.clone()) for w in s.words]
+        parts: [SheetPart { name: p.name.clone(), clip: p.clip.clone(), staves: p.staves, sharps: p.sharps, transpose: p.transpose }]
+    }
+}
+
+/// As in "96", or "96.5" for what is not whole.
+pub fn tempo_text(bpm: f32) -> str {
+    let tenths = std.f32.round(bpm * 10.0).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+/// A part's bars as they are engraved, and its clip with every note where it is written, for all that hangs on notes: slurs and
+/// dynamics.
+pub struct Engraved { bars: Vec<Vec<ScoreChord>>, clip: MidiClip }
+
+pub fn engraved(s: Sheet, p: SheetPart) -> Engraved {
+    let clip = p.clip.clone()
+    let bars: Vec<Vec<ScoreChord>> = []
+    for bar in s.bars {
+        let own = engrave(p.clip, bar, p.sharps, p.staves)
+        for k in own { if k.first { for h in k.heads { clip.notes[h.ix].start = k.start } } }
+        bars.push(own)
+    }
+    for d in mut clip.dynamics {
+        let best: Option<u64> = .None
+        for i in p.clip.notes_between(d.at.saturating_sub(PPQ / 8), d.at + PPQ / 8) {
+            let far = std.num.max(p.clip.notes[i].start, d.at) - std.num.min(p.clip.notes[i].start, d.at)
+            if far < PPQ / 8 && (best ?? std.u64.MAX) > far { best = .Some(far); d.at = clip.notes[i].start }
+        }
+    }
+    clip.tidy()
+    Engraved { bars, clip }
+}

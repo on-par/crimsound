@@ -1,0 +1,309 @@
+/// Sheet music on paper: bars as wide as what is in them, lines as wide as the page, and as many pages as it takes.
+namespace daw
+
+/// The size of a page in points.
+@derive(Copy, Eq)
+pub struct Paper { w: f32, h: f32 }
+pub const PAPER_A4: Paper = Paper { w: 595.0, h: 842.0 }
+pub const PAPER_LETTER: Paper = Paper { w: 612.0, h: 792.0 }
+
+priv const MARGIN: f32 = 42.0
+/// The distance of two lines of a staff, for a player's part, for a score, and the least at which all staves are shown.
+priv const PART_SPACE: f32 = 5.0
+priv const SCORE_SPACE: f32 = 4.0
+priv const SMALL_SPACE: f32 = 2.7
+priv const LEAST_SPACE: f32 = 0.3
+
+/// One bar, or several without a note as a single rest. `spots` says how far each onset is from its beginning, in spaces.
+priv struct Measure { from: u64, count: u64 = 1, spots: Vec<(u64, f32)> = [], w: f32, signed: bool = false }
+
+/// A line of the page over all parts: its measures, how much wider they are than they need, and how it is in height.
+priv struct Row { from: u64, to: u64, stretch: f32 = 1.0, shown: Vec<u64> = [], reach: Vec<(f32, f32)> = [], h: f32 = 0.0 }
+
+/// The room a duration gets, in spaces: more for a longer one, but not in proportion.
+priv fn room_for(ticks: u64) -> f32 { 1.1 + 1.2 * std.f32.log2(ticks.to_f32() / (PPQ / 8).to_f32() + 1.0) }
+
+priv fn is_empty_bar(chords: Vec<ScoreChord>) -> bool { !chords.any(|k| !k.is_rest()) }
+
+/// How wide the words over some bars are, in spaces, so that they do not push away those of the next.
+priv fn words_room(s: Sheet, from: u64, to: u64) -> f32 {
+    let w: f32 = 0.0
+    for (at, word) in s.words {
+        if at < from || at >= to { continue }
+        w += match word { .Tempo { bpm } => tempo_text(bpm).len().to_f32() + 7.0, .Moves { text } => text.len().to_f32() + 2.0, .Place { name } => name.len().to_f32() * 1.15 + 4.0 }
+    }
+    if w > 0.0 { w + 1.0 } else { 0.0 }
+}
+
+priv fn measures_of(s: Sheet, all: Vec<Engraved>) -> Vec<Measure> {
+    let out: Vec<Measure> = []
+    let i: u64 = 0
+    while i < s.bars.len() {
+        let bar = s.bars[i]
+        let signed = i > 0 && s.bars[i - 1].signature != bar.signature
+        let count: u64 = 1
+        // A player counts the bars that are empty. A score has other parts there.
+        if all.len() == 1 && is_empty_bar(all[0].bars[i]) {
+            while i + count < s.bars.len() {
+                let next = s.bars[i + count]
+                if !is_empty_bar(all[0].bars[i + count]) || next.signature != bar.signature || s.words.any(|w| w.0 >= next.start && w.0 < next.end()) || all[0].clip.dynamics.any(|d| d.at >= next.start && d.at < next.end()) { break }
+                count += 1
+            }
+        }
+        let lead = if signed { 5.0f32 } else { 2.0f32 }
+        if count > 1 { out.push(Measure { from: i, count, spots: [(bar.start, lead)], w: std.f32.max(lead + 11.0, words_room(s, bar.start, s.bars[i + count - 1].end())), signed }); i += count; continue }
+        let starts: Vec<u64> = [bar.start]
+        for p in all { for k in p.bars[i] { starts.push(k.start) } }
+        starts.sort()
+        starts.dedup()
+        let spots: Vec<(u64, f32)> = []
+        let x = lead
+        for n in 0..starts.len() {
+            // Accidentals stand before the notes.
+            let signs: u64 = 0
+            for p in all { for k in p.bars[i] { if k.start == starts[n] { signs = std.num.max(signs, [h for h in k.heads if h.sign.is_some()].len()) } } }
+            if signs > 0 { x += 0.7 + 0.9 * std.num.min(signs, 3).to_f32() - if n == 0 { 0.6 } else { 0.0 } }
+            spots.push((starts[n], x))
+            x += room_for((if n + 1 < starts.len() { starts[n + 1] } else { bar.end() }) - starts[n])
+        }
+        out.push(Measure { from: i, spots, w: std.f32.max(std.f32.max(x + 0.6, 7.0), words_room(s, bar.start, bar.end())), signed })
+        i += 1
+    }
+    out
+}
+
+/// What players are used to. Other names are cut off.
+priv const SHORT_NAMES: [(str, str); 20] = [("violin", "Vln."), ("violins", "Vln."), ("viola", "Vla."), ("violas", "Vla."), ("violoncello", "Vc."), ("cello", "Vc."), ("cellos", "Vc."), ("contrabass", "Cb."), ("flute", "Fl."), ("piccolo", "Picc."), ("oboe", "Ob."), ("clarinet", "Cl."), ("bassoon", "Bsn."), ("horn", "Hn."), ("horns", "Hn."), ("trumpet", "Tpt."), ("trombone", "Tbn."), ("piano", "Pno."), ("harp", "Hp."), ("timpani", "Timp.")]
+
+/// "Violin 2" as it stands before every line but the first: "Vln. 2".
+priv fn short_name(name: str) -> str {
+    let out = ""
+    for word in name.split(" ") {
+        if out != "" { out.push(" ") }
+        let known: Option<str> = .None
+        for (long, short) in SHORT_NAMES { if word.lower() == long { known = .Some(short.clone()) } }
+        if known is .Some(short) { out.push(short) } else if word.len() > 5 { out.push(word[0..word.floor_char_boundary(4)]); out.push(".") } else { out.push(word) }
+    }
+    out
+}
+
+/// How wide some words are, near enough to keep room for them.
+priv fn wide(text: str, size: f32) -> f32 { text.len().to_f32() * size * 0.5 }
+
+/// The clef, the key and the time signature at the beginning of a line, in spaces.
+priv fn head_room(s: Sheet, timed: bool) -> f32 {
+    let most: i32 = 0
+    for p in s.parts { most = std.num.max(most, p.sharps.abs()) }
+    3.6 + most.to_f32() * 0.95 + if timed { 2.6 } else { 0.3 }
+}
+
+/// Lays the sheet out on pages, each a list of what is drawn on it.
+pub fn pages_of(s: Sheet, paper: Paper) -> Vec<Vec<Ink>> {
+    if s.bars.is_empty() || s.parts.is_empty() { return [] }
+    let all = [engraved(s, p) for p in s.parts]
+    let measures = measures_of(s, all)
+    let single = s.parts.len() == 1
+    let space = if single { PART_SPACE } else { SCORE_SPACE }
+    let room = paper.h - 2.0 * MARGIN - 70.0
+    let rows = rows_of(s, all, measures, paper, space, false)
+    // So many staves that they do not fit are drawn smaller, and then without those that rest.
+    let hides = false
+    while tallest(rows) * space > room && space > LEAST_SPACE {
+        if !hides && space * 0.94 < SMALL_SPACE { hides = true } else { space *= 0.94 }
+        rows = rows_of(s, all, measures, paper, space, hides)
+    }
+    let pages: Vec<Vec<Ink>> = [[]]
+    draw_title(s, paper, single, mut pages[0])
+    let y = MARGIN + if s.title == "" && s.composer == "" && !single { 6.0 } else { 58.0 }
+    for i in 0..rows.len() {
+        let h = rows[i].h * space
+        if y + h > paper.h - MARGIN && !pages[pages.len() - 1].is_empty() && (i > 0) {
+            pages.push([])
+            y = MARGIN
+        }
+        let page = pages.len() - 1
+        draw_row(s, all, measures, rows[i], space, paper, y, i, i + 1 == rows.len(), mut pages[page])
+        y += h + space * 2.0
+    }
+    for n in 0..pages.len() {
+        if n > 0 && s.title != "" { ink_words(mut pages[n], if single { "${s.title}: ${s.parts[0].name}" } else { s.title }, MARGIN, 28.0, 8.0) }
+        if pages.len() > 1 { ink_words(mut pages[n], "${n + 1}", paper.w * 0.5, paper.h - 22.0, 9.0, .Plain, .Center) }
+    }
+    pages
+}
+
+priv fn draw_title(s: Sheet, paper: Paper, single: bool, mut out: Vec<Ink>) {
+    ink_words(mut out, s.title, paper.w * 0.5, MARGIN + 18.0, std.f32.min(20.0, (paper.w - 2.0 * MARGIN) / std.f32.max(wide(s.title, 1.1), 1.0)), .Bold, .Center)
+    ink_words(mut out, s.composer, paper.w - MARGIN, MARGIN + 38.0, 10.0, .Plain, .Right)
+    if single { ink_words(mut out, s.parts[0].name, MARGIN, MARGIN + 38.0, 12.0, .Bold) }
+}
+
+priv fn tallest(rows: Vec<Row>) -> f32 { let most: f32 = 0.0; for r in rows { most = std.f32.max(most, r.h) }; most }
+
+/// How much stands before a line's clefs, for the names of its parts.
+priv fn indent_of(s: Sheet, row: u64, space: f32) -> f32 {
+    if s.parts.len() == 1 { return 0.0 }
+    let most: f32 = 0.0
+    for p in s.parts { most = std.f32.max(most, wide(if row == 0 { p.name } else { short_name(p.name) }, name_size(space))) }
+    std.f32.min(most, 110.0) + 10.0
+}
+
+priv fn name_size(space: f32) -> f32 { std.f32.clamp(space * 2.2, 5.0, 9.5) }
+
+/// Breaks the measures into lines. Those are filled, and what is left over is shared out.
+priv fn rows_of(s: Sheet, all: Vec<Engraved>, measures: Vec<Measure>, paper: Paper, space: f32, hides: bool) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let i: u64 = 0
+    while i < measures.len() {
+        let timed = i == 0 || measures[i].signed
+        let full = (paper.w - 2.0 * MARGIN - indent_of(s, out.len(), space)) / space - head_room(s, timed)
+        let (to, w) = (i, 0.0f32)
+        while to < measures.len() {
+            // At the beginning of a line the time signature is before it.
+            let own = measures[to].w - if to == i && measures[to].signed { 3.0 } else { 0.0 }
+            if to > i && w + own > full * 1.08 { break }
+            w += own
+            to += 1
+        }
+        // The last line is only drawn out if it is nearly full, and one with a single long bar is squeezed.
+        let stretch = if to == measures.len() && w < full * 0.7 { 1.0 } else { full / w }
+        let row = Row { from: i, to, stretch }
+        let (a, b) = (s.bars[measures[i].from].start, s.bars[measures[to - 1].from + measures[to - 1].count - 1].end())
+        row.shown = [p for p in 0..s.parts.len() if !hides || all[p].clip.notes_between(a, b).len() > 0]
+        if row.shown.is_empty() { row.shown = [0] }
+        row.h = if s.words.any(|x| x.0 >= a && x.0 < b) { 3.6 } else { 1.0 }
+        for p in row.shown {
+            let r = reach_of(all[p].clip, a, b, s.parts[p].staves, s.parts[p].sharps)
+            let plucks = plucking(all[p].clip).any(|x| x.0 >= a && x.0 < b)
+            r = (r.0 + if plucks { 1.6 } else { -1.0 }, r.1)
+            // Staves without dynamics may stand closer.
+            if !all[p].clip.dynamics.any(|d| d.at < b) && s.parts[p].staves != .Grand { r = (r.0, r.1 - 2.0) }
+            row.reach.push(r)
+            row.h += r.0 + r.1 + if s.parts[p].staves == .Grand { 15.0 } else { 4.0 }
+        }
+        out.push(row)
+        i = to
+    }
+    out
+}
+
+priv fn draw_row(s: Sheet, all: Vec<Engraved>, measures: Vec<Measure>, row: Row, space: f32, paper: Paper, top: f32, number: u64, last: bool, mut out: Vec<Ink>) {
+    let sp = space
+    let timed = number == 0 || measures[row.from].signed
+    let left = MARGIN + indent_of(s, number, sp)
+    let begin = left + head_room(s, timed) * sp
+    let first = s.bars[measures[row.from].from]
+    // Where each measure begins, and every onset in the line.
+    let edges: Vec<f32> = [begin]
+    let at: Vec<(u64, f32)> = []
+    for m in row.from..row.to {
+        let x = edges[edges.len() - 1]
+        let less = if m == row.from && measures[m].signed { 3.0f32 } else { 0.0f32 }
+        for (tick, off) in measures[m].spots { at.push((tick, x + (off - less) * row.stretch * sp)) }
+        edges.push(x + (measures[m].w - less) * row.stretch * sp)
+    }
+    let right = edges[edges.len() - 1]
+    let end = s.bars[measures[row.to - 1].from + measures[row.to - 1].count - 1].end()
+    at.push((end, right))
+    let spots = Spots { at }
+    let has_words = s.words.any(|x| x.0 >= first.start && x.0 < end)
+    let y = top + if has_words { 3.6 * sp } else { 1.0 * sp }
+    let (head, foot) = (0.0f32, 0.0f32)
+    for n in 0..row.shown.len() {
+        let p = s.parts[row.shown[n]]
+        let own = all[row.shown[n]]
+        let (above, below) = row.reach[n]
+        let two = p.staves == .Grand
+        let staff = y + above * sp
+        let tall = if two { 15.0f32 } else { 4.0f32 }
+        let l = ScoreLook { space: sp, tops: [staff, staff + 11.0 * sp], loud_y: staff + if two { 7.5 * sp } else { (4.0 + below - 1.6) * sp }, staves: p.staves, sharps: p.sharps }
+        if n == 0 { head = staff }
+        foot = staff + tall * sp
+        ink_staves(l, left, right, mut out)
+        for k in 0..staff_count(p.staves) {
+            ink_clef(l, k, left + 0.4 * sp, mut out)
+            ink_key(l, k, left + 3.4 * sp, 0.95 * sp, mut out)
+            if timed { ink_time(l, k, first.signature, begin - 1.0 * sp, mut out) }
+        }
+        if s.parts.len() > 1 { ink_words(mut out, if number == 0 { p.name } else { short_name(p.name) }, left - 6.0, (staff + foot) * 0.5 + name_size(sp) * 0.35, name_size(sp), .Plain, .Right) }
+        if two { ink_line(mut out, left - 0.8 * sp, staff, left - 0.8 * sp, foot, 0.4 * sp) }
+        for m in row.from..row.to { draw_measure(s, p, own, measures[m], l, spots, edges[m - row.from], edges[m - row.from + 1], m == row.from, foot, mut out) }
+        if last { ink_box(mut out, right - 0.5 * sp, staff, 0.5 * sp, tall * sp); ink_box(mut out, right - 1.0 * sp, staff, 0.13 * sp, tall * sp) }
+        ink_spans(own.clip, l, spots, first.start, end, begin - 0.5 * sp, right, (y - 0.5 * sp, y + (above + tall + below) * sp), mut out)
+        y += (above + tall + below) * sp
+    }
+    if s.parts.len() > 1 || s.parts[0].staves == .Grand { ink_box(mut out, left - 0.13 * sp, head, 0.13 * sp, foot - head) }
+    if number > 0 { ink_words(mut out, "${first.bar + 1}", left, head - 1.4 * sp - if s.parts[row.shown[0]].staves == .Bass { 0.0 } else { 0.8 * sp }, sp * 1.7) }
+    draw_words(s, spots, first.start, end, top + 2.2 * sp, sp, mut out)
+}
+
+/// A measure of a part: its bar line, its notes, or how many bars to count.
+priv fn draw_measure(s: Sheet, p: SheetPart, own: Engraved, m: Measure, l: ScoreLook, spots: Spots, x: f32, x1: f32, leads: bool, foot: f32, mut out: Vec<Ink>) {
+    let sp = l.space
+    let bar = s.bars[m.from]
+    ink_box(mut out, x1 - 0.13 * sp, l.tops[0], 0.13 * sp, foot - l.tops[0])
+    if m.signed && !leads { for k in 0..staff_count(p.staves) { ink_time(l, k, bar.signature, x + 1.9 * sp, mut out) } }
+    if m.count > 1 {
+        let from = x + if m.signed && !leads { 4.4 * sp } else { 1.4 * sp }
+        for k in 0..staff_count(p.staves) {
+            let y = l.tops[k] + 2.0 * sp
+            ink_box(mut out, from, y - 0.4 * sp, x1 - 1.4 * sp - from, 0.8 * sp)
+            for side in [from, x1 - 1.4 * sp] { ink_box(mut out, side - 0.08 * sp, y - sp, 0.16 * sp, 2.0 * sp) }
+            ink_words(mut out, "${m.count}", (from + x1 - 1.4 * sp) * 0.5, l.tops[k] - 0.7 * sp, sp * 2.4, .Bold, .Center)
+        }
+        return
+    }
+    ink_bar(p.clip, bar, own.bars[m.from], l, spots, x, x1, mut out)
+    if !leads { return }
+    // What was tied over from the line before.
+    for k in own.bars[m.from] {
+        if k.first || k.is_rest() || k.start != bar.start { continue }
+        let down = if k.up { 1.0f32 } else { -1.0f32 }
+        let to = spots.x(k.start) - sp * 0.5
+        for h in k.heads { let y = l.y(h.step, k.staff) + down * sp * 0.65; ink_curve(mut out, to - sp * 1.8, y, to - sp * 0.9, y + down * sp * 0.8, to, y, sp * 0.16) }
+    }
+}
+
+/// Tempos and the names of places over a line. Those of one place stand side by side.
+priv fn draw_words(s: Sheet, spots: Spots, from: u64, to: u64, y: f32, sp: f32, mut out: Vec<Ink>) {
+    let size = std.f32.clamp(sp * 2.0, 6.5, 10.0)
+    let free: f32 = 0.0
+    for (at, word) in s.words {
+        if at < from || at >= to { continue }
+        let x = std.f32.max(spots.x(at) - sp, free)
+        match word {
+            .Tempo { bpm } => { let text = "\u{2669} = ${tempo_text(bpm)}"; ink_words(mut out, text, x, y, size, .Bold); free = x + wide(text, size) + sp }
+            .Moves { text } => { ink_words(mut out, text, x, y, size, .Italic); free = x + wide(text, size) + sp }
+            .Place { name } => {
+                let w = wide(name, size) * 1.15 + size
+                ink_words(mut out, name, x + w * 0.5, y, size, .Bold, .Center)
+                let (y0, y1) = (y - size * 1.0, y + size * 0.4)
+                ink_line(mut out, x, y0, x + w, y0, 0.6); ink_line(mut out, x, y1, x + w, y1, 0.6); ink_line(mut out, x, y0, x, y1, 0.6); ink_line(mut out, x + w, y0, x + w, y1, 0.6)
+                free = x + w + sp
+            }
+        }
+    }
+}
+
+/// A page as lines of text for whoever draws it, `score_pdf.m` on the Mac: `P` with its size begins a page, and `L`, `C`, `B` and
+/// `W` are a line, a curve, a box and words, with numbers in points and at the end what is written.
+pub fn page_text_of(pages: Vec<Vec<Ink>>, paper: Paper) -> str {
+    let out = ""
+    for p in pages {
+        out.push("P ${paper.w} ${paper.h}\n")
+        for i in p {
+            let white: u32 = if i.color == .Paper { 1 } else { 0 }
+            match i.kind {
+                .Line => out.push("L ${i.x} ${i.y} ${i.x1} ${i.y1} ${i.w} $white\n")
+                .Curve => out.push("C ${i.x} ${i.y} ${i.x2} ${i.y2} ${i.x1} ${i.y1} ${i.w} $white\n")
+                .Box => out.push("B ${i.x} ${i.y} ${i.x1 - i.x} ${i.y1 - i.y} $white\n")
+                .Words => {
+                    let face: u32 = match i.face { .Plain => 0, .Bold => 1, .Italic => 2, .Loud => 3, .Music => 4 }
+                    let side: u32 = match i.side { .Left => 0, .Center => 1, .Right => 2 }
+                    out.push("W ${i.x} ${i.y} ${i.w} $face $side ${i.text.replace("\n", " ")}\n")
+                }
+            }
+        }
+    }
+    out
+}

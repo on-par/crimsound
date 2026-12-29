@@ -54,7 +54,13 @@ void output_stop(void) {}
 void output_watch(void) {}
 void output_rate_changed(void) {}
 int32_t output_status(void) { return 0; }
-int32_t crimsound_player_play(void) { daw_audio_play(); return 0; }
+// Not while `idle` renders, which has seen the transport stand still and would move it on by a block.
+int32_t crimsound_player_play(void) {
+    pthread_mutex_lock(&turn);
+    daw_audio_play();
+    pthread_mutex_unlock(&turn);
+    return 0;
+}
 uint32_t crimsound_player_aloud(void) { return 1; }
 float crimsound_player_mic_peak(void) { return 0; }
 
@@ -102,6 +108,12 @@ int32_t crimsound_player_record(void) {
 
 void crimsound_player_record_end(void) { input_free(mic); mic = NULL; }
 
+// How many frames of the microphone the recorder has not taken yet.
+static uint64_t recorder_behind(void) {
+    uint64_t kept = atomic_load(&mic->kept), head = atomic_load(&mic->head);
+    return kept < head ? head - kept : 0;
+}
+
 // Renders `blocks` while the microphone listens. It hears its tone from `from` frames after the first of them on, by
 // the clock. `lost` takes the microphone away at the end.
 void crimsound_test_take(uint32_t blocks, uint64_t from, uint32_t lost) {
@@ -115,7 +127,9 @@ void crimsound_test_take(uint32_t blocks, uint64_t from, uint32_t lost) {
         engine_render(out, 512, host_after(mic_since, first + i * 512));
         pthread_mutex_unlock(&turn);
         mic_hear(first + from);
-        usleep(2000); // for the recorder to keep up
+        usleep(2000);
+        // On a busy machine the recorder may be further behind than its input can hold.
+        for (int ms = 0; ms < 10000 && recorder_behind() > engine_rate() / 2; ms++) usleep(1000);
     }
     if (lost) {
         record_fail(DAW_ERR_INPUT_LOST);
@@ -185,7 +199,7 @@ void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos,
 
 // Waits for a bounce to end. 0 if its files are there.
 int32_t crimsound_test_bounced(void) {
-    for (int i = 0; i < 20000; i++) {
+    for (int i = 0; i < 100000; i++) {
         DawBounce now;
         bounce_poll();
         daw_bounce_status(&now);

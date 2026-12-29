@@ -150,6 +150,8 @@ uint32_t daw_app_animate(uint32_t on);
 int32_t daw_app_set_menus(const uint8_t *spec, size_t spec_len);
 int32_t daw_app_next_command(void); // the number of an item that was chosen, or -1
 void daw_app_about(void);
+// Writes pages of sheet music as a PDF, from the text that `page_text_of` in packages/notation makes of them.
+int32_t daw_app_write_pdf(const uint8_t *path, size_t path_len, const uint8_t *pages, size_t len);
 void daw_app_copy(const uint8_t *text, size_t len); // UTF-8, to the clipboard
 
 // Remote control over the local network (remote.m), off until daw_remote_start. Its connections and the keychain have

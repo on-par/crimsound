@@ -1,0 +1,90 @@
+/// The panel over the staves that says how a track plays what is written, and on which staves.
+namespace daw
+
+priv const SETUP_W: f32 = 580.0
+priv const SETUP_ROW: f32 = 20.0
+
+priv fn part_with(p: PartPlaying, change: (mut PartPlaying) -> ()) -> Msg {
+    let next = p.clone()
+    change(mut next)
+    .Score(.SetPlaying { playing: next })
+}
+
+priv fn setup_row(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: SETUP_ROW }, gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: 62.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left)))
+        body(mut v)
+    }
+}
+
+/// How instruments are written, by name and how many semitones higher than they sound.
+pub const TRANSPOSED: [(str, i32); 8] = [("As it sounds", 0), ("Bb", 2), ("A", 3), ("F", 7), ("Eb", 9), ("Bb bass", 14), ("Octave up", 12), ("Octave down", -12)]
+
+pub fn draw_setup(s: State, track: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = s.session.tracks[track].playing
+    v.col("setup", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: std.f32.max(KEY_W + w - SETUP_W - 10.0, 4.0), top: SCORE_BAR_H + 4.0 } }) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(PANEL_HI)), radius: 6.0, border_w: 1.0, border: .Some(rgb(EDGE)), pad: ui.Insets.all(8.0) })
+        v.col("panel", ui.Box { w: .Fixed { pt: SETUP_W }, h: .Fixed { pt: 7.0 * (SETUP_ROW + 3.0) + 13.0 }, gap: 3.0, style: st }) { mut v =>
+            setup_row(mut v, "staves", "Staves") { mut v =>
+                for (kind, label, wide) in [(0u32, "Automatic", 62.0f32), (1, "Piano", 42.0), (2, "Treble", 42.0), (3, "Alto", 34.0), (4, "Bass", 34.0)] {
+                    small_chip(mut v, "s$kind", label, p.staves == kind, LIT, wide, 18.0, part_with(p) { mut x => x.staves = kind })
+                }
+                tip(mut v, "Automatic shows both staves here and prints those that fit the notes")
+            }
+            setup_row(mut v, "written", "Printed for") { mut v =>
+                for i in 0..TRANSPOSED.len() {
+                    let (label, by) = TRANSPOSED[i]
+                    small_chip(mut v, "t$i", label, p.transpose == by, LIT, 14.0 + label.len().to_f32() * 5.0, 18.0, part_with(p) { mut x => x.transpose = by })
+                }
+            }
+            setup_row(mut v, "loud", "Dynamics") { mut v =>
+                small_chip(mut v, "auto", "Automatic", p.dynamics == PLAY_AUTO, LIT, 62.0, 18.0, part_with(p) { mut x => x.dynamics = PLAY_AUTO; x.controller = CC_EXPRESSION })
+                tip(mut v, "Velocities, or expression where dynamics change under a long note")
+                small_chip(mut v, "velocity", "Velocity", p.dynamics == PLAY_VELOCITY, LIT, 52.0, 18.0, part_with(p) { mut x => x.dynamics = PLAY_VELOCITY })
+                tip(mut v, "For pianos and drums: how hard notes are struck")
+                for (number, label, wide) in [(CC_EXPRESSION, "Expression 11", 78.0f32), (CC_WHEEL, "Mod Wheel 1", 70.0), (CC_BREATH, "Breath 2", 54.0)] {
+                    small_chip(mut v, "cc$number", label, p.dynamics == PLAY_CONTROLLER && p.controller == number, LIT, wide, 18.0, part_with(p) { mut x => x.dynamics = PLAY_CONTROLLER; x.controller = number })
+                    tip(mut v, "For strings and winds: this controller moves with the dynamics, also under held notes")
+                }
+            }
+            for line in 0..4u64 {
+                v.row_ix(line, ui.Box { h: .Fixed { pt: SETUP_ROW }, gap: 12.0 }) { mut v =>
+                    for side in 0..2u64 { draw_sound_switch(p, (side * 4 + line).to_u32(), mut v) }
+                }
+            }
+        }
+        v.on_input { move ev => match ev.kind { .Down { .. } | .Wheel { .. } => .Take, _ => .Pass } }
+    }
+}
+
+/// One sound of the instrument, and what chooses it: nothing, a key or a controller.
+priv fn draw_sound_switch(p: PartPlaying, sound: u32, mut v: ui.View<Msg>) {
+    let own = p.switch_of(sound)
+    let name = WRITTEN_SOUNDS[sound.to_u64()]
+    v.row("sound$sound", ui.Box { w: .Fixed { pt: 276.0 }, h: .Fixed { pt: SETUP_ROW }, gap: 3.0, align: .Center }) { mut v =>
+        v.text_box("label", name, .Fixed { pt: 59.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, MUTED, .Left)))
+        small_chip(mut v, "off", "None", own.is_none(), LIT, 32.0, 18.0, part_with(p) { mut x => x.set_switch(sound, .None) })
+        tip(mut v, "$name has no sound of its own")
+        let keyed = if own is .Some(x) { !x.control } else { false }
+        small_chip(mut v, "key", "Key", keyed, AMBER, 28.0, 18.0, part_with(p) { mut x => x.set_switch(sound, .Some(SoundSwitch { sound, a: 24 + sound })) })
+        tip(mut v, "$name: chosen by a key of the instrument, a keyswitch")
+        small_chip(mut v, "control", "CC", own.is_some() && !keyed, AMBER, 24.0, 18.0, part_with(p) { mut x => x.set_switch(sound, .Some(SoundSwitch { sound, control: true, a: 32, b: sound + 1 })) })
+        tip(mut v, "$name: chosen by a controller and its value")
+        let .Some(x) = own else { return }
+        if x.control {
+            stepper(p, x, "number", "${x.a}", 1, |mut o, by| o.a = stepped_to(o.a, by, CC_MODES - 1), mut v)
+            stepper(p, x, "value", "${x.b}", 10, |mut o, by| o.b = stepped_to(o.b, by, 127), mut v)
+        } else { stepper(p, x, "pitch", pitch_name(x.a), 12, |mut o, by| o.a = stepped_to(o.a, by, 127), mut v) }
+    }
+}
+
+priv fn stepped_to(from: u32, by: i32, most: u32) -> u32 { std.num.clamp(from.to_i32() + by, 0, most.to_i32()).to_u32() }
+
+/// A number between a button for less and one for more. A click on the number itself goes up by `far`.
+priv fn stepper(p: PartPlaying, x: SoundSwitch, key: str, move text: str, far: i32, change: (mut SoundSwitch, i32) -> (), mut v: ui.View<Msg>) {
+    for (name, label, by, wide) in [("less", "-", -1i32, 14.0f32), ("far", text, far, 28.0), ("more", "+", 1, 14.0)] {
+        let o = x
+        change(mut o, by)
+        small_chip(mut v, "$key.$name", label, false, LIT, wide, 18.0, part_with(p) { mut n => n.set_switch(o.sound, .Some(o)) })
+    }
+}

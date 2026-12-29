@@ -230,6 +230,8 @@ pub struct SynthState {
     drums: [DrumVoice; 24] = [DrumVoice {}; 24]
     /// Notes play to their end, whenever their keys are let go.
     shot: bool = false
+    /// How far expression, controller 11, takes the level down: nothing at 0, as the pedal is all the way up.
+    hushed: f32 = 0.0
 }
 
 /// Everything that glides moves once per this many frames, at any rate; gains are drawn out over them.
@@ -319,6 +321,8 @@ priv fn SynthState.choke(mut st: SynthState, own: OwnSound, key: u32) -> bool {
 
 priv fn SynthState.control(mut st: SynthState, number: u8, value: u8) {
     if number == 1 { st.wheel = value.to_f32() / 127.0 }
+    // As a velocity does, so that a dynamic is as loud by either.
+    if number == 11 { let force = value.to_f32() / 127.0; st.hushed = 1.0 - force * (0.4 + 0.6 * force) }
     if number == 64 {
         st.pedal = if value >= 64 { 1 } else { 0 }
         if st.pedal == 0 { st.release_unheld() }
@@ -330,6 +334,7 @@ priv fn SynthState.control(mut st: SynthState, number: u8, value: u8) {
     if number == 121 {
         st.bend = 0.0
         st.wheel = 0.0
+        st.hushed = 0.0
         st.pedal = 0
         st.release_unheld()
     }
@@ -669,6 +674,7 @@ priv fn Pole.run(mut s: Pole, g: Gains, x: f32) -> f32 {
 /// Adds frames `from..to` of every sounding voice.
 priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound, sound: [f32], rate: f32, time: Tempo, from: u64, to: u64, mut l: [f32], mut r: [f32], sends: bool, mut send_l: [f32], mut send_r: [f32]) {
     let patch = Patch.of(p, st.bend, st.wheel, rate)
+    patch.to.level *= 1.0 - st.hushed
     let sounds = false
     for i in 0..SLOTS { if st.voices[i].amp.stage != IDLE { sounds = true } }
     // Nothing has to glide in silence.
@@ -694,7 +700,7 @@ priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound
         at = end
     }
     // Not when another preset is chosen, but when they are still.
-    run_drums(mut st.drums, KIT_GAIN * std.f32.pow(10.0, p.level_db / 20.0), from, to, mut l, mut r)
+    run_drums(mut st.drums, KIT_GAIN * std.f32.pow(10.0, p.level_db / 20.0) * (1.0 - st.hushed), from, to, mut l, mut r)
 }
 
 /// How far the LFO has turned the level down, from 0 to 1. It never turns it up.

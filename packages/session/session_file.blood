@@ -2,9 +2,9 @@
 /// settings, is not in the session: whoever writes a file for an existing project carries that over.
 namespace daw
 
-priv fn note_files(notes: Vec<Note>) -> Vec<NoteFile> { [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in notes] }
+priv fn note_files(notes: Vec<Note>) -> Vec<NoteFile> { [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute, marks: n.marks } for n in notes] }
 
-priv fn notes_of(files: Vec<NoteFile>) -> Vec<Note> { [Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute } for n in files] }
+priv fn notes_of(files: Vec<NoteFile>) -> Vec<Note> { [Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel, mute: n.mute, marks: n.marks } for n in files] }
 
 priv fn control_files(controls: Vec<Control>) -> Vec<ControlFile> { [ControlFile { at: e.at, status: e.status, channel: e.channel, a: e.a, b: e.b } for e in controls] }
 
@@ -53,15 +53,15 @@ pub fn clip_file(sources: Vec<Source>, c: Clip) -> ClipFile {
 }
 
 pub fn midi_clip_file(c: MidiClip) -> MidiClipFile {
-    let takes = [MidiTakeFile { notes: note_files(t.notes), controls: control_files(t.controls) } for t in c.takes]
-    MidiClipFile { lyrics: c.lyrics.clone(), track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: note_files(c.notes), controls: control_files(c.controls), takes, take: c.take, follow: c.follow.clone(), name: c.name.clone(), mute: c.mute, color: c.color }
+    let takes = [MidiTakeFile { notes: note_files(t.notes), controls: control_files(t.controls), dynamics: t.dynamics.clone() } for t in c.takes]
+    MidiClipFile { lyrics: c.lyrics.clone(), track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: note_files(c.notes), controls: control_files(c.controls), dynamics: c.dynamics.clone(), takes, take: c.take, follow: c.follow.clone(), name: c.name.clone(), mute: c.mute, color: c.color }
 }
 
 /// A strip as the file has it, with the states of its plugins.
 pub fn track_file(t: Track) -> TrackFile {
     let sends: Vec<SendFile> = []
     for x in t.sends { sends.push(SendFile { db: x.db, pre: x.pre }) }
-    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: insert_files(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: auto_files(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor), group: if t.group is .Some(g) { g + 1 } else { 0 }, direct: t.direct, folded: t.folded, color: t.color, mixed: t.mixed, locked: t.locked, comp_key: t.comp_key, gate_key: t.gate_key, note_fx: t.note_fx, frozen: t.frozen.clone(), sampler: t.sampler.clone(), pads: t.pads.clone(), out: t.out.clone() }
+    TrackFile { name: t.name.clone(), uid: t.uid, db: t.db, pan: t.pan, mute: t.mute, solo: t.solo, sends, fx: t.fx, inserts: insert_files(t.inserts), kind: if t.is_midi() { "midi" } else { "audio" }, synth: t.synth, autos: auto_files(t.autos), auto_mode: mode_key(t.auto_mode), show_auto: t.show_auto, show_takes: t.show_takes, rack: RACK_FORM, midi_from: t.midi_from.clone(), midi_channel: t.midi_channel, input: t.input, stereo: t.stereo, monitor: monitor_key(t.monitor), group: if t.group is .Some(g) { g + 1 } else { 0 }, direct: t.direct, folded: t.folded, color: t.color, mixed: t.mixed, locked: t.locked, comp_key: t.comp_key, gate_key: t.gate_key, note_fx: t.note_fx, frozen: t.frozen.clone(), sampler: t.sampler.clone(), pads: t.pads.clone(), out: t.out.clone(), playing: t.playing.clone() }
 }
 
 /// The strip for a stored one, with exactly `auxes` sends whatever the file held.
@@ -102,6 +102,7 @@ priv fn strip_of(t: TrackFile, auxes: u64) -> Track {
         sampler: t.sampler.clone()
         pads: t.pads.clone()
         out: t.out.clone()
+        playing: t.playing.clone()
         note_fx: t.note_fx.clamped()
         mixed: if t.mixed is .Some(db) { .Some(std.f32.clamp(db, DB_FLOOR, DB_TOP)) } else { .None }
     }
@@ -111,6 +112,8 @@ priv fn strip_of(t: TrackFile, auxes: u64) -> Track {
 
 /// The oldest version of the format that has all it holds.
 priv fn Session.file_version(s: Session) -> u64 {
+    for c in s.midi_clips { if c.is_marked() { return NOTATION_VERSION } }
+    for t in s.tracks { if t.playing != (PartPlaying {}) { return NOTATION_VERSION } }
     if s.rate != SAMPLE_RATE.to_u32() { return RATE_VERSION }
     for bus in s.buses() { for x in s.strip(bus).inserts { if file_slot(x.slot) > FILE_INSTRUMENT_SLOT { return SLOTS_VERSION } } }
     // A lane may outlive its plugin.
@@ -297,8 +300,8 @@ pub fn clip_of(c: ClipFile, version: u64, sources: Vec<Source>, from: Vec<u64>) 
 }
 
 pub fn midi_clip_of(c: MidiClipFile) -> MidiClip {
-    let takes = [MidiTake { notes: notes_of(t.notes), controls: controls_of(t.controls) } for t in c.takes]
-    let clip = MidiClip { lyrics: c.lyrics.clone(), track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: notes_of(c.notes), controls: controls_of(c.controls), takes, take: c.take, follow: c.follow.clone(), name: c.name.clone(), mute: c.mute, color: c.color & 0xffffff }
+    let takes = [MidiTake { notes: notes_of(t.notes), controls: controls_of(t.controls), dynamics: t.dynamics.clone() } for t in c.takes]
+    let clip = MidiClip { lyrics: c.lyrics.clone(), track: c.track, start: c.start, len: c.len, offset: c.offset, loop_len: c.loop_len, notes: notes_of(c.notes), controls: controls_of(c.controls), dynamics: c.dynamics.clone(), takes, take: c.take, follow: c.follow.clone(), name: c.name.clone(), mute: c.mute, color: c.color & 0xffffff }
     clip.tidy()
     clip
 }

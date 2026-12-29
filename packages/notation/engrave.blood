@@ -1,0 +1,294 @@
+/// A bar of a MIDI clip as it is written. The notes stay as they were played: only what is shown is put on a grid, which
+/// each beat chooses for itself, of sixteenths, triplets or thirty-seconds. A staff has up to two voices.
+namespace daw
+
+/// Which staves there are: two as for a piano, or one with a clef.
+@derive(Copy, Eq)
+pub enum Staves { Grand, Treble, Alto, Bass }
+
+/// The staves that `PartPlaying.staves` names, or nothing if it leaves that to the notes.
+pub fn staves_named(kind: u32) -> Option<Staves> { match kind { 1 => .Some(.Grand), 2 => .Some(.Treble), 3 => .Some(.Alto), 4 => .Some(.Bass), _ => .None } }
+
+/// The staves on which notes need the fewest lines of their own. Never the alto clef, which few read.
+pub fn staves_for(c: MidiClip) -> Staves {
+    let (low, high, below, all) = (127u32, 0u32, 0u64, 0u64)
+    for n in c.notes { if !n.mute { low = std.num.min(low, n.pitch); high = std.num.max(high, n.pitch); all += 1; if n.pitch < 60 { below += 1 } } }
+    if all == 0 || low >= 53 { return .Treble }
+    if high <= 67 { return .Bass }
+    if below * 10 >= all && (all - below) * 10 >= all { .Grand } else if below * 2 < all { .Treble } else { .Bass }
+}
+
+/// The value of a note or a rest: `base` in ticks, `PPQ` for a quarter.
+@derive(Copy, Eq)
+pub struct NoteValue { base: u64 = PPQ, dotted: bool = false, triple: bool = false }
+
+pub fn NoteValue.ticks(v: NoteValue) -> u64 {
+    let n = if v.dotted { v.base * 3 / 2 } else { v.base }
+    if v.triple { n * 2 / 3 } else { n }
+}
+
+/// How many flags or beams it has.
+pub fn NoteValue.flags(v: NoteValue) -> u64 { if v.base >= PPQ { 0 } else if v.base >= PPQ / 2 { 1 } else if v.base >= PPQ / 4 { 2 } else { 3 } }
+
+/// The value with just so many ticks.
+pub fn value_of(ticks: u64) -> Option<NoteValue> {
+    let base = PPQ * 4
+    while base >= PPQ / 8 {
+        for v in [NoteValue { base }, NoteValue { base, dotted: true }, NoteValue { base, triple: true }] { if v.ticks() == ticks { return .Some(v) } }
+        base /= 2
+    }
+    .None
+}
+
+/// A note's head. `ix` is its place in the clip. `sign` is the accidental to write before it, if one is needed.
+@derive(Copy, Eq)
+pub struct ScoreHead { ix: u64, step: i32, sign: Option<i32> = .None }
+
+/// A chord, a single note, or with no `heads` a rest, from `start` on, in ticks of the content. Its heads go from low to
+/// high. `first` is false where it only goes on what was struck before, and `tied` says that it goes on after `len`.
+/// `beam` is the same for those under one beam, 0 without one.
+pub struct ScoreChord { start: u64, len: u64, value: NoteValue, staff: u64, voice: u64 = 0, heads: Vec<ScoreHead> = [], first: bool = true, tied: bool = false, up: bool = true, beam: u64 = 0 }
+
+pub fn ScoreChord.is_rest(c: ScoreChord) -> bool { c.heads.is_empty() }
+
+/// The line in the middle of a staff: B4, D3, or middle C itself.
+pub fn middle_line(staff: u64, staves: Staves) -> i32 { if staves == .Alto { MIDDLE_C } else if staves == .Bass || staff == 1 { 29 } else { 41 } }
+
+pub fn staff_count(staves: Staves) -> u64 { if staves == .Grand { 2 } else { 1 } }
+
+pub fn staff_of(pitch: u32, staves: Staves) -> u64 { if staves == .Grand && pitch < 60 { 1 } else { 0 } }
+
+/// How far from its grid a beat may be played, on average, before another one is tried.
+priv const LOOSE: u64 = PPQ / 32
+
+/// The parts that the beat from `at` on is counted in: 4 for sixteenths, 3 or 6 for triplets, or 8.
+priv fn MidiClip.beat_parts(c: MidiClip, at: u64) -> u64 {
+    let best = (std.u64.MAX, 4u64)
+    let first = c.note_from(at)
+    let end = c.note_from(at + PPQ)
+    if first == end { return 4 }
+    for parts in [4u64, 3, 8, 6] {
+        let step = PPQ / parts
+        let off: u64 = 0
+        for i in first..end {
+            let into = (c.notes[i].start - at) % step
+            off += std.num.min(into, step - into)
+        }
+        // Thirty-seconds and sixths fit nearly everything, so they have to fit better.
+        if off <= LOOSE * (end - first) / (if parts > 4 { 3 } else { 1 }) { return parts }
+        if parts <= 4 && off < best.0 { best = (off, parts) }
+    }
+    best.1
+}
+
+/// Where a tick is written.
+priv fn written_at(c: MidiClip, bar: BarPlace, tick: u64) -> u64 {
+    // What comes just before the bar belongs to its beginning, or to the bar before.
+    if tick < bar.start { return if bar.start - tick <= PPQ / 8 { bar.start } else { tick } }
+    let beat = bar.start + (tick - bar.start) / PPQ * PPQ
+    let step = PPQ / c.beat_parts(beat)
+    std.num.min(beat + nearest((tick - beat).to_f64(), step), if tick < bar.end() { bar.end() } else { std.u64.MAX })
+}
+
+/// Notes of one voice that begin and end together.
+priv struct Struckset { start: u64, end: u64, notes: Vec<u64>, voice: u64 = 0 }
+
+/// The notes of a staff that are written in a bar, as chords in two voices.
+priv fn bar_chords(c: MidiClip, bar: BarPlace, staff: u64, staves: Staves) -> Vec<Struckset> {
+    let near = PPQ / 8
+    let own = [i for i in c.notes_between(bar.start.saturating_sub(near), bar.end()) if !c.notes[i].mute && staff_of(c.notes[i].pitch, staves) == staff]
+    let sets: Vec<Struckset> = []
+    let starts = [written_at(c, bar, c.notes[i].start) for i in own]
+    for k in 0..own.len() {
+        let n = c.notes[own[k]]
+        let start = starts[k]
+        if start >= bar.end() { continue }
+        let end = n.start + n.len
+        // One that is let go a little before the next begins, or before the beat, is held until there. One that was written
+        // rather than played has just the value it has.
+        let exact = value_of(n.len).is_some() && start == n.start
+        let slack = if exact { 0 } else { std.num.min(n.len * 2 / 5, PPQ / 2) }
+        let goal = written_at(c, bar, end)
+        let beat = bar.start + up_to(end.saturating_sub(bar.start), PPQ)
+        if end > bar.start && beat - end <= slack { goal = beat }
+        for j in k + 1..own.len() {
+            let next = c.notes[own[j]].start
+            if starts[j] <= start || next + near < end { continue }
+            if next <= end + slack { goal = starts[j] }
+            break
+        }
+        if n.start + n.len > bar.end() + near { goal = std.num.max(goal, bar.end() + 1) }
+        let least = PPQ / c.beat_parts(bar.start + (start.saturating_sub(bar.start)) / PPQ * PPQ)
+        goal = std.num.max(goal, start + least)
+        if goal <= bar.start { continue }
+        let joined = false
+        for s in mut sets { if s.start == start && s.end == goal { s.notes.push(own[k]); joined = true } }
+        if !joined { sets.push(Struckset { start, end: goal, notes: [own[k]] }) }
+    }
+    sets.sort_by { a, b => if a.start == b.start { b.end.cmp(a.end) } else { a.start.cmp(b.start) } }
+    in_voices(move sets)
+}
+
+/// Gives each chord the first voice that is free. Where both are taken, one is cut short.
+priv fn in_voices(move sets: Vec<Struckset>) -> Vec<Struckset> {
+    let out: Vec<Struckset> = []
+    let last: [Option<u64>; 2] = [.None, .None]
+    for s in sets {
+        let voice: Option<u64> = .None
+        for v in 0..2u64 { if voice.is_none() { voice = if last[v] is .Some(i) { if out[i].end <= s.start { .Some(v) } else { .None } } else { .Some(v) } } }
+        if voice.is_none() {
+            // In a chord whose notes end at different times the shortest say how long it is written.
+            let with: Option<u64> = .None
+            for v in 0..2u64 { if last[v] is .Some(i) { if out[i].start == s.start { with = .Some(i) } } }
+            if with is .Some(i) { for n in s.notes { out[i].notes.push(n) }; continue }
+            if last[1] is .Some(i) { out[i].end = s.start }
+            voice = .Some(1)
+        }
+        let v = voice ?? 0
+        last[v] = .Some(out.len())
+        out.push(Struckset { voice: v, ..s.clone() })
+    }
+    out
+}
+
+/// What a bar is counted in: a dotted quarter in 6/8, 9/8 and 12/8, else a quarter.
+pub fn counted_in(x: Signature) -> u64 { if x.unit >= 8 && x.beats % 3 == 0 { x.beat_ticks() * 3 } else { PPQ } }
+
+/// The value that is written at `at` for something that goes on until `end`, and how long it is.
+priv fn next_value(c: MidiClip, bar: BarPlace, at: u64, end: u64, rest: bool) -> (u64, NoteValue) {
+    let left = end - at
+    let pulse = counted_in(bar.signature)
+    let into = (at - bar.start) % pulse
+    let to_pulse = std.num.min(pulse - into, bar.end() - at)
+    let parts = if pulse == PPQ { c.beat_parts(at - into) } else { 4 }
+    if parts % 3 == 0 && (into > 0 || left < pulse) {
+        let room = std.num.min(left, to_pulse)
+        for base in [PPQ, PPQ / 2, PPQ / 4] {
+            let v = NoteValue { base, triple: true }
+            if v.ticks() <= room { return (v.ticks(), v) }
+        }
+        return (room, NoteValue { base: PPQ / 4, triple: true })
+    }
+    let middle = bar.start + (bar.end() - bar.start) / 2
+    let base = PPQ * 4
+    while base >= PPQ / 8 {
+        for dotted in [true, false] {
+            let v = NoteValue { base, dotted }
+            let n = v.ticks()
+            if n > left { continue }
+            if n > to_pulse || into > 0 && n > to_pulse {
+                // Past the beat it goes only from a beat on, or half a beat before it, and to where one can be counted.
+                let stop = at + n
+                let over = (stop - bar.start) % pulse
+                if into > 0 && (rest || pulse != PPQ || into != PPQ / 2 || (at < middle && stop > middle && bar.signature.beats % 2 == 0)) { continue }
+                if pulse != PPQ && over > 0 { continue }
+                if over > 0 && (rest || over % (PPQ / 2) != 0 || c.beat_parts(stop - over) % 3 == 0) { continue }
+                if rest && into == 0 && at < middle && stop > middle && stop < bar.end() { continue }
+            }
+            return (n, v)
+        }
+        base /= 2
+    }
+    (left, NoteValue { base: PPQ / 8 })
+}
+
+/// The bar that begins at `bar.start` of the content, on all its staves, in order staff by staff.
+pub fn engrave(c: MidiClip, bar: BarPlace, sharps: i32, staves: Staves) -> Vec<ScoreChord> {
+    let out: Vec<ScoreChord> = []
+    for staff in 0..staff_count(staves) {
+        let own = engrave_staff(c, bar, staff, sharps, staves)
+        for x in mut own { if x.beam > 0 { x.beam += staff * 1000 } }
+        for x in own { out.push(x.clone()) }
+    }
+    out
+}
+
+priv fn engrave_staff(c: MidiClip, bar: BarPlace, staff: u64, sharps: i32, staves: Staves) -> Vec<ScoreChord> {
+    let sets = bar_chords(c, bar, staff, staves)
+    let out: Vec<ScoreChord> = []
+    let two = false
+    // Up to where something has sounded, for the rests.
+    let heard = bar.start
+    for s in sets {
+        two = two || s.voice == 1
+        if s.start > heard { add_rests(c, bar, staff, heard, s.start, mut out) }
+        heard = std.num.max(heard, s.end)
+        let heads = [ScoreHead { ix: i, step: spell(c.notes[i].pitch, sharps).step } for i in s.notes]
+        heads.sort_by { a, b => a.step.cmp(b.step) }
+        let at = std.num.max(s.start, bar.start)
+        let end = std.num.min(s.end, bar.end())
+        while at < end {
+            let (len, value) = next_value(c, bar, at, end, false)
+            out.push(ScoreChord { start: at, len, value, staff, voice: s.voice, heads: heads.clone(), first: at == s.start, tied: at + len < s.end })
+            at += len
+        }
+    }
+    if heard < bar.end() { add_rests(c, bar, staff, heard, bar.end(), mut out) }
+    out.sort_by { a, b => if a.start == b.start { a.voice.cmp(b.voice) } else { a.start.cmp(b.start) } }
+    write_signs(c, sharps, mut out)
+    turn_stems(bar, middle_line(staff, staves), two, mut out)
+    out
+}
+
+priv fn add_rests(c: MidiClip, bar: BarPlace, staff: u64, from: u64, to: u64, mut out: Vec<ScoreChord>) {
+    // An empty bar has the rest of a whole one, however long it is.
+    if from == bar.start && to >= bar.end() { out.push(ScoreChord { start: from, len: bar.end() - from, value: NoteValue { base: PPQ * 4 }, staff }); return }
+    let at = from
+    while at < to {
+        let (len, value) = next_value(c, bar, at, to, true)
+        out.push(ScoreChord { start: at, len, value, staff })
+        at += len
+    }
+}
+
+/// Accidentals count until the end of the bar on their line. What is held needs none again.
+priv fn write_signs(c: MidiClip, sharps: i32, mut chords: Vec<ScoreChord>) {
+    let now: Vec<(i32, i32)> = []
+    for x in mut chords {
+        if !x.first { continue }
+        for h in mut x.heads {
+            let own = spell(c.notes[h.ix].pitch, sharps).alter
+            let held = key_alter(sharps, h.step % 7)
+            let known: Option<u64> = .None
+            for i in 0..now.len() { if now[i].0 == h.step { held = now[i].1; known = .Some(i) } }
+            if own == held { continue }
+            h.sign = .Some(own)
+            if known is .Some(i) { now[i] = (h.step, own) } else { now.push((h.step, own)) }
+        }
+    }
+}
+
+/// Whether four eighths that fill half of a bar of 2/4 or 4/4 begin here. They go under one beam.
+priv fn in_fours(bar: BarPlace, chords: Vec<ScoreChord>, own: Vec<u64>, k: u64) -> bool {
+    if bar.signature.unit != 4 || bar.signature.beats % 2 != 0 || (chords[own[k]].start - bar.start) % (2 * PPQ) != 0 || k + 4 > own.len() { return false }
+    for i in 0..4u64 { let x = chords[own[k + i]]; if x.value != (NoteValue { base: PPQ / 2 }) || x.start != chords[own[k]].start + i * PPQ / 2 { return false } }
+    true
+}
+
+/// Which way the stems go, and what is under one beam: neighbours of a voice within a beat that have flags.
+priv fn turn_stems(bar: BarPlace, middle: i32, two: bool, mut chords: Vec<ScoreChord>) {
+    // With two voices the higher one has its stems up.
+    let sum: [i32; 2] = [0, 0]
+    let count: [i32; 2] = [0, 0]
+    for x in chords { for h in x.heads { sum[x.voice] += h.step; count[x.voice] += 1 } }
+    let first_up = count[1] == 0 || sum[0] * count[1] >= sum[1] * count[0]
+    let pulse = counted_in(bar.signature)
+    let beams: u64 = 0
+    for voice in 0..2u64 {
+        let own = [i for i in 0..chords.len() if chords[i].voice == voice && !chords[i].is_rest()]
+        let k: u64 = 0
+        while k < own.len() {
+            let to = k + 1
+            let from = chords[own[k]]
+            let span = if in_fours(bar, chords, own, k) { pulse * 2 } else { pulse }
+            let beat = (from.start - bar.start) / span
+            while from.value.flags() > 0 && to < own.len() && chords[own[to]].value.flags() > 0 && chords[own[to]].start == chords[own[to - 1]].start + chords[own[to - 1]].len && (chords[own[to]].start - bar.start) / span == beat { to += 1 }
+            let (low, high) = (1000i32, -1000i32)
+            for i in k..to { for h in chords[own[i]].heads { low = std.num.min(low, h.step); high = std.num.max(high, h.step) } }
+            let up = if two { (voice == 0) == first_up } else { middle - low > high - middle }
+            if to > k + 1 { beams += 1 }
+            for i in k..to { chords[own[i]].up = up; if to > k + 1 { chords[own[i]].beam = beams } }
+            k = to
+        }
+    }
+}

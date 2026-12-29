@@ -1,0 +1,118 @@
+namespace daw
+
+priv fn frozen_example() -> Session {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, 2)]
+    let c = MidiClip { track: 0, start: 960, len: BAR_TICKS, notes: [Note { start: 0, len: 960, pitch: 60, velocity: 100 }, Note { start: 960, len: 480, pitch: 64, velocity: 80 }], controls: [Control { at: 10, status: CONTROL_CHANGE, a: 1, b: 40 }] }
+    c.tidy()
+    s.midi_clips = [c]
+    s
+}
+
+test "a frozen track without marks keeps the file it had before there were any" {
+    let s = frozen_example()
+    // As it was named before version 34.
+    assert s.frozen_name(0) == "frozen-3046811713598079833.wav"
+    s.tracks[0].playing = PartPlaying { staves: 2, transpose: 2, dynamics: PLAY_CONTROLLER }
+    assert s.frozen_name(0) == "frozen-3046811713598079833.wav"
+    // What is heard of it does count.
+    s.midi_clips[0].notes[0].marks = MARK_STACCATO
+    let marked = s.frozen_name(0)
+    assert marked != "frozen-3046811713598079833.wav"
+    s.tracks[0].playing.staves = 3
+    assert s.frozen_name(0) == marked
+    s.tracks[0].playing.dynamics = PLAY_VELOCITY
+    assert s.frozen_name(0) != marked
+}
+
+priv fn one_part(move notes: Vec<Note>) -> Session {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, 2)]
+    let c = MidiClip { track: 0, start: 0, len: 2 * BAR_TICKS, notes }
+    c.tidy()
+    s.midi_clips = [c]
+    s
+}
+
+priv fn curve(s: Session) -> Vec<(u64, u32)> { [(e.c.at, e.c.b) for e in s.track_changes(0, s.midi_clips) if e.c.a == CC_EXPRESSION && e.c.status == CONTROL_CHANGE] }
+
+test "a held note swells by expression, and short ones by their velocities" {
+    let s = one_part([Note { start: 0, len: BAR_TICKS, pitch: 60, velocity: 100 }])
+    s.midi_clips[0].dynamics = [DynamicMark { at: 0, level: 2, swells: true }, DynamicMark { at: BAR_TICKS, level: 5 }]
+    let c = curve(s)
+    assert c[0] == (0u64, 49u32) && c[c.len() - 1] == (BAR_TICKS, 96) && c.len() == 48
+    for i in 1..c.len() { assert c[i].1 == c[i - 1].1 + 1 && c[i].0 > c[i - 1].0 }
+    assert s.played(s.midi_clips[0])[0].velocity == 127
+    // Who reads the notes without the controller sees how loud they begin.
+    assert s.midi_clips[0].sounds()[0].velocity == 49
+    s.tracks[0].playing.dynamics = PLAY_VELOCITY
+    assert curve(s).is_empty() && s.played(s.midi_clips[0])[0].velocity == 49
+    // Quarters need none, unless the track always has it so, and by another controller they keep how they are struck.
+    let q = one_part([Note { start: i * PPQ, len: PPQ, pitch: 60, velocity: 100 } for i in 0..4u64])
+    q.midi_clips[0].dynamics = s.midi_clips[0].dynamics.clone()
+    assert curve(q).is_empty() && q.played(q.midi_clips[0])[0].velocity == 49
+    q.tracks[0].playing = PartPlaying { dynamics: PLAY_CONTROLLER, controller: CC_WHEEL }
+    assert q.played(q.midi_clips[0])[0].velocity == 100 && q.track_changes(0, q.midi_clips).any(|e| e.c.a == CC_WHEEL && e.c.b == 49)
+    // A curve that was drawn goes before what is written.
+    s.tracks[0].playing.dynamics = PLAY_CONTROLLER
+    s.midi_clips[0].controls = [Control { at: 0, status: CONTROL_CHANGE, a: CC_EXPRESSION, b: 77 }]
+    assert curve(s) == [(0u64, 77u32)] && s.played(s.midi_clips[0])[0].velocity == 49
+}
+
+test "a clip after one that ended softly begins at full expression" {
+    let s = one_part([Note { start: 0, len: BAR_TICKS, pitch: 60, velocity: 100 }])
+    s.midi_clips[0].dynamics = [DynamicMark { at: 0, level: 5, swells: true }, DynamicMark { at: BAR_TICKS, level: 0 }]
+    let next = MidiClip { track: 0, start: 2 * BAR_TICKS, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 60, velocity: 100 }] }
+    next.tidy()
+    s.midi_clips.push(next)
+    let c = curve(s)
+    assert c[c.len() - 1] == (2 * BAR_TICKS, 127) && c[c.len() - 2].1 == 16
+}
+
+test "keys and controllers choose the sounds, each before its notes and until the next" {
+    let s = one_part([Note { start: i * PPQ, len: PPQ, pitch: 60, velocity: 100 } for i in 0..4u64])
+    s.midi_clips[0].notes[1].marks = MARK_STACCATO
+    s.midi_clips[0].notes[2].marks = MARK_STACCATO
+    let p = PartPlaying {}
+    p.set_switch(0, .Some(SoundSwitch { sound: 0, a: 24 }))
+    p.set_switch(2, .Some(SoundSwitch { sound: 2, a: 26 }))
+    assert p.valid() && p.sounds.len() == 2
+    s.tracks[0].playing = p.clone()
+    let x = s.played(s.midi_clips[0])
+    assert [(n.start, n.end, n.pitch) for n in x if n.pitch < 30] == [(0u64, PPQ - 15, 24u32), (PPQ - 15, 3 * PPQ - 15, 26), (3 * PPQ - 15, 2 * BAR_TICKS, 24)]
+    // The key comes first of those at one tick, and a recorded staccato is not cut short again.
+    assert x[0].pitch == 24 && [n.end - n.start for n in x if n.pitch == 60] == [960, 960, 960, 960]
+    p.set_switch(2, .Some(SoundSwitch { sound: 2, control: true, a: 32, b: 40 }))
+    p.set_switch(0, .Some(SoundSwitch { sound: 0, control: true, a: 32, b: 1 }))
+    s.tracks[0].playing = p.clone()
+    assert [(e.c.at, e.c.b) for e in s.track_changes(0, s.midi_clips)] == [(0u64, 1u32), (PPQ - 15, 40), (3 * PPQ - 15, 1)]
+    p.set_switch(0, .None)
+    assert p.sounds.len() == 1
+    p.sounds.push(p.sounds[0])
+    assert !p.valid() && !(PartPlaying { sounds: [SoundSwitch { sound: 1, a: 128 }] }).valid() && !(PartPlaying { controller: 120 }).valid()
+}
+
+test "plucked notes are short and a tremolo is struck again and again, as long as the note is" {
+    let s = one_part([Note { start: 0, len: BAR_TICKS, pitch: 60, velocity: 100, marks: MARK_PIZZICATO }, Note { start: BAR_TICKS, len: 500, pitch: 62, velocity: 100, marks: MARK_TREMOLO }])
+    let x = s.midi_clips[0].sounds()
+    assert x[0].end == PPQ / 2 && x.len() == 5 && x[4].end == BAR_TICKS + 500
+    for i in 2..5u64 { assert x[i].start == x[i - 1].end }
+}
+
+test "how a track plays is saved, and only then is the project of the new version" {
+    let s = one_part([])
+    assert project_of(s).version < NOTATION_VERSION
+    s.tracks[0].playing = PartPlaying { dynamics: PLAY_CONTROLLER, controller: 1, sounds: [SoundSwitch { sound: 3, a: 25 }], staves: 3, transpose: 2 }
+    let p = project_of(s)
+    assert p.version == NOTATION_VERSION
+    let back = session_of(read_project(write_project(p))?)
+    assert back.tracks[0].playing == s.tracks[0].playing
+}
+
+test "writing out MIDI effects keeps dynamics once and not twice" {
+    let s = one_part([Note { start: 0, len: PPQ, pitch: 60, velocity: 100 }])
+    s.midi_clips[0].dynamics = [DynamicMark { at: 0, level: 2 }]
+    s.tracks[0].note_fx.chord.on = true
+    assert s.write_note_fx(0, 0).is_some()
+    assert s.midi_clips[0].dynamics.is_empty() && s.played(s.midi_clips[0]).all(|n| n.velocity <= 49)
+}

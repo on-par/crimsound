@@ -1,0 +1,147 @@
+namespace daw
+
+/// Two tracks: one in the treble with marks in two clips, one for B flat, and a kit.
+priv fn band() -> Session {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, 2), new_track(.Midi, 2, 2), new_track(.Midi, 3, 2)]
+    s.tracks[0].name = "Flute & Co"
+    s.tracks[1].name = "Trumpet"
+    s.tracks[1].playing.transpose = 2
+    s.tracks[2].synth.kit = 1
+    let a = MidiClip { track: 0, start: 0, len: BAR_TICKS, dynamics: [DynamicMark { at: 0, level: 2, swells: true }, DynamicMark { at: 3 * PPQ, level: 5 }] }
+    for i in 0..4u64 { a.notes.push(Note { start: i * PPQ, len: PPQ, pitch: 72 + i.to_u32() * 2, velocity: 100, selected: true, marks: if i < 2 { MARK_SLUR } else if i == 2 { MARK_SLUR_END } else { MARK_STACCATO | MARK_ACCENT } }) }
+    a.tidy()
+    // Struck in the last bar and held into the one after it.
+    let b = MidiClip { track: 0, start: 4 * BAR_TICKS, len: 2 * BAR_TICKS, notes: [Note { start: 2 * PPQ, len: 4 * PPQ, pitch: 76, velocity: 100, marks: MARK_TREMOLO }] }
+    b.tidy()
+    let t = MidiClip { track: 1, start: 0, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ / 2, pitch: 70, velocity: 100 }, Note { start: PPQ / 2, len: PPQ / 2, pitch: 72, velocity: 100 }, Note { start: PPQ, len: PPQ * 3, pitch: 74, velocity: 100, marks: MARK_PIZZICATO }] }
+    t.tidy()
+    let k = MidiClip { track: 2, start: 0, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 36, velocity: 100 }] }
+    k.tidy()
+    s.midi_clips = [b, a, t, k]
+    s
+}
+
+priv fn occurs(text: str, part: str) -> u64 { let n: u64 = 0; for _ in text.split(part) { n += 1 }; n - 1 }
+
+test "a sheet has the whole song of each track, transposed for its player, and no kit" {
+    let s = band()
+    assert sheet_tracks(s) == [0, 1]
+    let sheet = sheet_of(s, sheet_tracks(s), true, "Song", "Me")
+    assert sheet.bars.len() == 6 && sheet.parts.len() == 2
+    assert sheet.parts[0].clip.notes.len() == 5 && sheet.parts[0].clip.notes[4].start == 4 * BAR_TICKS + 2 * PPQ && !sheet.parts[0].clip.notes.any(|n| n.selected)
+    assert sheet.parts[0].staves == .Treble && sheet.parts[1].sharps == 2 && sheet.parts[1].clip.notes[0].pitch == 72
+    assert sheet_of(s, [1], false, "", "").parts[0].clip.notes[0].pitch == 70
+    // An octave is written in every score.
+    s.tracks[1].playing.transpose = 12
+    assert sheet_of(s, [1], false, "", "").parts[0].clip.notes[0].pitch == 82
+    s.midi_clips[1].mute = true
+    s.midi_clips[0].mute = true
+    assert sheet_tracks(s) == [1]
+}
+
+test "written keys follow the circle of fifths" {
+    assert sharps_written(0, 2) == 2 && sharps_written(0, 3) == -3 && sharps_written(0, 7) == 1 && sharps_written(0, 9) == 3 && sharps_written(-1, 2) == 1 && sharps_written(3, 0) == 3 && sharps_written(-3, 12) == -3 && sharps_written(-5, 0) == -5
+}
+
+test "tempos, places and changes of the bar are over the bars where they are" {
+    let s = band()
+    s.bpm = 90.0
+    s.tempos = [TempoMark { at: BAR_TICKS, bpm: 90.0 }, TempoMark { at: 2 * BAR_TICKS, bpm: 60.0, ramp: true }]
+    s.sections = [Section { from: 0, to: 2, name: "Intro" }]
+    s.markers = [Marker { at: BAR_TICKS, name: "Hit" }]
+    let words = sheet_of(s, [0], true, "", "").words
+    assert words.any(|w| w.0 == 0 && w.1 == .Tempo { bpm: 90.0 }) && words.any(|w| w.0 == 0 && w.1 == .Place { name: "Intro" }) && words.any(|w| w.0 == BAR_TICKS && w.1 == .Place { name: "Hit" })
+    assert words.any(|w| w.0 == BAR_TICKS && w.1 == .Moves { text: "rit." }) && words.any(|w| w.0 == 2 * BAR_TICKS && w.1 == .Tempo { bpm: 60.0 })
+}
+
+/// All that is drawn is on the page.
+priv fn on_paper(pages: Vec<Vec<Ink>>, paper: Paper) -> bool {
+    !pages.any(|p| p.any(|i| i.x < 0.0 || i.x > paper.w || i.y < 0.0 || i.y > paper.h || (i.kind != .Words && (i.x1 < 0.0 || i.x1 > paper.w || i.y1 < 0.0 || i.y1 > paper.h))))
+}
+
+test "a part counts its empty bars, and a score shows them" {
+    let sheet = sheet_of(band(), [0, 1], true, "Song", "Me")
+    let part = pages_of(sheet.part(0), PAPER_A4)
+    assert part.len() == 1 && on_paper(part, PAPER_A4)
+    // Three bars without a note are one rest with its number.
+    assert part[0].any(|i| i.kind == .Words && i.text == "3" && i.face == .Bold) && part[0].any(|i| i.text == "Song") && part[0].any(|i| i.text == "Flute & Co")
+    let score = pages_of(sheet, PAPER_LETTER)
+    assert score.len() == 1 && on_paper(score, PAPER_LETTER) && !score[0].any(|i| i.kind == .Words && i.text == "3" && i.face == .Bold)
+    assert score[0].any(|i| i.text == "Trumpet") && score[0].any(|i| i.text == "pizz.")
+    assert page_text_of(score, PAPER_LETTER).starts_with("P 612.0 792.0\n")
+    assert pages_of(sheet_of(Session.new(), [], true, "", ""), PAPER_A4).is_empty()
+}
+
+test "words stand over their own bars, and eighths are under beams of four" {
+    let s = band()
+    s.sections = [Section { from: 0, to: 4, name: "A long opening" }, Section { from: 4, to: 6, name: "Chase" }]
+    // Four empty bars and then a note, under the second name.
+    s.midi_clips = [s.midi_clips[0].clone()]
+    let page = pages_of(sheet_of(s, [0], true, "", "").part(0), PAPER_A4)[0]
+    let (chase, count) = (0.0f32, 0.0f32)
+    for i in page { if i.text == "Chase" { chase = i.x }; if i.text == "4" && i.face == .Bold && i.w > 11.0 && i.side == .Center { count = std.f32.max(count, i.x) } }
+    assert count > 0.0 && chase > count
+    let c = bar_of_notes([(i * PPQ / 2, PPQ / 2, 72) for i in 0..8u64])
+    let beams = [k.beam for k in engrave(c, BarPlace { bar: 0, start: 0, signature: Signature {} }, 0, .Treble)]
+    assert beams == [1, 1, 1, 1, 2, 2, 2, 2]
+    // In three they go by the beat.
+    assert [k.beam for k in engrave(c, BarPlace { bar: 0, start: 0, signature: Signature { beats: 3 } }, 0, .Treble)] == [1, 1, 2, 2, 3, 3]
+}
+
+test "long songs and many tracks fit on their pages" {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, i + 1, 2) for i in 0..30u64]
+    s.signatures = [SignatureMark { bar: 5, beats: 3, unit: 4 }, SignatureMark { bar: 9, beats: 7, unit: 8 }]
+    for t in 0..30u64 {
+        s.tracks[t].name = "Violoncello $t"
+        let c = MidiClip { track: t, start: 0, len: 60 * BAR_TICKS }
+        for i in 0..480u64 { if (i + t) % 5 != 0 { c.notes.push(Note { start: i * PPQ / 2, len: PPQ / 2, pitch: 40 + ((i * 7 + t * 3) % 50).to_u32(), velocity: 90, marks: if i % 3 == 0 { MARK_SLUR } else { 0 } }) } }
+        c.tidy()
+        s.midi_clips.push(c)
+    }
+    let sheet = sheet_of(s, sheet_tracks(s), true, "Long", "")
+    let score = pages_of(sheet, PAPER_A4)
+    assert score.len() > 3 && on_paper(score, PAPER_A4) && !score.any(|p| p.len() < 20)
+    let part = pages_of(sheet.part(3), PAPER_LETTER)
+    assert part.len() > 1 && on_paper(part, PAPER_LETTER)
+}
+
+/// How far a measure's durations go, and where they end.
+priv fn walked(measure: str) -> (u64, u64) {
+    let (at, most) = (0i64, 0i64)
+    let kind = 0i64
+    let chord = false
+    for tag in measure.split("<") {
+        if tag.starts_with("note>") { kind = 1; chord = false }
+        if tag.starts_with("chord/>") { chord = true }
+        if tag.starts_with("forward>") { kind = 1; chord = false }
+        if tag.starts_with("backup>") { kind = -1; chord = false }
+        if tag.starts_with("duration>") && !chord {
+            let n = try { std.text.parse_u64(tag["duration>".len()..tag.len()])? } catch { _ => 1000000 }
+            at += kind * n.to_i64()
+            most = std.num.max(most, at)
+        }
+    }
+    (at.to_u64(), most.to_u64())
+}
+
+test "MusicXML has every bar whole, and all that is written" {
+    let s = band()
+    s.tracks[0].playing.staves = 1
+    s.midi_clips[1].notes.push(Note { start: 0, len: 4 * PPQ, pitch: 48, velocity: 100 })
+    s.midi_clips[1].notes.push(Note { start: 0, len: 2 * PPQ, pitch: 64, velocity: 100 })
+    s.midi_clips[1].tidy()
+    let text = musicxml(sheet_of(s, [0, 1], true, "A < B", "Me"))
+    let bars: u64 = 0
+    for part in text.split("<measure ") {
+        if !part.starts_with("number=") { continue }
+        bars += 1
+        assert walked(part) == (BAR_TICKS, BAR_TICKS)
+    }
+    assert bars == 12
+    for part in ["<work-title>A &lt; B</work-title>", "<part-name>Flute &amp; Co</part-name>", "<p/>", "<f/>", "wedge type=\"crescendo\"", "wedge type=\"stop\"", "<staccato/>", "<accent/>", "<tremolo type=\"single\">3</tremolo>", "<staves>2</staves>", "<chromatic>-2</chromatic>", "<fifths>2</fifths>", "pizz.", "<beam number=\"1\">begin</beam>", "<per-minute>120</per-minute>"] { assert text.contains(part) }
+    assert occurs(text, "<slur number=\"1\" type=\"start\"/>") == 1 && occurs(text, "<slur number=\"1\" type=\"stop\"/>") == 1
+    // The held note is two that are tied.
+    assert occurs(text, "<tie type=\"start\"/>") == occurs(text, "<tie type=\"stop\"/>") && occurs(text, "<tie type=\"start\"/>") >= 1
+}

@@ -1,0 +1,364 @@
+/// What is written at the notes of a MIDI clip, and how it is played: articulations, slurs and dynamics.
+///
+/// The notes keep the length and the velocity they were given. `performed` works out what they sound like, and everything
+/// that plays, renders or exports a clip hears that. So a mark that is taken away leaves the notes as they were.
+namespace daw
+
+/// The bits of `Note.marks`. A note with `MARK_SLUR` goes on to the next one under the same slur, and one with
+/// `MARK_SLUR_END` is where a slur ends. One slur can end where the next begins.
+pub const MARK_STACCATO: u32 = 1
+pub const MARK_TENUTO: u32 = 2
+pub const MARK_ACCENT: u32 = 4
+pub const MARK_MARCATO: u32 = 8
+pub const MARK_SLUR: u32 = 16
+pub const MARK_SLUR_END: u32 = 32
+/// How the note is played rather than how long or how loud: plucked, or repeated as fast as it goes.
+pub const MARK_PIZZICATO: u32 = 64
+pub const MARK_TREMOLO: u32 = 128
+pub const MARKS_ALL: u32 = 255
+priv const SLURRED: u32 = MARK_SLUR | MARK_SLUR_END
+
+/// From tick `at` of the content on it is played this loud, from 0 for ppp to 7 for fff. One that `swells` is the
+/// beginning of a hairpin, which gets louder or softer on the way to the next.
+@derive(Copy, Eq, std.Json)
+pub struct DynamicMark { at: u64, level: u32, swells: bool = false }
+
+pub const DYNAMIC_LEVELS: u32 = 8
+pub const MAX_DYNAMICS: u64 = 4096
+priv const MF: u32 = 4
+
+/// The velocity of a note that is as loud as its level. One that was struck harder or softer keeps the difference.
+priv const EVEN_VELOCITY: f64 = 100.0
+/// How far a slurred note reaches into the next, by which instruments know to join them.
+priv const SLUR_OVERLAP: u64 = PPQ / 16
+/// How long a plucked note is heard, and how long each stroke of a tremolo is.
+priv const PLUCKED: u64 = PPQ / 2
+priv const STROKE: u64 = PPQ / 8
+/// The longest rest that a slur plays through.
+priv const SLUR_GAP: u64 = PPQ / 2
+/// Notes that begin so near each other are a chord.
+priv const CHORD_SPREAD: u64 = PPQ / 16
+
+pub fn dynamic_name(level: u32) -> str {
+    match level { 0 => "ppp", 1 => "pp", 2 => "p", 3 => "mp", 4 => "mf", 5 => "f", 6 => "ff", _ => "fff" }
+}
+
+pub fn dynamic_velocity(level: u32) -> f64 {
+    match level { 0 => 16.0, 1 => 33.0, 2 => 49.0, 3 => 64.0, 4 => 80.0, 5 => 96.0, 6 => 112.0, _ => 127.0 }
+}
+
+pub fn dynamics_valid(marks: Vec<DynamicMark>) -> bool {
+    if marks.len() > MAX_DYNAMICS { return false }
+    for i in 0..marks.len() {
+        if marks[i].level >= DYNAMIC_LEVELS || marks[i].at > MAX_BARS * BAR_TICKS || (i > 0 && marks[i].at <= marks[i - 1].at) { return false }
+    }
+    true
+}
+
+/// The mark that counts at a tick of the content, or nothing before the first.
+pub fn MidiClip.dynamic_mark(c: MidiClip, at: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..c.dynamics.len() { if c.dynamics[i].at <= at { found = .Some(i) } }
+    found
+}
+
+/// How loud a note of `EVEN_VELOCITY` is after mark `i`.
+pub fn loud_after(marks: Vec<DynamicMark>, i: u64, at: u64) -> f64 {
+    let from = dynamic_velocity(marks[i].level)
+    if !marks[i].swells || i + 1 >= marks.len() { return from }
+    let along = (at - marks[i].at).to_f64() / (marks[i + 1].at - marks[i].at).to_f64()
+    std.f64.lerp(from, dynamic_velocity(marks[i + 1].level), std.f64.clamp(along, 0.0, 1.0))
+}
+
+priv fn MidiClip.has_notation(c: MidiClip) -> bool {
+    if !c.dynamics.is_empty() { return true }
+    for n in c.notes { if n.marks != 0 { return true } }
+    false
+}
+
+/// Whether anything is written at its notes, in any take.
+pub fn MidiClip.is_marked(c: MidiClip) -> bool {
+    if c.has_notation() { return true }
+    for t in c.takes { if !t.dynamics.is_empty() || t.notes.any(|n| n.marks != 0) { return true } }
+    false
+}
+
+/// One onset under a slur: its notes, by their places.
+priv struct Onset { at: u64, notes: Vec<u64>, goes_on: bool, ends: bool }
+
+/// The onsets of the notes under slurs, in order.
+priv fn MidiClip.slurred_onsets(c: MidiClip) -> Vec<Onset> {
+    let out: Vec<Onset> = []
+    for i in 0..c.notes.len() {
+        let n = c.notes[i]
+        if n.mute || n.marks & SLURRED == 0 { continue }
+        let last = out.len()
+        if last == 0 || n.start > out[last - 1].at + CHORD_SPREAD { out.push(Onset { at: n.start, notes: [], goes_on: false, ends: false }); last += 1 }
+        out[last - 1].notes.push(i)
+        out[last - 1].goes_on = out[last - 1].goes_on || n.marks & MARK_SLUR != 0
+        out[last - 1].ends = out[last - 1].ends || n.marks & MARK_SLUR_END != 0
+    }
+    out
+}
+
+/// Every slur, as the highest of the notes it begins with and the highest of those it ends with.
+pub fn MidiClip.slurs(c: MidiClip) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let began: Option<u64> = .None
+    let before: Option<u64> = .None
+    for o in c.slurred_onsets() {
+        let here = o.notes[0]
+        for i in o.notes { if c.notes[i].pitch > c.notes[here].pitch { here = i } }
+        if began is .Some(from) { if o.ends || !o.goes_on { out.push((from, here)); began = .None } }
+        if o.goes_on && began.is_none() { began = .Some(here) }
+        before = .Some(here)
+    }
+    // One whose last note is gone ends with the last there is.
+    if began is .Some(from) && before is .Some(to) { if to != from { out.push((from, to)) } }
+    out
+}
+
+/// The notes as they sound: how long and how hard they are played with all that is written at them. `p` says what of it the
+/// instrument does by itself.
+pub fn MidiClip.performed(c: MidiClip, p: PartPlaying) -> Vec<Note> {
+    let out = c.notes.clone()
+    if !c.has_notation() { return out }
+    let k: u64 = 0
+    // What a controller does is not done by the velocities as well.
+    let moved = c.dynamics_control(p)
+    for n in mut out {
+        while k + 1 < c.dynamics.len() && c.dynamics[k + 1].at <= n.start { k += 1 }
+        let force = n.velocity.to_f64()
+        if moved is .Some(number) { if number == CC_EXPRESSION { force *= 127.0 / EVEN_VELOCITY } }
+        else if k < c.dynamics.len() && c.dynamics[k].at <= n.start { force *= loud_after(c.dynamics, k, n.start) / EVEN_VELOCITY }
+        // A sound of its own is as short and as hard as it was recorded.
+        if p.has_own(n.marks) { n.velocity = std.f64.round(std.f64.clamp(force, 1.0, 127.0)).to_u32(); continue }
+        let len = n.len
+        if n.marks & MARK_PIZZICATO != 0 { len = std.num.min(len, PLUCKED) }
+        if n.marks & MARK_MARCATO != 0 { force *= 1.35; len = len * 3 / 4 } else if n.marks & MARK_ACCENT != 0 { force *= 1.2 }
+        if n.marks & MARK_TENUTO != 0 { force *= 1.05 }
+        // Under a slur or with a line the dots only part the notes a little.
+        if n.marks & MARK_STACCATO != 0 { len = std.num.min(len, if n.marks & (MARK_TENUTO | SLURRED) != 0 { n.len * 3 / 4 } else { n.len / 2 }) }
+        n.len = std.num.max(len, std.num.min(n.len, MIN_TICKS))
+        n.velocity = std.f64.round(std.f64.clamp(force, 1.0, 127.0)).to_u32()
+    }
+    let onsets = c.slurred_onsets()
+    for i in 1..onsets.len() {
+        let (from, to) = (i - 1, i)
+        if !onsets[from].goes_on { continue }
+        for a in onsets[from].notes {
+            let n = c.notes[a]
+            if n.marks & MARK_SLUR == 0 || n.marks & (MARK_STACCATO | MARK_MARCATO | MARK_PIZZICATO) != 0 || n.start + n.len + SLUR_GAP < onsets[to].at { continue }
+            // The same key has to be let go before it is struck again.
+            let again = false
+            for b in onsets[to].notes { again = again || c.notes[b].pitch == n.pitch }
+            let reach = onsets[to].at - n.start
+            out[a].len = if again { reach } else { std.num.max(out[a].len, reach + SLUR_OVERLAP) }
+        }
+    }
+    let struck: Vec<Note> = []
+    for n in out {
+        if n.marks & MARK_TREMOLO == 0 || p.has_own(n.marks) { struck.push(n); continue }
+        // The rest that is no whole stroke belongs to the last one.
+        let strokes = std.num.max(n.len / STROKE, 1)
+        for i in 0..strokes { struck.push(Note { start: n.start + i * STROKE, len: if i + 1 < strokes { STROKE } else { n.len - i * STROKE }, ..n }) }
+    }
+    struck
+}
+
+/// How far dynamics must move under a held note for it to be heard to swell, and how long it must be held.
+priv const SWELL_LEAST: f64 = 8.0
+priv const HELD_LEAST: u64 = PPQ * 2
+
+/// How loud the clip is played at a tick by its dynamics, as a velocity: `EVEN_VELOCITY` before the first.
+pub fn MidiClip.loud_at(c: MidiClip, at: u64) -> f64 { if c.dynamic_mark(at) is .Some(i) { loud_after(c.dynamics, i, at) } else { EVEN_VELOCITY } }
+
+/// Whether dynamics change while a long note is held, which no velocity can do.
+priv fn MidiClip.swells_held(c: MidiClip) -> bool {
+    for n in c.notes {
+        if n.mute || n.len < HELD_LEAST { continue }
+        let from = c.loud_at(n.start)
+        if (c.loud_at(n.start + n.len - 1) - from).abs() >= SWELL_LEAST { return true }
+        for d in c.dynamics { if d.at > n.start && d.at < n.start + n.len && (dynamic_velocity(d.level) - from).abs() >= SWELL_LEAST { return true } }
+    }
+    false
+}
+
+/// The controller that plays the clip's dynamics, or nothing if the velocities do. A curve that was drawn for it goes before.
+pub fn MidiClip.dynamics_control(c: MidiClip, p: PartPlaying) -> Option<u32> {
+    if c.dynamics.is_empty() || p.dynamics == PLAY_VELOCITY || c.controls.any(|e| e.status == CONTROL_CHANGE && e.a == p.controller) { return .None }
+    if p.dynamics == PLAY_AUTO && !c.swells_held() { return .None }
+    .Some(p.controller)
+}
+
+/// The clip's controllers and, in ticks of the content, those that play its dynamics.
+pub fn MidiClip.played_controls(c: MidiClip, p: PartPlaying) -> Vec<Control> {
+    let out = c.controls.clone()
+    let .Some(number) = c.dynamics_control(p) else { return out }
+    let channels: Vec<u32> = []
+    for n in c.notes { if !n.mute && !channels.contains(n.channel) { channels.push(n.channel) } }
+    let curve: Vec<(u64, u32)> = []
+    if c.dynamics[0].at > 0 { curve.push((0, EVEN_VELOCITY.to_u32())) }
+    for i in 0..c.dynamics.len() {
+        let d = c.dynamics[i]
+        let from = dynamic_velocity(d.level)
+        curve.push((d.at, from.to_u32()))
+        if !d.swells || i + 1 >= c.dynamics.len() { continue }
+        // One event for each value on the way, as far as the ticks between have room for them.
+        let next = c.dynamics[i + 1]
+        let far = dynamic_velocity(next.level) - from
+        let steps = std.num.min(far.abs().to_u64(), next.at - d.at)
+        for k in 1..steps { curve.push((d.at + (next.at - d.at) * k / steps, std.f64.round(from + far * k.to_f64() / steps.to_f64()).to_u32())) }
+    }
+    for channel in channels { for x in curve { out.push(Control { at: x.0, status: CONTROL_CHANGE, channel, a: number, b: x.1 }) } }
+    sort_controls(mut out)
+    out
+}
+
+/// The marks of the two halves of a note that is cut: it is struck by the first, and the second goes on under the slur.
+pub fn cut_marks(marks: u32) -> (u32, u32) {
+    (marks & ~SLURRED | if marks & SLURRED != 0 { MARK_SLUR_END } else { 0 }, marks & (MARK_SLUR | MARK_TREMOLO))
+}
+
+/// What the clip's dynamics are over all it plays, repeats included, in ticks on the timeline. Each pass begins with what
+/// counts where it enters.
+pub fn MidiClip.dynamics_heard(c: MidiClip) -> Vec<DynamicMark> {
+    let out: Vec<DynamicMark> = []
+    if c.dynamics.is_empty() { return out }
+    for (from, to, place) in c.rounds() {
+        if c.dynamic_mark(from) is .Some(i) { out.push(DynamicMark { at: place, ..c.dynamics[i] }) }
+        for d in c.dynamics { if d.at > from && d.at < to { out.push(DynamicMark { at: place + d.at - from, ..d }) } }
+        // What only led to the next mark must not lead into the next round.
+        if c.loop_len > 0 && !out.is_empty() && (c.dynamics[c.dynamics.len() - 1].at < to) { out[out.len() - 1].swells = false }
+    }
+    out
+}
+
+// Writing it
+
+/// Puts an articulation on the selected notes, or takes it off if all of them have it. Returns how many there are. An accent
+/// and a marcato take each other's place, and so do plucking and a tremolo.
+pub fn MidiClip.toggle_mark(mut c: MidiClip, mark: u32) -> u64 {
+    let count: u64 = 0
+    let all = true
+    for n in c.notes { if n.selected { count += 1; all = all && n.marks & mark != 0 } }
+    let other = match mark { MARK_ACCENT => MARK_MARCATO, MARK_MARCATO => MARK_ACCENT, MARK_PIZZICATO => MARK_TREMOLO, MARK_TREMOLO => MARK_PIZZICATO, _ => 0 }
+    for n in mut c.notes { if n.selected { n.marks = if all { n.marks & ~mark } else { n.marks & ~other | mark } } }
+    count
+}
+
+/// Puts one slur over the selected notes, or takes it away if it is just that. False if they are not at least two after
+/// each other.
+pub fn MidiClip.toggle_slur(mut c: MidiClip) -> bool {
+    let groups: Vec<Vec<u64>> = []
+    let at: u64 = 0
+    for i in 0..c.notes.len() {
+        let n = c.notes[i]
+        if !n.selected || n.mute { continue }
+        if groups.is_empty() || n.start > at + CHORD_SPREAD { groups.push([]); at = n.start }
+        groups[groups.len() - 1].push(i)
+    }
+    if groups.len() < 2 { return false }
+    let last = groups.len() - 1
+    let there = true
+    for g in 0..groups.len() {
+        for i in groups[g] {
+            let m = c.notes[i].marks
+            there = there && if g == last { m & MARK_SLUR_END != 0 } else { m & MARK_SLUR != 0 && (g == 0 || m & MARK_SLUR_END == 0) }
+        }
+    }
+    for g in 0..groups.len() {
+        for i in groups[g] {
+            let own = c.notes[i].marks & ~SLURRED
+            // At its ends it leaves alone the slur before it and the one after it.
+            let kept = c.notes[i].marks & if g == 0 { MARK_SLUR_END } else if g == last { MARK_SLUR } else { 0 }
+            c.notes[i].marks = own | kept | if there { 0 } else if g == last { MARK_SLUR_END } else { MARK_SLUR }
+        }
+    }
+    true
+}
+
+/// Deletes the selected notes. A slur that ended with one of them ends with the last note left under it.
+pub fn MidiClip.delete_selected(mut c: MidiClip) {
+    let onsets = c.slurred_onsets()
+    for o in 0..onsets.len() {
+        if !onsets[o].ends || onsets[o].notes.any(|i| !c.notes[i].selected) { continue }
+        let k = o
+        while k > 0 {
+            k -= 1
+            if !onsets[k].goes_on { break }
+            let left = [i for i in onsets[k].notes if !c.notes[i].selected]
+            for i in left { c.notes[i].marks = c.notes[i].marks & ~MARK_SLUR | MARK_SLUR_END }
+            if !left.is_empty() || onsets[k].ends { break }
+        }
+    }
+    c.notes = [n for n in c.notes if !n.selected]
+    c.tidy()
+}
+
+priv fn MidiClip.put_dynamic(mut c: MidiClip, d: DynamicMark) {
+    c.dynamics = [x for x in c.dynamics if x.at != d.at]
+    c.dynamics.push(d)
+    c.dynamics.sort_by { a, b => a.at.cmp(b.at) }
+}
+
+/// Writes a dynamic at a tick of the content, or takes it away if it is there already. False if there are too many.
+pub fn MidiClip.toggle_dynamic(mut c: MidiClip, at: u64, level: u32) -> bool {
+    let swells = false
+    for d in c.dynamics { if d.at == at { if d.level == level { c.remove_dynamic(at); return true }; swells = d.swells } }
+    if c.dynamics.len() >= MAX_DYNAMICS { return false }
+    c.put_dynamic(DynamicMark { at, level, swells })
+    true
+}
+
+/// A hairpin that led to it goes with it.
+pub fn MidiClip.remove_dynamic(mut c: MidiClip, at: u64) {
+    for i in 1..c.dynamics.len() { if c.dynamics[i].at == at { c.dynamics[i - 1].swells = false } }
+    c.dynamics = [d for d in c.dynamics if d.at != at]
+}
+
+/// Writes a hairpin from one tick of the content to a later one, or takes away the one that is there. Where no dynamic says
+/// how loud it begins, that is what counts there, or mf. It ends where a dynamic says so, or two levels on.
+pub fn MidiClip.toggle_hairpin(mut c: MidiClip, from: u64, to: u64, louder: bool) -> bool {
+    if to <= from || c.dynamics.len() + 2 > MAX_DYNAMICS { return false }
+    let level = if c.dynamic_mark(from) is .Some(i) { c.dynamics[i].level } else { MF }
+    let end: Option<u32> = .None
+    for i in 0..c.dynamics.len() {
+        let d = c.dynamics[i]
+        if d.at == to { end = .Some(d.level) }
+        if d.at == from && d.swells && i + 1 < c.dynamics.len() && c.dynamics[i + 1].at == to && (c.dynamics[i + 1].level > d.level) == louder { c.dynamics[i].swells = false; return true }
+    }
+    // Room for the hairpin to go somewhere, also from the loudest and the softest.
+    if louder { level = std.num.min(level, DYNAMIC_LEVELS - 2) } else { level = std.num.max(level, 1) }
+    let goal = if louder { std.num.min(level + 2, DYNAMIC_LEVELS - 1) } else { level - std.num.min(level, 2) }
+    if end is .Some(e) && (if louder { e > level } else { e < level }) { goal = e }
+    let after = false
+    for d in c.dynamics { if d.at == to { after = d.swells } }
+    c.dynamics = [d for d in c.dynamics if d.at < from || d.at > to]
+    c.put_dynamic(DynamicMark { at: from, level, swells: true })
+    c.put_dynamic(DynamicMark { at: to, level: goal, swells: after })
+    true
+}
+
+/// Adds to `out`, whose content begins at tick `start` of the timeline, what is written in `c` between two ticks: notes with
+/// their marks, repeats written out, and dynamics. With `as_loud` it is also played as before: dynamics count until the next,
+/// so a clip without any that comes after one with some gets an f, and notes that are struck that much harder.
+pub fn take_written(c: MidiClip, start: u64, end: u64, as_loud: bool, mut out: MidiClip) {
+    let heard = [d for d in c.dynamics_heard() if d.at < end]
+    let first = std.num.max(c.start, start)
+    let here: Option<DynamicMark> = .None
+    for d in heard { if d.at <= first { here = .Some(DynamicMark { at: first, ..d }) } }
+    let force: f64 = 1.0
+    if as_loud && here.is_none() && !out.dynamics.is_empty() { here = .Some(DynamicMark { at: first, level: 5 }); force = EVEN_VELOCITY / dynamic_velocity(5) }
+    let from_here = if heard.is_empty() { std.u64.MAX } else { heard[0].at }
+    for n in c.written() {
+        if n.start >= end || n.end <= start { continue }
+        let (from, to) = (std.num.max(n.start, start), std.num.min(n.end, end))
+        // One that began before goes on under its slur, and one that is cut off ends it.
+        let marks = if n.start < start { cut_marks(n.marks).1 } else if n.end > end { cut_marks(n.marks).0 } else { n.marks }
+        let velocity = if n.start < from_here { std.num.min(std.f64.round(n.velocity.to_f64() * force).to_u32(), 127) } else { n.velocity }
+        out.notes.push(Note { start: from - start, len: to - from, pitch: n.pitch, velocity, channel: n.channel, mute: n.mute, marks })
+    }
+    if here is .Some(d) { out.put_dynamic(DynamicMark { at: first - start, ..d }) }
+    for d in heard { if d.at > first && out.dynamics.len() < MAX_DYNAMICS { out.put_dynamic(DynamicMark { at: d.at - start, ..d }) } }
+}

@@ -1,0 +1,183 @@
+/// Sheet music as MusicXML 4.0, which Dorico, Sibelius, Finale and MuseScore read.
+namespace daw
+
+priv const LETTERS: [str; 7] = ["C", "D", "E", "F", "G", "A", "B"]
+/// How many letters a number of semitones is.
+priv const LETTERS_IN: [i32; 12] = [0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6]
+
+pub fn xml_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+pub fn musicxml(s: Sheet) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n<!DOCTYPE score-partwise PUBLIC \"-//Recordare//DTD MusicXML 4.0 Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">\n<score-partwise version=\"4.0\">\n"
+    if s.title != "" { out.push("<work><work-title>${xml_text(s.title)}</work-title></work>\n") }
+    out.push("<identification>")
+    if s.composer != "" { out.push("<creator type=\"composer\">${xml_text(s.composer)}</creator>") }
+    out.push("<encoding><software>CrimSound</software></encoding></identification>\n<part-list>\n")
+    for i in 0..s.parts.len() { out.push("<score-part id=\"P${i + 1}\"><part-name>${xml_text(s.parts[i].name)}</part-name></score-part>\n") }
+    out.push("</part-list>\n")
+    for i in 0..s.parts.len() {
+        out.push("<part id=\"P${i + 1}\">\n")
+        write_part(s, s.parts[i], i == 0, mut out)
+        out.push("</part>\n")
+    }
+    out.push("</score-partwise>\n")
+    out
+}
+
+/// Something that is written at a tick but is no note.
+priv struct Direction { at: u64, text: str }
+
+/// `leads` for the part that has the tempos and the names of places.
+priv fn write_part(s: Sheet, p: SheetPart, leads: bool, mut out: str) {
+    let e = engraved(s, p)
+    let slurs = p.clip.slurs()
+    let two = p.staves == .Grand
+    let staff = if two { "<staff>1</staff>" } else { "" }
+    let all: Vec<Direction> = []
+    if leads {
+        for (at, word) in s.words {
+            all.push(Direction { at, text: match word {
+                .Tempo { bpm } => "<direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>${tempo_text(bpm)}</per-minute></metronome></direction-type>$staff<sound tempo=\"${tempo_text(bpm)}\"/></direction>\n"
+                .Moves { text } => "<direction placement=\"above\"><direction-type><words font-style=\"italic\">$text</words></direction-type>$staff</direction>\n"
+                .Place { name } => "<direction placement=\"above\"><direction-type><rehearsal>${xml_text(name)}</rehearsal></direction-type>$staff</direction>\n"
+            } })
+        }
+    }
+    for i in 0..e.clip.dynamics.len() {
+        let d = e.clip.dynamics[i]
+        let name = dynamic_name(d.level)
+        if i > 0 {
+            let before = e.clip.dynamics[i - 1]
+            if before.swells && before.level != d.level { all.push(Direction { at: d.at, text: wedge("stop", staff) }) }
+        }
+        let loud = std.f64.round(dynamic_velocity(d.level) * 100.0 / 90.0).to_u32()
+        all.push(Direction { at: d.at, text: "<direction placement=\"below\"><direction-type><dynamics><$name/></dynamics></direction-type>$staff<sound dynamics=\"$loud\"/></direction>\n" })
+        if d.swells && i + 1 < e.clip.dynamics.len() {
+            let next = e.clip.dynamics[i + 1].level
+            if next != d.level { all.push(Direction { at: d.at, text: wedge(if next > d.level { "crescendo" } else { "diminuendo" }, staff) }) }
+        }
+    }
+    for (at, _, on) in plucking(e.clip) { all.push(Direction { at, text: "<direction placement=\"above\"><direction-type><words font-style=\"italic\">${if on { "pizz." } else { "arco" }}</words></direction-type>$staff<sound pizzicato=\"${if on { "yes" } else { "no" }}\"/></direction>\n" }) }
+    for i in 0..s.bars.len() {
+        let bar = s.bars[i]
+        out.push("<measure number=\"${bar.bar + 1}\">\n")
+        write_attributes(s, p, i, mut out)
+        // Each at its own time, and then back to the beginning.
+        let at = bar.start
+        let last = i + 1 == s.bars.len()
+        for d in all {
+            if d.at < bar.start || (d.at >= bar.end() && !(last && d.at == bar.end())) { continue }
+            move_to(mut at, d.at, mut out)
+            out.push(d.text)
+        }
+        for staff in 0..staff_count(p.staves) {
+            for voice in 0..2u64 {
+                let own = [k for k in 0..e.bars[i].len() if e.bars[i][k].staff == staff && e.bars[i][k].voice == voice]
+                if own.is_empty() { continue }
+                move_to(mut at, bar.start, mut out)
+                for k in own {
+                    move_to(mut at, e.bars[i][k].start, mut out)
+                    write_chord(p, bar, e.bars[i], k, slurs, two, mut out)
+                    at += e.bars[i][k].len
+                }
+            }
+        }
+        if last { move_to(mut at, bar.end(), mut out); out.push("<barline location=\"right\"><bar-style>light-heavy</bar-style></barline>\n") }
+        out.push("</measure>\n")
+    }
+}
+
+priv fn wedge(kind: str, staff: str) -> str { "<direction placement=\"below\"><direction-type><wedge type=\"$kind\"/></direction-type>$staff</direction>\n" }
+
+priv fn move_to(mut at: u64, to: u64, mut out: str) {
+    if to > at { out.push("<forward><duration>${to - at}</duration></forward>\n") }
+    if to < at { out.push("<backup><duration>${at - to}</duration></backup>\n") }
+    at = to
+}
+
+/// What counts from a bar on: all of it at the first, and later a new time signature.
+priv fn write_attributes(s: Sheet, p: SheetPart, i: u64, mut out: str) {
+    let x = s.bars[i].signature
+    let time = "<time><beats>${x.beats}</beats><beat-type>${x.unit}</beat-type></time>"
+    if i > 0 { if s.bars[i - 1].signature != x { out.push("<attributes>$time</attributes>\n") }; return }
+    out.push("<attributes><divisions>$PPQ</divisions><key><fifths>${p.sharps}</fifths></key>$time")
+    if p.staves == .Grand { out.push("<staves>2</staves><clef number=\"1\"><sign>G</sign><line>2</line></clef><clef number=\"2\"><sign>F</sign><line>4</line></clef>") }
+    else { let (sign, line): (str, u32) = match p.staves { .Bass => ("F", 4), .Alto => ("C", 3), _ => ("G", 2) }; out.push("<clef><sign>$sign</sign><line>$line</line></clef>") }
+    if p.transpose != 0 {
+        let sign = if p.transpose > 0 { -1 } else { 1 }
+        let by = p.transpose.abs()
+        out.push("<transpose><diatonic>${sign * LETTERS_IN[(by % 12).to_u64()]}</diatonic><chromatic>${sign * (by % 12)}</chromatic>")
+        if by >= 12 { out.push("<octave-change>${sign * (by / 12)}</octave-change>") }
+        out.push("</transpose>")
+    }
+    out.push("</attributes>\n")
+}
+
+priv fn type_name(base: u64) -> str {
+    if base >= PPQ * 4 { "whole" } else if base >= PPQ * 2 { "half" } else if base >= PPQ { "quarter" } else if base >= PPQ / 2 { "eighth" } else if base >= PPQ / 4 { "16th" } else { "32nd" }
+}
+
+priv fn write_chord(p: SheetPart, bar: BarPlace, chords: Vec<ScoreChord>, i: u64, slurs: Vec<(u64, u64)>, two: bool, mut out: str) {
+    let k = chords[i]
+    let voice = "<voice>${k.staff * 4 + k.voice + 1}</voice>"
+    let written = "<type>${type_name(k.value.base)}</type>${if k.value.dotted { "<dot/>" } else { "" }}"
+    let triple = if k.value.triple { "<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>" } else { "" }
+    let staff = if two { "<staff>${k.staff + 1}</staff>" } else { "" }
+    if k.is_rest() {
+        // The rest of a whole bar has no value of its own.
+        let whole = k.start == bar.start && k.len == bar.end() - bar.start
+        out.push("<note><rest${if whole { " measure=\"yes\"" } else { "" }}/><duration>${k.len}</duration>$voice${if whole { "" } else { written }}$triple$staff</note>\n")
+        return
+    }
+    let marks: u32 = 0
+    for h in k.heads { marks = marks | p.clip.notes[h.ix].marks }
+    for n in 0..k.heads.len() {
+        let h = k.heads[n]
+        let alter = spell(p.clip.notes[h.ix].pitch, p.sharps).alter
+        out.push("<note>${if n > 0 { "<chord/>" } else { "" }}<pitch><step>${LETTERS[(h.step % 7).to_u64()]}</step>${if alter != 0 { "<alter>$alter</alter>" } else { "" }}<octave>${h.step / 7 - 1}</octave></pitch><duration>${k.len}</duration>")
+        if !k.first { out.push("<tie type=\"stop\"/>") }
+        if k.tied { out.push("<tie type=\"start\"/>") }
+        out.push(voice)
+        out.push(written)
+        if h.sign is .Some(sign) { out.push("<accidental>${match sign { 2 => "double-sharp", 1 => "sharp", 0 => "natural", -1 => "flat", _ => "flat-flat" }}</accidental>") }
+        out.push(triple)
+        if k.value.base < PPQ * 4 { out.push("<stem>${if k.up { "up" } else { "down" }}</stem>") }
+        out.push(staff)
+        if n == 0 { write_beams(chords, i, mut out) }
+        let hung = ""
+        if !k.first { hung.push("<tied type=\"stop\"/>") }
+        if k.tied { hung.push("<tied type=\"start\"/>") }
+        if k.first {
+            for x in 0..slurs.len() {
+                if slurs[x].1 == h.ix { hung.push("<slur number=\"${x % 6 + 1}\" type=\"stop\"/>") }
+                if slurs[x].0 == h.ix { hung.push("<slur number=\"${x % 6 + 1}\" type=\"start\"/>") }
+            }
+        }
+        if n == 0 && marks & MARK_TREMOLO != 0 { hung.push("<ornaments><tremolo type=\"single\">3</tremolo></ornaments>") }
+        if n == 0 && k.first {
+            let own = ""
+            if marks & MARK_ACCENT != 0 { own.push("<accent/>") }
+            if marks & MARK_MARCATO != 0 { own.push("<strong-accent type=\"up\"/>") }
+            if marks & MARK_STACCATO != 0 { own.push("<staccato/>") }
+            if marks & MARK_TENUTO != 0 { own.push("<tenuto/>") }
+            if own != "" { hung.push("<articulations>$own</articulations>") }
+        }
+        if hung != "" { out.push("<notations>$hung</notations>") }
+        out.push("</note>\n")
+    }
+}
+
+/// One line for every beam that begins, goes on or ends at a chord.
+priv fn write_beams(chords: Vec<ScoreChord>, i: u64, mut out: str) {
+    let k = chords[i]
+    if k.beam == 0 { return }
+    let group = [n for n in 0..chords.len() if chords[n].beam == k.beam && chords[n].staff == k.staff]
+    let g: u64 = 0
+    while group[g] != i { g += 1 }
+    let before = if g > 0 { chords[group[g - 1]].value.flags() } else { 0 }
+    let after = if g + 1 < group.len() { chords[group[g + 1]].value.flags() } else { 0 }
+    for b in 0..k.value.flags() {
+        let kind = if b < before && b < after { "continue" } else if b < before { "end" } else if b < after { "begin" } else if g > 0 { "backward hook" } else { "forward hook" }
+        out.push("<beam number=\"${b + 1}\">$kind</beam>")
+    }
+}

@@ -1,124 +1,133 @@
 namespace daw
 
-priv const SONG_ANSWER: str = r#"{"parts":[{"track":"Keys","bars":2,"lyrics":"[Verse]\nLet it glow +","notes":"C4 0.25 0.5; D4 0.75 0.5; E4 1.5 1; D4 2.5 0.5"}]}"#
+priv const SONG_ANSWER: str = r#"{"parts":[{"track":"Voice","section":"Verse","bars":2,"lyrics":"[Verse]\nLet it glow +","notes":"C4 0.25 0.5; D4 0.75 0.5; E4 1.5 1; D4 2.5 0.5"},{"track":"Voice","section":"Chorus","bars":1,"lyrics":"[Chorus]\nShine on","notes":"G4 0 1; E4 1 2"}]}"#
 
-test "song plans use a fresh track and save words and timing in one undo step" {
+/// Four bars each: an intro, a verse, a break and a chorus.
+priv fn sectioned() -> State {
     let s = State.new()
-    s.compose.writing_song = true
-    forget_history(mut s)
-    assert prepare_song(mut s) && song_current(s)
+    s.session.sections = [Section { name: "Intro", from: 0, to: 4 }, Section { name: "Verse", from: 4, to: 8 }, Section { name: "Break", from: 8, to: 12 }, Section { name: "Chorus", from: 12, to: 16 }]
+    s
+}
+
+priv fn sung_state() -> State fails { BadPlan } {
+    let s = sectioned()
+    s.compose.writing_vocals = true
     let plan = checked_reply(s, SONG_ANSWER)?
-    assert plan.parts[0].track == "Vocal 1"
     let _ = plan_session(mut s.session, plan, 0)
-    commit(mut s)
-    assert !song_current(s) && s.history.undo.len() == 1
-    let project = read_project(project_text(s))?
-    assert project.version == LYRICS_VERSION
-    let c = session_of(project).midi_clips[0]
-    assert c.lyrics == "[Verse]\nLet it glow +" && c.notes[2].start == PPQ * 3 / 2
-    assert song_phrase(s, c, 2, 4) == "6000 30000 64\n30000 42000 62\n"
-    s.arrange.selected = .Some(.Midi { ix: 0 })
-    assert prepare_song(mut s) && song_context(s).contains("Let it glow")
-    let revised = checked_reply(s, SONG_ANSWER.replace("glow", "shine"))?
+    s
+}
+
+test "a vocal is written into the sections that it names, and nowhere else" {
+    let s = sung_state()?
+    let all = [(s.session.bar_of(c.start), s.session.bar_after(c.end())) for c in s.session.midi_clips]
+    assert all == [(4u64, 8u64), (12u64, 16u64)]
+    let t = s.vocal_track() ?? 99
+    assert s.session.tracks[t].name == "Vocal" && worded_clips(s.session, t).len() == 2
+    assert vocal_context(s).contains("Let it glow") && vocal_context(s).contains("Intro (bars 1-4, 4 bars, usually not sung)")
+    // Changing one section leaves the other.
+    let revised = checked_reply(s, r#"{"parts":[{"track":"x","section":"Chorus","bars":1,"lyrics":"[Chorus]\nBurn on","notes":"G4 0 1; E4 1 2"}]}"#)?
     let _ = plan_session(mut s.session, revised, 0)
-    assert s.session.midi_clips.len() == 1 && s.session.midi_clips[0].lyrics.contains("shine")
+    assert s.session.tracks.len() == t + 1 && s.session.midi_clips.len() == 2
+    let words = std.text.join([s.session.midi_clips[i].lyrics.clone() for i in worded_clips(s.session, t)], "\n")
+    assert words.contains("glow") && words.contains("Burn") && !words.contains("Shine")
+    let project = read_project(project_text(s))?
+    assert session_of(project).midi_clips.len() == 2
 }
 
-test "render window accounts for tempo changes and leaves long songs intact" {
-    let s = State.new()
-    let c = MidiClip { track: 2, start: 0, len: 64 * PPQ, notes: [
-        Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }
-        Note { start: 58 * PPQ, len: PPQ, pitch: 62, velocity: 90 }
-    ] }
-    assert !song_phrase(s, c, 0, 2).is_empty()
-    s.session.tempos = [TempoMark { at: BAR_TICKS, bpm: 60.0 }]
-    assert song_phrase(s, c, 0, 2).is_empty()
-    assert song_phrase(s, c, 1, 2) == "12000 60000 62\n"
+test "the voice never begins at the playhead" {
+    let s = sectioned()
+    s.engine.position = s.frames_of(s.session.bar_tick(30))
+    assert vocal_bar(s) == 0
+    let sheet = vocal_sheet(mut s)?
+    assert sheet.from == 5 && s.compose.bar == 4 && sheet.lyrics == "[Verse]\n\n\n[Chorus]\n"
+    assert [p.name.clone() for p in sheet.places] == ["Verse", "Break", "Chorus"] && sheet.places[2].start == 8 * BAR_TICKS
+    s.session.loop_on = true
+    s.session.loop_from = 2
+    assert vocal_bar(s) == 2
 }
 
-test "vocal batches split at rests without separating held vowels" {
-    let s = State.new()
-    let c = MidiClip { track: 2, start: 0, len: 64 * PPQ, lyrics: "let go +", notes: [
-        Note { start: PPQ, len: PPQ, pitch: 60, velocity: 90 }
-        Note { start: 59 * PPQ, len: PPQ, pitch: 62, velocity: 90 }
-        Note { start: 60 * PPQ, len: PPQ, pitch: 64, velocity: 90 }
-    ] }
-    let batch = vocal_phrases(s, c, 0, 3)
-    assert batch.len() == 2 && batch[0].words == "let" && batch[1].words == "go +"
-    assert batch[1].frame == 1410000
-    assert batch[1].sings == 1416000
-    assert vocal_phrases(s, c, 2, 3).is_empty()
+test "the editor opens all that is sung, and a clip whose notes have changed gets syllables for them" {
+    let s = sung_state()?
+    let sheet = vocal_sheet(mut s)?
+    assert sheet.notes.len() == 6 && sheet.lyrics.contains("[Verse]\nLet it glow +") && sheet.lyrics.contains("[Chorus]\nShine on")
+    assert sheet.notes[4].start == 8 * BAR_TICKS && song_current(s)
+    let t = s.vocal_track() ?? 0
+    let last = worded_clips(s.session, t)[1]
+    s.session.midi_clips[last].notes.push(Note { start: 3 * PPQ, len: PPQ, pitch: 60, velocity: 90 })
+    s.session.midi_clips[last].lyrics = "Shine on"
+    let again = vocal_sheet(mut s)?
+    assert again.notes.len() == 7 && syllables(again.lyrics).len() == 7 && again.lyrics.ends_with("[Chorus]\nShine on la")
 }
 
-test "vocal batches do not cut a word in two, and tell which syllables are one" {
+test "a melody without words gets some, but a bass line is not taken for one" {
     let s = State.new()
-    let c = MidiClip { track: 2, start: 0, len: 64 * PPQ, lyrics: "let mem-o-ries", notes: [
-        Note { start: PPQ, len: PPQ, pitch: 60, velocity: 90 }
-        Note { start: 57 * PPQ, len: PPQ, pitch: 62, velocity: 90 }
-        Note { start: 58 * PPQ, len: PPQ, pitch: 64, velocity: 90 }
-        Note { start: 62 * PPQ, len: PPQ, pitch: 64, velocity: 90 }
-    ] }
-    let batch = vocal_phrases(s, c, 0, 4)
-    assert batch.len() == 2 && batch[0].words == "let" && batch[1].words == "mem- o- ries"
-}
-
-test "a draft for a track of its own opens with a melody, and one for a clip keeps the clip's" {
-    let s = State.new()
-    let sheet = draft_sheet(s, "[Verse]\nStay a-while with me")
-    assert sheet.draft == "" && sheet.lyrics.contains("a-while") && sheet.notes.len() == 5
-    assert sheet.notes[0].pitch != sheet.notes[2].pitch && sheet.notes[4].len > sheet.notes[1].len
-    s.session.midi_clips.push(MidiClip { track: 0, start: 0, len: BAR_TICKS, lyrics: "stay", notes: [Note { start: 0, len: PPQ, pitch: 40, velocity: 90 }] })
-    s.compose.song_target = .Some(0)
-    let over = draft_sheet(s, "leave")
-    assert over.draft == "leave" && over.lyrics == "stay" && over.notes.len() == 1
-}
-
-test "words for a described song wait as a draft and change nothing" {
-    let s = State.new()
-    s.compose.lyrics = true
-    s.compose.writing_lyrics = true
-    let p = provider_named("claude-code")
-    s.compose.accounts.sign_in = .Yes
-    assert s.ask_call(p, "x", "") is .Run { args, .. } && args.contains(LYRIC_RULES)
-    s.compose.draft = "[Verse]\nStay a-while"
-    assert lyric_context(s).contains("Stay a-while")
-    forget_conversation(mut s)
-    assert s.compose.draft == "" && lyric_context(s) == ""
-}
-
-test "a draft replaces a clip's words but never lands on a clip without any" {
-    let s = State.new()
-    let c = MidiClip { track: 0, start: 0, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 40, velocity: 90 }] }
-    s.session.midi_clips.push(c)
+    s.session.midi_clips.push(MidiClip { track: 2, start: BAR_TICKS, len: BAR_TICKS, notes: [Note { start: 0, len: PPQ, pitch: 64, velocity: 90 }] })
     s.arrange.selected = .Some(.Midi { ix: 0 })
-    assert prepare_draft(mut s) && s.compose.song_target.is_none()
-    s.session.midi_clips[0].lyrics = "stay"
-    assert prepare_draft(mut s) && s.compose.song_target == .Some(0)
-    assert lyric_context(s).contains("selected clip")
+    let sheet = vocal_sheet(mut s)?
+    assert sheet.lyrics == "la" && sheet.notes.len() == 1 && s.compose.sheet_track == .Some(2)
+    s.session.midi_clips[0].notes[0].pitch = 36
+    assert vocal_sheet(mut s)?.notes.is_empty() && s.compose.sheet_track.is_none()
 }
 
-test "written lyrics are one step of undo once applied, and none before" {
-    let s = State.new()
-    s.compose.writing_lyrics = true
-    // With a dialog open the editor waits, and the draft with it.
-    s.show_settings = true
+test "saved lyrics go back into their sections in one step, and what the sheet does not show stays" {
+    let s = sung_state()?
+    let t = s.vocal_track() ?? 0
+    let first = worded_clips(s.session, t)[0]
+    s.session.midi_clips[first].name = "Take me"
     forget_history(mut s)
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let sheet = vocal_sheet(mut s)?
+        sheet.lyrics = sheet.lyrics.replace("glow", "snow")
+        sheet.notes[0].pitch = 62
+        update(mut s, .Compose(.SaveLyrics { sheet }))
+    }
+    commit(mut s)
+    assert s.history.undo.len() == 1 && !song_current(s)
+    let all = worded_clips(s.session, t)
+    assert all.len() == 2 && s.session.midi_clips[all[0]].name == "Take me" && s.session.midi_clips[all[0]].notes[0].pitch == 62
+    assert s.session.midi_clips[all[0]].start == s.session.bar_tick(4) && s.session.midi_clips[all[1]].start == s.session.bar_tick(12)
+    assert s.session.midi_clips[all[0]].lyrics.contains("snow") && s.session.midi_clips[all[1]].lyrics == "[Chorus]\nShine on"
+}
+
+test "a new vocal gets a track of its own, and too few notes change nothing" {
+    let s = sectioned()
     let tracks = s.session.tracks.len()
     provide { std.sys.Host, Audio, Bench } {
         assert Bench.prepare(engine_sizes()) == 0
-        open_exchange(mut s, .Bar, "", "a slow country song")
-        s.compose.asked = "a slow country song"
-        finish_lyrics(mut s, Lyrics { title: "Porch Light", say: "Slow.", lyrics: "Stay a-while" }, "a slow country song", "{}")
-        assert !s.asks() && !s.compose.editing_sheet && s.compose.draft == "Stay a-while"
-        assert s.compose.reply == "Porch Light: Slow." && s.compose.turns.len() == 1
-        assert s.history.undo.is_empty() && s.session.midi_clips.is_empty()
-        // What Apply in the editor sends.
-        assert prepare_draft(mut s)
-        s.compose.editing_draft = true
-        let notes = [NoteFile { start: k * PPQ, len: PPQ / 2, pitch: 60, velocity: 90 } for k in 0..3]
-        update(mut s, .Compose(.SaveLyrics { sheet: LyricSheet { lyrics: "Stay a-while", notes } }))
+        let sheet = vocal_sheet(mut s)?
+        sheet.lyrics = "[Verse]\nStay a-while"
+        sheet.notes = [NoteFile { start: k * PPQ, len: PPQ / 2, pitch: 60, velocity: 90 } for k in 0..2]
+        save_lyrics(mut s, sheet.clone())
+        assert s.session.tracks.len() == tracks && s.session.midi_clips.is_empty()
+        sheet.notes.push(NoteFile { start: 2 * PPQ, len: PPQ, pitch: 62, velocity: 90 })
+        save_lyrics(mut s, sheet)
     }
-    commit(mut s)
-    assert s.compose.draft == "" && s.history.undo.len() == 1
-    assert s.session.tracks.len() == tracks + 1 && s.session.midi_clips[0].lyrics == "Stay a-while"
+    assert s.session.tracks.len() == tracks + 1 && s.session.tracks[tracks].name == "Vocal"
+    assert s.session.midi_clips.len() == 1 && s.session.midi_clips[0].start == s.session.bar_tick(4) && s.session.midi_clips[0].len == 4 * BAR_TICKS
+}
+
+test "asking for something to be sung writes a vocal, whatever the bar is set to" {
+    let s = State.new()
+    let p = provider_named("claude-code")
+    s.compose.accounts.sign_in = .Yes
+    assert asks_vocals("write lyrics about the rain") && asks_vocals("Sing about the sea") && asks_vocals("add vocals")
+    assert !asks_vocals("add reverb to the vocals") && !asks_vocals("write a bass line") && !asks_vocals("add a vocal bus")
+    s.compose.writing_vocals = true
+    assert s.ask_call(p, "x", "") is .Run { args, .. } && args.contains(VOCAL_RULES)
+}
+
+test "the menu's command does what suits the selection" {
+    let s = sung_state()?
+    assert s.vocal_message() is .Compose(.Sing { picked: false })
+    s.arrange.selected = .Some(.Midi { ix: 0 })
+    assert s.vocal_message() is .Compose(.Sing { picked: true })
+    s.session.midi_clips[0].lyrics = ""
+    assert s.vocal_message() is .Compose(.Lyrics { picked: true })
+    assert State.new().vocal_message() is .Tracks(.Vocal)
+}
+
+test "an octave is chosen by the middle of the whole vocal" {
+    let s = sung_state()?
+    assert vocal_middle(s.session, s.vocal_track() ?? 0) == 64
 }

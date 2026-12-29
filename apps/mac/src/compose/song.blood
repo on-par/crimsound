@@ -1,10 +1,16 @@
+/// The song's words and who sings them: the editor for lyrics and melody, what a request for them sees and may do, and
+/// the local singer. All of it is about one voice, on one track, that sings in the sections it has words for.
 namespace daw
 
+/// A section as the editor shows it, in ticks from where the sheet begins.
+@derive(std.Json)
+pub struct LyricPlace { name: str, start: u64, len: u64 }
+
+/// What the editor opens with, and what comes back from it. Notes are in ticks from the start of bar `from`, counted from 1.
+/// `first` and `stop` say which syllables are to be sung, if any.
 @derive(std.Json)
 pub struct LyricSheet {
     lyrics: str = ""
-    /// Words to put in place of `lyrics`, on the notes that are there.
-    draft: str = ""
     notes: Vec<NoteFile> = []
     first: u64 = 0
     stop: u64 = 0
@@ -12,54 +18,57 @@ pub struct LyricSheet {
     /// Beats in quarter notes, and how many quarters of one a beat and a bar have, for the grid.
     beat: u64 = 4
     bar: u64 = 16
+    from: u64 = 1
+    places: Vec<LyricPlace> = []
 }
 
-/// Freeze the destination while the editor or the provider has the score.
-pub fn prepare_song(mut s: State) -> bool {
+/// Where the voice begins if nothing says so: at the loop, or else with the song. Never at the playhead, which is wherever
+/// one has stopped listening.
+pub fn vocal_bar(s: State) -> u64 {
+    if s.session.loop_on { return s.session.loop_from }
+    let first: Option<u64> = .None
+    for c in s.session.midi_clips { first = .Some(std.num.min(first ?? c.start, c.start)) }
+    for c in s.session.clips { let at = s.ticks_at(c.start); first = .Some(std.num.min(first ?? at, at)) }
+    s.session.bar_of(first ?? 0)
+}
+
+/// Notes what the song is now, so that nothing is written into another one.
+priv fn hold_song(mut s: State) {
     s.compose.song_base = s.history.now_id
     s.compose.song_dir = s.project.dir.clone()
-    s.compose.song_target = .None
-    if s.arrange.selected is .Some(.Midi { ix }) {
-        let c = s.session.midi_clips[ix]
-        if c.loop_len != 0 || c.offset != 0 || !c.takes.is_empty() || c.notes.len() > 1024 || !c.controls.is_empty() { return false }
-        let end: u64 = 0
-        for n in c.notes {
-            if n.mute || n.start < end || n.start + n.len > c.len { return false }
-            end = n.start + n.len
-        }
-        s.compose.song_target = .Some(ix)
-    } else if s.session.tracks.len() >= MAX_TRACKS { return false }
-    true
 }
 
-pub fn song_current(s: State) -> bool {
-    if s.compose.song_target is .Some(i) { if i >= s.session.midi_clips.len() { return false } }
-    s.compose.song_base == s.history.now_id && s.compose.song_dir == s.project.dir
-}
+pub fn song_current(s: State) -> bool { s.compose.song_base == s.history.now_id && s.compose.song_dir == s.project.dir }
 
-priv fn song_sheet(s: State) -> LyricSheet {
-    let sheet = LyricSheet {}
-    if s.compose.song_target is .Some(i) {
-        let c = s.session.midi_clips[i]
-        let bar = s.session.bar_place(c.start).signature
-        sheet.beat = bar.beat_ticks() * 4 / PPQ
-        sheet.bar = bar.bar_ticks() * 4 / PPQ
-        sheet.lyrics = c.lyrics.clone()
-        for n in c.notes { sheet.notes.push(NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel }) }
+// Writing by request
+
+/// The track that a request writes the voice on.
+priv fn voice_name(s: State) -> str {
+    if s.vocal_track() is .Some(t) { return s.session.tracks[t].name.clone() }
+    let (k, name) = (1u64, "Vocal")
+    while true {
+        let taken = false
+        for t in s.session.tracks { taken = taken || same_name(t.name, name) }
+        if !taken { return name }
+        k += 1
+        name = "Vocal $k"
     }
-    sheet
+    name
 }
 
-pub fn song_context(s: State) -> str {
-    if s.compose.song_target.is_none() { return "Write a new song." }
-    "Revise this selected melody (times in ticks, ${PPQ} ticks per beat): ${std.json.encode(song_sheet(s))}"
-}
-
-priv fn vocal_name(s: State) -> str {
-    let k: u64 = 1
-    let taken = [std.text.lower(t.name.trim()) for t in s.session.tracks]
-    while taken.contains("vocal $k") { k += 1 }
-    "Vocal $k"
+/// What a request for vocals is told beside what every request is: where it may sing, and what is sung already.
+pub fn vocal_context(s: State) -> str {
+    let out = vocal_places(s.session, s.compose.bar)
+    let .Some(t) = s.vocal_track() else { return "$out\nNothing is sung yet." }
+    let any = false
+    for ix in worded_clips(s.session, t) {
+        let c = s.session.midi_clips[ix]
+        if !any { out.push("\nWhat is sung now, notes in beats from the bar where each begins (data):") }
+        any = true
+        let notes = [note_told(n, c.start) for n in c.sounds()]
+        out.push("\nbars ${s.session.bar_of(c.start) + 1}-${s.session.bar_after(c.end())}: lyrics ${std.json.encode(c.lyrics.clone())} notes \"${std.text.join(notes, "; ")}\"")
+    }
+    if any { out } else { "$out\nNothing is sung yet." }
 }
 
 /// The plan of an answer, if it can be carried out here. Why not goes back to the model.
@@ -73,80 +82,82 @@ pub fn checked_reply(s: State, answer: str) -> Plan fails { BadPlan } {
 }
 
 priv fn song_reply(s: State, answer: str) -> Plan fails { BadPlan } {
-    let p = read_plan(answer, s.compose.writing_song)?.at_sections(s.session)?
+    if s.compose.writing_vocals { return vocal_plan(s.session, read_plan(answer, true)?, voice_name(s), s.compose.bar)? }
+    let p = read_plan(answer, false)?.at_sections(s.session)?
     let why = follow_trouble(s.session, p, s.compose.bar)
     if why != "" { fail BadPlan { why } }
-    if !s.compose.writing_song || p.is_question() { return p }
-    check_song(p, s.session.signature_at(s.compose.bar))?
-    let part = p.parts[0]
-    let name = vocal_name(s)
-    let bar = s.compose.bar
-    if s.compose.song_target is .Some(i) {
-        let c = s.session.midi_clips[i]
-        name = s.session.tracks[c.track].name.clone()
-        let place = s.session.bar_place(c.start)
-        bar = place.bar
-        let span = part.render(place.signature)?.len
-        if c.start != place.start || span < c.len { fail BadPlan { why: "Revise from a bar boundary and include all original bars." } }
-        for t in 0..s.session.tracks.len() { if t != c.track && same_name(s.session.tracks[t].name, name) { fail BadPlan { why: "Give the melody track a unique name." } } }
-        for j in 0..s.session.midi_clips.len() {
-            let other = s.session.midi_clips[j]
-            if j != i && other.track == c.track && other.start < c.start + span && other.end() > c.start { fail BadPlan { why: "Leave room for the next clip." } }
-        }
-    }
-    p.parts[0] = PlanPart { track: name, bar: bar.to_f64() + 1.0, bars: part.bars, notes: part.notes.clone(), lyrics: part.lyrics.clone(), velocity: part.velocity }
-    p.check()?
-    check_song(p, s.session.signature_at(bar))?
     p
 }
 
-pub fn open_lyrics(mut s: State) needs { Audio } {
+// Writing by hand
+
+/// Opens the whole vocal, or an empty one with the sections that are usually sung. A melody without words that is selected
+/// gets some if nothing is sung yet, or if `picked` says that it is meant.
+pub fn open_lyrics(mut s: State, picked: bool) needs { Audio } {
     if s.asks() || s.compose.editing_sheet || s.shut().is_some() { return }
-    if !prepare_song(mut s) { s.message = "Select a single melody without loops, takes, controls or hidden notes"; return }
-    show_sheet(mut s, "")
-}
-
-priv fn show_sheet(mut s: State, draft: str) needs { Audio } {
-    s.compose.bar = s.bar_here()
+    let sheet = try { vocal_sheet(mut s, picked)? } catch { BadPlan { why } => { s.message = why; return } }
     s.compose.editing_sheet = true
-    s.compose.editing_draft = draft != ""
-    Audio.lyric_open(std.bytes.of_str(std.json.encode(draft_sheet(s, draft))))
+    Audio.lyric_open(std.bytes.of_str(std.json.encode(sheet)))
 }
 
-/// What the editor opens with. A draft for a track of its own comes with a melody to start from.
-pub fn draft_sheet(s: State, draft: str) -> LyricSheet {
-    if draft == "" || s.compose.song_target.is_some() { return LyricSheet { draft: draft.clone(), ..song_sheet(s) } }
-    let (root, scale) = song_key(s.session)
-    let notes = [NoteFile { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity } for n in sketch_melody(draft, root, scale, s.session.signature_at(s.compose.bar))]
-    let bar = s.session.signature_at(s.compose.bar)
-    LyricSheet { lyrics: draft.clone(), notes, beat: bar.beat_ticks() * 4 / PPQ, bar: bar.bar_ticks() * 4 / PPQ }
+/// The selected clip, if it is a melody that a voice can reach and has no words.
+priv fn State.bare_melody(s: State) -> Option<u64> {
+    let .Some(.Midi { ix }) = s.arrange.selected else { return .None }
+    if ix >= s.session.midi_clips.len() { return .None }
+    let c = s.session.midi_clips[ix]
+    if c.lyrics.trim() != "" || !c.is_melody() || s.session.tracks[c.track].synth.kit != 0 { return .None }
+    for n in c.notes { if n.pitch < 45 || n.pitch > 84 { return .None } }
+    .Some(ix)
 }
 
-/// Where a draft goes: over the words of the selected clip, or else to a track of its own. A clip without words, such
-/// as a bass line, would lose its notes to it. False if there is no room.
-pub fn prepare_draft(mut s: State) -> bool {
-    if prepare_song(mut s) {
-        if s.compose.song_target is .Some(i) { if s.session.midi_clips[i].lyrics.trim() != "" { return true } }
+/// What the editor opens with. It notes which clips the sheet is made of, for `save_lyrics` to put the new ones in their place.
+pub fn vocal_sheet(mut s: State, picked: bool = false) -> LyricSheet fails { BadPlan } {
+    let own: Vec<u64> = []
+    let track = s.vocal_track()
+    if track is .Some(t) { own = worded_clips(s.session, t) }
+    if s.bare_melody() is .Some(ix) { if picked || own.is_empty() { own = [ix]; track = .Some(s.session.midi_clips[ix].track) } }
+    if track.is_none() && s.session.tracks.len() >= MAX_TRACKS { fail BadPlan { why: "There is no room for another track" } }
+    let bar = if own.is_empty() { vocal_bar(s) } else { s.session.bar_of(s.session.midi_clips[own[0]].start) }
+    let places = places_known(s.session)
+    // An empty sheet begins where there is first something to sing.
+    if own.is_empty() { for (name, from, _) in places { if sung_by_name(name) && !s.session.loop_on { bar = from; break } } }
+    let base = s.session.bar_tick(bar)
+    let grid = s.session.signature_at(bar)
+    let sheet = LyricSheet { beat: grid.beat_ticks() * 4 / PPQ, bar: grid.bar_ticks() * 4 / PPQ, from: bar + 1 }
+    for (name, from, to) in places { if from >= bar { sheet.places.push(LyricPlace { name: name.clone(), start: s.session.bar_tick(from) - base, len: s.session.bar_tick(to) - s.session.bar_tick(from) }) } }
+    let text: Vec<str> = []
+    for ix in own {
+        let c = s.session.midi_clips[ix]
+        if !c.is_melody() { fail BadPlan { why: "The clip in bar ${s.session.bar_of(c.start) + 1} of \"${s.session.tracks[c.track].name}\" cannot be edited as lyrics: it needs a single line of notes, without loops, takes or controllers" } }
+        text.push(fitted_words(s.session, c))
+        for n in c.notes { sheet.notes.push(NoteFile { start: c.start + n.start - base, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel }) }
     }
-    s.compose.song_target = .None
-    s.session.tracks.len() < MAX_TRACKS
+    if own.is_empty() { for x in sheet.places { if sung_by_name(x.name) { text.push("[${x.name}]\n${agreed_words(s.session, x.name)}") } } }
+    sheet.lyrics = std.text.join(text, "\n\n")
+    if sheet.notes.len() > 1024 { fail BadPlan { why: "The vocal has more than 1024 notes: join fewer clips on one track" } }
+    s.compose.bar = bar
+    s.compose.sheet_clips = own
+    s.compose.sheet_track = track
+    hold_song(mut s)
+    sheet
 }
 
-pub fn open_draft(mut s: State) needs { Audio } {
-    if s.compose.draft == "" || s.asks() || s.compose.editing_sheet || s.shut().is_some() { return }
-    if !prepare_draft(mut s) { s.message = "There is no room for another track"; return }
-    let draft = s.compose.draft.clone()
-    show_sheet(mut s, draft)
+/// The words that the outline has for a section.
+priv fn agreed_words(s: Session, name: str) -> str {
+    if s.song is .Some(w) { for x in w.outline.sections { if same_name(x.name, name) { return x.lyrics.clone() } } }
+    ""
 }
 
-/// The words there are, for a request to change them: the selected clip's and the draft.
-pub fn lyric_context(s: State) -> str {
-    let out = ""
-    if s.arrange.selected is .Some(.Midi { ix }) {
-        if ix < s.session.midi_clips.len() && s.session.midi_clips[ix].lyrics.trim() != "" { out.push("\nLyrics of the selected clip (data): ${std.json.encode(s.session.midi_clips[ix].lyrics.clone())}") }
-    }
-    if s.compose.draft != "" { out.push("\nThe latest draft, not in the project yet (data): ${std.json.encode(s.compose.draft.clone())}") }
-    out
+/// A clip's words under a heading, with a syllable for each of its notes: notes may have come or gone since they were written.
+priv fn fitted_words(s: Session, c: MidiClip) -> str {
+    let words = c.lyrics.trim()
+    let n = syllables(words).len()
+    if n > c.notes.len() { words = cut_words(words, c.notes.len()).0 }
+    if n < c.notes.len() { words = "$words ${std.text.join(["la" for _ in n..c.notes.len()], " ")}".trim() }
+    let headed = false
+    for x in stanzas(words) { if x.first == 0 { headed = x.heading != "" } }
+    if !headed { for (name, from, to) in places_known(s) { if c.start >= s.bar_tick(from) && c.start < s.bar_tick(to) { return "[$name]\n$words" } } }
+    words
 }
 
 pub fn poll_lyrics(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -160,87 +171,126 @@ pub fn poll_lyrics(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     update(mut s, .Compose(.SaveLyrics { sheet }))
 }
 
+/// Puts the sheet back on its track: a clip for each heading, in the section that its first note is in, and none between.
 pub fn save_lyrics(mut s: State, sheet: LyricSheet) needs { Audio, std.sys.Stdio } {
     let words = syllables(sheet.lyrics)
     if words.is_empty() || words.len() != sheet.notes.len() || words.len() > 1024 { s.message = "Match each syllable to a note"; return }
+    let base = s.session.bar_tick(s.compose.bar)
+    let most = MAX_BARS / 2 * BAR_TICKS
     let notes: Vec<Note> = []
-    let end: u64 = 0
+    let end = base
     for n in sheet.notes {
-        if n.start < end || n.start > MAX_BARS * BAR_TICKS || n.len == 0 || n.len > MAX_BARS * BAR_TICKS || n.pitch > 127 || n.velocity < 1 || n.velocity > 127 || n.channel > 15 { s.message = "Invalid melody"; return }
-        notes.push(Note { start: n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel })
-        end = n.start + n.len
+        if n.start > most || n.len == 0 || n.len > most || n.pitch > 127 || n.velocity < 1 || n.velocity > 127 || n.channel > 15 || base + n.start < end { s.message = "Invalid melody"; return }
+        notes.push(Note { start: base + n.start, len: n.len, pitch: n.pitch, velocity: n.velocity, channel: n.channel })
+        end = base + n.start + n.len
     }
-    if end > MAX_BARS * BAR_TICKS { s.message = "Melody is too long"; return }
+    if end > most { s.message = "Melody is too long"; return }
     let was = parts_of(s)
-    let ix = s.compose.song_target ?? s.session.midi_clips.len()
-    if ix == s.session.midi_clips.len() {
+    let name = voice_name(s)
+    let track = s.compose.sheet_track ?? s.session.tracks.len()
+    if track == s.session.tracks.len() {
         let t = new_track(.Midi, s.session.next_number(.Midi), s.session.auxes.len())
-        t.name = vocal_name(s)
-        s.session.midi_clips.push(MidiClip { track: s.session.tracks.len(), start: s.session.bar_tick(s.compose.bar), len: 0 })
+        t.name = name
         s.session.tracks.push(t)
         number_tracks(mut s.session)
     }
-    let c = s.session.midi_clips[ix].clone()
-    c.notes = notes
-    c.lyrics = sheet.lyrics.clone()
-    if end > c.len { c.len = up_to(end, s.session.bar_place(c.start).signature.bar_ticks()) }
-    c.tidy()
-    s.session.midi_clips[ix] = c.clone()
+    let old = [s.session.midi_clips[i].clone() for i in s.compose.sheet_clips if i < s.session.midi_clips.len()]
+    select_clip(mut s, .None)
+    s.session.midi_clips = [s.session.midi_clips[i].clone() for i in 0..s.session.midi_clips.len() if !s.compose.sheet_clips.contains(i)]
+    let sung: Vec<u64> = []
+    let made = stanza_clips(s.session, track, sheet.lyrics, notes)
+    // Whatever else is on the track makes room. It may be cut in two, so the new clips come after all of that.
+    for c in made { clear_between(mut s.session, track, c.start, c.end()) }
+    let first = s.session.midi_clips.len()
+    for c in made { s.session.midi_clips.push(as_before(c, old)) }
+    let parts = stanzas(sheet.lyrics)
+    for k in 0..made.len() { if parts[k].first < sheet.stop && parts[k].stop > sheet.first { sung.push(first + k) } }
     sync_changes(s, was)
-    select_track(mut s, c.track)
-    reveal_track(mut s, c.track)
-    select_clip(mut s, .Some(.Midi { ix }))
-    if s.compose.editing_draft { s.compose.draft = ""; s.compose.editing_draft = false }
+    select_track(mut s, track)
+    reveal_track(mut s, track)
+    if !made.is_empty() { select_clip(mut s, .Some(.Midi { ix: first })) }
     s.message = "Lyrics and melody updated"
-    if sheet.first < sheet.stop && sheet.stop <= words.len() {
-        let batch = vocal_phrases(s, c, sheet.first, sheet.stop)
-        if batch.is_empty() { s.message = "Check note lengths (50 ms to 30 s) and start each phrase with a syllable"; return }
-        let name = sung_name(s, c.track)
-        let job = vocal_job(mut s, name, .Some(c.track), [VocalPlace { at: p.frame, sings: p.sings } for p in batch])
-        Audio.sing_phrases(job, std.bytes.of_str(std.json.encode(batch)))
-        s.message = if Audio.app_vocals_state() == LOCAL_READY { "Rendering ${batch.len()} vocal phrases locally" } else { "Lyrics and melody updated. Local vocals need to be set up before they can sing" }
-    }
+    if !sung.is_empty() { s.message = sing(mut s, sung) }
 }
 
+/// The new clip with what the sheet does not show of the old one in its place: its look, its marks, and how notes are played.
+priv fn as_before(c: MidiClip, old: Vec<MidiClip>) -> MidiClip {
+    let out = c.clone()
+    for o in old {
+        if o.start == c.start { out.name = o.name.clone(); out.color = o.color; out.mute = o.mute; out.dynamics = [d for d in o.dynamics if d.at < c.len] }
+        for i in 0..out.notes.len() { for n in o.notes {
+            if o.start + n.start == c.start + out.notes[i].start && n.pitch == out.notes[i].pitch && n.len == out.notes[i].len { out.notes[i] = Note { start: out.notes[i].start, ..n } }
+        } }
+    }
+    out
+}
+
+// Singing
+
+/// What the singer gets: the middle of the whole vocal's pitches, by which it may choose another octave, the same for all of
+/// it, and the phrases.
 @derive(std.Json)
-pub struct VocalPhrase { score: str, words: str, frame: u64, sings: u64 }
+pub struct SingJob { middle: u32, phrases: Vec<VocalPhrase> }
 
-/// Cut only between syllables. Never start a new render in the middle of a held vowel.
-pub fn vocal_phrases(s: State, c: MidiClip, first: u64, stop: u64) -> Vec<VocalPhrase> {
-    let words = syllables(c.lyrics)
-    let written = hyphened(c.lyrics)
-    let batch: Vec<VocalPhrase> = []
-    if stop > c.notes.len() || stop > words.len() || written.len() != words.len() { return [] }
-    let i = first
-    while i < stop {
-        if words[i] == "+" { return [] }
-        let base = c.notes[i].start.saturating_sub(PPQ / 4)
-        let frame = s.frames_of(c.start + base)
-        let j = i
-        while j < stop && j - i < 128 {
-            let n = c.notes[j]
-            if s.frames_of(c.start + n.start + n.len) - frame > 30 * s.session.rate.to_u64() { break }
-            j += 1
-        }
-        while j > i && j < stop && words[j] == "+" { j -= 1 }
-        if j == i { return [] }
-        // Nor in the middle of a word, unless it is too long for one render.
-        let whole = j
-        while whole > i && whole < stop && (words[whole] == "+" || written[whole - 1].ends_with("-")) { whole -= 1 }
-        if whole > i { j = whole }
-        let score = song_phrase(s, c, i, j)
-        if score == "" { return [] }
-        batch.push(VocalPhrase { score, words: std.text.join([written[k].clone() for k in i..j], " "), frame, sings: s.frames_of(c.start + c.notes[i].start) })
-        i = j
-    }
-    batch
+/// The pitch that half of the vocal lies under.
+pub fn vocal_middle(s: Session, track: u64) -> u32 {
+    let all: Vec<u32> = []
+    for ix in worded_clips(s, track) { for n in s.midi_clips[ix].notes { all.push(n.pitch) } }
+    if all.is_empty() { return 60 }
+    all.sort()
+    all[all.len() / 2]
 }
 
-pub fn song_phrase(s: State, c: MidiClip, first: u64, stop: u64) -> str {
-    let base = c.notes[first].start.saturating_sub(PPQ / 4)
-    let last = c.notes[stop - 1]
-    let phrase = MidiClip { track: c.track, start: c.start + base, len: last.start + last.len - base }
-    for i in first..stop { phrase.notes.push(Note { start: c.notes[i].start - base, ..c.notes[i] }) }
-    phrase.tidy()
-    vocal_score(s, phrase)
+/// Has the local singer sing these clips of one track, and says what comes of that. Each phrase goes where its notes are,
+/// and takes the place of what was sung there before.
+pub fn sing(mut s: State, clips: Vec<u64>) -> str needs { Audio } {
+    let job = SingJob { middle: 60, phrases: [] }
+    let spans: Vec<VocalSpan> = []
+    if clips.is_empty() { return "Nothing has words to sing yet" }
+    let track = s.session.midi_clips[clips[0]].track
+    for ix in clips {
+        let c = s.session.midi_clips[ix]
+        let phrases = vocal_phrases(s, c)
+        if phrases.is_empty() {
+            let (bar, words, notes) = (s.session.bar_of(c.start) + 1, syllables(c.lyrics).len(), c.notes.len())
+            return if words != notes { "Bar $bar: $words syllables for $notes notes. Open the lyrics to match them" } else { "Bar $bar cannot be sung: use one note at a time, of 50 ms to 30 s, and begin with a syllable" }
+        }
+        for p in phrases { job.phrases.push(p.clone()) }
+        spans.push(VocalSpan { from: s.frames_of(c.start), to: s.frames_of(c.end()) })
+    }
+    job.middle = vocal_middle(s.session, track)
+    let ready = Audio.app_vocals_state() == LOCAL_READY
+    let name = sung_name(s, track)
+    let id = vocal_job(mut s, name, .Some(track), [VocalPlace { at: p.frame, sings: p.sings } for p in job.phrases], spans)
+    Audio.sing_phrases(id, std.bytes.of_str(std.json.encode(job)))
+    if ready { "Singing ${if clips.len() == 1 { "1 section" } else { "${clips.len()} sections" }}. It goes in its place when it is ready" } else { "Local vocals need to be set up before they can sing" }
+}
+
+/// Sings the whole vocal, or with `picked` the selected clip alone.
+pub fn sing_vocal(mut s: State, picked: bool) needs { Audio } {
+    if s.asks() || s.compose.editing_sheet { return }
+    if picked { if s.arrange.selected is .Some(.Midi { ix }) { s.message = sing(mut s, [ix]); return } }
+    let clips: Vec<u64> = if s.vocal_track() is .Some(t) { [i for i in worded_clips(s.session, t) if !s.session.midi_clips[i].mute] } else { [] }
+    s.message = sing(mut s, clips)
+}
+
+/// What the menu's command does with what is selected: sings words, asks for them where a melody has none, or gives a
+/// recording another voice.
+pub fn State.vocal_message(s: State) -> Msg {
+    if s.arrange.selected is .Some(.Audio { .. }) { return .Tracks(.Vocal) }
+    if s.arrange.selected is .Some(.Midi { ix }) { if ix < s.session.midi_clips.len() {
+        return if s.session.midi_clips[ix].lyrics.trim() != "" { .Compose(.Sing { picked: true }) } else { .Compose(.Lyrics { picked: true }) }
+    } }
+    if s.vocal_track() is .Some(t) { if !worded_clips(s.session, t).is_empty() { return .Compose(.Sing { picked: false }) } }
+    .Tracks(.Vocal)
+}
+
+/// After words were written: sings them if the singer is there, and says so, or says how to have them sung. `from` and `to`
+/// are the ticks they were written in.
+pub fn sing_written(mut s: State, from: u64, to: u64) -> str needs { Audio } {
+    let .Some(t) = s.vocal_track() else { return "" }
+    let clips = [i for i in worded_clips(s.session, t) if s.session.midi_clips[i].start >= from && s.session.midi_clips[i].start < to && !s.session.midi_clips[i].mute]
+    if clips.is_empty() { return "" }
+    if Audio.app_vocals_state() != LOCAL_READY { return " Press Sing to hear the words." }
+    " ${sing(mut s, clips)}."
 }

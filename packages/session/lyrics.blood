@@ -1,0 +1,121 @@
+/// The words of a sung clip: one syllable for each note, headings such as [Verse 1] on lines of their own, hyphens inside
+/// words, and + where a vowel is held over another note. A clip that is cut takes its own words along.
+namespace daw
+
+priv fn sung_line(line: str) -> bool { line.trim() != "" && heading_of(line) == "" }
+
+/// What stands in the brackets of a line that is a heading, or "".
+pub fn heading_of(line: str) -> str {
+    let t = line.trim()
+    if t.len() > 2 && t.starts_with("[") && t.ends_with("]") { t[1..t.len() - 1].trim() } else { "" }
+}
+
+priv fn line_words(line: str) -> Vec<str> { [w.trim() for w in line.replace("\t", " ").split(" ") if w.trim() != ""] }
+
+/// The syllables of a line. With `joined`, one that its word goes on after ends in a hyphen, as a singer needs it.
+priv fn line_syllables(line: str, joined: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !sung_line(line) { return out }
+    for w in line_words(line) {
+        let parts = [p.clone() for p in w.split("-") if p != ""]
+        for i in 0..parts.len() { out.push(if joined && i + 1 < parts.len() { "${parts[i]}-" } else { parts[i].clone() }) }
+    }
+    out
+}
+
+pub fn syllables(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { for w in line_syllables(line, false) { out.push(w.clone()) } }
+    out
+}
+
+pub fn hyphened(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { for w in line_syllables(line, true) { out.push(w.clone()) } }
+    out
+}
+
+/// The words before syllable `at` and those from there on, which begin under the same heading.
+pub fn cut_words(text: str, at: u64) -> (str, str) {
+    let (left, right): (Vec<str>, Vec<str>) = ([], [])
+    let heading = ""
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if !sung_line(line) {
+            if heading_of(line) != "" { heading = line.trim() }
+            if n >= at && !right.is_empty() { right.push(line.clone()) } else { left.push(line.clone()) }
+            continue
+        }
+        let all = line_syllables(line, true)
+        let here = std.num.min(at.saturating_sub(n), all.len())
+        if here == all.len() { left.push(line.clone()) } else {
+            if here > 0 { left.push(joined_words(all, 0, here)) }
+            if right.is_empty() && heading != "" { right.push(heading.clone()) }
+            right.push(if here == 0 { line.clone() } else { joined_words(all, here, all.len()) })
+        }
+        n += all.len()
+    }
+    // A heading that all of its words have left goes with them.
+    while !left.is_empty() && !sung_line(left[left.len() - 1]) { left.truncate(left.len() - 1) }
+    (std.text.join(left, "\n"), std.text.join(right, "\n").trim())
+}
+
+priv fn joined_words(all: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push(all[i]); if i + 1 < to && !all[i].ends_with("-") { out.push(" ") } }
+    if out.ends_with("-") { out[0..out.len() - 1].clone() } else { out }
+}
+
+/// A part of the words under one heading, or before the first, and which of the syllables it has.
+pub struct Stanza { heading: str = "", text: str = "", first: u64 = 0, stop: u64 = 0 }
+
+/// The words by their headings, without those that have none.
+pub fn stanzas(text: str) -> Vec<Stanza> {
+    let out: Vec<Stanza> = [Stanza {}]
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if heading_of(line) != "" { out.push(Stanza { heading: heading_of(line), first: n, stop: n }) }
+        n += line_syllables(line, false).len()
+        let last = out.len() - 1
+        out[last].text = "${out[last].text}$line\n"
+        out[last].stop = n
+    }
+    [Stanza { heading: x.heading.clone(), text: x.text.trim(), first: x.first, stop: x.stop } for x in out if x.stop > x.first]
+}
+
+/// Whether the clip is one melody with a syllable on each note, which can be sung and changed as text.
+pub fn MidiClip.sings(c: MidiClip) -> bool { c.lyrics.trim() != "" && c.is_melody() && syllables(c.lyrics).len() == c.notes.len() }
+
+/// Whether it is a single line of notes and nothing else.
+pub fn MidiClip.is_melody(c: MidiClip) -> bool {
+    if c.loop_len != 0 || c.offset != 0 || !c.takes.is_empty() || c.notes.is_empty() || c.notes.len() > 1024 || !c.controls.is_empty() { return false }
+    let end: u64 = 0
+    for n in c.notes {
+        if n.mute || n.start < end || n.start + n.len > c.len { return false }
+        end = n.start + n.len
+    }
+    true
+}
+
+/// Cuts a sung clip at `at`, in ticks from its start: each half keeps its own notes with their words, so that both can
+/// still be sung. A note that sounds across the cut ends there.
+pub fn MidiClip.cut_sung(mut c: MidiClip, at: u64) -> MidiClip {
+    let k: u64 = 0
+    for n in c.notes { if n.start < at { k += 1 } }
+    let (left, right) = cut_words(c.lyrics, k)
+    let out = MidiClip { start: c.start + at, len: c.len - at, lyrics: right, notes: [Note { start: c.notes[i].start - at, ..c.notes[i] } for i in k..c.notes.len()], dynamics: [DynamicMark { at: d.at - at, ..d } for d in c.dynamics if d.at >= at], ..c.clone() }
+    c.notes = [Note { len: std.num.min(c.notes[i].len, at - c.notes[i].start), ..c.notes[i] } for i in 0..k]
+    c.dynamics = [d for d in c.dynamics if d.at < at]
+    c.len = at
+    c.lyrics = left
+    c.tidy()
+    out.tidy()
+    out
+}
+
+/// Whether a section is one that is sung, by what it is called.
+pub fn sung_by_name(name: str) -> bool {
+    let kind = std.text.lower(section_kind(name))
+    for x in ["verse", "chorus", "hook", "refrain", "bridge", "middle eight", "tag", "vamp"] { if kind.contains(x) { return true } }
+    false
+}

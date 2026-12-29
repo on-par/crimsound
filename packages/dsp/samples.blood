@@ -1,6 +1,7 @@
 /// Oscillator one's recorded sources, from the bank that scripts/instruments.py writes and describes. Most are loops of
 /// 16-bit mono, whose positions are relative to each recording for precision. The piano and the electric guitar have layers
 /// by velocity and are coded: each of the unison voices decodes a take for itself, a block at a time, as it plays.
+/// Those of a pack, from `PACKED` on, are all like that. `pack.blood` finds them in it.
 namespace daw
 
 pub const RECORDED: u32 = 4
@@ -36,7 +37,7 @@ priv const BLOCK: u64 = 32
 /// One player of a coded take. `l` and `r` are the last four samples, which the predictor and the interpolation
 /// need, and a block. `block` is the next one, `at` the place in this one, and `fade` how far the loop has decayed.
 @repr(C) @derive(Copy)
-priv struct Reel {
+pub struct Reel {
     at: f64 = 0.0
     block: u32 = 0
     /// Frames until it begins.
@@ -58,8 +59,13 @@ priv const LAYER: u64 = 36
 priv const HEAD: u64 = 16
 priv const CHANNEL: u64 = 32
 priv const CODED: u64 = 13
+/// Added to the number of channels of a take that has no predictor, and the bytes of a channel's block in it.
+priv const PLAIN: u64 = 256
+priv const PLAIN_CODED: u64 = 33
 
-priv fn recording(bank: [u8], wave: u32, key: u32, strike: u32) -> Recording {
+/// `turn` counts the strokes of a key, which in a pack may each have a take of their own.
+priv fn recording(bank: [u8], wave: u32, key: u32, strike: u32, turn: u32) -> Recording {
+    if wave >= PACKED { return packed(bank, wave, key, strike, turn) }
     let row = wave - RECORDED
     let i = (row.to_u64() * 128 + key.to_u64()) * 16
     if i + 16 > bank.len() { return Recording {} }
@@ -89,7 +95,9 @@ priv fn layer(bank: [u8], wave: u32, offset: u64, count: u64, strike: f32) -> Re
     let take = bank_word(bank, i + 4)
     if take + HEAD > bank.len() { return Recording {} }
     let (blocks, loop_at, channels) = (bank_word(bank, take), bank_word(bank, take + 4), bank_word(bank, take + 8))
-    if channels == 0 || channels > 2 || loop_at >= blocks || take + HEAD + channels * (CHANNEL + blocks * CODED) > bank.len() { return Recording {} }
+    if channels % PLAIN == 0 || channels % PLAIN > 2 || channels >= 2 * PLAIN || loop_at >= blocks { return Recording {} }
+    let bytes = if channels >= PLAIN { (channels - PLAIN) * blocks * PLAIN_CODED } else { channels * (CHANNEL + blocks * CODED) }
+    if take + HEAD + bytes > bank.len() { return Recording {} }
     let share = std.f32.clamp((strike - below) / std.f32.max(bank_word(bank, i).to_f32() - below, 1.0), 0.0, 1.0)
     let (gain, tilt) = (bank_float(bank, i + 20), bank_float(bank, i + 24))
     // Before the first block, so that playing begins by decoding it.
@@ -130,14 +138,30 @@ priv fn decode(bank: [u8], head: u64, data: u64, looped: bool, mut x: [f32; 36])
     }
 }
 
-priv fn Reel.next(mut reel: Reel, bank: [u8], take: u64, loop_at: u64, blocks: u64) {
-    let two = bank_word(bank, take + 8) == 2
+/// The same for a block without a predictor.
+@inline
+priv fn read_plain(bank: [u8], data: u64, mut x: [f32; 36]) {
+    for i in 0..4 { x[i] = x[i + 32] }
+    let step = std.f32.exp2(bank[data].to_f32() / 8.0 - 26.0)
+    for i in 0..32u64 {
+        let q = bank[data + 1 + i].to_f32()
+        x[4 + i] = (if q >= 128.0 { q - 256.0 } else { q }) * step
+    }
+}
+
+pub fn Reel.go_on(mut reel: Reel, bank: [u8], take: u64, loop_at: u64, blocks: u64) {
+    let channels = bank_word(bank, take + 8)
+    let two = channels % PLAIN == 2
     let looped = reel.block.to_u64() >= blocks
     if looped { reel.block = loop_at.to_u32() }
     let block = reel.block.to_u64()
     if block >= loop_at { reel.fade *= bank_float(bank, take + 12) }
     let first = take + HEAD
-    if two {
+    if channels >= PLAIN {
+        let data = first + (channels - PLAIN) * PLAIN_CODED * block
+        read_plain(bank, data, mut reel.l)
+        if two { read_plain(bank, data + PLAIN_CODED, mut reel.r) } else { reel.r = reel.l }
+    } else if two {
         let data = first + 2 * CHANNEL + 2 * CODED * block
         decode(bank, first, data, looped, mut reel.l)
         decode(bank, first + CHANNEL, data + CODED, looped, mut reel.r)
@@ -180,7 +204,7 @@ priv fn play_take(mut rec: Recording, bank: [u8], s: Step, n: u64, mut x: [f32; 
         let gain = s.was.first
         for i in 0..n {
             if at >= 32.0 {
-                rec.reels[u].next(bank, rec.take, rec.loop_at, rec.end)
+                rec.reels[u].go_on(bank, rec.take, rec.loop_at, rec.end)
                 at -= 32.0
             }
             let a = std.num.min(at.to_u64(), 31)

@@ -7,6 +7,7 @@
 // wait on, and a key that nobody holds stays marked as down until its note-off has been sent.
 #include "internal.h"
 #include "host_time.h"
+#include "pack.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -901,6 +902,9 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
     t->sends = own->how.sends;
     t->aux = own->how.aux;
     if (t->sends) memset(sl, 0, n * sizeof *sl), memset(sr, 0, n * sizeof *sr);
+    size_t pack_len;
+    const uint8_t *pack = pack_bytes(&pack_len);
+    if (!pack) pack = instruments; // of which none are taken
     uint32_t next = 0;
     for (uint32_t from = 0, to; from < n; from = to) {
         to = autos_step(a, now->pos, now->rolling, from, n);
@@ -919,7 +923,7 @@ static void play_synth(MidiTrack *t, void *synth, const PluginTime *now, Batch *
         uint32_t first = next;
         for (; next < batch->count && (batch->events[next].offset < to || to == n); next++) batch->events[next].offset -= from;
         double beat = now->rolling ? now->beat + from * now->tempo / 60 / engine_rate() : -1;
-        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, engine_rate(), now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, l + from, to - from, r + from, to - from, sl + from, t->sends ? to - from : 0, sr + from, t->sends ? to - from : 0))
+        if (!daw_synth_render(synth, params, &own->how, own->samples ? own->samples : nothing, own->count, engine_rate(), now->tempo, beat, batch->events + first, next - first, instruments, sizeof instruments, pack, pack_len, l + from, to - from, r + from, to - from, sl + from, t->sends ? to - from : 0, sr + from, t->sends ? to - from : 0))
             atomic_fetch_add_explicit(&t->faults, 1, memory_order_relaxed);
     }
 }

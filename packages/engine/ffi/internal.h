@@ -60,8 +60,8 @@ uint64_t daw_note_fx(void *state, const void *params, uint32_t scale, double bea
 
 // packages/dsp/synth.blood, called on the audio thread. Adds to `l` and `r`. False if it had to be reset.
 // `beat` is where the transport is at the first frame, or below 0 while it stands still. `sound` has the samples of a
-// sampler's sound, `own` how they are played. What pads send is added to `send_l` and `send_r`, which are empty for none.
-bool daw_synth_render(void *state, const void *params, const DawOwnSound *own, const float *sound, size_t sound_len, float rate, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, float *l, size_t l_len, float *r, size_t r_len, float *send_l, size_t send_l_len, float *send_r, size_t send_r_len);
+// sampler's sound, `own` how they are played, `pack` the downloaded sounds, if they are there. What pads send is added to `send_l` and `send_r`, which are empty for none.
+bool daw_synth_render(void *state, const void *params, const DawOwnSound *own, const float *sound, size_t sound_len, float rate, double tempo, double beat, const DawMidi *events, size_t count, const uint8_t *bank, size_t bytes, const uint8_t *pack, size_t pack_len, float *l, size_t l_len, float *r, size_t r_len, float *send_l, size_t send_l_len, float *send_r, size_t send_r_len);
 
 // packages/dsp/params.blood, called on the audio thread: a lane's height at a frame, from 0 to 1 (just before
 // that frame if `before`), and what such a height means to its target.

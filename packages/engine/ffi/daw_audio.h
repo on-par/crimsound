@@ -386,5 +386,21 @@ void daw_midi_set_live(uint32_t track);
 void daw_midi_panic(void);
 // Sends one event to a track, or with DAW_LIVE as if it came from a keyboard.
 void daw_midi_send(uint32_t track, uint32_t status, uint32_t a, uint32_t b);
+// The pack Plus, recorded instruments that are downloaded once. All of these belong to the main thread.
+enum { DAW_PACK_NONE, DAW_PACK_COMING, DAW_PACK_READY };
+// Why a download failed.
+enum { DAW_PACK_UNREACHED = 1, DAW_PACK_DAMAGED, DAW_PACK_NO_ROOM };
+typedef struct {
+    uint32_t state, why;
+    float share;        // of it that has arrived
+    uint32_t megabytes; // that it has in all
+    uint32_t heard;     // its sounds are there to play, also until the end after it was removed
+} DawPack;
+void daw_midi_pack_open(void); // once, when an app starts. Without it there are only the linked sounds, as in tests
+void daw_midi_pack_fetch(void);
+void daw_midi_pack_stop(void);
+void daw_midi_pack_remove(void);
+void daw_midi_pack_state(DawPack *out);
+int32_t daw_midi_pack_use(const uint8_t *path, size_t len); // for tests: any file as the pack, whatever is in it
 // Hands over the events played since the previous call and returns how many there are.
 uint64_t daw_midi_take_events(DawTakeEvent *out, size_t cap);

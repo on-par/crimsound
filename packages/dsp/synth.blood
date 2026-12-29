@@ -51,7 +51,7 @@ pub fn division_name(sync: u32) -> str {
 @repr(C) @derive(Copy, Eq, std.Json)
 pub struct Envelope { attack_ms: f32 = 4.0, decay_ms: f32 = 700.0, sustain: f32 = 0.7, release_ms: f32 = 350.0 }
 
-/// `wave` is saw, square, triangle, sine, a recording, flute, solo violin, a sound of your own or pads. `detune` is in cents at the outermost unison voices,
+/// `wave` is saw, square, triangle, sine, a recording, flute, solo violin, a sound of your own, pads or a recording of the pack Plus. `detune` is in cents at the outermost unison voices,
 /// `spread` their stereo width, and `filter_octaves` how far the filter envelope opens the filter.
 /// `mix` goes from the first oscillator to the second, which is `semitones` (rounded) and `fine` cents
 /// away. `width` and `width2` are the pulse widths of squares, `voices` how many may sound at once.
@@ -102,7 +102,7 @@ priv fn Envelope.clamped(e: Envelope) -> Envelope {
 /// Pulls every setting into its range, for values read from a project file.
 pub fn SynthParams.clamped(p: SynthParams) -> SynthParams {
     SynthParams {
-        wave: std.num.min(p.wave, PADS)
+        wave: std.num.min(p.wave, LAST_WAVE)
         unison: std.num.clamp(p.unison, 1, MAX_UNISON.to_u32())
         detune: DETUNE.clamp(p.detune)
         spread: UNIT.clamp(p.spread)
@@ -169,6 +169,8 @@ pub struct Voice {
     pitch: u32 = 0
     key: u32 = 0
     strike: u32 = 0
+    /// How often its key was struck before.
+    turn: u32 = 0
     velocity: f32 = 0.0
     force: f32 = 0.0
     gain: f32 = 0.0
@@ -230,6 +232,9 @@ pub struct SynthState {
     drums: [DrumVoice; 24] = [DrumVoice {}; 24]
     /// Notes play to their end, whenever their keys are let go.
     shot: bool = false
+    /// How often each key was struck, by which a recorded one takes the next of its takes.
+    turns: [u32; 128] = [0; 128]
+    live: [LiveDrum; 24] = [LiveDrum {}; 24]
     /// How far expression, controller 11, takes the level down: nothing at 0, as the pedal is all the way up.
     hushed: f32 = 0.0
 }
@@ -262,6 +267,7 @@ pub fn synth_render_own(mut st: SynthState, p: SynthParams, own: OwnSound, sound
 /// The same with what pads send to a return, added to `send_l` and `send_r` if those are as long as `l`.
 pub fn synth_render_pads(mut st: SynthState, p: SynthParams, own: OwnSound, sound: [f32], rate: f32, tempo: f64, beat: f64, events: [MidiEvent], bank: [u8], mut l: [f32], mut r: [f32], mut send_l: [f32], mut send_r: [f32]) -> bool {
     let n = l.len()
+    let p = p.playable(bank)
     let fit = if p.wave == OWN_SOUND || p.wave == PADS { own.within(sound.len()) } else { OwnSound {} }
     st.shot = p.wave == PADS || (p.wave == OWN_SOUND && fit.shot)
     let sends = p.wave == PADS && fit.sends && send_l.len() == n && send_r.len() == n
@@ -273,7 +279,7 @@ pub fn synth_render_pads(mut st: SynthState, p: SynthParams, own: OwnSound, soun
             run_voices(mut st, p, bank, fit, sound, rate, time, at, to, mut l, mut r, sends, mut send_l, mut send_r)
             at = to
         }
-        st.take(e, p, fit, rate)
+        st.take(e, p, fit, bank, rate)
     }
     if at < n { run_voices(mut st, p, bank, fit, sound, rate, time, at, n, mut l, mut r, sends, mut send_l, mut send_r) }
     let sum: f32 = 0.0
@@ -288,12 +294,14 @@ pub fn synth_render_pads(mut st: SynthState, p: SynthParams, own: OwnSound, soun
     false
 }
 
-priv fn SynthState.take(mut st: SynthState, e: MidiEvent, p: SynthParams, own: OwnSound, rate: f32) {
+priv fn SynthState.take(mut st: SynthState, e: MidiEvent, p: SynthParams, own: OwnSound, bank: [u8], rate: f32) {
     let kind = e.status & 0xf0
     if kind == 0x90 && e.b > 0 && p.kit != 0 {
         // A drum rings until it is still, so its note's end means nothing.
         st.played = (st.played + 1) & 0x3fff_ffff_ffff_ffff
-        hit(mut st.drums, p.kit, p.drums, e.a.to_u32() & 127, e.b, st.played, rate)
+        let key = e.a.to_u32() & 127
+        let turn = st.turn(key)
+        if p.kit != LIVE || !hit_live(mut st.live, bank, p.drums, key, e.b, turn, st.played, rate) { hit(mut st.drums, p.kit, p.drums, key, e.b, st.played, rate) }
     } else if kind == 0x90 && e.b > 0 {
         if p.wave == PADS && !st.choke(own, e.a.to_u32() & 127) { return }
         st.note_on(e.a.to_u32() & 127, e.b, p)
@@ -319,6 +327,14 @@ priv fn SynthState.choke(mut st: SynthState, own: OwnSound, key: u32) -> bool {
     true
 }
 
+/// How often a key was struck before, which this counts on.
+priv fn SynthState.turn(mut st: SynthState, key: u32) -> u32 {
+    let i = (key & 127).to_u64()
+    let turn = st.turns[i]
+    st.turns[i] = (turn + 1) & 0xffff
+    turn
+}
+
 priv fn SynthState.control(mut st: SynthState, number: u8, value: u8) {
     if number == 1 { st.wheel = value.to_f32() / 127.0 }
     // As a velocity does, so that a dynamic is as loud by either.
@@ -329,7 +345,7 @@ priv fn SynthState.control(mut st: SynthState, number: u8, value: u8) {
     }
     if number == 120 {
         for i in 0..SLOTS { st.voices[i].cut() }
-        for i in 0..DRUMS { st.drums[i].stop() }
+        for i in 0..DRUMS { st.drums[i].stop(); st.live[i].stop(HAT_CUT) }
     }
     if number == 121 {
         st.bend = 0.0
@@ -447,6 +463,7 @@ priv fn SynthState.note_on(mut st: SynthState, pitch: u32, velocity: u8, p: Synt
     st.voices[i].pitch = pitch
     st.voices[i].key = 1
     st.voices[i].strike = velocity.to_u32()
+    st.voices[i].turn = st.turn(pitch)
     st.voices[i].velocity = loud
     st.voices[i].amp.stage = ATTACK
     st.voices[i].filter.stage = ATTACK
@@ -700,7 +717,9 @@ priv fn run_voices(mut st: SynthState, p: SynthParams, bank: [u8], own: OwnSound
         at = end
     }
     // Not when another preset is chosen, but when they are still.
-    run_drums(mut st.drums, KIT_GAIN * std.f32.pow(10.0, p.level_db / 20.0) * (1.0 - st.hushed), from, to, mut l, mut r)
+    let kit_level = KIT_GAIN * std.f32.pow(10.0, p.level_db / 20.0) * (1.0 - st.hushed)
+    run_drums(mut st.drums, kit_level, from, to, mut l, mut r)
+    if p.kit == LIVE { run_live(mut st.live, bank, kit_level, from, to, mut l, mut r) } else { for i in 0..DRUMS { st.live[i].on = 0 } }
 }
 
 /// How far the LFO has turned the level down, from 0 to 1. It never turns it up.
@@ -760,7 +779,7 @@ priv fn Voice.run(mut v: Voice, p: Patch, bank: [u8], own: OwnSound, sound: [f32
         v.send = slew(v.send, pad.send, most)
     } else if p.wave >= RECORDED && one {
         if v.sample.wave != p.wave {
-            v.sample = recording(bank, p.wave, v.pitch, v.strike)
+            v.sample = recording(bank, p.wave, v.pitch, v.strike, v.turn)
             // They were recorded for 48 kHz.
             v.sample.speed /= per_48k(rate)
             v.sample.pole = share_at(v.sample.pole, rate)

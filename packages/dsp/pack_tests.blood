@@ -1,0 +1,146 @@
+namespace daw
+
+priv fn put(mut b: Vec<u8>, at: u64, x: u32) { for i in 0..4u32 { b[at + i.to_u64()] = (x >> (8 * i) & 255).to_u8() } }
+
+/// A take without a predictor: `blocks` blocks that all have the same level, and a silent one that is its loop.
+priv fn plain_take(mut b: Vec<u8>, blocks: u32, level: u8) -> u32 {
+    let at = b.len()
+    for _ in 0..16 { b.push(0) }
+    put(mut b, at, blocks + 1)
+    put(mut b, at + 4, blocks)
+    put(mut b, at + 8, 257)
+    for i in 0..blocks + 1 {
+        // 127 at this exponent is a little less than 1.
+        b.push(152)
+        for _ in 0..32 { b.push(if i < blocks { level } else { 0 }) }
+    }
+    while b.len() % 4 != 0 { b.push(0) }
+    at.to_u32()
+}
+
+/// Gives a key of a row its turns, each of them one layer with one take.
+priv fn fill_key(mut b: Vec<u8>, row: u64, key: u64, takes: Vec<u32>) {
+    let at = b.len()
+    for take in takes {
+        let i = b.len()
+        for _ in 0..36 { b.push(0) }
+        put(mut b, i, 127)
+        put(mut b, i + 4, take)
+        for (word, x) in [(8u64, 1.0f32), (12, 1.0), (16, 1.0), (20, 1.0), (24, 1.0), (28, 0.1), (32, 1.0)] { put(mut b, i + word, std.f32.to_bits(x)) }
+    }
+    let entry = 16 + (row * 128 + key) * 16
+    put(mut b, entry, at.to_u32())
+    put(mut b, entry + 4, 1)
+    put(mut b, entry + 12, takes.len().to_u32())
+}
+
+/// A pack with a loud and a soft turn on key 60 of the bass and on the snare, and both hats.
+priv fn small_pack() -> Vec<u8> {
+    let b = Vec.filled<u8>(16 + 7 * 128 * 16, 0)
+    put(mut b, 0, 0x31505343)
+    put(mut b, 4, 1)
+    put(mut b, 8, 7)
+    let loud = plain_take(mut b, 300, 100)
+    let soft = plain_take(mut b, 300, 50)
+    fill_key(mut b, 0, 60, [loud, soft])
+    fill_key(mut b, 6, 38, [loud, soft])
+    fill_key(mut b, 6, 42, [loud])
+    fill_key(mut b, 6, 46, [soft])
+    b
+}
+
+/// The most of each tenth of a second.
+priv fn peaks_of(p: SynthParams, bank: [u8], events: [MidiEvent], tenths: u64) -> Vec<f32> {
+    let st = SynthState {}
+    let out: Vec<f32> = []
+    for tenth in 0..tenths {
+        let (l, r) = (Vec.filled<f32>(TENTH, 0.0), Vec.filled<f32>(TENTH, 0.0))
+        let now: Vec<MidiEvent> = [MidiEvent { offset: 0, ..e } for e in events if e.offset.to_u64() == tenth]
+        assert synth_render(mut st, p, 48000.0, 120.0, -1.0, now, bank, mut l, mut r)
+        let most: f32 = 0.0
+        for x in l { most = std.f32.max(most, x.abs()) }
+        out.push(most)
+    }
+    out
+}
+
+test "the presets of the pack are in the order of its instruments" {
+    assert preset(LIVE_PRESET).kit == LIVE
+    for i in 0..6u64 { assert preset(LIVE_PRESET + 1 + i).wave == JAZZ_BASS + i.to_u32() }
+    for i in 0..PRESETS { assert preset(i).is_plus() == (i >= LIVE_PRESET) && preset(i).clamped() == preset(i) }
+}
+
+test "without the pack a similar sound plays, as much louder as it was made" {
+    provide { std.sys.Host } {
+        let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin")?
+        for ix in LIVE_PRESET..PRESETS {
+            let p = preset(ix)
+            let other = preset(p.stand_in())
+            assert !other.is_plus() && p.playable(bank) == other && p.family() == other.family()
+            assert peaks_of(p, bank, [press(0, 48, 100)], 2) == peaks_of(other, bank, [press(0, 48, 100)], 2)
+            assert (SynthParams { level_db: p.level_db - 2.0, ..p }.playable(bank).level_db - other.level_db + 2.0).abs() < 0.001
+        }
+        let tuned = preset(LIVE_PRESET)
+        tuned.drums.snare.db = -3.0
+        assert tuned.playable(bank).drums.snare.db == -3.0
+    }
+}
+
+test "a repeated note takes the next of its takes" {
+    let pack = small_pack()
+    assert is_pack(pack)
+    let p = preset(LIVE_PRESET + 1)
+    let heard = peaks_of(p, pack, [press(0, 60, 127), let_go(1, 60), press(4, 60, 127), let_go(5, 60), press(8, 60, 127)], 9)
+    assert (heard[4] / heard[0] - 0.5).abs() < 0.02 && (heard[8] / heard[0] - 1.0).abs() < 0.02
+    // A key without any take is silent.
+    assert peaks_of(p, pack, [press(0, 61, 127)], 1)[0] == 0.0
+}
+
+test "the live kit plays its takes to their end, chokes its hats and has the other drums from the Maple Kit" {
+    let pack = small_pack()
+    let p = preset(LIVE_PRESET)
+    // A take lasts for two tenths, whenever the key is let go.
+    let one = peaks_of(p, pack, [press(0, 38, 127), let_go(0, 38)], 4)
+    assert one[1] > 0.3 && (one[1] / one[0] - 1.0).abs() < 0.02 && one[3] == 0.0
+    let two = peaks_of(p, pack, [press(0, 38, 127), press(3, 38, 127)], 4)
+    assert (two[3] / two[0] - 0.5).abs() < 0.02
+    let low = SynthParams { drums: DrumMix { snare: DrumTone { db: -6.0 } }, ..p }
+    assert (peaks_of(low, pack, [press(0, 38, 127)], 1)[0] / one[0] - 0.501).abs() < 0.01
+    // An open hat ends when the closed one is struck, which is twice as loud here.
+    let hats = peaks_of(p, pack, [press(0, 46, 127), press(1, 42, 127)], 3)
+    assert (hats[2] / hats[0] - 2.0).abs() < 0.05
+    assert peaks_of(p, pack, [press(0, 39, 100)], 2) == peaks_of(preset(MAPLE_PRESET), [], [press(0, 39, 100)], 2)
+}
+
+test "all sound off and another preset end what the live kit plays" {
+    let pack = small_pack()
+    let p = preset(LIVE_PRESET)
+    let off = MidiEvent { offset: 1, status: 0xb0, a: 120, b: 0 }
+    assert peaks_of(p, pack, [press(0, 38, 127), off], 3)[2] < 0.001
+}
+
+test "a damaged pack is silent or wrong, and never more than that" {
+    let pack = small_pack()
+    assert !is_pack(pack[0..100]) && !is_pack([])
+    let seed: u32 = 1
+    for round in 0..40u64 {
+        let b = pack.clone()
+        // Its takes and layers, but not what it begins with.
+        for i in 0..200u64 {
+            seed = scatter(seed + i.to_u32())
+            let at = if i % 2 == 0 { 16 + seed.to_u64() % (b.len() - 16) } else { 14352 + 9936 * (i % 4 / 2) + seed.to_u64() % 24 }
+            if at < b.len() { b[at] = (seed >> 24).to_u8() }
+        }
+        if round % 4 == 0 { b.truncate(14352 + seed.to_u64() % 20000) }
+        for key in [38u8, 60] {
+            for p in [preset(LIVE_PRESET), preset(LIVE_PRESET + 1)] { let _ = peaks_of_any(p, b, key) }
+        }
+    }
+}
+
+/// What is not finite is allowed here, as the synth then starts again: it only must not trap.
+priv fn peaks_of_any(p: SynthParams, bank: [u8], key: u8) -> bool {
+    let st = SynthState {}
+    let (l, r) = (Vec.filled<f32>(2400, 0.0), Vec.filled<f32>(2400, 0.0))
+    synth_render(mut st, p, 48000.0, 120.0, -1.0, [press(0, key, 100), press(1200, key, 90)], bank, mut l, mut r)
+}

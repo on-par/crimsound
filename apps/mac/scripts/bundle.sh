@@ -67,7 +67,7 @@ bring() { # bring LIBRARY: copies it with its licence and finds its own librarie
 }
 # Where the built-in instruments' recordings come from.
 mkdir -p $notices/Instruments
-install -m 644 packages/engine/ffi/{FluidR3,FreePatsGuitar,SalamanderGrandPiano}.txt $notices/Instruments/
+install -m 644 packages/engine/ffi/{FluidR3,FreePatsGuitar,PlusSounds,SalamanderGrandPiano}.txt $notices/Instruments/
 
 if [[ -f $LAME/lib/libmp3lame.0.dylib ]]; then
     bring $LAME/lib/libmp3lame.0.dylib

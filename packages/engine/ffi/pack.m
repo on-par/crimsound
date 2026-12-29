@@ -14,8 +14,8 @@
 // A pack that changes gets a new name, so that an app never finds one it was not made for.
 #define PACK_NAME @"plus-1.bank"
 #define PACK_URL @"https://github.com/on-par/crimsound/releases/download/sounds-plus-1/plus-1.bank"
-#define PACK_BYTES 0
-#define PACK_SHA256 "?"
+#define PACK_BYTES 133190516
+#define PACK_SHA256 "1a8f881ca9ee83b2868c8550fa0b9d278254be54109aff2c27c3152c0fded676"
 
 typedef struct {
     size_t bytes;
@@ -42,10 +42,10 @@ static dispatch_queue_t pack_queue(void) {
 // Reads a byte of every page, so that the audio thread does not wait for the disk.
 static void touch(const Mapped *m) {
     size_t page = (size_t)getpagesize();
-    static volatile uint8_t kept;
+    static _Atomic uint8_t kept; // or the compiler leaves the reading out
     uint8_t sum = 0;
     for (size_t i = 0; i < m->bytes; i += page) sum ^= m->at[i];
-    kept = sum;
+    atomic_store(&kept, sum);
 }
 
 void pack_warm(void) {

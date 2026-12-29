@@ -136,27 +136,32 @@ priv fn value_at(points: Vec<LivePoint>, beat: f64) -> f64 {
     was.value
 }
 
-/// Leaves out what lies on the line between others, but for `slack`.
+/// Leaves out what lies on the line between others, but for `slack`. However many points there are, each is looked at once: a line
+/// from `a` may go on as long as it is no steeper and no flatter than what passes by all the points since.
 priv fn drawn_simply(points: Vec<LivePoint>, slack: f64) -> Vec<LivePoint> {
     let out: Vec<LivePoint> = []
     let from: u64 = 0
     while from < points.len() {
-        out.push(points[from])
+        let a = points[from]
+        out.push(a)
         let to = from + 1
-        while to + 1 < points.len() && to - from < 512 && on_line(points, from, to + 1, slack) { to += 1 }
+        let (flattest, steepest, near) = (-1.0e300f64, 1.0e300f64, true)
+        while to + 1 < points.len() {
+            let (p, b) = (points[to], points[to + 1])
+            if p.beat > a.beat {
+                flattest = std.f64.max(flattest, (p.value - slack - a.value) / (p.beat - a.beat))
+                steepest = std.f64.min(steepest, (p.value + slack - a.value) / (p.beat - a.beat))
+            } else { near = near && (p.value - a.value).abs() <= slack }
+            if !near { break }
+            if b.beat > a.beat {
+                let slope = (b.value - a.value) / (b.beat - a.beat)
+                if slope < flattest || slope > steepest { break }
+            } else if (b.value - a.value).abs() > slack { break }
+            to += 1
+        }
         from = to
     }
     out
-}
-
-priv fn on_line(points: Vec<LivePoint>, from: u64, to: u64, slack: f64) -> bool {
-    let (a, b) = (points[from], points[to])
-    for i in from + 1..to {
-        let p = points[i]
-        let line = if b.beat > a.beat { a.value + (b.value - a.value) * (p.beat - a.beat) / (b.beat - a.beat) } else { a.value }
-        if (line - p.value).abs() > slack { return false }
-    }
-    b.beat > a.beat || (b.value - a.value).abs() <= slack
 }
 
 /// The marks for a tempo that begins with the first point. Live's goes evenly with the beats and the one here with time, so a
@@ -189,6 +194,39 @@ priv fn tempo_marks(points: Vec<LivePoint>) -> Vec<TempoMark> {
     out
 }
 
+/// The seconds that the beats between two points take.
+priv fn glide_seconds(a: LivePoint, b: LivePoint) -> f64 {
+    let turn = b.value - a.value
+    (b.beat - a.beat) * 60.0 * (if turn.abs() > 0.000001 { std.f64.ln(b.value / a.value) / turn } else { 1.0 / a.value })
+}
+
+/// For a curve of more turns than a project holds: even stretches of whole beats, each in its mean tempo, so that every one of
+/// them begins when it does in Live.
+priv fn tempo_stretches(points: Vec<LivePoint>) -> Vec<TempoMark> {
+    let end = points[points.len() - 1]
+    let width = std.f64.max(std.f64.ceil(end.beat / (MAX_TEMPOS - 2).to_f64()), 1.0)
+    let out: Vec<TempoMark> = []
+    let (from, secs) = (0.0f64, 0.0f64)
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        while a.beat < b.beat {
+            let edge = std.f64.min(from + width, end.beat)
+            let cut = if b.beat <= edge { b } else { LivePoint { beat: edge, value: a.value + (b.value - a.value) * (edge - a.beat) / (b.beat - a.beat) } }
+            secs += glide_seconds(a, cut)
+            if cut.beat >= edge {
+                out.push(TempoMark { at: live_tick(from), bpm: std.f64.clamp((edge - from) * 60.0 / secs, BPM_MIN.to_f64(), BPM_MAX.to_f64()).to_f32(), ramp: false })
+                from = edge
+                secs = 0.0
+            }
+            a = cut
+        }
+    }
+    let last = live_tick(end.beat)
+    out = [m for m in out if m.at < last]
+    out.push(TempoMark { at: last, bpm: end.value.to_f32(), ramp: false })
+    out
+}
+
 priv fn take_tempo(mut s: Session, set: LiveSet, mut left: Vec<str>) {
     let points: Vec<LivePoint> = [LivePoint { beat: 0.0, value: first_value(set.tempo, 120.0) }]
     for p in set.tempo.points { if p.beat > 0.0 { points.push(p) } }
@@ -196,9 +234,16 @@ priv fn take_tempo(mut s: Session, set: LiveSet, mut left: Vec<str>) {
     for p in points { beyond = beyond || p.value < BPM_MIN.to_f64() || p.value > BPM_MAX.to_f64() }
     if beyond { left.push("The tempo stays between ${BPM_MIN.to_u32()} and ${BPM_MAX.to_u32()} BPM") }
     s.bpm = std.f64.clamp(points[0].value, BPM_MIN.to_f64(), BPM_MAX.to_f64()).to_f32()
+    points = [LivePoint { value: std.f64.clamp(p.value, BPM_MIN.to_f64(), BPM_MAX.to_f64()), ..p } for p in points]
     let slack: f64 = 0.001
     let marks = tempo_marks(drawn_simply(points, slack))
-    while marks.len() > MAX_TEMPOS && slack < 1000.0 { slack *= 2.0; marks = tempo_marks(drawn_simply(points, slack)) }
+    while marks.len() > MAX_TEMPOS && slack < 0.5 { slack *= 2.0; marks = tempo_marks(drawn_simply(points, slack)) }
+    if marks.len() > MAX_TEMPOS {
+        marks = tempo_stretches(points)
+        // The first of them is what the project begins with.
+        s.bpm = marks[0].bpm
+        marks = [m for m in marks if m.at > 0]
+    }
     if slack > 0.05 { left.push("The tempo curve has fewer points") }
     s.tempos = marks
 }

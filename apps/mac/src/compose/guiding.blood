@@ -1,0 +1,90 @@
+/// A guide track that a request asks for. Its words are known only when the music is, and speaking them takes a moment, so
+/// the answer waits here, with the request still in flight, and is then carried out as one step of undo with the guide.
+namespace daw
+
+/// What goes on once the voice has spoken.
+@derive(std.Default)
+pub enum Guided {
+    @std.Default(default)
+    Nothing
+    /// Orders that need no model.
+    Acts { said: str, acts: Vec<PhraseAct> }
+    /// A plan, not carried out yet.
+    Answer { plan: Plan, said: str, answer: str }
+    /// A whole song, all written.
+    Song
+}
+
+priv fn has_guide(acts: Vec<PhraseAct>) -> bool { acts.any(|a| a == .Guide) }
+
+/// Whether a plan orders a guide. If the person's words do and there is music, a model that missed it does not matter.
+priv fn plan_guides(plan: Plan, said: str) -> bool {
+    if plan.is_question() { return false }
+    for o in plan.r#do { if read_order(o) == .Some(.Guide) { return true } }
+    !plan.is_empty() && asks_guide(said)
+}
+
+/// Does what a request asks for without a model.
+priv fn begin_acts(mut s: State, said: str, acts: Vec<PhraseAct>) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !has_guide(acts) { finish_acts(mut s, said, acts); return }
+    let song = s.session.clone()
+    let here = s.asked_here()
+    if begin_voice(mut s, .Request, s.compose.work, [song]) is .Some(why) { fail_request(mut s, why); if here && s.compose.text == "" { s.compose.text = said.clone() }; return }
+    hold_request(mut s, said, .Acts { said: said.clone(), acts: acts.clone() })
+}
+
+/// Carries out an answer, after the voice has spoken if there is to be a guide.
+priv fn begin_answer(mut s: State, plan: Plan, said: str, answer: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !plan_guides(plan, said) { finish_request(mut s, plan, said, answer); return }
+    let whole = plan.clone()
+    let ordered = [o.clone() for o in plan.r#do if read_order(o) != .Some(.Guide)]
+    whole.r#do = ["guide track"]
+    for o in ordered { whole.r#do.push(o.clone()) }
+    let songs: Vec<Session> = [planned(s, v, s.compose.bar) for v in plan.versions]
+    if songs.is_empty() { songs.push(planned(s, plan, s.compose.bar)) }
+    if begin_voice(mut s, .Request, s.compose.work, songs) is .Some(why) { finish_request(mut s, unguided(whole, why), said, answer); return }
+    hold_request(mut s, said, .Answer { plan: whole, said: said.clone(), answer: answer.clone() })
+}
+
+/// The plan without its guide, saying why.
+priv fn unguided(plan: Plan, why: str) -> Plan {
+    let out = plan.clone()
+    out.r#do = [o.clone() for o in plan.r#do if read_order(o) != .Some(.Guide)]
+    out.say = "${plan.say.trim()} $why".trim()
+    out
+}
+
+priv fn hold_request(mut s: State, said: str, move then: Guided) {
+    s.compose.asked = said.clone()
+    s.compose.guided = then
+}
+
+/// The song is written. True if it waits for its guide, which the words it was asked for with want.
+priv fn holds_song(mut s: State) -> bool needs { Audio } {
+    let wanted = if s.session.song is .Some(w) { asks_guide(w.asked) } else { false }
+    if !wanted { return false }
+    let song = s.session.clone()
+    if begin_voice(mut s, .Request, s.compose.work, [song]) is .Some(_) { return false }
+    s.compose.guided = .Song
+    true
+}
+
+/// Goes on with the request once the voice has spoken.
+priv fn serve_guided(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(why) = voice_came(mut s) else { return }
+    match std.mem.take(mut s.compose.guided) {
+        .Nothing => {}
+        .Acts { said, acts } => if why == "" { finish_acts(mut s, said, acts) } else { fail_request(mut s, why) }
+        .Answer { plan, said, answer } => finish_request(mut s, if why == "" { plan } else { unguided(plan, why) }, said, answer)
+        .Song => {
+            let (_, wrong) = if why == "" && s.session.song.is_some() { do_acts(mut s, [.Guide], "") } else { ("", why) }
+            finish_song(mut s, wrong)
+        }
+    }
+}
+
+/// The request is given up, and what waited for the voice with it: also a tool that it has called.
+priv fn drop_guided(mut s: State) needs { Audio } {
+    s.compose.guided = .Nothing
+    if s.guide.whose == .Request || (s.guide.whose == .Tool && s.guide.work == s.compose.work) { drop_voice(mut s) }
+}

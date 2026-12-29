@@ -19,8 +19,11 @@ pub struct McpLink {
 /// The project as a program left it with its last change, and what the person has changed since it last asked.
 pub struct McpSeen { link: u32, look: SongLook, news: Vec<str> = [] }
 
-/// A call of `analyze`, or with `mix` of `rough_mix`, whose answer is still to come.
-pub struct McpWait { link: u32, request: McpRequest, mix: bool = false }
+/// What a call waits for whose answer is still to come.
+@derive(Copy, Eq)
+pub enum McpWaitFor { Check, Mix, Guide }
+
+pub struct McpWait { link: u32, request: McpRequest, what: McpWaitFor = .Check }
 
 pub struct Mcp {
     /// The socket was asked for.
@@ -98,18 +101,36 @@ pub fn State.check_told(s: State) -> Option<(str, bool)> {
 /// The same of `rough_mix`.
 pub fn State.mix_told(s: State) -> Option<(str, bool)> { let m = s.compose.mixing; if m.running { .None } else { .Some((m.said.clone(), m.failed)) } }
 
-/// Counts what a rough mix changed as this helper's own, as `call_tool` does for what is done at once.
-priv fn own_mix(mut s: State, link: u32) {
-    if !s.compose.mixing.changed { return }
+/// Makes the guide track once the voice has spoken, and says what `guide_track` is told.
+pub fn guide_told(mut s: State) -> Option<(str, bool)> needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.holds_something() { return .None }
+    let work = s.guide.work
+    let why = voice_came(mut s) ?? return .None
+    if why != "" { return .Some((why, true)) }
+    let put = s.session.guide_needs_bar()
+    let next = try { s.guided()? } catch { BadEdit { why } => return .Some((why, true)) }
+    let wish = Wish.Session { next, name: GUIDE_STEP.clone(), said: "" }
+    if s.lock_refuses(wish) is .Some(why) { return .Some((why, true)) }
+    if carry_out(mut s, work, if s.asks() && work == s.compose.work { "Compose" } else { "AI Edit" }, wish) is .Some(why) { return .Some((refusal_said(why), true)) }
+    .Some((s.guide_said(put), false))
+}
+
+/// Counts what was changed as this helper's own, as `call_tool` does for what is done at once.
+priv fn own_wait(mut s: State, link: u32, what: str) {
     for l in mut s.mcp.links { if l.link == link { l.last_ms = std.num.max(s.engine.now_ms, 1) } }
-    for l in s.mcp.links.clone() { if l.link == link && l.fixed { note_tool(mut s, "the mix", false) } }
+    for l in s.mcp.links.clone() { if l.link == link && l.fixed { note_tool(mut s, what, false) } }
     leave_seen(mut s, link)
 }
 
-priv fn answer_wait(mut s: State) needs { Audio } {
-    let .Some(w) = s.mcp.waits.clone() else { return }
-    let .Some(told) = (if w.mix { s.mix_told() } else { s.check_told() }) else { return }
-    if w.mix { own_mix(mut s, w.link) }
+priv fn answer_wait(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(w) = s.mcp.waits.clone() else {
+        // Whoever called has gone.
+        if s.guide.whose == .Tool { drop_voice(mut s) }
+        return
+    }
+    let .Some(told) = (match w.what { .Mix => s.mix_told(), .Guide => guide_told(mut s), .Check => s.check_told() }) else { return }
+    if w.what == .Mix && s.compose.mixing.changed { own_wait(mut s, w.link, "the mix") }
+    if w.what == .Guide && !told.1 { own_wait(mut s, w.link, "guide track") }
     s.mcp.waits = .None
     send_mcp(w.link, mcp_text(w.request, told.0, told.1))
 }
@@ -151,8 +172,8 @@ priv fn answer_mcp(mut s: State, link: u32, line: Vec<u8>) needs { Audio, std.sy
                 try {
                     let tool = read_mcp_tool(name, args, s.session.meter())?
                     let said = call_tool(mut s, at, tool)?
-                    let mix = tool is .RoughMix { .. }
-                    if mix || tool is .Analyze { .. } { s.mcp.waits = .Some(McpWait { link, request: r, mix }); return }
+                    let what: Option<McpWaitFor> = match tool { .RoughMix { .. } => .Some(.Mix), .GuideTrack => .Some(.Guide), .Analyze { .. } => .Some(.Check), _ => .None }
+                    if what is .Some(it) { s.mcp.waits = .Some(McpWait { link, request: r, what: it }); return }
                     mcp_text(r, said, false)
                 } catch { BadCall { why } => mcp_text(r, why, true) }
             }

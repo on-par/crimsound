@@ -13,6 +13,7 @@ enum {
     DAW_ERR_SPEECH_MODEL = -20051,  // this Mac cannot recognize speech by itself, or not now
     DAW_ERR_SPEECH_BUNDLE = -20052, // only the bundled app may ask to
     DAW_ERR_SPEECH_CUT = -20053,    // it could not go on listening. What was heard until then is kept
+    DAW_ERR_SPEECH_RENDER = -20054, // the Mac's voice did not answer, or there is no place for its files
     DAW_ERR_GATE_FOLDER = -20060, // the MCP socket's folder is not the user's own, or something else is in its place
     DAW_ERR_GATE_PATH = -20061,   // a socket's path has at most 103 bytes
     DAW_ERR_GATE_TAKEN = -20062,  // another CrimSound has it
@@ -234,6 +235,13 @@ int64_t daw_speech_text(uint8_t *out, size_t cap); // understood so far. The len
 void daw_speech_say(const uint8_t *text, size_t len);
 void daw_speech_hush(void);
 uint32_t daw_speech_saying(void);
+// Speaks texts, one to a line, into WAV files and not aloud, in place of what it spoke before. It needs the main thread to be
+// free in between. `daw_speech_rendered` is 1 until all are done, then 0, or below 0 if that failed. A text that cannot be
+// spoken has no file: then the length of its path is 0. The files go with the next call, and with the cancel.
+int32_t daw_speech_render(const uint8_t *texts, size_t len);
+int32_t daw_speech_rendered(void);
+int64_t daw_speech_render_file(uint32_t ix, uint8_t *out, size_t cap);
+void daw_speech_render_cancel(void);
 
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both". DAW_PLUGIN_PLACE is an Audio Unit's id

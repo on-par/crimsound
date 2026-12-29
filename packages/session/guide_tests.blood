@@ -1,0 +1,78 @@
+/// What the voice of a guide track says, and when.
+namespace daw
+
+/// Eight bars of 4/4 at 120 from bar `from`, in two sections, and a recording of all that has to be said, a second each.
+priv fn guided_song(from: u64) -> Session fails { BadEdit } {
+    let s = Session.new()
+    s.bpm = 120.0
+    s.tracks = [new_track(.Midi, 1, 0)]
+    number_tracks(mut s)
+    s.midi_clips = [MidiClip { track: 0, start: from * BAR_TICKS, len: 8 * BAR_TICKS, notes: [Note { start: k * BAR_TICKS, len: PPQ, pitch: 60, velocity: 90 } for k in 0..8u64] }]
+    assert s.set_section(from, from + 4, "Verse 1") && s.set_section(from + 4, from + 8, "Chorus")
+    for w in s.guide_words()? { s.sources.push(Source { file: "${guide_stem(w)}.wav", frames: s.rate.to_u64() }) }
+    s
+}
+
+priv fn said(s: Session) -> Vec<str> {
+    let at = s.guide_track() ?? return []
+    let on = [c.clone() for c in s.clips if c.track == at]
+    on.sort_by { a, b => a.start.cmp(b.start) }
+    ["${c.name} ${s.bar_text(s.ticks_at(c.start))}" for c in on]
+}
+
+test "the guide counts in and says each section a bar before it" {
+    let s = guided_song(1)?
+    assert s.guide_words()? == ["1", "2", "3", "4", "Chorus"] && !s.guide_needs_bar()
+    let g = s.with_guide()?
+    assert g.tracks.len() == 2 && g.tracks[1].name == "Guide" && !g.tracks[1].is_midi()
+    assert g.sections == s.sections && g.midi_clips[0].start == BAR_TICKS
+    let bar = s.rate.to_u64() * 2
+    let starts = [c.start for c in g.clips]
+    assert starts == [0, bar / 4, bar / 2, bar / 4 * 3, 4 * bar]
+    // A number ends where the next one begins, and a name is said to its end.
+    assert g.clips[0].frames == bar / 4 && g.clips[0].fade_out > 0 && g.clips[4].frames == s.rate.to_u64() && g.clips[4].fade_out == 0
+}
+
+test "a song that begins with the first bar gets one before it, and only once" {
+    let g = guided_song(0)?.with_guide()?
+    assert g.midi_clips[0].start == BAR_TICKS && g.sections[0].from == 1 && g.sections[1].from == 5
+    assert g.clips[4].name == "Chorus" && g.bar_of(g.ticks_at(g.clips[4].start)) == 4
+    // Again after a change: the clips are other ones on the same track, also under another name.
+    g.tracks[1].name = "Cues"
+    assert g.set_section(7, 9, "Outro")
+    g.sources.push(Source { file: "${guide_stem("Outro")}-2.wav", frames: 1000 })
+    let again = g.with_guide()?
+    assert again.tracks.len() == 2 && again.midi_clips[0].start == BAR_TICKS && again.clips.len() == 6 && said(again).len() == 6
+    assert again.clips[5].name == "Outro" && again.bar_of(again.ticks_at(again.clips[5].start)) == 6
+}
+
+test "the count goes by the signature, and what cannot be said is left out" {
+    let s = guided_song(1)?
+    s.signature = signature_named("3/4") ?? Signature {}
+    assert s.guide_words()? == ["1", "2", "3", "Chorus"]
+    s.signature = signature_named("6/8") ?? Signature {}
+    s.bpm = 60.0
+    assert s.guide_words()?.len() == 7
+    s.bpm = 180.0
+    assert s.guide_words()? == ["1", "2", "Chorus"]
+    s.sources = [x.clone() for x in s.sources if !x.file.contains("Chorus")]
+    assert s.with_guide()?.clips.len() == 2
+    s.sources.clear()
+    let why = try { let _ = s.with_guide()?; "" } catch { BadEdit { why } => why }
+    assert why.contains("could not be spoken")
+    let empty = try { let _ = Session.new().guide_words()?; "" } catch { BadEdit { why } => why }
+    assert empty.contains("nothing to guide through")
+}
+
+test "without sections the markers are announced, and other recordings are nobody's guide" {
+    let s = guided_song(1)?
+    s.sections.clear()
+    assert s.set_marker(5 * BAR_TICKS, "Drop / big")
+    assert s.guide_words()? == ["1", "2", "3", "4", "Drop / big"] && guide_stem("Drop / big") == "guide voice - Drop - big"
+    s.tracks.push(new_track(.Audio, 1, 0))
+    s.tracks[1].name = "Guide"
+    s.sources.push(Source { file: "Guide vocal.wav", frames: 96000 })
+    s.clips.push(Clip.of(1, 96000, s.sources.len() - 1, 0, 96000))
+    let g = s.with_guide()?
+    assert g.tracks.len() == 3 && g.guide_track() == .Some(2) && g.clips[0].track == 1
+}

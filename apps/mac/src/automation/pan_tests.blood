@@ -1,0 +1,81 @@
+/// Panning from a track's header, by hand and by automation, as it is heard.
+namespace daw
+
+priv extern service PanBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv const PAN_TARGET: Target = Target { kind: PAN }
+
+/// The loudest sample of each side of a file that `rendered` wrote, between two frames.
+priv fn sides(s: State, name: str, from: u64, to: u64) -> (f32, f32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read("${s.project.dir}/$name.wav")?
+    let b = file.view_of()
+    // Two channels of 32-bit floats, which end where the file does.
+    let first = b.len() - COMPARED * 8
+    let (left, right) = (0.0f32, 0.0f32)
+    for f in from..to {
+        for side in 0..2u64 {
+            let at = first + f * 8 + side * 4
+            let word: u32 = 0
+            for k in 0..4u64 { word |= b[at + k].to_u32() << (8 * k).to_u32() }
+            let x = std.f32.from_bits(word).abs()
+            if side == 0 { left = std.f32.max(left, x) } else { right = std.f32.max(right, x) }
+        }
+    }
+    (left, right)
+}
+
+test "a mono clip is heard on the side its track is panned to, and moves across as its lane says" {
+    provide { std.sys.Host, Audio, PanBench } {
+        assert PanBench.prepare(engine_sizes()) == 0
+        // Half a second into the file the clicks begin, one every half second.
+        let s = with_file("pan-test", loose_clicks())?
+        sync_engine(s)
+        forget_history(mut s)
+        let _ = mixed_down(s, "middle")
+        let (l, r) = sides(s, "middle", 0, COMPARED)?
+        assert l > 0.1 && (l - r).abs() < 0.0001
+
+        update(mut s, .Mixer(.Set { bus: 0, target: PAN_TARGET, height: 0.0 }))
+        update(mut s, .Mixer(.Release))
+        let _ = mixed_down(s, "left")
+        let (l1, r1) = sides(s, "left", 0, COMPARED)?
+        assert l1 > 0.1 && r1 < 0.0001
+
+        // From the left to the right over the first two seconds.
+        update(mut s, .Auto(.ShowLane { bus: 0, target: PAN_TARGET }))
+        s.session.tracks[0].autos[0].points = [AutoPoint { at: 0, value: 0.0 }, AutoPoint { at: 4 * PPQ, value: 1.0 }]
+        sync_autos(s, 0)
+        let _ = mixed_down(s, "across")
+        let (l2, r2) = sides(s, "across", 20000, 30000)?
+        let (l3, r3) = sides(s, "across", 97000, COMPARED)?
+        assert l2 > 0.1 && r2 > 0.0 && l2 > r2 * 1.5
+        assert r3 > 0.1 && l3 < 0.0001
+    }
+}
+
+test "a right click on a control leads to its lane, once, and is one step of undo" {
+    provide { std.sys.Host, Audio, PanBench } {
+        assert PanBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.tracks = [new_track(.Audio, 1, 2)]
+        number_tracks(mut s.session)
+        forget_history(mut s)
+        let what = Mapped.Control { bus: 0, target: PAN_TARGET }
+        let rows = [r.clone() for r in s.learn_rows(what) if r.text == "Show Automation Lane"]
+        assert rows.len() == 1 && !rows[0].off
+        update(mut s, rows[0].msg.clone())
+        assert s.session.tracks[0].show_auto && s.session.tracks[0].autos.len() == 1 && s.session.tracks[0].autos[0].target == PAN_TARGET && s.session.tracks[0].autos[0].name == "Pan"
+        assert [r.off for r in s.learn_rows(what) if r.text == "Show Automation Lane"] == [true]
+        // Folded, it is there still, and only unfolds.
+        update(mut s, .Auto(.ToggleAuto { track: 0 }))
+        update(mut s, .Auto(.ShowLane { bus: 0, target: PAN_TARGET }))
+        assert s.session.tracks[0].show_auto && s.session.tracks[0].autos.len() == 1
+        update(mut s, .Undo)
+        assert s.session.tracks[0].autos.is_empty()
+        // A button has no lane, nor has a synth's setting on an audio track.
+        assert [r.clone() for r in s.learn_rows(.Mute { bus: 0 }) if r.text == "Show Automation Lane"].is_empty()
+        assert !s.has_lane_for(0, Target.synth(CUTOFF_IX))
+    }
+}

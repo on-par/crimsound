@@ -1,0 +1,175 @@
+/// The Main track above all others: the automation of the whole song. Its own row has the time signatures, bar by bar, and
+/// under it unfolds the lane of the tempo, see tempo_lane.blood. On Latch, what is set while the song plays is written there.
+namespace daw
+
+pub const MAIN_H: f32 = 26.0
+/// How far into a signature it is taken hold of. Behind that a click is on the bar there.
+priv const SIGNATURE_GRAB: f32 = 34.0
+/// A change written while it plays comes at least that much later, so that the engine has it before it gets there.
+priv const WRITE_AHEAD_MS: f64 = 100.0
+
+/// How high the Main track is, with the lane of the tempo if that is open.
+pub fn State.main_h(s: State) -> f32 { MAIN_H + if s.arrange.tempo.open { TEMPO_H } else { 0.0 } }
+
+/// Whether what is set now is written at the playhead.
+pub fn State.main_writes(s: State) -> bool { s.arrange.tempo.latch && s.engine.playing != 0 }
+
+pub fn next_main_mode(mut s: State) {
+    s.arrange.tempo.latch = !s.arrange.tempo.latch
+    s.message = if s.arrange.tempo.latch { "Main on Latch: while it plays, setting the tempo or the time signature writes a change at the playhead" } else { "Main on Read: the tempo and the time signatures play as they are written" }
+}
+
+/// Lets the song go at `bpm` from the next beat on. What was played before that stays as it is, also where a glide ends there:
+/// or the playhead would leap to another place in the music.
+pub fn write_tempo(mut s: State, bpm: f32) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the tempo"; return }
+    let to = std.f32.clamp(bpm, BPM_MIN, BPM_MAX)
+    let now = s.ticks_at(s.engine.position + s.session.frames_in(WRITE_AHEAD_MS))
+    let bar = s.session.bar_place(now)
+    let beat = bar.signature.beat_ticks()
+    let at = bar.start + ((now - bar.start) / beat + 1) * beat
+    let next = s.session.clone()
+    let glides = false
+    for m in next.tempos { if m.at >= at { glides = m.ramp; break } }
+    let spot = at
+    let fits = true
+    if next.tempos_at(at + 1) { spot = at + 1 } else if glides {
+        // It glides as far as here, and jumps from there.
+        fits = next.set_tempo(at, next.tempo_at(at))
+        next.set_ramp(at, true)
+        spot = at + 1
+    }
+    if !next.tempos_at(spot) && next.tempo_at(spot) == to && !glides { return }
+    if !fits || !next.set_tempo(spot, to) { s.message = "$MAX_TEMPOS tempo changes is the limit"; return }
+    next.set_ramp(spot, false)
+    // It holds until the next change, and does not glide there.
+    for m in mut next.tempos { if m.at > spot { m.ramp = false; break } }
+    put_tempos(mut s, next.bpm, next.tempos)
+    s.message = "${bpm_text(to)} BPM from ${s.bar_text(s.frames_of(at))}"
+}
+
+/// Counts in `to` from the next bar on.
+pub fn write_signature(mut s: State, to: Signature) needs { Audio, std.sys.Stdio } {
+    put_signature(mut s, s.session.bar_of(s.ticks_at(s.engine.position + s.session.frames_in(WRITE_AHEAD_MS))) + 1, to)
+}
+
+/// Counts in `to` from a bar on. Clips stay where they are, and the bars move beneath them.
+pub fn put_signature(mut s: State, bar: u64, to: Signature) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the time signature"; return }
+    if !to.valid() || bar > MAX_BARS { return }
+    if s.session.signature_at(bar) != to && !s.session.set_signature(bar, to) { s.message = "$MAX_SIGNATURES changes of time signature is the limit"; return }
+    sync_tempo(s)
+    s.message = "${to.format()} from bar ${bar + 1}"
+}
+
+pub fn drop_signature(mut s: State, bar: u64) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the time signature"; return }
+    s.session.signatures = [m for m in s.session.signatures if m.bar != bar]
+    sync_tempo(s)
+    s.message = "Removed the signature change at bar ${bar + 1}"
+}
+
+/// Whether the signature changes just at a bar.
+priv fn State.signature_starts(s: State, bar: u64) -> bool {
+    for m in s.session.signatures { if m.bar == bar { return true } }
+    false
+}
+
+/// The bar that a place in the row of signatures means: that of the change whose name is there, or else the one it is in.
+pub fn State.signature_bar(s: State, x: f32) -> u64 {
+    let found = s.session.bar_of(s.ticks_at(s.frame_at(x)))
+    for m in s.session.signatures { let left = s.x_of(s.bar_start(m.bar)); if x >= left - 4.0 && x < left + SIGNATURE_GRAB { found = m.bar } }
+    found
+}
+
+/// A click opens the list of signatures for the bar there, or for the change whose name was clicked. A drag on a name takes
+/// that change to another bar, but not past the ones beside it. `at` is where in the window the list opens.
+pub fn signature_pointer(mut s: State, p: Pointer, at: ui.Rect) needs { Audio, std.sys.Stdio } {
+    match p.kind {
+        .Down => {
+            s.point = .None
+            s.arrange.tempo.chosen = .None
+            s.drag = .Signature { bar: s.signature_bar(p.x), from_x: p.x, moved: false }
+        }
+        .Move => {
+            let .Signature { bar, from_x, moved } = s.drag else { return }
+            if !moved && (p.x - from_x).abs() <= DRAG_START { return }
+            s.drag = .Signature { bar, from_x, moved: true }
+            let .Some(ix) = s.session.signature_mark(bar) else { return }
+            if s.session.signatures[ix].bar != bar { return }
+            if s.engine.recording != 0 { s.message = "Stop recording before changing the time signature"; return }
+            let to = s.bar_reached(ix, s.ticks_at(s.frame_at(p.x)))
+            if to == bar { return }
+            s.session.signatures[ix].bar = to
+            s.drag = .Signature { bar: to, from_x, moved: true }
+            s.history.label = "Move Signature Change"
+            sync_tempo(s)
+            s.message = "${s.session.signatures[ix].signature().format()} from bar ${to + 1}"
+        }
+        .Up => {
+            let drag = s.drag
+            s.drag = .Nothing
+            if drag is .Signature { bar, moved, .. } && !moved { open_menu(mut s, .SignatureFrom { bar }, at) }
+        }
+    }
+}
+
+/// The bar line nearest to a tick for change `ix`, as the bars before it lie, between the changes beside it.
+priv fn State.bar_reached(s: State, ix: u64, tick: u64) -> u64 {
+    let place = bar_over(s.session.signature, s.session.signatures[0..ix], tick)
+    let bar = if tick - place.start < place.end() - tick { place.bar } else { place.bar + 1 }
+    let least = if ix == 0 { 1 } else { s.session.signatures[ix - 1].bar + 1 }
+    let most = if ix + 1 < s.session.signatures.len() { s.session.signatures[ix + 1].bar - 1 } else { MAX_BARS }
+    std.num.clamp(bar, least, most)
+}
+
+/// The signatures to choose from for the time from a bar on.
+pub fn State.signature_from_rows(s: State, bar: u64) -> Vec<MenuRow> {
+    let now = s.session.signature_at(bar)
+    let off = s.engine.recording != 0
+    let rows: Vec<MenuRow> = [MenuRow { text: "From Bar ${bar + 1}", picked: false, msg: .Menu(.CloseMenu), off: true }]
+    let known = false
+    for x in SIGNATURES { known = known || x == now; rows.push(MenuRow { text: x.format(), picked: x == now, msg: .Arrange(.SignatureFrom { bar, to: x }), off, rule: rows.len() == 1 }) }
+    if !known { rows.push(MenuRow { text: now.format(), picked: true, msg: .Arrange(.SignatureFrom { bar, to: now }), off }) }
+    rows.push(MenuRow { text: "Remove Change", picked: false, msg: .Arrange(.DropSignature { bar }), rule: true, off: off || !s.signature_starts(bar) })
+    rows
+}
+
+pub fn draw_main(s: State, mut v: ui.View<Msg>) {
+    v.row("main", ui.Box { h: .Fixed { pt: MAIN_H } }) { mut v =>
+        v.row("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, align: .Center, style: v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets { left: 12.0, right: 8.0 } }) }) { mut v =>
+            fill(mut v, 0.0, 0.0, 4.0, MAIN_H, rgb(AMBER))
+            fill(mut v, 0.0, MAIN_H - 1.0, HEAD_W, 1.0, rgb(LINE))
+            v.text_box("name", "Main", .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.5, ui.FACE_SEMIBOLD, TEXT, .Left)))
+            small_chip(mut v, "autos", "Auto", s.arrange.tempo.open, LIT, 32.0, 19.0, .Arrange(.ToggleTempoLane))
+            tip(mut v, s.with_key("Show or hide the automation of the tempo", .TempoLane))
+            small_chip(mut v, "mode", if s.arrange.tempo.latch { "Latch" } else { "Read" }, s.arrange.tempo.latch, AMBER, 40.0, 19.0, .Arrange(.NextMainMode))
+            tip(mut v, "On Latch, setting the tempo or the time signature while the song plays writes a change at the playhead")
+        }
+        v.stack("signatures", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true, ..filled(0x121418) }) }) { mut v =>
+            for b in bar_lines(s, 24.0) { fill(mut v, b.x, 0.0, 1.0, MAIN_H, rgb(0x1e2128)) }
+            fill(mut v, 0.0, MAIN_H - 1.0, s.arrange.lane_w, 1.0, rgb(LINE))
+            draw_signature(s, 0, s.session.signature, mut v)
+            for m in s.session.signatures { draw_signature(s, m.bar, m.signature(), mut v) }
+            playhead(s, MAIN_H, mut v)
+            v.col("hit", ui.Box { h: .Fill }) { mut v =>
+                v.rect("surface", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() }) })
+                tip(mut v, "Time signatures: click a bar to change it from there on, drag a change to move it")
+                v.on_input { move ev =>
+                    if right_click(ev, .SignatureFrom { bar: s.signature_bar(ev.x) }) is .Some(m) { return .Send(m) }
+                    let at = ui.Rect.new(ev.rect.x + ev.x, ev.rect.y + ev.y, 0.0, 0.0)
+                    if pointer_of(s, ev) is .Some(p) { .Send(.Arrange(.SignatureLane { p, at })) } else { wheel_reply(ev, 0.0) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_signature(s: State, bar: u64, x: Signature, mut v: ui.View<Msg>) {
+    let left = s.x_of(s.bar_start(bar))
+    if left < -SIGNATURE_GRAB || left > s.arrange.lane_w { return }
+    let held = if s.drag is .Signature { bar: b, moved, .. } { moved && b == bar } else { false }
+    fill(mut v, left, 0.0, 1.5, MAIN_H - 1.0, rgb(BLUE))
+    fill(mut v, left + 4.0, 5.0, 28.0, 16.0, rgb(BLUE).with_alpha(if held { 0.7 } else { 0.28 }), 3.0)
+    write_at(mut v, x.format(), left + 4.0, 5.5, 28.0, 10.0, rgb(TEXT), .Center)
+}

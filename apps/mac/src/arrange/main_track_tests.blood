@@ -1,0 +1,90 @@
+/// The Main track: signatures by what the pointer does in its row, and changes written while the song plays.
+namespace daw
+
+priv extern service MainBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv fn on_main(mut s: State, kind: PointerKind, x: f32) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    update(mut s, .Arrange(.SignatureLane { p: Pointer { kind, x, y: 10.0 }, at: ui.Rect.new(300.0, 200.0, 0.0, 0.0) }))
+}
+
+test "a click on a bar opens its signatures, and a drag moves a change between its neighbours" {
+    provide { std.sys.Host, Audio, MainBench } {
+        assert MainBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.bpm = 120.0
+        forget_history(mut s)
+        let x = s.x_of(s.bar_start(2)) + 60.0
+        on_main(mut s, .Down, x)
+        on_main(mut s, .Up, x)
+        assert s.menu_open(.SignatureFrom { bar: 2 }) && s.session.signatures.is_empty()
+        update(mut s, .Arrange(.SignatureFrom { bar: 2, to: Signature { beats: 3, unit: 4 } }))
+        assert s.session.signatures == [SignatureMark { bar: 2, beats: 3, unit: 4 }] && s.menu.is_none()
+        // The signature that holds already is no change.
+        update(mut s, .Arrange(.SignatureFrom { bar: 5, to: Signature { beats: 3, unit: 4 } }))
+        assert s.session.signatures.len() == 1
+        update(mut s, .Arrange(.SignatureFrom { bar: 6, to: Signature { beats: 7, unit: 8 } }))
+        let name = s.x_of(s.bar_start(2)) + 10.0
+        on_main(mut s, .Down, name)
+        on_main(mut s, .Move, s.x_of(s.bar_start(3)) + 30.0)
+        on_main(mut s, .Move, 4000.0)
+        on_main(mut s, .Up, 4000.0)
+        assert [m.bar for m in s.session.signatures] == [5, 6] && s.menu.is_none()
+        update(mut s, .Undo)
+        assert [m.bar for m in s.session.signatures] == [2, 6]
+        assert s.signature_from_rows(3)[13].off && !s.signature_from_rows(6)[13].off
+        update(mut s, .Arrange(.DropSignature { bar: 6 }))
+        assert [m.bar for m in s.session.signatures] == [2]
+        assert [n.clone() for n in s.history.undo_names] == ["Time Signature", "Time Signature", "Remove Signature Change"]
+    }
+}
+
+test "on Latch a playing song takes the tempo from the next beat and the signature from the next bar" {
+    provide { std.sys.Host, Audio, MainBench } {
+        assert MainBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.bpm = 120.0
+        s.engine.playing = 1
+        // Without Latch it is the song's own tempo that changes.
+        assert !s.main_writes()
+        update(mut s, .Arrange(.NextMainMode))
+        s.engine.playing = 1
+        assert s.main_writes()
+        s.engine.position = s.frames_of(BAR_TICKS + PPQ + 100)
+        update_transport(mut s, .DragBpm { begins: true, by: 0.0 })
+        assert s.session.tempos.is_empty()
+        update_transport(mut s, .DragBpm { begins: false, by: 10.0 })
+        update_transport(mut s, .DragBpm { begins: false, by: 20.0 })
+        assert s.session.bpm == 120.0 && s.session.tempos == [TempoMark { at: BAR_TICKS + 2 * PPQ, bpm: 140.0 }]
+        // A beat later the same drag writes another one.
+        s.engine.position = s.frames_of(BAR_TICKS + 2 * PPQ + 100)
+        update_transport(mut s, .DragBpm { begins: false, by: 30.0 })
+        assert s.session.tempos.len() == 2 && s.session.tempos[1] == (TempoMark { at: BAR_TICKS + 3 * PPQ, bpm: 150.0 })
+        update_transport(mut s, .Signature { to: Signature { beats: 3, unit: 4 } })
+        assert s.session.signature == (Signature {}) && s.session.signatures == [SignatureMark { bar: 2, beats: 3, unit: 4 }]
+        s.engine.playing = 0
+        update_transport(mut s, .Bpm { value: 90.0 })
+        assert s.session.tempos.len() == 2 && s.session.tempos[0].bpm == 90.0
+    }
+}
+
+test "writing amid a glide leaves the playhead where it is in the music" {
+    provide { std.sys.Host, Audio, MainBench } {
+        assert MainBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.bpm = 100.0
+        s.session.tempos = [TempoMark { at: 4 * BAR_TICKS, bpm: 180.0, ramp: true }]
+        s.arrange.tempo.latch = true
+        s.engine.playing = 1
+        s.engine.position = s.frames_of(BAR_TICKS + 100)
+        let was = s.session.ticks_exact(s.engine.position)
+        for bpm in [90.0f32, 80.0, 70.0] {
+            update_transport(mut s, .Bpm { value: bpm })
+            assert (s.session.ticks_exact(s.engine.position) - was).abs() < 0.01
+            assert s.session.tempos.len() == 3 && s.session.tempo_at(BAR_TICKS + PPQ + 1) == bpm
+            // It glides as far as the beat, and what is written there holds.
+            assert s.session.tempos[0].ramp && !s.session.tempos[2].ramp && s.session.tempo_at(3 * BAR_TICKS) == bpm
+        }
+    }
+}

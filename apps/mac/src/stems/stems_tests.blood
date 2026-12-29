@@ -1,0 +1,86 @@
+/// Putting stems on tracks, with files in place of the splitter's.
+namespace daw
+
+priv extern service StemsBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv const FOUND: [str; 4] = ["Vocals", "Bass", "Acoustic Guitar", "Strings"]
+
+/// The song of `with_bursts` as the splitter would leave its stems, and the number of the job.
+priv fn split_already(mut s: State) -> (u64, str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let folder = "${s.project.dir}/split"
+    std.sys.Fs.make_dir_all(folder)?
+    for stem in FOUND { std.sys.Fs.write_atomic("$folder/$stem.wav", bursts().view_of())? }
+    // The last one is no stem, and no way out of the folder.
+    std.sys.Fs.write_atomic("$folder/stems.txt", std.bytes.of_str("Vocals\nBass\nAcoustic Guitar\nStrings\n../audio/bursts\n"))?
+    s.stems.job = .Some(SplitJob { id: 7, file: "bursts.wav", track: s.session.tracks[0].uid })
+    (7, folder)
+}
+
+test "stems go below their song as one step, cut and shaped as it is" {
+    provide { std.sys.Host, Audio, StemsBench } {
+        assert StemsBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("stems-test")?
+        // The song in two pieces, one of them backwards, on a track that is turned down.
+        let c = s.session.clips[0].clone()
+        c.start = 300000
+        c.offset = 24000
+        c.frames = 48000
+        c.name = "Bridge"
+        s.session.clips.push(c)
+        s.session.reshape(1, Shape { reversed: true })
+        fill_loaded(mut s)
+        s.session.tracks[0].db = -6.0
+        s.session.tracks[0].pan = 0.25
+        let others = [t.name.clone() for t in s.session.tracks]
+        forget_history(mut s)
+        let (id, folder) = split_already(mut s)?
+        place_stems(mut s, id, folder)
+        assert s.session.tracks.len() == others.len() + 4 && s.session.tracks[5].name == others[1]
+        for k in 0..4u64 {
+            let t = s.session.tracks[1 + k]
+            assert t.name == FOUND[k] && t.db == -6.0 && t.pan == 0.25 && !t.is_midi()
+            let on = [x.clone() for x in s.session.clips if x.track == 1 + k]
+            assert on.len() == 2 && !on[0].mute && on[0].start == 48000 && on[0].frames == 144000
+            assert on[1].start == 300000 && on[1].offset == s.session.clips[1].offset && on[1].frames == 48000 && on[1].reversed && on[1].name == "Bridge ${FOUND[k]}"
+            assert s.session.sources[on[0].takes[0].source].file == "bursts ${FOUND[k]}.wav"
+            assert s.session.one_recording(on[1]) == .Some("bursts ${FOUND[k]}.wav")
+            assert s.loaded[on[0].takes[0].source].id >= 0
+        }
+        assert s.session.clips[0].mute && s.session.clips[1].mute && s.stems.job.is_none()
+        assert s.history.undo.len() == 1 && s.undo_label() == "Undo Split into Stems"
+        update(mut s, .Undo)
+        assert s.session.tracks.len() == others.len() && s.session.clips.len() == 2 && !s.session.clips[0].mute
+    }
+}
+
+test "stems of a song that is gone are left out, and names that are taken get a number" {
+    provide { std.sys.Host, Audio, StemsBench } {
+        assert StemsBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("stems-gone-test")?
+        let count = s.session.tracks.len()
+        s.session.tracks[1].name = "Bass"
+        let (id, folder) = split_already(mut s)?
+        let clip = s.session.clips.pop()?
+        place_stems(mut s, id, folder)
+        assert s.session.tracks.len() == count && s.history.undo.is_empty()
+        // Another project was opened: its load has struck the job.
+        place_stems(mut s, id, folder)
+        assert s.session.tracks.len() == count
+        s.session.clips.push(clip)
+        let _ = split_already(mut s)?
+        place_stems(mut s, id, folder)
+        assert s.session.tracks[2].name == "Bass 2" && s.session.tracks[1].name == "Vocals"
+    }
+}
+
+test "a full project takes no stems" {
+    provide { std.sys.Host, Audio, StemsBench } {
+        assert StemsBench.prepare(engine_sizes()) == 0
+        let s = with_bursts("stems-full-test")?
+        while s.session.tracks.len() < MAX_TRACKS { s.session.tracks.push(new_track(.Audio, 1, 0)) }
+        split_song(mut s)
+        assert s.stems.job.is_none() && s.message.contains("limit")
+    }
+}

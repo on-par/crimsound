@@ -1,5 +1,5 @@
 // Run in a Mac window session. No project, provider or audio device needed.
-// clang -fobjc-arc -framework Cocoa -framework UniformTypeIdentifiers apps/mac/ffi/song_tests.m apps/mac/ffi/vocals_voices.m apps/mac/ffi/vocals_setup.m -o /tmp/song-tests && /tmp/song-tests
+// clang -fobjc-arc -framework Cocoa -framework UniformTypeIdentifiers apps/mac/ffi/song_tests.m apps/mac/ffi/vocals_voices.m apps/mac/ffi/vocals_setup.m apps/mac/ffi/local_setup.m -o /tmp/song-tests && /tmp/song-tests
 #import "song.m"
 
 static NSEvent *pointer(SongGrid *grid, NSPoint point, NSEventType type) {

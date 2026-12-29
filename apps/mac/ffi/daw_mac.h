@@ -125,6 +125,7 @@ void daw_app_unlock(int32_t lock);
 // or that nothing was, and projects opened from the Finder. For an existing item the save panel has asked.
 enum { DAW_ANSWER_NONE, DAW_ANSWER_CANCEL, DAW_ANSWER_OPEN, DAW_ANSWER_SAVE, DAW_ANSWER_FINDER };
 void daw_app_ask_open(const uint8_t *dir, size_t dir_len);
+void daw_app_ask_live(void); // for an Ableton Live Set, which is answered as a project to open
 void daw_app_ask_save(const uint8_t *dir, size_t dir_len, const uint8_t *name, size_t name_len);
 int64_t daw_app_next_answer(uint32_t *kind, uint8_t *out, size_t cap);
 

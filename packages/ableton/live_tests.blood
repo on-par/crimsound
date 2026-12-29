@@ -1,0 +1,198 @@
+namespace daw
+
+/// A set as Live 12 writes it, with these tracks and this automation of the master.
+priv fn set_text(tracks: str, envelopes: str = "", more: str = "") -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Ableton MajorVersion=\"5\" Creator=\"Ableton Live 12.0\"><LiveSet><Tracks>$tracks</Tracks><MainTrack><AutomationEnvelopes><Envelopes>$envelopes</Envelopes></AutomationEnvelopes><DeviceChain><Mixer><Volume><Manual Value=\"0.5\" /></Volume><Tempo><Manual Value=\"120\" /><AutomationTarget Id=\"8\"><LockEnvelope Value=\"0\" /></AutomationTarget></Tempo><TimeSignature><Manual Value=\"201\" /><AutomationTarget Id=\"10\" /></TimeSignature></Mixer></DeviceChain></MainTrack>$more</LiveSet></Ableton>"
+}
+
+priv fn envelope(target: u64, events: Vec<(f64, f64)>) -> str {
+    let all = [("<FloatEvent Id=\"1\" Time=\"${e.0}\" Value=\"${e.1}\" />") for e in events]
+    "<AutomationEnvelope Id=\"0\"><EnvelopeTarget><PointeeId Value=\"$target\" /></EnvelopeTarget><Automation><Events>${std.text.join(all, "")}</Events></Automation></AutomationEnvelope>"
+}
+
+/// A track with clips in the arrangement and in slots.
+priv fn track_text(kind: str, id: u64, name: str, clips: str, slots: str = "", mixer: str = "", group: i64 = -1) -> str {
+    let where = if kind == "MidiTrack" { "ClipTimeable" } else { "Sample" }
+    "<$kind Id=\"$id\"><Name><EffectiveName Value=\"$name\" /><UserName Value=\"$name\" /></Name><Color Value=\"14\" /><TrackGroupId Value=\"$group\" /><DeviceChain><Mixer>$mixer</Mixer><MainSequencer><ClipSlotList>$slots</ClipSlotList><$where><ArrangerAutomation><Events>$clips</Events></ArrangerAutomation></$where></MainSequencer><FreezeSequencer><$where><ArrangerAutomation><Events>$clips</Events></ArrangerAutomation></$where></FreezeSequencer></DeviceChain></$kind>"
+}
+
+priv fn loop_text(from: f64, to: f64, shift: f64, on: bool) -> str { "<Loop><LoopStart Value=\"$from\" /><LoopEnd Value=\"$to\" /><StartRelative Value=\"$shift\" /><LoopOn Value=\"$on\" /></Loop>" }
+
+/// Notes a beat apart, on keys from 60 up.
+priv fn midi_text(start: f64, end: f64, loops: str, beats: Vec<f64>) -> str {
+    let keys = Vec<str>.new()
+    for i in 0..beats.len() { keys.push("<KeyTrack Id=\"$i\"><Notes><MidiNoteEvent Time=\"${beats[i]}\" Duration=\"0.5\" Velocity=\"99.6\" /></Notes><MidiKey Value=\"${60 + i}\" /></KeyTrack>") }
+    "<MidiClip Id=\"0\" Time=\"$start\"><CurrentStart Value=\"$start\" /><CurrentEnd Value=\"$end\" />$loops<Name Value=\"Riff &amp; &#x41;\" /><Color Value=\"14\" /><Notes><KeyTracks>${std.text.join(keys, "")}</KeyTracks></Notes></MidiClip>"
+}
+
+priv fn audio_text(start: f64, end: f64, loops: str, marks: Vec<(f64, f64)>, warped: bool, more: str = "") -> str {
+    let all = [("<WarpMarker Id=\"0\" SecTime=\"${m.0}\" BeatTime=\"${m.1}\" />") for m in marks]
+    "<AudioClip Id=\"0\" Time=\"$start\"><CurrentStart Value=\"$start\" /><CurrentEnd Value=\"$end\" />$loops<SampleRef><FileRef><RelativePathType Value=\"3\" /><RelativePath Value=\"Samples/Imported/loop.wav\" /><Path Value=\"/Music/x Project/Samples/Imported/loop.wav\" /></FileRef><DefaultDuration Value=\"441000\" /><DefaultSampleRate Value=\"44100\" /></SampleRef><IsWarped Value=\"$warped\" />$more<WarpMarkers>${std.text.join(all, "")}</WarpMarkers></AudioClip>"
+}
+
+priv fn set_of(text: str) -> LiveSet fails { BadLive } { read_live_set(std.slice.to_vec(std.bytes.of_str(text)))? }
+
+/// Its recordings are ten seconds long.
+priv fn taken(move set: LiveSet, rate: u32 = 48000) -> FromLive {
+    let scenes = set.lay_scenes()
+    session_from_live(set, [TakenFile { file: "loop-$i.wav", frames: rate.to_u64() * 10 } for i in 0..set.files.len()], rate, scenes)
+}
+
+/// A session has to be one that can be saved and opened.
+priv fn kept(s: Session) -> bool { try { session_of(read_project(write_project(project_of(s)))?).clips.len() == s.clips.len() } catch { _ => false } }
+
+test "a set is read packed and unpacked, and what is none is refused" {
+    let text = set_text(track_text("MidiTrack", 1, "Keys", ""))
+    assert set_of(text)?.tracks.len() == 1
+    let packed = read_live_set(std.compress.gzip.compress(std.bytes.of_str(text)))?
+    assert packed.creator == "Ableton Live 12.0" && packed.tracks[0].name == "Keys"
+    for bad in ["", "RIFF", "<Other><LiveSet></LiveSet></Other>", "<Ableton></Ableton>", text[0..text.len() / 2].clone(), text[0..text.len() - 12].clone()] { assert try { let _ = set_of(bad)?; false } catch { BadLive { .. } => true } }
+    let torn = std.compress.gzip.compress(std.bytes.of_str(text))
+    torn.truncate(torn.len() / 2)
+    assert try { let _ = read_live_set(torn)?; false } catch { BadLive { .. } => true }
+    assert is_live_set("/a/b.als") && is_live_set("B.ALS") && !is_live_set(".als") && !is_live_set("a.als.wav")
+}
+
+test "a tempo that jumps and glides comes over, and lasts as long" {
+    // 60 for four beats, then 120, and from beat 8 on down to 90 in eight beats.
+    let s = taken(set_of(set_text("", envelope(8, [(-63072000.0, 60.0), (4.0, 60.0), (4.0, 120.0), (8.0, 120.0), (16.0, 90.0)])))?).session
+    assert s.bpm == 60.0 && s.tempo_at(3 * PPQ) == 60.0 && s.tempo_at(4 * PPQ) == 120.0 && s.tempo_at(8 * PPQ) == 120.0 && s.tempo_at(16 * PPQ) == 90.0 && s.tempo_at(100 * PPQ) == 90.0
+    assert (s.tempo_at(12 * PPQ) - 105.0).abs() < 0.1
+    // Beats that take 60 / bpm seconds each, while bpm goes evenly with the beats.
+    let whole = 4.0 + 2.0 + 60.0 * 8.0 / 30.0 * std.f64.ln(120.0 / 90.0)
+    assert (s.seconds(s.frames_of(16 * PPQ)) - whole).abs() < 0.002
+    assert kept(s)
+}
+
+test "a glide that ends in a jump keeps both, and a wild curve fits into a project" {
+    let s = taken(set_of(set_text("", envelope(8, [(-63072000.0, 100.0), (0.0, 100.0), (4.0, 140.0), (4.0, 80.0)])))?).session
+    assert (s.tempo_at(4 * PPQ - 1) - 140.0).abs() < 0.1 && s.tempo_at(4 * PPQ) == 80.0
+    let wild: Vec<(f64, f64)> = [(i.to_f64() * 0.25, 100.0 + (i * 37 % 50).to_f64()) for i in 0..2000u64]
+    let w = taken(set_of(set_text("", envelope(8, wild)))?)
+    assert w.session.tempos.len() <= MAX_TEMPOS && kept(w.session) && w.left.len() == 1
+    // So many that no stretch of a few hundred points would do.
+    let long: Vec<(f64, f64)> = [(i.to_f64() * 0.05, 100.0 + (i * 37 % 50).to_f64()) for i in 0..30000u64]
+    let l = taken(set_of(set_text("", envelope(8, long)))?)
+    assert l.session.tempos.len() <= MAX_TEMPOS && kept(l.session) && l.left.len() == 1
+    // It lasts as long as it does in Live, to the end and up to a stretch in the middle, which is 6 beats.
+    for upto in [750u64, 1500] {
+        let secs: f64 = 0.0
+        for i in 1..=upto * 20 {
+            if i >= long.len() { secs += 0.05 * 60.0 / long[long.len() - 1].1; continue }
+            let (was, now) = (long[i - 1].1, long[i].1)
+            secs += 0.05 * 60.0 * std.f64.ln(now / was) / (now - was)
+        }
+        assert (l.session.seconds(l.session.frames_of(upto * PPQ)) - secs).abs() < 0.01
+    }
+    // Live goes from 20 to 999.
+    let far = taken(set_of(set_text("", envelope(8, [(0.0, 20.0), (4.0, 20.0), (4.0, 999.0)])))?)
+    assert far.session.bpm == BPM_MIN && far.session.tempo_at(4 * PPQ) == BPM_MAX && far.left.len() == 1 && kept(far.session)
+}
+
+test "time signatures, locators and the loop" {
+    let more = "<Locators><Locators><Locator><Time Value=\"8\" /><Name Value=\"Drop\" /></Locator><Locator><Time Value=\"11\" /><Name Value=\"\" /></Locator></Locators></Locators><Transport><LoopOn Value=\"true\" /><LoopStart Value=\"8\" /><LoopLength Value=\"6\" /></Transport>"
+    // 201 is 4/4, 200 is 3/4, 302 is 6/8.
+    let s = taken(set_of(set_text("", envelope(10, [(-63072000.0, 201.0), (8.0, 200.0), (14.0, 302.0)]), more))?).session
+    assert s.signature == Signature {} && s.signature_at(2) == (Signature { beats: 3, unit: 4 }) && s.signature_at(4) == (Signature { beats: 6, unit: 8 }) && s.bar_tick(4) == 14 * PPQ
+    assert s.markers.len() == 2 && s.markers[0] == (Marker { at: 8 * PPQ, name: "Drop" }) && s.markers[1].name == "Locator 2"
+    assert s.loop_on && s.loop_from == 2 && s.loop_to == 4
+    assert kept(s)
+}
+
+test "strips keep their level, and groups within groups become one" {
+    let mixer = "<Volume><Manual Value=\"0.5\" /></Volume><Pan><Manual Value=\"-0.5\" /></Pan><Speaker><Manual Value=\"false\" /></Speaker><Sends><TrackSendHolder Id=\"0\"><Send><Manual Value=\"1\" /></Send></TrackSendHolder><TrackSendHolder Id=\"1\"><Send><Manual Value=\"0.0003162277571\" /></Send></TrackSendHolder></Sends>"
+    let half = "<Volume><Manual Value=\"0.5\" /></Volume>"
+    let reverb = "<ReturnTrack Id=\"9\"><Name><EffectiveName Value=\"A-Reverb\" /></Name><DeviceChain><Mixer></Mixer><DeviceChain><Devices><Reverb Id=\"0\"><On><Manual Value=\"true\" /></On></Reverb></Devices></DeviceChain></DeviceChain></ReturnTrack>"
+    let other = "<ReturnTrack Id=\"11\"><Name><EffectiveName Value=\"B-Glitch\" /></Name><DeviceChain><DeviceChain><Devices><PluginDevice Id=\"0\" /></Devices></DeviceChain></DeviceChain></ReturnTrack>"
+    let text = set_text("${track_text("GroupTrack", 1, "Drums", "", "", half)}${track_text("GroupTrack", 2, "Kicks", "", "", half, 1)}${track_text("AudioTrack", 3, "Kick", "", "", mixer, 2)}${track_text("MidiTrack", 4, "Hats", "", "", "", 1)}${track_text("MidiTrack", 5, "Deep Bass", "")}$reverb$other", "", "<SendsPre><SendPreBool Id=\"0\" Value=\"true\" /><SendPreBool Id=\"1\" Value=\"false\" /></SendsPre>")
+    let got = taken(set_of(text)?)
+    let s = got.session
+    assert s.tracks.len() == 3 && s.groups.len() == 1 && s.groups[0].name == "Drums" && (s.groups[0].db + 6.02).abs() < 0.01 && (s.master.db + 6.02).abs() < 0.01
+    let kick = s.tracks[0]
+    // Its own and that of the group that is gone.
+    assert kick.group == .Some(0) && (kick.db + 12.04).abs() < 0.01 && kick.pan == -0.5 && kick.mute && kick.color == 0xff3636
+    assert kick.sends[0].db == 0.0 && kick.sends[0].pre && kick.sends[1].db == DB_FLOOR && !kick.sends[1].pre
+    assert s.tracks[1].group == .Some(0) && s.tracks[1].is_midi() && s.tracks[2].group.is_none() && s.tracks[2].synth == preset(1)
+    assert s.auxes.len() == 2 && s.auxes[0].fx.reverb.on && !s.auxes[0].mute && s.auxes[1].mute
+    assert got.left.len() == 3 && kept(s)
+}
+
+test "notes lie where they did, around a loop and before it" {
+    let clips = "${midi_text(4.0, 8.0, loop_text(1.0, 5.0, 0.0, false), [1.0, 2.5, 0.0])}${midi_text(8.0, 20.0, loop_text(2.0, 6.0, 1.0, true), [2.0, 3.0, 7.0])}${midi_text(20.0, 28.0, loop_text(2.0, 4.0, -2.0, true), [0.0, 2.0])}"
+    let s = taken(set_of(set_text(track_text("MidiTrack", 1, "Keys", clips)))?).session
+    // What FreezeSequencer has is there twice, and not taken.
+    assert s.midi_clips.len() == 4 && s.midi_clips[0].name == "Riff & A" && s.midi_clips[0].color == 0
+    let heard: Vec<(f64, u32)> = []
+    for c in s.midi_clips { for x in c.sounds() { heard.push((x.start.to_f64() / 960.0, x.pitch)); assert x.velocity == 100 } }
+    heard.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let want: Vec<(f64, u32)> = [(4.0, 60), (5.5, 61), (8.0, 61), (11.0, 60), (12.0, 61), (15.0, 60), (16.0, 61), (19.0, 60), (20.0, 60), (22.0, 61), (24.0, 61), (26.0, 61)]
+    assert heard.len() == want.len()
+    for i in 0..want.len() { assert heard[i].0 == want[i].0 && heard[i].1 == want[i].1 }
+    assert kept(s)
+}
+
+/// The second of the recording that is heard on a beat of the song.
+priv fn second_on(s: Session, ix: u64, beat: f64) -> f64 { recorded_at(s.clips[ix], std.f64.round(s.frames_exact(beat * 960.0)).to_u64()) / s.hz() }
+
+test "a warped clip has its beats on those of the song, whatever its tempo and that of the song" {
+    // Recorded at 90, entered at its beat 2.
+    let clip = audio_text(4.0, 12.0, loop_text(2.0, 10.0, 0.0, false), [(0.5, 0.0), (0.5 + 60.0 / 90.0 * 4.0, 4.0)], true)
+    for envelopes in ["", envelope(8, [(0.0, 100.0), (8.0, 100.0), (8.0, 140.0)])] {
+        let s = taken(set_of(set_text(track_text("AudioTrack", 1, "Loop", clip), envelopes))?).session
+        assert s.clips.len() == 1 && (s.clips[0].warp - 90.0).abs() < 0.001
+        assert s.clips[0].start == s.frames_of(4 * PPQ) && s.clips[0].end() <= s.frames_of(12 * PPQ) && s.clips[0].end() + 3 > s.frames_of(12 * PPQ)
+        for beat in 4..12u64 { assert (second_on(s, 0, beat.to_f64()) - (0.5 + (beat.to_f64() - 2.0) / 1.5)).abs() < 0.001 }
+        assert kept(s)
+    }
+}
+
+test "markers off an even beat become pins, and rounds of a loop meet and share one copy" {
+    // Its second beat came late, and the third is where it should be. At 120 a round lasts two seconds.
+    let marks: Vec<(f64, f64)> = [(0.0, 0.0), (0.6, 1.0), (1.0, 2.0), (2.0, 4.0), (2.015625, 4.03125)]
+    let clip = audio_text(0.0, 10.0, loop_text(0.0, 4.0, 1.0, true), marks, true, "<PitchCoarse Value=\"-3\" /><SampleVolume Value=\"0.5\" />")
+    let s = taken(set_of(set_text(track_text("AudioTrack", 1, "Loop", clip)))?).session
+    assert s.clips.len() == 3 && s.sources.len() == 3
+    for i in 0..3u64 {
+        let c = s.clips[i]
+        assert c.pins.len() == 5 && c.pitch == -3 && (c.gain_db + 6.02).abs() < 0.01 && c.takes[0].source == s.clips[0].takes[0].source
+        if i > 0 { assert c.start.to_i64() - s.clips[i - 1].end().to_i64() <= 3 && c.start >= s.clips[i - 1].end() }
+    }
+    assert (second_on(s, 0, 0.0) - 0.6).abs() < 0.001 && (second_on(s, 0, 1.0) - 1.0).abs() < 0.001 && (second_on(s, 1, 4.0) - 0.6).abs() < 0.001 && (second_on(s, 1, 3.5) - 0.3).abs() < 0.001
+    assert s.clips[2].end() <= s.frames_of(10 * PPQ) && kept(s)
+}
+
+test "a clip that is not warped plays faster when it is higher, and stops where its sound does" {
+    // An octave down, two seconds last four: eight beats at 120. The second one asks for more than there is.
+    let marks: Vec<(f64, f64)> = [(0.0, 0.0), (0.015625, 0.03125)]
+    let clips = "${audio_text(0.0, 8.0, loop_text(1.0, 3.0, 0.0, false), marks, false, "<PitchCoarse Value=\"-12\" /><Fades><FadeInLength Value=\"0.5\" /><FadeOutLength Value=\"0\" /></Fades>")}${audio_text(8.0, 40.0, loop_text(4.0, 20.0, 0.0, false), marks, false)}"
+    let s = taken(set_of(set_text(track_text("AudioTrack", 1, "Hit", clips)))?).session
+    assert s.clips.len() == 2 && s.clips[0].warp == 0.0 && s.clips[0].stretch == 2 * UNSTRETCHED && s.clips[0].pitch == -12
+    assert s.clips[0].frames == 192000 && s.clips[0].offset == 96000 && s.clips[0].fade_in == 24000
+    assert s.clips[1].start == 192000 && s.clips[1].frames == 6 * 48000 && s.clips[1].shape().plain()
+    assert kept(s)
+}
+
+priv fn slot(n: u64, clip: str) -> str { "<ClipSlot Id=\"$n\"><LomId Value=\"0\" /><ClipSlot><Value>$clip</Value></ClipSlot></ClipSlot>" }
+
+test "without an arrangement the scenes follow each other" {
+    let slots = "${slot(0, midi_text(0.0, 3.0, loop_text(0.0, 3.0, 0.0, true), [0.0]))}${slot(1, "")}${slot(2, midi_text(0.0, 2.0, loop_text(0.0, 2.0, 0.0, true), [0.0]))}"
+    let long = "${slot(0, midi_text(0.0, 6.0, loop_text(0.0, 6.0, 0.0, true), [0.0]))}${slot(1, "")}${slot(2, "")}"
+    let scenes = "<Scenes><Scene Id=\"0\"><Name Value=\"Intro\" /><Tempo Value=\"90\" /><IsTempoEnabled Value=\"false\" /></Scene><Scene Id=\"1\"><Name Value=\"\" /></Scene><Scene Id=\"2\"><Name Value=\"3\" /><Tempo Value=\"90\" /><IsTempoEnabled Value=\"true\" /></Scene></Scenes>"
+    let got = taken(set_of(set_text("${track_text("MidiTrack", 1, "A", "", slots)}${track_text("MidiTrack", 2, "B", "", long)}", "", scenes))?)
+    let s = got.session
+    assert s.midi_clips.len() == 3 && s.sections.len() == 2 && s.sections[0].name == "Intro" && s.sections[0].to == 2 && s.sections[1].name == "Scene 3" && s.sections[1].from == 2 && s.sections[1].to == 3
+    // The shorter one repeats until the longest has ended, and that until the bar has.
+    assert s.midi_clips[0].len == 8 * PPQ && s.midi_clips[0].loop_len == 3 * PPQ && s.midi_clips[1].start == 8 * PPQ && s.midi_clips[1].len == 4 * PPQ
+    assert s.tempo_at(8 * PPQ - 1) == 120.0 && s.tempo_at(8 * PPQ) == 90.0 && got.left.len() == 1 && kept(s)
+    // With an arrangement they stay behind.
+    let both = taken(set_of(set_text(track_text("MidiTrack", 1, "A", midi_text(0.0, 4.0, loop_text(0.0, 4.0, 0.0, false), [0.0]), slots)))?)
+    assert both.session.midi_clips.len() == 1 && both.session.sections.is_empty() && both.left.len() == 1
+}
+
+test "a set as Live 8 wrote it" {
+    let text = "<Ableton Creator=\"Ableton Live 8.1.4\"><LiveSet><Tracks><AudioTrack Id=\"0\"><Name><UserName Value=\"\" /></Name><ColorIndex Value=\"3\" /><DeviceChain><Mixer><Volume><ArrangerAutomation><Events><FloatEvent Time=\"-63072000\" Value=\"0.5\" /></Events></ArrangerAutomation></Volume></Mixer><MainSequencer><Sample><ArrangerAutomation><Events><AudioClip Time=\"0\"><CurrentStart Value=\"0\" /><CurrentEnd Value=\"2\" />${loop_text(0.0, 1.0, 0.0, false)}<SampleRef><FileRef><RelativePathType Value=\"1\" /><RelativePath><RelativePathElement Dir=\"\" /><RelativePathElement Dir=\"Audio\" /></RelativePath><Name Value=\"a.mp3\" /><SearchHint><PathHint><RelativePathElement Dir=\"Users\" /><RelativePathElement Dir=\"me\" /></PathHint></SearchHint></FileRef><SourceContext><SourceContext><OriginalFileRef><FileRef><Name Value=\"other.wav\" /></FileRef></OriginalFileRef></SourceContext></SourceContext></SampleRef><IsWarped Value=\"false\" /></AudioClip></Events></ArrangerAutomation></Sample></MainSequencer></DeviceChain></AudioTrack></Tracks><MasterTrack><MasterChain><Mixer><Tempo><ArrangerAutomation><Events><FloatEvent Time=\"-63072000\" Value=\"95\" /><FloatEvent Time=\"8\" Value=\"95\" /><FloatEvent Time=\"8\" Value=\"100\" /></Events></ArrangerAutomation></Tempo></Mixer></MasterChain></MasterTrack></LiveSet></Ableton>"
+    let set = set_of(text)?
+    assert set.files.len() == 1 && set.files[0].path == "/Users/me/a.mp3" && set.files[0].parts == ["..", "Audio", "a.mp3"]
+    let s = taken(set).session
+    assert s.bpm == 95.0 && s.tempo_at(8 * PPQ) == 100.0 && s.tracks[0].name == "Audio 1" && (s.tracks[0].db + 6.02).abs() < 0.01 && s.clips.len() == 1
+}

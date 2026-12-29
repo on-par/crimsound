@@ -144,6 +144,21 @@ void daw_app_ask_open(const uint8_t *dir, size_t dir_len) {
     }
 }
 
+void daw_app_ask_live(void) {
+    @autoreleasepool {
+        if (panel) {
+            [panel makeKeyAndOrderFront:nil];
+            return;
+        }
+        NSOpenPanel *p = [NSOpenPanel openPanel];
+        UTType *set = [UTType typeWithFilenameExtension:@"als"];
+        if (set) p.allowedContentTypes = @[set];
+        p.prompt = @"Import";
+        p.message = @"Choose an Ableton Live Set to make a new project of. The set stays as it is";
+        show_panel(p, DAW_ANSWER_OPEN);
+    }
+}
+
 void daw_app_ask_save(const uint8_t *dir, size_t dir_len, const uint8_t *name, size_t name_len) {
     @autoreleasepool {
         if (panel) {

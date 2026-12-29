@@ -1,0 +1,135 @@
+/// Ableton Live Sets: opening one as a project of its own that has not been saved, with copies of its audio. The set and
+/// the project that was open stay as they are. An experiment behind `Settings.ableton`. What is taken over, and how, is in
+/// `packages/ableton`.
+namespace daw
+
+/// How many files and folders of a Live project are looked through for audio that is not where the set says.
+priv const MOST_LOOKED: u64 = 20_000
+/// Names of missing files that are told.
+priv const MISSING_TOLD: u64 = 3
+
+/// Whether a set can be opened. If not, it says how to switch it on.
+pub fn may_open_live(mut s: State) -> bool {
+    if s.settings.ableton { return true }
+    notice(mut s, "Importing from Ableton Live is switched off", "It is an experiment. Switch it on in Settings > General > Experiments, then open the Live Set again.")
+    false
+}
+
+/// Opens a set. If it cannot be read, the session stays as it was, and the user learns why.
+pub fn open_live_set(mut s: State, path: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let title = leaf(path)
+    let why = try {
+        let set = read_live_set(std.sys.Fs.read(path)?)?
+        take_live_set(mut s, set, path, title)
+        return
+    } catch {
+        std.sys.IoError { kind, .. } => "It could not be read ($kind)."
+        BadLive { why } => "$why."
+    }
+    log("warn", "import.live", "status=2 $title: $why")
+    notice(mut s, "$title was not opened", "$why The project you had open is still open.")
+}
+
+priv fn take_live_set(mut s: State, move set: LiveSet, path: str, title: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let scenes = set.lay_scenes()
+    let rate = set.best_rate(s.settings.new_rate())
+    let heard = set.files_heard()
+    let place = fresh_place(mut s)
+    // The engine has to go at the rate that the audio is read for.
+    let bare = Session.new()
+    bare.rate = rate
+    let begun = try { let _ = load(mut s, write_project(project_of(bare)), place.clone())?; true } catch { _ => false }
+    let files = Vec<TakenFile>.new()
+    for _i in 0..set.files.len() { files.push(TakenFile { file: "", frames: 0 }) }
+    let folder = LiveFolder { set: folder_of(path), project: live_project(folder_of(path)) }
+    let missing: Vec<str> = []
+    for f in heard {
+        let x = set.files[f]
+        let name = if x.name == "" { "audio" } else { x.name.clone() }
+        if folder.find(x) is .Some(from) {
+            if take_file(mut s, from, name) is .Some((source, frames)) { files[f] = TakenFile { file: s.session.sources[source].file.clone(), frames }; continue }
+        }
+        // Its clips stay, silent and as long as they are.
+        missing.push(name.clone())
+        let frames = if x.rate > 0 { at_rate(std.num.min(x.frames, MAX_FRAMES), x.rate, rate) } else { x.frames }
+        let file = new_file_name(s, name)
+        let _ = add_source(mut s, file.clone(), EngineClip { frames })
+        files[f] = TakenFile { file, frames: std.num.min(frames, MAX_FRAMES) }
+    }
+    let got = session_from_live(set, files, rate, scenes)
+    let silent: u64 = 0
+    let done = begun && try { silent = load(mut s, write_project(project_of(got.session)), place)?; true } catch { _ => false }
+    if !done {
+        log("error", "import.live", "status=3 ${set.creator}: $title does not fit into a project")
+        start_empty(mut s, fresh_place(mut s))
+        settle_in(mut s, 0, "New project")
+        open_talk(mut s)
+        notice(mut s, "$title was not opened", "Something in it is beyond what a project can hold.")
+        return
+    }
+    settle_in(mut s, silent, "Imported $title")
+    open_talk(mut s)
+    // No step has this number, so that nothing counts as saved.
+    s.history.saved_id = std.u64.MAX
+    log("info", "import.live", "status=0 files=${heard.len()} missing=${missing.len()} ${set.creator}: $title")
+    let told = [x.clone() for x in got.left]
+    if !missing.is_empty() {
+        let names = [missing[i].clone() for i in 0..std.num.min(missing.len(), MISSING_TOLD)]
+        let more = if missing.len() > MISSING_TOLD { " and ${missing.len() - MISSING_TOLD} more" } else { "" }
+        told.push("${missing.len()} of ${heard.len()} audio files were not found or could not be read, and their clips are silent: ${std.text.join(names, ", ")}$more. In Live, choose File > Collect All and Save, and import the set again")
+    }
+    if told.is_empty() { return }
+    let message = s.message.clone()
+    notice(mut s, "$title is here, but not all of it", "${std.text.join(told, ". ")}.")
+    s.message = message
+}
+
+/// Where a set is, and the Live project's folder that it belongs to, or nothing if there is none.
+priv struct LiveFolder { set: str, project: str, looked: bool = false, names: Vec<(str, str)> = [] }
+
+/// The folder that Live keeps a project in has one of its own in it. Sets may lie deeper, as backups do.
+priv fn live_project(dir: str) -> str needs { std.sys.Fs } {
+    let at = dir.clone()
+    for _i in 0..6u64 {
+        if std.sys.Fs.exists("$at/Ableton Project Info") ?? false { return at }
+        let up = folder_of(at)
+        if up == at || up == "." { break }
+        at = up
+    }
+    ""
+}
+
+/// Where a recording is now: where it was, or at the same place in the project if that has been moved, or anywhere in the
+/// project under its name.
+priv fn LiveFolder.find(mut d: LiveFolder, f: LiveFile) -> Option<str> needs { std.sys.Fs } {
+    let places: Vec<str> = []
+    if f.path.starts_with("/") { places.push(f.path.clone()) }
+    if !f.parts.is_empty() { for dir in [d.project.clone(), d.set.clone()] { if dir != "" { places.push("$dir/${std.text.join(f.parts, "/")}") } } }
+    for p in places { if is_there(p) { return .Some(p.clone()) } }
+    if f.name == "" { return .None }
+    if !d.looked {
+        d.looked = true
+        // Beside a set without a project there may be anything.
+        look_through(if d.project != "" { d.project.clone() } else { "${d.set}/Samples" }, mut d.names)
+    }
+    let name = std.text.lower(f.name)
+    for (own, at) in d.names { if own == name { return .Some(at.clone()) } }
+    .None
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false } }
+
+priv fn look_through(top: str, mut names: Vec<(str, str)>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = [top.clone()]
+    let (next, seen) = (0u64, 0u64)
+    while next < dirs.len() {
+        let dir = dirs[next].clone()
+        next += 1
+        let all = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for e in all {
+            seen += 1
+            if seen > MOST_LOOKED { return }
+            if e.kind == .Dir { dirs.push("$dir/${e.name}") } else if e.kind == .File { names.push((std.text.lower(e.name), "$dir/${e.name}")) }
+        }
+    }
+}

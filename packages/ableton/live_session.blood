@@ -1,0 +1,616 @@
+/// A Live Set as a session: its tempo, its tracks, and its clips where they lie. Effects, instruments, plugins and automation
+/// are not taken over. What is lost or changed is told in words.
+namespace daw
+
+/// A recording of the set as the project has it: its name in the audio folder, and its length at the project's rate.
+pub struct TakenFile { file: str, frames: u64 }
+
+/// `left` has a sentence for everything that is not as it was in Live.
+pub struct FromLive { session: Session, left: Vec<str> }
+
+/// The most clips that are made of the rounds of looped audio, all together.
+priv const MOST_ROUNDS: u64 = 10_000
+/// Volumes and sends that Live shows as -inf.
+priv const LIVE_SILENCE: f64 = 0.00031623
+/// How far, as a part, two tempos of a recording may differ and still be the same.
+priv const SAME_PACE: f64 = 0.0002
+
+/// Live's colours, by their numbers.
+priv const LIVE_COLORS: [u32; 70] = [
+    0xff94a6, 0xffa529, 0xcc9927, 0xf7f47c, 0xbffb00, 0x1aff2f, 0x25ffa8, 0x5cffe8, 0x8bc5ff, 0x5480e4, 0x92a7ff, 0xd86ce4, 0xe553a0, 0xffffff
+    0xff3636, 0xf66c03, 0x99724b, 0xfff034, 0x87ff67, 0x3dc300, 0x00bfaf, 0x19e9ff, 0x10a4ee, 0x007dc0, 0x886ce4, 0xb677c6, 0xff39d4, 0xd0d0d0
+    0xe2675a, 0xffa374, 0xd3ad71, 0xedffae, 0xd2e498, 0xbad074, 0x9bc48d, 0xd4fde1, 0xcdf1f8, 0xb9c1e3, 0xcdbbe4, 0xae98e5, 0xe5dce1, 0xa9a9a9
+    0xc6928b, 0xb78256, 0x99836a, 0xbfba69, 0xa6be00, 0x7db04d, 0x88c2ba, 0x9bb3c4, 0x85a5c2, 0x8393cc, 0xa595b5, 0xbf9fbe, 0xbc7196, 0x7b7b7b
+    0xaf3333, 0xa95131, 0x724f41, 0xdbc300, 0x85961f, 0x539f31, 0x0a9c8e, 0x236384, 0x1a2f96, 0x2f52a2, 0x624bad, 0xa34bad, 0xcc2e6e, 0x3c3c3c
+]
+
+priv fn live_color(place: i64) -> u32 { if place >= 0 && place < 70 { LIVE_COLORS[place.to_u64()] } else { 0 } }
+
+priv fn live_db(gain: f64) -> f32 { if gain <= LIVE_SILENCE { DB_FLOOR } else { std.f32.clamp((20.0 * std.f64.log10(gain)).to_f32(), DB_FLOOR, DB_TOP) } }
+
+priv fn live_tick(beat: f64) -> u64 { std.f64.round(std.f64.clamp(beat, 0.0, MAX_BARS.to_f64() * 2.0) * PPQ.to_f64()).to_u64() }
+
+/// Live counts time signatures through: 4/4 is 201.
+priv fn live_meter(number: f64) -> Signature {
+    let n = std.f64.clamp(number, 0.0, 500.0).to_u32()
+    let (beats, unit) = (n % 99 + 1, 1u32 << (n / 99))
+    // Whole notes and thirty-seconds are no units here.
+    if unit == 1 { beats *= 2; unit = 2 }
+    while unit > 16 { beats = (beats + 1) / 2; unit /= 2 }
+    Signature { beats: std.num.min(beats, MAX_BEATS), unit }
+}
+
+// What plays
+
+/// Whether anything is in the arrangement. Otherwise the song is only in the Session View.
+priv fn LiveSet.has_arrangement(set: LiveSet) -> bool {
+    for t in set.tracks { if !t.clips.is_empty() { return true } }
+    false
+}
+
+priv fn LiveSet.slot_count(set: LiveSet) -> u64 {
+    let n: u64 = 0
+    for t in set.tracks { n += t.slots.len() }
+    n
+}
+
+/// How long a clip lasts until it begins again, or ends.
+priv fn LiveClip.span(c: LiveClip) -> f64 {
+    let own = c.loop_to - c.loop_from - (if c.looped { 0.0 } else { c.shift })
+    // The loop of a clip that is not warped is in seconds, but it is as long as it lies there.
+    if (c.file.is_some() && !c.warped) || own <= 0.0 { c.end - c.start } else { own }
+}
+
+/// Lays the scenes out one after the other if there are clips in the Session View and none in the arrangement, each as long
+/// as its longest clip and ending with a bar. Returns where they begin and end, in beats.
+pub fn LiveSet.lay_scenes(mut set: LiveSet) -> Vec<(u64, f64, f64)> {
+    if set.has_arrangement() || set.slot_count() == 0 { return [] }
+    let count: u64 = 0
+    for t in set.tracks { for x in t.slots { count = std.num.max(count, x.scene + 1) } }
+    let out: Vec<(u64, f64, f64)> = []
+    let at: f64 = 0.0
+    let meter = live_meter(first_value(set.meter, 201.0))
+    set.meter.points = []
+    set.tempo.points = [LivePoint { beat: 0.0, value: first_value(set.tempo, 120.0) }]
+    set.meter.points.push(LivePoint { beat: 0.0, value: first_value(set.meter, 201.0) })
+    for n in 0..count {
+        let longest: f64 = 0.0
+        for t in set.tracks { for x in t.slots { if x.scene == n { longest = std.f64.max(longest, x.clip.span()) } } }
+        if longest <= 0.0 { continue }
+        if n < set.scenes.len() {
+            if set.scenes[n].meter is .Some(m) { meter = live_meter(m); set.meter.points.push(LivePoint { beat: at, value: m }) }
+            if set.scenes[n].bpm is .Some(bpm) {
+                let was = set.tempo.points[set.tempo.points.len() - 1].value
+                if at > 0.0 { set.tempo.points.push(LivePoint { beat: at, value: was }) }
+                set.tempo.points.push(LivePoint { beat: at, value: bpm })
+            }
+        }
+        let bar = meter.bar_ticks().to_f64() / PPQ.to_f64()
+        let end = at + std.f64.ceil(longest / bar - 0.0001) * bar
+        for t in mut set.tracks {
+            for k in 0..t.slots.len() {
+                if t.slots[k].scene != n { continue }
+                let c = t.slots[k].clip.clone()
+                c.start = at
+                c.end = if c.looped { end } else { std.f64.min(at + c.span(), end) }
+                t.clips.push(c)
+            }
+        }
+        out.push((n, at, end))
+        at = end
+    }
+    for t in mut set.tracks { t.slots.clear() }
+    out
+}
+
+/// The recordings that the arrangement plays, as places in `files`.
+pub fn LiveSet.files_heard(set: LiveSet) -> Vec<u64> {
+    let heard = Vec.filled<bool>(set.files.len(), false)
+    for t in set.tracks { if t.kind == .Audio { for c in t.clips { if c.file is .Some(f) { heard[f] = true } } } }
+    [i for i in 0..heard.len() if heard[i]]
+}
+
+/// The sample rate that most of the recordings in use have, or `otherwise` if a project cannot have it.
+pub fn LiveSet.best_rate(set: LiveSet, otherwise: u32) -> u32 {
+    let (best, most) = (otherwise, 0u64)
+    let heard = set.files_heard()
+    for rate in PROJECT_RATES {
+        let n: u64 = 0
+        for f in heard { if set.files[f].rate == rate { n += 1 } }
+        if n > most { most = n; best = rate }
+    }
+    best
+}
+
+// Tempo and time signatures
+
+/// What a setting is at the beginning of the song. The point before all others lies thousands of years before it.
+priv fn first_value(p: LiveParam, otherwise: f64) -> f64 { if p.points.is_empty() { p.stands(otherwise) } else { value_at(p.points, 0.0) } }
+
+priv fn value_at(points: Vec<LivePoint>, beat: f64) -> f64 {
+    let was = points[0]
+    for p in points {
+        if p.beat > beat { return if p.beat > was.beat { was.value + (p.value - was.value) * std.f64.max(beat - was.beat, 0.0) / (p.beat - was.beat) } else { p.value } }
+        was = p
+    }
+    was.value
+}
+
+/// Leaves out what lies on the line between others, but for `slack`. However many points there are, each is looked at once: a line
+/// from `a` may go on as long as it is no steeper and no flatter than what passes by all the points since.
+priv fn drawn_simply(points: Vec<LivePoint>, slack: f64) -> Vec<LivePoint> {
+    let out: Vec<LivePoint> = []
+    let from: u64 = 0
+    while from < points.len() {
+        let a = points[from]
+        out.push(a)
+        let to = from + 1
+        let (flattest, steepest, near) = (-1.0e300f64, 1.0e300f64, true)
+        while to + 1 < points.len() {
+            let (p, b) = (points[to], points[to + 1])
+            if p.beat > a.beat {
+                flattest = std.f64.max(flattest, (p.value - slack - a.value) / (p.beat - a.beat))
+                steepest = std.f64.min(steepest, (p.value + slack - a.value) / (p.beat - a.beat))
+            } else { near = near && (p.value - a.value).abs() <= slack }
+            if !near { break }
+            if b.beat > a.beat {
+                let slope = (b.value - a.value) / (b.beat - a.beat)
+                if slope < flattest || slope > steepest { break }
+            } else if (b.value - a.value).abs() > slack { break }
+            to += 1
+        }
+        from = to
+    }
+    out
+}
+
+/// The marks for a tempo that begins with the first point. Live's goes evenly with the beats and the one here with time, so a
+/// long way from one to the other goes in several steps. Two marks cannot lie on one tick: a glide that a jump follows ends one before.
+priv fn tempo_marks(points: Vec<LivePoint>) -> Vec<TempoMark> {
+    let all: Vec<TempoMark> = []
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        let (from, to) = (std.f64.clamp(a.value, BPM_MIN.to_f64(), BPM_MAX.to_f64()), std.f64.clamp(b.value, BPM_MIN.to_f64(), BPM_MAX.to_f64()))
+        let steps = if b.beat <= a.beat { 1.0 } else { std.f64.clamp(std.f64.ceil(std.f64.ln(to / from).abs() / 0.05), 1.0, 16.0) }
+        let ramp = b.beat > a.beat && from != to
+        for k in 1..=steps.to_u64() {
+            let part = k.to_f64() / steps
+            let m = TempoMark { at: live_tick(a.beat + (b.beat - a.beat) * part), bpm: (from + (to - from) * part).to_f32(), ramp }
+            let n = all.len()
+            if n > 0 && all[n - 1].at >= m.at {
+                if all[n - 1].ramp && !ramp && all[n - 1].at > 1 && (n < 2 || all[n - 2].at + 1 < all[n - 1].at) { all[n - 1].at -= 1; all.push(TempoMark { at: all[n - 1].at + 1, ..m }) }
+                else { all[n - 1].bpm = m.bpm }
+            } else if m.at > 0 { all.push(m) }
+        }
+    }
+    // Those that change nothing and that no glide sets out from.
+    let out: Vec<TempoMark> = []
+    let bpm = std.f64.clamp(points[0].value, BPM_MIN.to_f64(), BPM_MAX.to_f64()).to_f32()
+    for i in 0..all.len() {
+        let next = i + 1 < all.len() && all[i + 1].ramp
+        if all[i].bpm != bpm || next { out.push(TempoMark { ramp: all[i].ramp && all[i].bpm != bpm, ..all[i] }) }
+        bpm = all[i].bpm
+    }
+    out
+}
+
+/// The seconds that the beats between two points take.
+priv fn glide_seconds(a: LivePoint, b: LivePoint) -> f64 {
+    let turn = b.value - a.value
+    (b.beat - a.beat) * 60.0 * (if turn.abs() > 0.000001 { std.f64.ln(b.value / a.value) / turn } else { 1.0 / a.value })
+}
+
+/// For a curve of more turns than a project holds: even stretches of whole beats, each in its mean tempo, so that every one of
+/// them begins when it does in Live.
+priv fn tempo_stretches(points: Vec<LivePoint>) -> Vec<TempoMark> {
+    let end = points[points.len() - 1]
+    let width = std.f64.max(std.f64.ceil(end.beat / (MAX_TEMPOS - 2).to_f64()), 1.0)
+    let out: Vec<TempoMark> = []
+    let (from, secs) = (0.0f64, 0.0f64)
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        while a.beat < b.beat {
+            let edge = std.f64.min(from + width, end.beat)
+            let cut = if b.beat <= edge { b } else { LivePoint { beat: edge, value: a.value + (b.value - a.value) * (edge - a.beat) / (b.beat - a.beat) } }
+            secs += glide_seconds(a, cut)
+            if cut.beat >= edge {
+                out.push(TempoMark { at: live_tick(from), bpm: std.f64.clamp((edge - from) * 60.0 / secs, BPM_MIN.to_f64(), BPM_MAX.to_f64()).to_f32(), ramp: false })
+                from = edge
+                secs = 0.0
+            }
+            a = cut
+        }
+    }
+    let last = live_tick(end.beat)
+    out = [m for m in out if m.at < last]
+    out.push(TempoMark { at: last, bpm: end.value.to_f32(), ramp: false })
+    out
+}
+
+priv fn take_tempo(mut s: Session, set: LiveSet, mut left: Vec<str>) {
+    let points: Vec<LivePoint> = [LivePoint { beat: 0.0, value: first_value(set.tempo, 120.0) }]
+    for p in set.tempo.points { if p.beat > 0.0 { points.push(p) } }
+    let beyond = false
+    for p in points { beyond = beyond || p.value < BPM_MIN.to_f64() || p.value > BPM_MAX.to_f64() }
+    if beyond { left.push("The tempo stays between ${BPM_MIN.to_u32()} and ${BPM_MAX.to_u32()} BPM") }
+    s.bpm = std.f64.clamp(points[0].value, BPM_MIN.to_f64(), BPM_MAX.to_f64()).to_f32()
+    points = [LivePoint { value: std.f64.clamp(p.value, BPM_MIN.to_f64(), BPM_MAX.to_f64()), ..p } for p in points]
+    let slack: f64 = 0.001
+    let marks = tempo_marks(drawn_simply(points, slack))
+    while marks.len() > MAX_TEMPOS && slack < 0.5 { slack *= 2.0; marks = tempo_marks(drawn_simply(points, slack)) }
+    if marks.len() > MAX_TEMPOS {
+        marks = tempo_stretches(points)
+        // The first of them is what the project begins with.
+        s.bpm = marks[0].bpm
+        marks = [m for m in marks if m.at > 0]
+    }
+    if slack > 0.05 { left.push("The tempo curve has fewer points") }
+    s.tempos = marks
+}
+
+priv fn take_meter(mut s: Session, set: LiveSet, mut left: Vec<str>) {
+    // They do not glide: the last one before the song is what it begins in.
+    let first = set.meter.stands(201.0)
+    for p in set.meter.points { if p.beat <= 0.0 { first = p.value } }
+    s.signature = live_meter(first)
+    let moved = false
+    for p in set.meter.points {
+        if p.beat <= 0.0 { continue }
+        let bar = s.bar_after(live_tick(p.beat))
+        moved = moved || s.bar_tick(bar) != live_tick(p.beat)
+        if bar < MAX_BARS && s.signature_at(bar) != live_meter(p.value) { let _ = s.set_signature(bar, live_meter(p.value)) }
+    }
+    if moved { left.push("Time signatures that changed within a bar change with the next") }
+}
+
+// Tracks
+
+/// The outermost group that a track is in, and what those between do to it: their gain, and whether all of them are on.
+priv struct Home { group: i64 = -1, gain: f64 = 1.0, on: bool = true, solo: bool = false, depth: u64 = 0 }
+
+priv fn LiveSet.home_of(set: LiveSet, t: LiveTrack) -> Home {
+    let h = Home {}
+    let up = t.group
+    let above: Option<u64> = .None
+    while up >= 0 && h.depth < 32 {
+        let found: Option<u64> = .None
+        for i in 0..set.tracks.len() { if set.tracks[i].kind == .Group && set.tracks[i].id == up { found = .Some(i) } }
+        let .Some(g) = found else { break }
+        if above is .Some(k) { h.take(set.tracks[k]) }
+        above = found
+        h.group = up
+        h.depth += 1
+        up = set.tracks[g].group
+    }
+    h
+}
+
+priv fn Home.take(mut h: Home, g: LiveTrack) { h.gain *= g.gain; h.on = h.on && g.on; h.solo = h.solo || g.solo }
+
+priv fn strip_from(t: LiveTrack, set: LiveSet, auxes: u64) -> Track {
+    let out = Track { name: place_name(t.name), db: live_db(t.gain), pan: std.f64.clamp(t.pan, -1.0, 1.0).to_f32(), mute: !t.on, solo: t.solo, color: live_color(t.color), sends: Vec.filled<Send>(auxes, Send {}) }
+    for a in 0..std.num.min(auxes, t.sends.len()) { out.sends[a] = Send { db: live_db(t.sends[a]), pre: a < set.pre.len() && set.pre[a] } }
+    out
+}
+
+/// The built-in sound that is most like what a track probably plays. Its real instrument is Live's or a plugin.
+priv fn sound_for(t: LiveTrack) -> u64 {
+    if t.devices.contains("DrumGroupDevice") || t.devices.contains("InstrumentImpulse") { return MAPLE_PRESET }
+    let name = std.text.lower(t.name)
+    for (words, ix) in [("drum", MAPLE_PRESET), ("bass", 1u64), ("piano", 20u64), ("keys", 21u64), ("rhodes", 21u64), ("organ", 9u64), ("guitar", 16u64), ("string", 22u64), ("violin", 22u64), ("cello", 22u64), ("brass", 7u64), ("horn", 7u64), ("flute", 28u64), ("pad", 4u64), ("choir", 4u64), ("lead", 3u64), ("bell", 5u64), ("pluck", 5u64)] {
+        if name.contains(words) { return ix }
+    }
+    0
+}
+
+/// The returns. Reverbs and delays get those of the rack. A return whose effect is not to be had would only add the dry sound, so it is mute.
+priv fn take_returns(mut s: Session, set: LiveSet, mut left: Vec<str>) {
+    let returns = [t.clone() for t in set.tracks if t.kind == .Return]
+    if returns.is_empty() { return }
+    if returns.len() > MAX_AUXES { left.push("Only the first $MAX_AUXES of ${returns.len()} return tracks are there") }
+    let (auxes, silent) = (Vec<Track>.new(), Vec<str>.new())
+    for t in returns {
+        if auxes.len() >= MAX_AUXES { break }
+        let a = strip_from(t, set, 0)
+        if a.name == "" { a.name = "Return ${auxes.len() + 1}" }
+        let (wet, echo) = (false, false)
+        for d in t.devices {
+            wet = wet || d.contains("Reverb")
+            echo = echo || d.contains("Delay") || d == "Echo"
+        }
+        if wet { a.fx.reverb = ReverbParams { on: true, mix: 1.0, ..a.fx.reverb } }
+        if echo { a.fx.delay = DelayParams { on: true, mix: 1.0, ..a.fx.delay } }
+        if !wet && !echo && !t.devices.is_empty() { if !a.mute { silent.push(a.name.clone()) }; a.mute = true }
+        a.color = 0
+        auxes.push(a)
+    }
+    if !silent.is_empty() { left.push("Muted, as their effects are missing: ${std.text.join(silent, ", ")}") }
+    s.auxes = auxes
+}
+
+priv fn take_tracks(mut s: Session, set: LiveSet, mut left: Vec<str>) -> Vec<u64> {
+    let chosen = [i for i in 0..set.tracks.len() if set.tracks[i].kind == .Audio || set.tracks[i].kind == .Midi]
+    if chosen.len() > MAX_TRACKS {
+        let all = chosen.len()
+        let empty: u64 = 0
+        let kept: Vec<u64> = []
+        // Empty ones go first, as many as have to.
+        for i in chosen { if set.tracks[i].clips.is_empty() && empty < all - MAX_TRACKS { empty += 1 } else { kept.push(i) } }
+        chosen = [kept[k] for k in 0..std.num.min(kept.len(), MAX_TRACKS)]
+        left.push("$MAX_TRACKS tracks is the limit: ${all - chosen.len()} of $all are missing, $empty of them empty")
+    }
+    let (homes, places) = (Vec<i64>.new(), Vec<Option<u64>>.new())
+    let (nested, crowded) = (false, false)
+    s.tracks = []
+    for i in chosen {
+        let t = set.tracks[i]
+        let h = set.home_of(t)
+        nested = nested || h.depth > 1
+        let place: Option<u64> = .None
+        if h.group >= 0 {
+            let known = false
+            for k in 0..homes.len() { if homes[k] == h.group { known = true; place = places[k] } }
+            for g in set.tracks {
+                if g.kind != .Group || g.id != h.group { continue }
+                if !known {
+                    place = s.add_group()
+                    if place is .Some(p) { let was = s.groups[p].clone(); s.groups[p] = Track { uid: was.uid, ..strip_from(g, set, s.auxes.len()) }; if s.groups[p].name == "" { s.groups[p].name = was.name } }
+                    homes.push(h.group)
+                    places.push(place)
+                }
+                if place.is_none() { h.take(g); crowded = true }
+            }
+        }
+        let own = strip_from(t, set, s.auxes.len())
+        own.kind = if t.kind == .Midi { TrackKind.Midi } else { TrackKind.Audio }
+        own.db = live_db(t.gain * h.gain)
+        own.mute = own.mute || !h.on
+        own.solo = own.solo || h.solo
+        own.group = place
+        if own.name == "" { own.name = new_track(own.kind, s.next_number(own.kind), 0).name }
+        if own.kind == .Midi { own.synth = preset(sound_for(t)) }
+        s.tracks.push(own)
+    }
+    if nested { left.push("Groups within groups are one group") }
+    if crowded { left.push("$MAX_GROUPS groups is the limit: the tracks of the others are in none") }
+    if s.tracks.is_empty() { s.tracks.push(new_track(.Audio, 1, s.auxes.len())) }
+    tidy_groups(mut s)
+    number_tracks(mut s)
+    chosen
+}
+
+// Clips
+
+priv fn clip_color(c: LiveClip, t: LiveTrack) -> u32 { if c.color == t.color { 0 } else { live_color(c.color) } }
+
+priv fn take_notes(mut s: Session, track: u64, t: LiveTrack, c: LiveClip) {
+    let (start, end) = (live_tick(c.start), live_tick(c.end))
+    if end <= start { return }
+    let from = c.loop_from + c.shift
+    let whole = live_tick(c.loop_to - c.loop_from)
+    // One that begins behind the end of its loop never gets into it.
+    if !c.looped || whole < MIN_TICKS || from >= c.loop_to { add_notes(mut s, track, t, c, start, end - start, from, 0); return }
+    if from >= c.loop_from { add_notes(mut s, track, t, c, start, end - start, c.loop_from, whole); return }
+    // What comes before the loop plays once.
+    let lead = std.num.min(live_tick(c.loop_from - from), end - start)
+    if lead > 0 { add_notes(mut s, track, t, c, start, lead, from, 0) }
+    if start + lead < end { add_notes(mut s, track, t, LiveClip { shift: 0.0, ..c.clone() }, start + lead, end - start - lead, c.loop_from, whole) }
+}
+
+/// A clip whose content begins at the beat `from`, or with the first note before it that is out of sight. `loop_len` is 0 for one that does not repeat.
+priv fn add_notes(mut s: Session, track: u64, t: LiveTrack, c: LiveClip, start: u64, len: u64, from: f64, loop_len: u64) {
+    let first = from
+    if loop_len == 0 { for n in c.notes { first = std.f64.min(first, n.beat) } }
+    let m = MidiClip { track, start, len, loop_len, name: place_name(c.name), mute: c.off, color: clip_color(c, t) }
+    m.offset = if loop_len > 0 { live_tick(c.shift) % loop_len } else { live_tick(from - first) }
+    for n in c.notes {
+        // By a hair before the beginning is at it.
+        if n.beat < first - 0.0005 || !(n.beat < MAX_BARS.to_f64()) { continue }
+        let at = live_tick(n.beat - first)
+        if loop_len > 0 && at >= loop_len { continue }
+        m.notes.push(Note { start: at, len: std.num.max(live_tick(n.len), 1), pitch: n.pitch, velocity: std.f64.round(std.f64.clamp(n.velocity, 1.0, 127.0)).to_u32(), mute: n.off })
+    }
+    m.tidy()
+    s.midi_clips.push(m)
+}
+
+/// A clip's markers in order, those left out that say nothing new.
+priv fn LiveClip.marks_in_order(c: LiveClip) -> Vec<WarpMark> {
+    let all = c.marks.clone()
+    all.sort_by { a, b => if a.sec < b.sec { .Less } else if a.sec > b.sec { .Greater } else { .Equal } }
+    let out: Vec<WarpMark> = []
+    for m in all { if out.is_empty() || (m.sec > out[out.len() - 1].sec + 0.000001 && m.beat > out[out.len() - 1].beat + 0.000001) { out.push(m) } }
+    out
+}
+
+/// Beats in a second between a marker and the next.
+priv fn pace(marks: Vec<WarpMark>, i: u64) -> f64 { (marks[i + 1].beat - marks[i].beat) / (marks[i + 1].sec - marks[i].sec) }
+
+/// The second of the recording at a beat of the clip. Beside the markers it goes on as between the nearest two.
+priv fn second_at(marks: Vec<WarpMark>, beat: f64) -> f64 {
+    let i: u64 = 0
+    while i + 2 < marks.len() && marks[i + 1].beat <= beat { i += 1 }
+    marks[i].sec + (beat - marks[i].beat) / pace(marks, i)
+}
+
+priv fn beat_at_second(marks: Vec<WarpMark>, sec: f64) -> f64 {
+    let i: u64 = 0
+    while i + 2 < marks.len() && marks[i + 1].sec <= sec { i += 1 }
+    marks[i].beat + (sec - marks[i].sec) * pace(marks, i)
+}
+
+priv fn steady_pace(marks: Vec<WarpMark>) -> bool {
+    let whole = (marks[marks.len() - 1].beat - marks[0].beat) / (marks[marks.len() - 1].sec - marks[0].sec)
+    for i in 0..marks.len() - 1 {
+        // A marker that lies off by less than a millisecond is no turn, as close to the next as it may be.
+        let off = marks[0].sec + (marks[i + 1].beat - marks[0].beat) / whole - marks[i + 1].sec
+        if (pace(marks, i) / whole - 1.0).abs() > SAME_PACE && off.abs() > 0.001 { return false }
+    }
+    true
+}
+
+/// The markers as pins. The tempo beside them is one for both sides, that behind the last one, so the beginning gets a pin of its own.
+priv fn pins_from(marks: Vec<WarpMark>, rate: u32) -> Vec<Pin> {
+    let all = marks.clone()
+    if marks[0].sec > 0.0 { all = [WarpMark { sec: 0.0, beat: beat_at_second(marks, 0.0) }]; all.append_copy(marks) }
+    let out: Vec<Pin> = []
+    for m in all {
+        if m.sec < 0.0 || out.len() >= MAX_PINS { continue }
+        let p = Pin { at: std.f64.round(m.sec * rate.to_f64()).to_u64(), tick: m.beat * PPQ.to_f64() }
+        if out.is_empty() || p.at >= out[out.len() - 1].at + PIN_APART { out.push(p) }
+    }
+    out
+}
+
+/// A recording with the same markers in several clips is one that was cut.
+priv struct Cut { file: u64, marks: Vec<WarpMark>, link: u64 }
+
+/// What all audio clips share while they are taken over.
+priv struct Taking { cuts: Vec<Cut> = [], rounds: u64 = 0, short: bool = false, tuned: bool = false }
+
+priv fn Taking.link_for(mut w: Taking, file: u64, marks: Vec<WarpMark>) -> u64 {
+    for x in w.cuts { if x.file == file && x.marks == marks { return x.link } }
+    w.cuts.push(Cut { file, marks: marks.clone(), link: w.cuts.len() + 1 })
+    w.cuts.len()
+}
+
+priv fn take_audio(mut s: Session, track: u64, t: LiveTrack, c: LiveClip, file: u64, source: u64, mut w: Taking) {
+    let bare = Clip.of(track, 0, source, 0, s.sources[source].frames)
+    bare.name = place_name(c.name)
+    bare.mute = c.off
+    bare.color = clip_color(c, t)
+    bare.gain_db = if c.gain <= 0.001 { CLIP_DB_MIN } else { std.f32.clamp((20.0 * std.f64.log10(c.gain)).to_f32(), CLIP_DB_MIN, CLIP_DB_MAX) }
+    let marks = c.marks_in_order()
+    let first = s.clips.len()
+    if !c.warped || marks.len() < 2 { take_plain(mut s, bare, c) } else {
+        w.tuned = w.tuned || std.f64.round(c.fine) != 0.0
+        let tail = std.f64.clamp(pace(marks, marks.len() - 2) * 60.0, WARP_MIN.to_f64(), WARP_MAX.to_f64())
+        if steady_pace(marks) { tail = std.f64.clamp((marks[marks.len() - 1].beat - marks[0].beat) / (marks[marks.len() - 1].sec - marks[0].sec) * 60.0, WARP_MIN.to_f64(), WARP_MAX.to_f64()) }
+        else { bare.pins = pins_from(marks, s.rate); bare.link = w.link_for(file, marks) }
+        bare.warp = tail.to_f32()
+        let at = c.start
+        let from = c.loop_from + c.shift
+        let loops = c.looped && c.loop_to - c.loop_from >= 0.01 && from < c.loop_to
+        while at < c.end - 0.0001 {
+            let to = if loops { std.f64.min(c.end, at + c.loop_to - from) } else { c.end }
+            if w.rounds >= MOST_ROUNDS { w.short = true; break }
+            w.rounds += 1
+            add_warped(mut s, bare, marks, at, to, from)
+            if !loops { break }
+            at = to
+            from = c.loop_from
+        }
+    }
+    if s.clips.len() == first { return }
+    let pitch = std.f64.clamp(std.f64.round(c.coarse + (if c.warped { c.fine / 100.0 } else { 0.0 })), -(PITCH_MOST.to_f64()), PITCH_MOST.to_f64()).to_i32()
+    if c.warped && pitch != 0 { for ix in first..s.clips.len() { let shape = s.clips[ix].shape(); s.reshape(ix, Shape { pitch, ..shape }) } }
+    // Fades are in beats if the clip is warped, and otherwise in seconds.
+    let last = s.clips.len() - 1
+    let fade_in = if c.warped { s.frames_exact(live_tick(c.start + c.fade_in).to_f64()) - s.frames_exact(live_tick(c.start).to_f64()) } else { c.fade_in * s.hz() }
+    let fade_out = if c.warped { s.frames_exact(live_tick(c.end).to_f64()) - s.frames_exact(live_tick(c.end - c.fade_out).to_f64()) } else { c.fade_out * s.hz() }
+    if fade_in >= 1.0 { s.clips[first].set_fade(false, std.f64.round(fade_in).to_u64()) }
+    if fade_out >= 1.0 { s.clips[last].set_fade(true, std.f64.round(fade_out).to_u64()) }
+}
+
+/// Lets a warped recording play from its beat `from` on, between two beats of the song.
+priv fn add_warped(mut s: Session, bare: Clip, marks: Vec<WarpMark>, at: f64, to: f64, from: f64) {
+    let whole = s.sources[bare.takes[0].source].frames
+    let (begin, enter) = (at, from)
+    // Before the recording begins there is silence.
+    let zero = beat_at_second(marks, 0.0)
+    if enter < zero { begin += zero - enter; enter = zero }
+    if begin >= to { return }
+    let low = std.f64.round(std.f64.max(second_at(marks, enter), 0.0) * s.hz()).to_u64()
+    let high = std.num.min(std.f64.round(std.f64.max(second_at(marks, enter + to - begin), 0.0) * s.hz()).to_u64(), whole)
+    if high <= low { return }
+    let c = bare.clone()
+    c.start = s.frames_of(live_tick(begin))
+    if c.start + high - low > MAX_FRAMES { return }
+    c.offset = low
+    c.frames = high - low
+    s.clips.push(c)
+    let ix = s.clips.len() - 1
+    let _ = s.refit_clip(ix)
+    fit_end(mut s, ix, to)
+}
+
+/// Lets a clip end on the frame at which the next may begin, as far as there is sound.
+priv fn fit_end(mut s: Session, ix: u64, to: f64) {
+    let end = s.frames_of(live_tick(to))
+    let c = s.clips[ix]
+    if end <= c.start { return }
+    s.clips[ix].frames = std.num.max(std.num.min(end - c.start, c.length().saturating_sub(c.offset)), 1)
+}
+
+/// One that is not warped lasts as long as it does, whatever the tempo. Transposing it is playing it faster or slower.
+priv fn take_plain(mut s: Session, bare: Clip, c: LiveClip) {
+    let whole = s.sources[bare.takes[0].source].frames
+    let from = if c.warped { 0.0 } else { c.loop_from + c.shift }
+    let up = std.f64.clamp(c.coarse + c.fine / 100.0, -(PITCH_MOST.to_f64()), PITCH_MOST.to_f64())
+    let slower = std.f64.pow(2.0, -up / 12.0)
+    let one = bare.clone()
+    one.start = s.frames_of(live_tick(c.start)) + std.f64.round(std.f64.max(-from, 0.0) * slower * s.hz()).to_u64()
+    one.offset = std.f64.round(std.f64.max(from, 0.0) * s.hz()).to_u64()
+    let end = s.frames_of(live_tick(c.end))
+    if one.offset >= whole || end <= one.start || end > MAX_FRAMES { return }
+    one.frames = std.num.clamp(std.f64.ceil((end - one.start).to_f64() / slower).to_u64(), 1, whole - one.offset)
+    s.clips.push(one)
+    let ix = s.clips.len() - 1
+    if up != 0.0 { s.reshape(ix, Shape { stretch: std.f64.round(slower * UNSTRETCHED.to_f64()).to_u64(), pitch: std.f64.round(up).to_i32() }) }
+    fit_end(mut s, ix, c.end)
+}
+
+// All of it
+
+priv fn take_places(mut s: Session, set: LiveSet, scenes: Vec<(u64, f64, f64)>) {
+    let n: u64 = 0
+    for (at, name) in set.locators {
+        n += 1
+        if at >= 0.0 { let _ = s.set_marker(live_tick(at), if place_name(name) == "" { "Locator $n" } else { name }) }
+    }
+    for (ix, from, to) in scenes {
+        let name = if ix < set.scenes.len() { place_name(set.scenes[ix].name) } else { "" }
+        // One without a name of its own has its number.
+        if number_in(if name == "" { "0" } else { name }, -1.0) >= 0.0 { name = "Scene ${ix + 1}" }
+        let _ = s.set_section(s.bar_of(live_tick(from)), s.bar_after(live_tick(to)), name)
+    }
+    if set.loop_len > 0.0 && set.loop_from >= 0.0 {
+        s.loop_from = std.num.min(s.nearest_bar(set.loop_from * PPQ.to_f64()), MAX_BARS - 1)
+        s.loop_to = std.num.min(std.num.max(s.nearest_bar((set.loop_from + set.loop_len) * PPQ.to_f64()), s.loop_from + 1), MAX_BARS)
+        s.loop_on = set.loop_on && scenes.is_empty()
+    }
+}
+
+/// The session for a set at a sample rate. `files` has a file for every place in `set.files`; those that nothing plays may be empty.
+/// `scenes` is what `lay_scenes` gave, if that was called.
+pub fn session_from_live(set: LiveSet, files: Vec<TakenFile>, rate: u32, scenes: Vec<(u64, f64, f64)>) -> FromLive {
+    let left: Vec<str> = []
+    let s = Session.new()
+    s.rate = rate
+    s.master.db = live_db(set.gain)
+    s.master.pan = std.f64.clamp(set.pan, -1.0, 1.0).to_f32()
+    take_tempo(mut s, set, mut left)
+    take_meter(mut s, set, mut left)
+    take_places(mut s, set, scenes)
+    take_returns(mut s, set, mut left)
+    let chosen = take_tracks(mut s, set, mut left)
+    let places = Vec.filled<u64>(files.len(), 0)
+    for f in set.files_heard() { places[f] = s.sources.len(); s.sources.push(Source { file: files[f].file.clone(), frames: files[f].frames }) }
+    let w = Taking {}
+    for track in 0..chosen.len() {
+        let t = set.tracks[chosen[track]]
+        for c in t.clips {
+            if !(c.start >= 0.0 && c.end > c.start && c.end < MAX_BARS.to_f64()) { continue }
+            if t.kind == .Midi { take_notes(mut s, track, t, c) } else if c.file is .Some(f) { if files[f].frames > 0 { take_audio(mut s, track, t, c, f, places[f], mut w) } }
+        }
+    }
+    if !scenes.is_empty() { left.push("The arrangement was empty, so the scenes of the Session View follow each other") }
+    else if set.slot_count() > 0 { left.push("The ${set.slot_count()} clips of the Session View are missing") }
+    if w.short { left.push("Loops of audio end after $MOST_ROUNDS rounds") }
+    if w.tuned { left.push("Warped clips are tuned to whole semitones") }
+    let (devices, moves) = (set.devices.len(), false)
+    for t in set.tracks { devices += t.devices.len(); moves = moves || t.moves }
+    if devices > 0 { left.push("$devices instruments, effects and plugins are missing: MIDI tracks play a sound of CrimSound") }
+    if moves { left.push("Automation is missing, except that of the tempo") }
+    FromLive { session: s, left }
+}

@@ -1,0 +1,407 @@
+/// What is read of a Live Set, an `.als` file: XML, packed with gzip. Live 8 to 12 write it, each a little differently, and
+/// nothing here depends on the version: what is not found keeps its default.
+///
+/// Live counts time in beats, always quarter notes. In a clip that is not warped its places in the recording are in seconds.
+namespace daw
+
+/// A value from a beat on, or on the way there from the point before.
+@derive(Copy)
+pub struct LivePoint { beat: f64, value: f64 }
+
+/// A setting: where it stands, the number its automation goes by, and automation that is written right at it, as until Live 9.
+pub struct LiveParam { value: Option<f64> = .None, target: i64 = -1, points: Vec<LivePoint> = [] }
+
+/// Where a setting stands. Live 8 has it only in the automation.
+pub fn LiveParam.stands(p: LiveParam, otherwise: f64) -> f64 { if p.value is .Some(v) { v } else if !p.points.is_empty() { p.points[0].value } else { otherwise } }
+
+@derive(Copy)
+pub struct LiveNote { beat: f64, len: f64, pitch: u32, velocity: f64, off: bool }
+
+/// A warp marker: this second of the recording is on this beat.
+@derive(Copy, Eq)
+pub struct WarpMark { sec: f64, beat: f64 }
+
+/// A recording. `path` is where it was, `parts` the folders on the way to it from the Live project's folder, with ".." for up.
+pub struct LiveFile { path: str = "", parts: Vec<str> = [], name: str = "", frames: u64 = 0, rate: u32 = 0 }
+
+/// `start` and `end` are on the timeline. What plays begins `shift` after `loop_from` and, if `looped`, goes from `loop_to`
+/// back to `loop_from`.
+pub struct LiveClip {
+    start: f64 = 0.0
+    end: f64 = 0.0
+    loop_from: f64 = 0.0
+    loop_to: f64 = 0.0
+    shift: f64 = 0.0
+    looped: bool = false
+    name: str = ""
+    color: i64 = -1
+    off: bool = false
+    notes: Vec<LiveNote> = []
+    /// Its recording, as its place in `LiveSet.files`, or nothing if it has notes.
+    file: Option<u64> = .None
+    warped: bool = false
+    marks: Vec<WarpMark> = []
+    /// Semitones and hundredths of them.
+    coarse: f64 = 0.0
+    fine: f64 = 0.0
+    gain: f64 = 1.0
+    fade_in: f64 = 0.0
+    fade_out: f64 = 0.0
+}
+
+pub struct LiveSlot { scene: u64, clip: LiveClip }
+
+@derive(Copy, Eq)
+pub enum LiveKind { Audio, Midi, Group, Return }
+
+/// `group` is the `id` of the group it is in, or -1. Gains are factors, `color` is a place in Live's palette or -1.
+pub struct LiveTrack {
+    kind: LiveKind
+    id: i64 = -1
+    name: str = ""
+    color: i64 = -1
+    group: i64 = -1
+    gain: f64 = 1.0
+    pan: f64 = 0.0
+    on: bool = true
+    solo: bool = false
+    sends: Vec<f64> = []
+    /// What Live calls the devices in its chain, those in racks left out.
+    devices: Vec<str> = []
+    /// Whether anything of it is automated.
+    moves: bool = false
+    clips: Vec<LiveClip> = []
+    slots: Vec<LiveSlot> = []
+}
+
+/// `bpm` and `meter`, a time signature's number, only count while a scene sets them.
+pub struct LiveScene { name: str = "", bpm: Option<f64> = .None, meter: Option<f64> = .None }
+
+pub struct LiveSet {
+    creator: str = ""
+    tracks: Vec<LiveTrack> = []
+    tempo: LiveParam = LiveParam {}
+    meter: LiveParam = LiveParam {}
+    gain: f64 = 1.0
+    pan: f64 = 0.0
+    /// What the master is played through.
+    devices: Vec<str> = []
+    pre: Vec<bool> = []
+    scenes: Vec<LiveScene> = []
+    locators: Vec<(f64, str)> = []
+    loop_on: bool = false
+    loop_from: f64 = 0.0
+    loop_len: f64 = 0.0
+    files: Vec<LiveFile> = []
+}
+
+/// Why a file is no Live Set that can be read, as one tells a person.
+pub struct BadLive { why: str }
+
+/// The most that a Live Set may unpack to.
+pub const MAX_LIVE_BYTES: u64 = 512 * 1024 * 1024
+
+pub fn is_live_set(path: str) -> bool { path.len() > 4 && std.text.lower(path[path.len() - 4..path.len()].clone()) == ".als" }
+
+pub fn read_live_set(move bytes: Vec<u8>) -> LiveSet fails { BadLive } {
+    // Some tools keep sets unpacked.
+    let packed = bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+    let data = if packed { unpacked(bytes)? } else { bytes }
+    let x = Xml { data }
+    if !x.next() || !x.is("Ableton") { fail BadLive { why: "It is not an Ableton Live Set" } }
+    let set = LiveSet { creator: x.attr("Creator") }
+    let found = false
+    while x.next() { if x.is("LiveSet") { found = true; read_set(mut x, mut set) } else { x.skip() } }
+    if x.broken { fail BadLive { why: "The Live Set is damaged: it ends too soon" } }
+    if !found { fail BadLive { why: "It is an Ableton file, but not a Live Set" } }
+    set
+}
+
+priv fn unpacked(bytes: Vec<u8>) -> Vec<u8> fails { BadLive } {
+    try { std.compress.gzip.decompress(bytes.view_of(), MAX_LIVE_BYTES)? } catch { _ => fail BadLive { why: "The Live Set is damaged and cannot be unpacked" } }
+}
+
+priv fn read_set(mut x: Xml, mut set: LiveSet) {
+    while x.next() {
+        if x.is("Tracks") { while x.next() { read_any_track(mut x, mut set) } }
+        else if x.is("MasterTrack") || x.is("MainTrack") { read_master(mut x, mut set) }
+        else if x.is("Scenes") || x.is("SceneNames") { while x.next() { set.scenes.push(read_scene(mut x)) } }
+        else if x.is("SendsPre") { while x.next() { set.pre.push(x.flag()) } }
+        else if x.is("Locators") { while x.next() { if x.is("Locators") { while x.next() { set.locators.push(read_locator(mut x)) } } else { x.skip() } } }
+        else if x.is("Transport") {
+            while x.next() {
+                if x.is("LoopOn") { set.loop_on = x.flag() } else if x.is("LoopStart") { set.loop_from = x.number(0.0) } else if x.is("LoopLength") { set.loop_len = x.number(0.0) } else { x.skip() }
+            }
+        }
+        else { x.skip() }
+    }
+}
+
+priv fn read_locator(mut x: Xml) -> (f64, str) {
+    let (at, name) = (0.0f64, "")
+    while x.next() { if x.is("Time") { at = x.number(0.0) } else if x.is("Name") { name = x.value() } else { x.skip() } }
+    (at, name)
+}
+
+/// Until Live 9 a scene is no more than its name.
+priv fn read_scene(mut x: Xml) -> LiveScene {
+    let scene = LiveScene { name: x.attr("Value") }
+    let (bpm, meter, fast, counted) = (0.0f64, 0.0f64, false, false)
+    while x.next() {
+        if x.is("Name") { scene.name = x.value() }
+        else if x.is("Tempo") { bpm = x.number(0.0) }
+        else if x.is("IsTempoEnabled") { fast = x.flag() }
+        else if x.is("TimeSignatureId") { meter = x.number(0.0) }
+        else if x.is("IsTimeSignatureEnabled") { counted = x.flag() }
+        else { x.skip() }
+    }
+    if fast && bpm > 0.0 { scene.bpm = .Some(bpm) }
+    if counted { scene.meter = .Some(meter) }
+    scene
+}
+
+priv fn read_any_track(mut x: Xml, mut set: LiveSet) {
+    let kind = if x.is("AudioTrack") { LiveKind.Audio } else if x.is("MidiTrack") { LiveKind.Midi } else if x.is("GroupTrack") { LiveKind.Group } else if x.is("ReturnTrack") { LiveKind.Return } else { x.skip(); return }
+    let t = LiveTrack { kind, id: number_in(x.attr("Id"), -1.0).to_i64() }
+    while x.next() {
+        if x.is("Name") { t.name = read_name(mut x) }
+        else if x.is("Color") || x.is("ColorIndex") { t.color = palette_place(x.is("Color"), x.number(-1.0).to_i64()) }
+        else if x.is("TrackGroupId") { t.group = x.number(-1.0).to_i64() }
+        else if x.is("AutomationEnvelopes") { for e in read_envelopes(mut x) { t.moves = t.moves || e.1.len() > 1 } }
+        else if x.is("DeviceChain") { read_chain(mut x, mut t, mut set.files) }
+        else { x.skip() }
+    }
+    set.tracks.push(t)
+}
+
+/// The colours that Live has had since version 9.7 are numbered from 140 there, and from 0 since version 10. Those before were others.
+priv fn palette_place(new: bool, number: i64) -> i64 { if new { number } else if number >= 140 { number - 140 } else { -1 } }
+
+/// The name a track shows. One that nobody has given it begins with the track's number.
+priv fn read_name(mut x: Xml) -> str {
+    let (shown, given) = ("", "")
+    while x.next() { if x.is("EffectiveName") { shown = x.value() } else if x.is("UserName") { given = x.value() } else { x.skip() } }
+    if shown == "" { return given }
+    if given != "" { return shown }
+    let i: u64 = 0
+    while i < shown.len() && shown.byte(i) >= 48 && shown.byte(i) <= 57 { i += 1 }
+    if i > 0 && i + 1 < shown.len() && shown.byte(i) == 45 { shown[i + 1..shown.len()].clone() } else { shown }
+}
+
+priv fn read_chain(mut x: Xml, mut t: LiveTrack, mut files: Vec<LiveFile>) {
+    while x.next() {
+        if x.is("Mixer") {
+            while x.next() {
+                if x.is("Volume") { t.gain = moved(mut x, mut t).stands(1.0) }
+                else if x.is("Pan") { t.pan = moved(mut x, mut t).stands(0.0) }
+                else if x.is("Speaker") { t.on = moved(mut x, mut t).stands(1.0) != 0.0 }
+                else if x.is("SoloSink") { t.solo = x.flag() }
+                else if x.is("Sends") {
+                    while x.next() {
+                        let send: f64 = 0.0
+                        while x.next() { if x.is("Send") { send = moved(mut x, mut t).stands(0.0) } else { x.skip() } }
+                        t.sends.push(send)
+                    }
+                }
+                else { x.skip() }
+            }
+        }
+        else if x.is("MainSequencer") { read_sequencer(mut x, mut t, mut files) }
+        else if x.is("DeviceChain") { read_devices(mut x, mut t.devices) }
+        else { x.skip() }
+    }
+}
+
+/// A setting of a track, which also says whether that moves.
+priv fn moved(mut x: Xml, mut t: LiveTrack) -> LiveParam {
+    let p = read_param(mut x)
+    t.moves = t.moves || p.points.len() > 1
+    p
+}
+
+priv fn read_devices(mut x: Xml, mut devices: Vec<str>) { while x.next() { if x.is("Devices") { while x.next() { devices.push(x.name()); x.skip() } } else { x.skip() } } }
+
+/// The arrangement's clips are automation of the sequencer, or of its sample. Those of the Session View are in slots.
+priv fn read_sequencer(mut x: Xml, mut t: LiveTrack, mut files: Vec<LiveFile>) {
+    while x.next() {
+        if x.is("ClipTimeable") || x.is("Sample") {
+            while x.next() {
+                if !x.is("ArrangerAutomation") { x.skip(); continue }
+                while x.next() {
+                    if !x.is("Events") { x.skip(); continue }
+                    while x.next() { if x.is("MidiClip") || x.is("AudioClip") { t.clips.push(read_clip(mut x, mut files)) } else { x.skip() } }
+                }
+            }
+        }
+        else if x.is("ClipSlotList") {
+            let scene: u64 = 0
+            while x.next() { read_slot(mut x, mut t, scene, mut files); scene += 1 }
+        }
+        else { x.skip() }
+    }
+}
+
+priv fn read_slot(mut x: Xml, mut t: LiveTrack, scene: u64, mut files: Vec<LiveFile>) {
+    while x.next() {
+        if !x.is("ClipSlot") { x.skip(); continue }
+        while x.next() {
+            if !x.is("Value") { x.skip(); continue }
+            while x.next() { if x.is("MidiClip") || x.is("AudioClip") { t.slots.push(LiveSlot { scene, clip: read_clip(mut x, mut files) }) } else { x.skip() } }
+        }
+    }
+}
+
+priv fn read_clip(mut x: Xml, mut files: Vec<LiveFile>) -> LiveClip {
+    let c = LiveClip { start: number_in(x.attr("Time"), 0.0) }
+    while x.next() {
+        if x.is("CurrentStart") { c.start = x.number(c.start) }
+        else if x.is("CurrentEnd") { c.end = x.number(0.0) }
+        else if x.is("Loop") {
+            while x.next() {
+                if x.is("LoopStart") { c.loop_from = x.number(0.0) } else if x.is("LoopEnd") { c.loop_to = x.number(0.0) } else if x.is("StartRelative") { c.shift = x.number(0.0) } else if x.is("LoopOn") { c.looped = x.flag() } else { x.skip() }
+            }
+        }
+        else if x.is("Name") { c.name = x.value() }
+        else if x.is("Color") || x.is("ColorIndex") { c.color = palette_place(x.is("Color"), x.number(-1.0).to_i64()) }
+        else if x.is("Disabled") { c.off = x.flag() }
+        else if x.is("Notes") { read_notes(mut x, mut c.notes) }
+        else if x.is("SampleRef") { c.file = .Some(read_sample(mut x, mut files)) }
+        else if x.is("IsWarped") { c.warped = x.flag() }
+        else if x.is("WarpMarkers") { while x.next() { c.marks.push(WarpMark { sec: number_in(x.attr("SecTime"), 0.0), beat: number_in(x.attr("BeatTime"), 0.0) }); x.skip() } }
+        else if x.is("PitchCoarse") { c.coarse = x.number(0.0) }
+        else if x.is("PitchFine") { c.fine = x.number(0.0) }
+        else if x.is("SampleVolume") { c.gain = x.number(1.0) }
+        else if x.is("Fades") { while x.next() { if x.is("FadeInLength") { c.fade_in = x.number(0.0) } else if x.is("FadeOutLength") { c.fade_out = x.number(0.0) } else { x.skip() } } }
+        else { x.skip() }
+    }
+    c
+}
+
+/// Notes are kept by their key, which comes after them.
+priv fn read_notes(mut x: Xml, mut notes: Vec<LiveNote>) {
+    while x.next() {
+        if !x.is("KeyTracks") { x.skip(); continue }
+        while x.next() {
+            let first = notes.len()
+            let key: f64 = 60.0
+            while x.next() {
+                if x.is("MidiKey") { key = x.number(60.0) }
+                else if x.is("Notes") {
+                    while x.next() {
+                        notes.push(LiveNote { beat: number_in(x.attr("Time"), 0.0), len: number_in(x.attr("Duration"), 0.0), pitch: 60, velocity: number_in(x.attr("Velocity"), 100.0), off: x.attr("IsEnabled") == "false" })
+                        x.skip()
+                    }
+                }
+                else { x.skip() }
+            }
+            for i in first..notes.len() { notes[i].pitch = std.f64.clamp(key, 0.0, 127.0).to_u32() }
+        }
+    }
+}
+
+/// The place of a clip's recording among `files`, where each is once.
+priv fn read_sample(mut x: Xml, mut files: Vec<LiveFile>) -> u64 {
+    let f = LiveFile {}
+    while x.next() {
+        if x.is("FileRef") { read_file(mut x, mut f) }
+        else if x.is("DefaultDuration") { f.frames = std.f64.clamp(x.number(0.0), 0.0, 1e12).to_u64() }
+        else if x.is("DefaultSampleRate") { f.rate = std.f64.clamp(x.number(0.0), 0.0, 1e7).to_u32() }
+        else { x.skip() }
+    }
+    for i in 0..files.len() { if files[i].path == f.path && files[i].name == f.name && files[i].parts == f.parts { return i } }
+    files.push(f)
+    files.len() - 1
+}
+
+/// Since Live 11 paths are text. Before, they were folders one by one, and the whole path only a hint for searching.
+priv fn read_file(mut x: Xml, mut f: LiveFile) {
+    let hint: Vec<str> = []
+    while x.next() {
+        if x.is("Path") { f.path = x.value() }
+        else if x.is("Name") { f.name = x.value() }
+        else if x.is("RelativePath") {
+            let whole = x.attr("Value")
+            if whole != "" { f.parts = [p.clone() for p in whole.replace("\\", "/").split("/") if p != ""]; x.skip() } else { f.parts = read_folders(mut x) }
+        }
+        else if x.is("SearchHint") { while x.next() { if x.is("PathHint") { hint = read_folders(mut x) } else { x.skip() } } }
+        else { x.skip() }
+    }
+    if f.path != "" {
+        let all = f.path.replace("\\", "/").split("/")
+        f.name = all[all.len() - 1].clone()
+    } else if !hint.is_empty() && f.name != "" { f.path = "/${std.text.join(hint, "/")}/${f.name}" }
+    // The older ones do not name the file itself.
+    if f.name != "" && (f.parts.is_empty() || f.parts[f.parts.len() - 1] != f.name) { f.parts.push(f.name.clone()) }
+}
+
+priv fn read_folders(mut x: Xml) -> Vec<str> {
+    let out: Vec<str> = []
+    while x.next() { let dir = x.attr("Dir"); out.push(if dir == "" { ".." } else { dir }); x.skip() }
+    out
+}
+
+priv fn read_param(mut x: Xml) -> LiveParam {
+    let p = LiveParam {}
+    while x.next() {
+        if x.is("Manual") { p.value = .Some(worth(x.value())) }
+        else if x.is("AutomationTarget") { p.target = number_in(x.attr("Id"), -1.0).to_i64(); x.skip() }
+        else if x.is("ArrangerAutomation") { p.points = read_events(mut x) }
+        else { x.skip() }
+    }
+    p
+}
+
+priv fn worth(text: str) -> f64 { if text == "true" { 1.0 } else if text == "false" { 0.0 } else { number_in(text, 0.0) } }
+
+priv fn read_events(mut x: Xml) -> Vec<LivePoint> {
+    let out: Vec<LivePoint> = []
+    while x.next() {
+        if !x.is("Events") { x.skip(); continue }
+        while x.next() { out.push(LivePoint { beat: number_in(x.attr("Time"), 0.0), value: worth(x.attr("Value")) }); x.skip() }
+    }
+    out
+}
+
+/// Since Live 10 automation is apart from what it moves, and names its number.
+priv fn read_envelopes(mut x: Xml) -> Vec<(i64, Vec<LivePoint>)> {
+    let out: Vec<(i64, Vec<LivePoint>)> = []
+    while x.next() {
+        if !x.is("Envelopes") { x.skip(); continue }
+        while x.next() {
+            let target: i64 = -1
+            let points: Vec<LivePoint> = []
+            while x.next() {
+                if x.is("EnvelopeTarget") { while x.next() { if x.is("PointeeId") { target = x.number(-1.0).to_i64() } else { x.skip() } } }
+                else if x.is("Automation") { points = read_events(mut x) }
+                else { x.skip() }
+            }
+            out.push((target, points))
+        }
+    }
+    out
+}
+
+priv fn read_master(mut x: Xml, mut set: LiveSet) {
+    let moves: Vec<(i64, Vec<LivePoint>)> = []
+    while x.next() {
+        if x.is("AutomationEnvelopes") { moves = read_envelopes(mut x) }
+        else if x.is("DeviceChain") || x.is("MasterChain") {
+            while x.next() {
+                if x.is("DeviceChain") { read_devices(mut x, mut set.devices); continue }
+                if !x.is("Mixer") { x.skip(); continue }
+                while x.next() {
+                    if x.is("Tempo") { set.tempo = read_param(mut x) }
+                    else if x.is("TimeSignature") { set.meter = read_param(mut x) }
+                    else if x.is("Volume") { set.gain = read_param(mut x).stands(1.0) }
+                    else if x.is("Pan") { set.pan = read_param(mut x).stands(0.0) }
+                    else { x.skip() }
+                }
+            }
+        }
+        else { x.skip() }
+    }
+    for m in moves {
+        if m.0 >= 0 && m.0 == set.tempo.target { set.tempo.points = m.1.clone() }
+        if m.0 >= 0 && m.0 == set.meter.target { set.meter.points = m.1.clone() }
+    }
+}

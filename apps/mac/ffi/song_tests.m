@@ -2,6 +2,8 @@
 // clang -fobjc-arc -framework Cocoa -framework UniformTypeIdentifiers apps/mac/ffi/song_tests.m apps/mac/ffi/vocals_voices.m apps/mac/ffi/vocals_setup.m apps/mac/ffi/local_setup.m -o /tmp/song-tests && /tmp/song-tests
 #import "song.m"
 
+void daw_log(const char *level, const char *event, int32_t status, const char *detail) { (void)level; (void)event; (void)status; (void)detail; }
+
 static NSEvent *pointer(SongGrid *grid, NSPoint point, NSEventType type) {
     return [NSEvent mouseEventWithType:type location:[grid convertPoint:point toView:nil]
         modifierFlags:0 timestamp:0 windowNumber:grid.window.windowNumber context:nil
@@ -49,36 +51,39 @@ int main(void) {
         [grid mouseDragged:pointer(grid, NSMakePoint(edge.x+beat/4, edge.y), NSEventTypeLeftMouseDragged)];
         assert([grid.notes[5][@"len"] intValue] == 720);
 
+        // Words under a heading go to that section, a new line to a bar of its own, and the second chorus to the second one.
+        SongGrid *song = [SongGrid new];
+        song.editor = [NSTextView new];
+        song.ppq = 960;
+        song.barSteps = 16;
+        song.notes = [NSMutableArray array];
+        song.places = @[@{@"name":@"Verse",@"start":@0,@"len":@15360}, @{@"name":@"Chorus 1",@"start":@15360,@"len":@15360}, @{@"name":@"Chorus 2",@"start":@46080,@"len":@15360}];
+        song.editor.string = @"[Verse]\nstay with\nme now\n[Chorus]\nday-light\n[Chorus]\nday-light";
+        [song reconcile];
+        NSArray *starts = [song.notes valueForKey:@"start"];
+        assert([starts isEqual:(@[@0, @480, @3840, @4320, @15360, @15840, @46080, @46560])]);
+
+        // Highlighted words are what is sung.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             NSTextView *v = (id)NSApp.modalWindow.firstResponder;
-            assert([v isKindOfClass:NSTextView.class]);
-            v.selectedRange = NSMakeRange([v.string rangeOfString:@"Day"].location, 0);
-            [NSApp stopModalWithCode:NSAlertThirdButtonReturn];
+            assert([v isKindOfClass:NSTextView.class] && v.selectedRange.location == 0 && !v.selectedRange.length);
+            v.selectedRange = NSMakeRange([v.string rangeOfString:@"Day"].location, 9);
+            [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
         });
-        NSData *d = editSong(@{@"ppq":@960, @"vocals":@YES, @"lyrics":grid.editor.string, @"notes":grid.notes});
-        NSDictionary *out = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        NSDictionary *sheet = @{@"ppq":@960, @"lyrics":grid.editor.string, @"notes":grid.notes, @"places":@[], @"from":@5};
+        NSDictionary *out = [NSJSONSerialization JSONObjectWithData:editSong(sheet) options:0 error:nil];
         assert([out[@"first"] intValue] == 5 && [out[@"stop"] intValue] == 7);
         assert([out[@"notes"][5][@"pitch"] intValue] == 66);
 
-        // A generated draft replaces the words, and lines that stay keep their notes.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
-        });
-        d = editSong([NSJSONSerialization JSONObjectWithData:[NSJSONSerialization dataWithJSONObject:@{@"ppq":@960,
-            @"vocals":@NO, @"lyrics":@"let it glow", @"draft":@"let us all glow", @"notes":@[
-                @{@"start":@0,@"len":@480,@"pitch":@60}, @{@"start":@480,@"len":@480,@"pitch":@62},
-                @{@"start":@3840,@"len":@480,@"pitch":@67}]} options:0 error:nil]
-            options:NSJSONReadingMutableContainers error:nil]);
-        out = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-        assert([out[@"lyrics"] isEqual:@"let us all glow"] && [out[@"notes"] count] == 4);
-        assert([out[@"notes"][3][@"pitch"] intValue] == 67 && [out[@"notes"][3][@"start"] intValue] == 3840);
-
-        // For a new song there are only the draft's words.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            [NSApp stopModalWithCode:NSAlertFirstButtonReturn];
-        });
-        d = editSong(@{@"ppq":@960, @"vocals":@NO, @"lyrics":@"", @"draft":@"[Verse]\nstay a-while", @"notes":@[]});
-        out = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-        assert([out[@"notes"] count] == 3);
+        // Without a selection it is all of them, and Apply alone sings nothing.
+        for (NSNumber *button in @[@(NSAlertFirstButtonReturn), @(NSAlertThirdButtonReturn)]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                NSData *shot = [NSApp.modalWindow.contentView dataWithPDFInsideRect:NSApp.modalWindow.contentView.bounds];
+                if (getenv("SONG_SHOT")) [shot writeToFile:@(getenv("SONG_SHOT")) atomically:YES];
+                [NSApp stopModalWithCode:button.integerValue];
+            });
+            out = [NSJSONSerialization JSONObjectWithData:editSong(@{@"ppq":@960, @"beat":@4, @"bar":@16, @"from":@5, @"places":song.places, @"lyrics":song.editor.string, @"notes":song.notes}) options:0 error:nil];
+            assert([out[@"first"] intValue] == 0 && [out[@"stop"] intValue] == (button.integerValue == NSAlertFirstButtonReturn ? 8 : 0));
+        }
     }
 }

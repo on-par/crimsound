@@ -43,6 +43,11 @@ priv fn strip_pointer(mut s: State, p: Pointer, punch: bool) -> Option<(u64, u64
     let under = if punch { s.punch_grip_at(p.x, p.shift) } else { s.loop_grip_at(p.x, p.shift) }
     match p.kind {
         .Down => {
+            if p.clicks == 2 && (under == .Left || under == .Right) {
+                s.drag = .Nothing
+                let bars = stretched_loop(s.session, under, was.0, was.1, s.session.bar_after(s.ticks_at(s.clips_end())))
+                return if bars == was { .None } else { .Some(bars) }
+            }
             s.drag = .Loop { grip: under, at: s.session.ticks_exact(s.frame_at(p.x)), from_x: p.x, from: was.0, to: was.1, moved: false, punch }
             .None
         }
@@ -78,6 +83,30 @@ pub fn dragged_loop(s: Session, grip: LoopGrip, from: u64, to: u64, at: f64, now
             let first = std.num.min(s.moved_bar(from, now - at), last.saturating_sub(len))
             (first, first + len)
         }
+    }
+}
+
+/// The loop at bars `from` to `to` after a double click on an edge. The left one goes back to where a section
+/// begins, or to the first bar. The right one goes on to where a section begins or ends, or else to the end of
+/// the song, which is `last` or the end of the last section.
+pub fn stretched_loop(s: Session, grip: LoopGrip, from: u64, to: u64, last: u64) -> (u64, u64) {
+    match grip {
+        .Left => {
+            let start: u64 = 0
+            for x in s.sections { if x.from < from { start = std.num.max(start, x.from) } }
+            (start, to)
+        }
+        .Right => {
+            let next: Option<u64> = .None
+            let end = last
+            for x in s.sections {
+                for bar in [x.from, x.to] { if bar > to && bar < (next ?? std.u64.MAX) { next = .Some(bar) } }
+                end = std.num.max(end, x.to)
+            }
+            let goal = next ?? end
+            (from, if goal > from { goal } else { to })
+        }
+        .New | .Body => (from, to)
     }
 }
 

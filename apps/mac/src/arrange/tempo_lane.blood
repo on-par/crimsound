@@ -4,13 +4,14 @@ namespace daw
 
 pub const TEMPO_H: f32 = 64.0
 priv const TEMPO_PAD: f32 = 9.0
+/// The room that a point's number takes.
+priv const TEMPO_NAME_W: f32 = 42.0
 /// The least that the lane's height stands for, in beats per minute.
 priv const LEAST_SPAN: f32 = 40.0
 
 /// Points go by their tick, 0 for the tempo the project begins with. `bpm` and `marks` are from when a drag began.
-pub struct TempoLane { open: bool = false, chosen: Option<u64> = .None, bpm: f32 = 120.0, marks: Vec<TempoMark> = [] }
-
-pub fn State.tempo_lane_h(s: State) -> f32 { if s.arrange.tempo.open { TEMPO_H } else { 0.0 } }
+/// With `latch`, the Main track writes what is set while the song plays.
+pub struct TempoLane { open: bool = false, latch: bool = false, chosen: Option<u64> = .None, bpm: f32 = 120.0, marks: Vec<TempoMark> = [] }
 
 /// The lowest and the highest tempo the lane shows. A drag keeps them, or the point would run from the pointer.
 pub fn State.tempo_range(s: State) -> (f32, f32) {
@@ -35,7 +36,7 @@ pub fn State.tempo_point(s: State, x: f32, y: f32) -> Option<u64> {
 }
 
 /// Gives the session another tempo map. Warped clips go along.
-priv fn put_tempos(mut s: State, bpm: f32, marks: Vec<TempoMark>) needs { Audio, std.sys.Stdio } {
+pub fn put_tempos(mut s: State, bpm: f32, marks: Vec<TempoMark>) needs { Audio, std.sys.Stdio } {
     let (was, old) = (s.session.bpm, s.session.tempos.clone())
     if was == bpm && old == marks { return }
     s.session.bpm = bpm
@@ -169,9 +170,13 @@ pub fn draw_tempo_lane(s: State, mut v: ui.View<Msg>) {
         let head = v.style(ui.Style { bg: .Some(rgb(0x15181d)), pad: ui.Insets { left: 14.0, right: 8.0 } })
         v.row("head", ui.Box { w: .Fixed { pt: HEAD_W }, h: .Fill, gap: 4.0, align: .Center, style: head }) { mut v =>
             fill(mut v, 0.0, TEMPO_H - 1.0, HEAD_W, 1.0, rgb(LINE))
-            v.text_box("name", "Tempo", .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+            fill(mut v, 0.0, 0.0, 4.0, TEMPO_H, rgb(AMBER).with_alpha(0.6))
             write_at(mut v, "${bpm_text(range.1)}", HEAD_W - 74.0, TEMPO_PAD - 6.0, 40.0, 9.0, rgb(MUTED))
             write_at(mut v, "${bpm_text(range.0)}", HEAD_W - 74.0, TEMPO_H - TEMPO_PAD - 7.0, 40.0, 9.0, rgb(MUTED))
+            let here = s.tempo_here()
+            let bar = Bar { ratio: (here - BPM_MIN) / (BPM_MAX - BPM_MIN), home: (120.0 - BPM_MIN) / (BPM_MAX - BPM_MIN), w: HEAD_W - 92.0, h: 22.0, color: AMBER }
+            value_bar(mut v, "value", "Tempo", "Tempo", bpm_text(here), bar) { h => Msg.Transport(.Bpm { value: std.f32.round(BPM_MIN + h * (BPM_MAX - BPM_MIN)) }) }
+            v.space()
             small_chip(mut v, "close", "x", false, CRIMSON, 18.0, 18.0, .Arrange(.ToggleTempoLane))
             tip(mut v, "Hide the tempo lane")
         }
@@ -181,8 +186,15 @@ pub fn draw_tempo_lane(s: State, mut v: ui.View<Msg>) {
             draw_tempo_line(s, range, mut v)
             v.stack("points", ui.Box { h: .Fill }) { mut v =>
                 v.decorative()
-                draw_tempo_point(s, 0, s.session.bpm, range, mut v)
-                for m in s.session.tempos { draw_tempo_point(s, m.at, m.bpm, range, mut v) }
+                draw_tempo_point(s, 0, s.session.bpm, range, true, mut v)
+                // Points that stand close together have no room for a number each.
+                let named = s.x_of(0)
+                for m in s.session.tempos {
+                    let x = s.x_of(s.frames_of(m.at))
+                    let names = x - named >= TEMPO_NAME_W
+                    if names { named = x }
+                    draw_tempo_point(s, m.at, m.bpm, range, names || s.arrange.tempo.chosen == .Some(m.at), mut v)
+                }
             }
             playhead(s, TEMPO_H, mut v)
         }
@@ -193,12 +205,12 @@ pub fn draw_tempo_lane(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_tempo_point(s: State, at: u64, bpm: f32, range: (f32, f32), mut v: ui.View<Msg>) {
+priv fn draw_tempo_point(s: State, at: u64, bpm: f32, range: (f32, f32), names: bool, mut v: ui.View<Msg>) {
     let (x, y) = (s.x_of(s.frames_of(at)), tempo_y(range, bpm))
     if x < -60.0 || x > s.arrange.lane_w + 5.0 { return }
     fill(mut v, x - 4.5, y - 4.5, 9.0, 9.0, rgb(0x0a0b0d), 4.5)
     fill(mut v, x - 3.5, y - 3.5, 7.0, 7.0, rgb(if s.arrange.tempo.chosen == .Some(at) { 0xffffff } else { AMBER }), 3.5)
-    write_at(mut v, bpm_text(bpm), x + 8.0, if y < TEMPO_H / 2.0 { y + 1.0 } else { y - 14.0 }, 50.0, 9.5, rgb(TEXT))
+    if names { write_at(mut v, bpm_text(bpm), x + 8.0, if y < TEMPO_H / 2.0 { y + 1.0 } else { y - 14.0 }, 50.0, 9.5, rgb(TEXT)) }
 }
 
 /// Straight from point to point where it glides, else level and then straight up or down.

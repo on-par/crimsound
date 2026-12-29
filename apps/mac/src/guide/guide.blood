@@ -1,0 +1,73 @@
+/// The guide track: a voice that counts in and says what section comes. What it says, and where, is `packages/session`'s,
+/// and so are its recordings. Here they are taken into the project, and the menu makes the track.
+namespace daw
+
+/// Takes the recordings of these phrases into the project, unless it has them. Returns why not, or "".
+pub fn take_phrases(mut s: State, phrases: Vec<str>, placed: bool = false) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let said = s.message.clone()
+    let room = Vec.filled<u8>(MAX_PATH, 0)
+    for p in phrases {
+        if s.has_phrase(p, placed) { continue }
+        let n = Audio.guide_path(std.bytes.of_str(p), mut room.items.slice_mut(0, MAX_PATH))
+        if n <= 0 { return "CrimSound does not find its recording of \"$p\", so there is no guide." }
+        if take_file(mut s, std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()]), "${guide_stem(p, placed)}.wav").is_none() { return s.message.clone() }
+    }
+    s.message = said
+    ""
+}
+
+/// Whether the project has this phrase, in a file that the engine could read.
+priv fn State.has_phrase(s: State, phrase: str, placed: bool) -> bool { if s.session.guide_source(phrase, placed) is .Some(i) { i < s.loaded.len() && s.loaded[i].id >= 0 } else { false } }
+
+/// The song with its guide, whose recordings are in the project after this.
+pub fn guided(mut s: State) -> Session needs { Audio, std.sys.Fs, std.sys.Stdio } fails { BadEdit } {
+    // Refused first, so that nothing is copied for it.
+    if s.session.guide_track() is .Some(i) { if s.session.tracks[i].frozen != "" { fail BadEdit { why: "The guide track is frozen. Unfreeze it first." } } }
+    let phrases = s.session.guide_words()?
+    let why = take_phrases(mut s, phrases)
+    if why != "" { fail BadEdit { why } }
+    s.session.with_guide()?
+}
+
+pub const GUIDE_STEP: str = "Guide Track"
+
+/// What is told of it. `put` if a bar went in before the song.
+pub fn State.guide_said(s: State, put: bool) -> str {
+    let name = if s.session.guide_track() is .Some(i) { s.session.tracks[i].name.clone() } else { "Guide" }
+    let bar = if put { " The song begins a bar later now, to make room for the count." } else { "" }
+    let none = if s.session.sections.is_empty() && s.session.markers.is_empty() && s.session.song.is_none() { " The song has no sections to announce yet: name them, and make the guide track again." } else { "" }
+    let unknown = s.session.guide_unknown()
+    let other = if unknown.is_empty() { "" } else { " It says \"${std.text.lower(GUIDE_OTHER)}\" for ${std.text.join([name_quoted(x) for x in unknown], ", ")}, which the voice has not recorded." }
+    "The guide is on the track ${name_quoted(name)}.$bar$none$other"
+}
+
+/// From the menu.
+priv fn make_guide(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let put = s.session.guide_needs_bar()
+    let next = try { guided(mut s)? } catch { BadEdit { why } => { s.message = why; return } }
+    put_guide(mut s, move next, GUIDE_STEP)
+    s.message = s.guide_said(put)
+}
+
+/// Puts a phrase at the beat closest to the playhead.
+priv fn put_word(mut s: State, phrase: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !is_guide_phrase(phrase) { return }
+    let why = take_phrases(mut s, [phrase.clone()], true)
+    if why != "" { s.message = why; return }
+    let at = s.session.beat_near(s.ticks_at(s.engine.position))
+    let next = try { s.session.with_word(phrase, at)? } catch { BadEdit { why } => { s.message = why; return } }
+    put_guide(mut s, move next, "Guide Word")
+    s.message = "\"$phrase\" is said at ${s.session.beat_said(at)}."
+}
+
+priv fn put_guide(mut s: State, move next: Session, step: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    commit(mut s)
+    put_session(mut s, move next, step)
+    commit(mut s)
+}
+
+/// The list of phrases to put at the playhead.
+pub fn State.guide_rows(s: State) -> Vec<MenuRow> {
+    // A line where another kind of section begins.
+    [MenuRow { text: p.clone(), picked: false, msg: .Guide(.Put { phrase: p.clone() }), rule: p is "Pre-Chorus" | "Bridge" | "Interlude" | "Break" | "A Section" | "All In", off: s.engine.recording != 0 } for p in GUIDE_BANK]
+}

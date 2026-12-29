@@ -1,0 +1,103 @@
+/// Guide tracks with the real engine and the recordings of `packages/session/voice`.
+namespace companion
+
+priv extern service GuideBooth {
+    fn started() -> u32 = "crimsound_test_started"
+    fn render(blocks: u32) -> f32 = "crimsound_test_render"
+    fn mic(why: i32, folder: [u8]) = "crimsound_test_mic"
+}
+
+priv fn step_guide(mut a: App) needs { Engine } { run_player(mut a.player, true); run_guide(mut a) }
+
+/// Two sections from bar 1 at 120, as a project in `dir`, or as a new one without a folder.
+priv fn song_to_guide(dir: str, rate: u32, blank: bool = false) -> App needs { Engine, GuideBooth } {
+    let a = open_project(text_of("Example"))
+    hear(mut a, STARTED, 0)
+    a.player.started = GuideBooth.started() != 0
+    let s = daw.Session { rate, bpm: 120.0, ..daw.Session.new() }
+    assert s.set_section(0, 4, "Verse") && s.set_section(4, 8, "Chorus")
+    let p = daw.project_of(s)
+    p.snap = "1/8"
+    if blank { a = open_project(daw.write_project(p)); a.files.started = true; a.files.blank = true; a.play_from(dir.clone()) } else {
+        hear(mut a, OPENED, 0, "Song\0${daw.write_project(p)}")
+        hear(mut a, FOLDER, 0, dir)
+    }
+    GuideBooth.mic(0, std.bytes.of_str("$dir/audio"))
+    for _ in 0..3 { step_guide(mut a) }
+    a
+}
+
+priv fn cues_of(a: App) -> Vec<(str, u64)> {
+    let s = a.player.session
+    let all = [c.clone() for c in s.clips]
+    all.sort_by { x, y => x.start.cmp(y.start) }
+    [(c.name.clone(), s.bar_of(s.ticks_at(c.start))) for c in all]
+}
+
+test "the menu makes a guide that is heard, saved with the project, and undone" {
+    provide { std.sys.Host, Engine, GuideBooth } {
+        for rate in [48000u32, 44100] {
+            let tmp = std.test.TempDir.new()?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = "${tmp.path()}"
+            std.sys.Fs.create_dir("$dir/audio")?
+            let a = song_to_guide(dir, rate)
+            let tracks = a.player.session.tracks.len()
+            assert a.player.phase == .Ready && a.player.session.rate == rate
+            let was = a.files.text.clone()
+            update_files(mut a, .Guide)
+            step_guide(mut a)
+            assert cues_of(a) == [("1", 0), ("2", 0), ("3", 0), ("4", 0), ("Chorus", 4)] && a.player.note.contains("a bar later")
+            let p = daw.read_project(a.files.text)?
+            assert p.sections[0].from == 1 && p.snap == "1/8" && p.tracks.len() == tracks + 1 && p.tracks[tracks].name == "Guide" && a.files.edited
+            // Its files wait for the project's folder.
+            assert a.files.audio.len() == 5 && std.sys.Fs.exists("$dir/audio/guide voice - Chorus-$rate.wav")?
+            // "One" at once, at the project's rate.
+            step_guide(mut a)
+            update_player(mut a.player, .PlayOrStop)
+            step_guide(mut a)
+            assert GuideBooth.render(20) > 0.1
+            update_player(mut a.player, .PlayOrStop)
+            step_guide(mut a)
+            // Again there is one track, and no other bar.
+            update_files(mut a, .Guide)
+            step_guide(mut a)
+            assert cues_of(a).len() == 5 && a.player.session.tracks.len() == tracks + 1 && a.player.session.sections[0].from == 1 && a.files.audio.len() == 5
+            update_record(mut a, .Undo)
+            assert cues_of(a).len() == 5
+            a.files.text = was.clone()
+            update_files(mut a, .Guide)
+            step_guide(mut a)
+            update_record(mut a, .Undo)
+            assert a.files.text == was && cues_of(a).is_empty() && a.player.note.contains("as it was")
+        }
+    }
+}
+
+test "a word from the list is said at the playhead, also in a project without a folder" {
+    provide { std.sys.Host, Engine, GuideBooth } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}"
+        std.sys.Fs.create_dir("$dir/audio")?
+        let a = song_to_guide(dir, 48000, true)
+        assert a.player.phase == .Ready
+        update_player(mut a.player, .Locate { at: 4.05 })
+        step_guide(mut a)
+        update_files(mut a, .Words)
+        assert a.files.step is .Asking { .. }
+        let ix: i32 = 0
+        for i in 0..daw.GUIDE_BANK.len() { if daw.GUIDE_BANK[i] == "Drums In" { ix = i.to_i32() } }
+        hear(mut a, ANSWERED, ix)
+        step_guide(mut a)
+        assert cues_of(a) == [("Drums In", 2)] && a.player.session.clips[0].start == 4 * 48000 && a.player.note.contains("bar 3, beat 1")
+        // Nothing is fetched where there is no folder, and saving takes the file along.
+        assert a.files.audio.is_empty() && daw.read_project(a.files.text)?.all_files().contains("guide word - Drums In-48000.wav")
+        // Closed without a choice.
+        update_files(mut a, .Words)
+        hear(mut a, ANSWERED, daw.GUIDE_BANK.len().to_i32())
+        step_guide(mut a)
+        assert cues_of(a).len() == 1 && a.files.step is .Idle
+        assert a.record.undo is .Some(_)
+    }
+}

@@ -1,0 +1,180 @@
+/// A guide track: a voice that counts the band in before the song, and says what comes a bar before each section. It is a
+/// track of audio like any other. What is on it are phrases from `GUIDE_BANK`, and their files are known again by their
+/// names: `guide_stem`. Words that the person has put somewhere are on the same track, and stay when the guide is made again.
+namespace daw
+
+/// What the files of the voice begin with: those that `with_guide` puts, and those that the person does.
+priv const GUIDE_HEAD: str = "guide voice - "
+priv const GUIDE_WORD_HEAD: str = "guide word - "
+/// Eighths that go by faster than this, in seconds, are counted in threes in 6/8 and the like.
+priv const COUNT_FAST: f64 = 0.3
+
+/// A phrase, and the tick it is said at.
+@derive(Eq)
+pub struct GuideCue { at: u64, text: str }
+
+/// The name of the file with this phrase, without its ending. `placed` if the person puts it somewhere.
+pub fn guide_stem(text: str, placed: bool = false) -> str { "${if placed { GUIDE_WORD_HEAD } else { GUIDE_HEAD }}$text" }
+
+/// The last recording of a phrase. There may be a number behind its name: that of a second file, or its sample rate.
+pub fn Session.guide_source(s: Session, text: str, placed: bool = false) -> Option<u64> {
+    let stem = guide_stem(text, placed)
+    let found: Option<u64> = .None
+    for i in 0..s.sources.len() {
+        let file = s.sources[i].file
+        if !file.starts_with(stem) || !file.ends_with(".wav") || file.len() < stem.len() + 4 { continue }
+        let more = file[stem.len()..file.len() - 4].clone()
+        if more == "" || (more.starts_with("-") && (try { std.text.parse_u64(more[1..more.len()])? } catch { _ => 0 }) > 1) { found = .Some(i) }
+    }
+    found
+}
+
+/// Whether a clip is one of those that `with_guide` puts.
+priv fn Session.announces(s: Session, c: Clip) -> bool { s.clip_of(c, GUIDE_HEAD) }
+
+priv fn Session.clip_of(s: Session, c: Clip, head: str) -> bool { c.takes.len() == 1 && c.takes[0].source < s.sources.len() && s.sources[c.takes[0].source].file.starts_with(head) }
+
+/// Whether a clip is of the voice.
+priv fn Session.speaks(s: Session, c: Clip) -> bool { s.announces(c) || s.clip_of(c, GUIDE_WORD_HEAD) }
+
+/// The guide track, whatever it is called now.
+pub fn Session.guide_track(s: Session) -> Option<u64> {
+    for c in s.clips { if s.speaks(c) { return .Some(c.track) } }
+    .None
+}
+
+/// The bar the song begins with: its first section, or what is heard first, if that is earlier. Nothing if it is empty.
+priv fn Session.first_bar_heard(s: Session) -> Option<u64> {
+    let first = std.u64.MAX
+    for c in s.clips { if !c.mute && !s.speaks(c) { first = std.num.min(first, s.bar_of(s.ticks_at(c.start))) } }
+    for c in s.midi_clips { if !c.mute { for n in c.sounds() { if !n.mute { first = std.num.min(first, s.bar_of(n.start)) } } } }
+    for x in s.guide_places() { first = std.num.min(first, x.1) }
+    if first == std.u64.MAX { .None } else { .Some(first) }
+}
+
+/// What is announced, and the bar where each begins: the sections, or else those of an outline, or else the markers.
+priv fn Session.guide_places(s: Session) -> Vec<(str, u64)> {
+    if !s.sections.is_empty() { return [(x.name.clone(), x.from) for x in s.sections] }
+    let outlined = [(p.0.clone(), p.1) for p in s.song_places() if p.2 > p.1]
+    if !outlined.is_empty() { return outlined }
+    // A marker may be a note to oneself, which is nothing to announce.
+    [(m.name.clone(), s.bar_of(m.at)) for m in s.markers if guide_phrase(m.name).is_some()]
+}
+
+/// The sections whose names the voice does not know, each once.
+pub fn Session.guide_unknown(s: Session) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = s.first_bar_heard() ?? 0
+    for (name, bar) in s.guide_places() { if bar > first && guide_phrase(name).is_none() && !out.contains(name) { out.push(name.clone()) } }
+    out
+}
+
+/// Whether the song begins with the first bar, so that one has to be put before it for the count.
+pub fn Session.guide_needs_bar(s: Session) -> bool { s.first_bar_heard() == .Some(0) }
+
+/// The numbers of the bar before the song, one for each beat.
+priv fn Session.count_in_cues(s: Session, bar: u64) -> Vec<GuideCue> {
+    let sig = s.signature_at(bar)
+    let from = s.bar_tick(bar)
+    let quick = s.frames_exact((from + sig.beat_ticks()).to_f64()) - s.frames_exact(from.to_f64()) < COUNT_FAST * s.hz()
+    let each: u64 = if sig.unit == 8 && sig.beats > 3 && sig.beats % 3 == 0 && quick { 3 } else { 1 }
+    [GuideCue { at: from + k * each * sig.beat_ticks(), text: "${k + 1}" } for k in 0..sig.beats.to_u64() / each]
+}
+
+/// What the voice says of a song that has a bar free before it, in order. The section that the song begins with is not
+/// announced, since the count is there.
+priv fn Session.guide_cues(s: Session) -> Vec<GuideCue> {
+    let .Some(first) = s.first_bar_heard() else { return [] }
+    if first == 0 { return [] }
+    let out = s.count_in_cues(first - 1)
+    for (name, bar) in s.guide_places() { if bar > first { out.push(GuideCue { at: s.bar_tick(bar - 1), text: guide_phrase(name) ?? GUIDE_OTHER.clone() }) } }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+/// The song as the guide needs it: without the last one's clips, and with a bar for the count.
+priv fn Session.guide_ready(s: Session) -> Session fails { BadEdit } {
+    let out = s.clone()
+    out.clips = [c.clone() for c in s.clips if !s.announces(c)]
+    if out.first_bar_heard().is_none() { fail bad("There is nothing to guide through yet: write some music, or name sections.") }
+    if out.guide_needs_bar() { insert_bars(mut out, 0, 1, [])? }
+    out
+}
+
+/// The phrases that the guide needs, each once.
+pub fn Session.guide_words(s: Session) -> Vec<str> fails { BadEdit } {
+    let out: Vec<str> = []
+    for c in s.guide_ready()?.guide_cues() { if !out.contains(c.text) { out.push(c.text.clone()) } }
+    out
+}
+
+/// The song with a guide track, in place of the one it may have. What has no recording is left out, and so is what would be
+/// said while a word of the person's own is.
+pub fn Session.with_guide(s: Session) -> Session fails { BadEdit } {
+    let known = s.guide_track()
+    let out = s.guide_ready()?
+    let own = [(c.start, c.end()) for c in out.clips if out.speaks(c)]
+    let cues = [c.clone() for c in out.guide_cues() if out.guide_source(c.text).is_some() && !own.any(|o| out.frames_of(c.at) >= o.0 && out.frames_of(c.at) < o.1)]
+    if cues.is_empty() && own.is_empty() { fail bad("The recordings of the guide's voice are not there.") }
+    let at = out.track_for_guide(known)?
+    for c in cues {
+        let source = out.guide_source(c.text) ?? continue
+        out.clips.push(Clip { name: c.text.clone(), ..Clip.of(at, out.frames_of(c.at), source, 0, out.sources[source].frames) })
+    }
+    out.take_turns()
+    out
+}
+
+/// The song with a phrase on the guide track from a tick on, in place of what begins there.
+pub fn Session.with_word(s: Session, text: str, tick: u64) -> Session fails { BadEdit } {
+    let source = s.guide_source(text, true) ?? fail bad("The recordings of the guide's voice are not there.")
+    let out = s.clone()
+    let start = out.frames_of(tick)
+    let at = out.track_for_guide(s.guide_track())?
+    // Only what begins there, or as good as. What is still being said is cut short.
+    let near = out.frames_in(20.0)
+    out.clips = [c.clone() for c in out.clips if !(out.speaks(c) && c.start < start + near && start < c.start + near)]
+    out.clips.push(Clip { name: text.clone(), ..Clip.of(at, start, source, 0, out.sources[source].frames) })
+    out.take_turns()
+    out
+}
+
+/// The beat that is closest to a tick, where a word goes.
+pub fn Session.beat_near(s: Session, tick: u64) -> u64 {
+    let bar = s.bar_of(tick)
+    let from = s.bar_tick(bar)
+    let beat = s.signature_at(bar).beat_ticks()
+    from + (tick - from + beat / 2) / beat * beat
+}
+
+/// Where a word went, for the person.
+pub fn Session.beat_said(s: Session, tick: u64) -> str {
+    let bar = s.bar_of(tick)
+    "bar ${bar + 1}, beat ${(tick - s.bar_tick(bar)) / s.signature_at(bar).beat_ticks() + 1}"
+}
+
+/// The track that is the guide's, or one that was emptied, or a new one.
+priv fn Session.track_for_guide(mut s: Session, known: Option<u64>) -> u64 fails { BadEdit } {
+    let track = known
+    if track.is_none() { for i in 0..s.tracks.len() { if !s.tracks[i].is_midi() && same_track_name(s.tracks[i].name, "Guide") && !s.clips.any(|c| c.track == i) { track = .Some(i) } } }
+    let at = track ?? (s.add_named_track(.Audio, "Guide") ?? fail bad("There is no room for another track."))
+    if s.tracks[at].frozen != "" { fail bad("The guide track is frozen. Unfreeze it first.") }
+    at
+}
+
+/// Nobody says two things at once: a phrase ends where the next one begins.
+priv fn Session.take_turns(mut s: Session) {
+    let starts = [c.start for c in s.clips if s.speaks(c)]
+    for i in 0..s.clips.len() {
+        if !s.speaks(s.clips[i]) { continue }
+        let c = s.clips[i].clone()
+        let room = c.frames
+        for x in starts { if x > c.start { room = std.num.min(room, x - c.start) } }
+        if room == c.frames { continue }
+        c.frames = std.num.max(room, MIN_FRAMES)
+        c.fade_out = std.num.min(s.frames_in(10.0), c.frames)
+        s.clips[i] = c
+    }
+}
+
+priv fn same_track_name(a: str, b: str) -> bool { std.text.lower(a).trim() == std.text.lower(b).trim() }

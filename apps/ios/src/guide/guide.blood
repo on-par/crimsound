@@ -1,0 +1,80 @@
+/// The guide track on the iPhone: a voice that counts in and says what section comes. What it says, and where, is
+/// `packages/session`'s, and its recordings come with the app.
+///
+/// A recording goes the way of a take: it is a file on this iPhone first, and `get_audio` has the host bring it into the
+/// project's folder. A project without a folder gets it when it is saved. The menu only notes what was asked for, and
+/// `run_guide` does it, after every event.
+namespace companion
+
+pub enum GuideMsg {
+    /// Makes the track, or renews the one there is.
+    Make
+    /// Has a phrase of `daw.GUIDE_BANK` said at the beat closest to the playhead.
+    Put { phrase: str }
+}
+
+/// After every event, behind `run_player`.
+pub fn run_guide(mut a: App) needs { Engine } {
+    let .Some(m) = std.mem.take(mut a.guide) else { return }
+    if !a.can_record() { a.player.note = "Not now: the project is still being opened, saved or exported."; return }
+    a.record.told = try { match m { .Make => a.make_guide()?, .Put { phrase } => a.put_word(phrase)? } } catch {
+        daw.BadEdit { why } => why
+        _ => "This project.json is written in a way this app cannot change safely, so nothing was changed."
+    }
+    a.player.note = a.record.told.clone()
+}
+
+/// The song as the project's text has it, for an edit of all of it.
+priv fn App.song(a: App) -> daw.Session fails { std.Malformed, std.json.Bad, daw.Newer } { daw.session_of(daw.read_project(a.files.text)?) }
+
+priv fn App.make_guide(mut a: App) -> str needs { Engine } fails { std.Malformed, std.json.Bad, daw.Newer, daw.BadEdit } {
+    let s = a.song()?
+    let put = s.guide_needs_bar()
+    for p in s.guide_words()? { a.take_phrase(mut s, p, false)? }
+    let next = s.with_guide()?
+    a.put_song(next)?
+    let bar = if put { " The song begins a bar later now, to make room for the count." } else { "" }
+    let unknown = next.guide_unknown()
+    let none = if next.sections.is_empty() && next.markers.is_empty() && next.song.is_none() { " There are no sections to announce yet." } else if !unknown.is_empty() { " It says \"${std.text.lower(daw.GUIDE_OTHER)}\" for ${std.text.join(unknown, ", ")}." } else { "" }
+    "The guide counts in and says what comes.$bar$none"
+}
+
+priv fn App.put_word(mut a: App, phrase: str) -> str needs { Engine } fails { std.Malformed, std.json.Bad, daw.Newer, daw.BadEdit } {
+    let s = a.song()?
+    a.take_phrase(mut s, phrase, true)?
+    let at = s.beat_near(s.ticks_at(a.player.status.position))
+    a.put_song(s.with_word(phrase, at)?)?
+    "\"$phrase\" is said at ${s.beat_said(at)}."
+}
+
+/// Has the engine read a phrase, unless it has, and gives it to the song. The rate is in the file's name, since the same file
+/// may still wait here for another project's folder.
+priv fn App.take_phrase(mut a: App, mut s: daw.Session, phrase: str, placed: bool) needs { Engine } fails { daw.BadEdit } {
+    let file = "${daw.guide_stem(phrase, placed)}-${s.rate}.wav"
+    if a.player.session.guide_source(phrase, placed) is .Some(i) {
+        if a.player.reading[i] == .Read { has_file(mut s, a.player.session.sources[i].file, a.player.session.sources[i].frames); return }
+        file = a.player.session.sources[i].file.clone()
+    }
+    let from = host_text { mut out => Engine.guide_path(std.bytes.of_str(phrase), mut out) }
+    let to = host_text { mut out => Engine.guide_copy_path(std.bytes.of_str(file), mut out) }
+    let got = daw.EngineClip {}
+    if from == "" || to == "" || Engine.file_copy(std.bytes.of_str(from), std.bytes.of_str(to)) != 0 || Engine.source_load(std.bytes.of_str(to), mut got) != 0 || got.id < 0 {
+        fail daw.BadEdit { why: "The recordings of the guide's voice could not be copied. This iPhone may have no room left." }
+    }
+    a.player.add_source(file, got)
+    has_file(mut s, file, got.frames)
+    // Without a folder nothing is fetched, and the files go along when the project is saved.
+    if a.files.name != "" && !a.files.audio.any(|x| x.file == file) { a.files.audio.push(AudioFile { file: file.clone() }) }
+}
+
+/// A file with its true length, which a project's text does not say.
+priv fn has_file(mut s: daw.Session, file: str, frames: u64) {
+    if s.source_named(file) is .Some(i) { s.sources[i].frames = frames } else { s.sources.push(daw.Source { file: file.clone(), frames }) }
+}
+
+priv fn App.put_song(mut a: App, next: daw.Session) fails { std.Malformed, std.json.Bad, daw.Newer } {
+    let was = a.files.text.clone()
+    if !a.take_text(daw.with_session(was, next)?) { fail std.Malformed { at: 0 } }
+    a.record.undo = .Some(UndoTake { was, now: a.files.text.clone(), guide: true })
+    if a.files.name != "" { get_audio(mut a.files) }
+}

@@ -1,0 +1,163 @@
+/// Guide tracks from a request to the timeline, with the recordings of `packages/session/voice`.
+namespace daw
+
+priv extern service GuideBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// Two sections from bar 1, with no music and no model.
+priv fn to_guide(name: str) -> State needs { Audio, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = with_bursts(name)?
+    s.settings.compose_provider = "offline"
+    s.session.clips.clear()
+    s.arrange.selected = .None
+    s.session.bpm = 120.0
+    assert s.session.set_section(0, 4, "Verse") && s.session.set_section(4, 8, "Chorus")
+    sync_engine(s)
+    forget_history(mut s)
+    s
+}
+
+/// What is said, and in which bar, in order.
+priv fn cues(s: State) -> Vec<(str, u64)> {
+    let on = s.session.guide_track() ?? return []
+    let all = [c.clone() for c in s.session.clips if c.track == on]
+    all.sort_by { a, b => a.start.cmp(b.start) }
+    [(c.name.clone(), s.session.bar_of(s.session.ticks_at(c.start))) for c in all]
+}
+
+test "every phrase has its recording, short enough for where it goes" {
+    provide { std.sys.Host, Audio, GuideBench } {
+        assert GuideBench.prepare(engine_sizes()) == 0
+        let s = to_guide("guide-bank-test")?
+        let all = [p.clone() for p in GUIDE_BANK]
+        for n in 1..GUIDE_COUNTS + 1 { all.push("$n") }
+        assert take_phrases(mut s, all) == "" && s.session.sources.len() == all.len() + 1
+        for p in all { let i = s.session.guide_source(p) ?? fail std.NotFound {}; assert s.loaded[i].id >= 0 && s.session.sources[i].frames > 9600 && s.session.sources[i].frames < 57600 }
+        // They are there now.
+        assert take_phrases(mut s, all) == "" && s.session.sources.len() == all.len() + 1
+        assert take_phrases(mut s, ["Porch"]).contains("Porch")
+    }
+}
+
+test "the menu makes a guide track as one step, and again without a second one" {
+    provide { std.sys.Host, Audio, GuideBench } {
+        assert GuideBench.prepare(engine_sizes()) == 0
+        let s = to_guide("guide-test")?
+        let was = session_text(s)
+        let tracks = s.session.tracks.len()
+        update(mut s, .Guide(.Make))
+        assert s.session.tracks.len() == tracks + 1 && s.message.contains("a bar later")
+        assert cues(s) == [("1", 0), ("2", 0), ("3", 0), ("4", 0), ("Chorus", 4)] && s.session.sections[0].from == 1
+        assert s.history.undo.len() == 1 && s.undo_label() == "Undo Guide Track"
+        update(mut s, .Guide(.Make))
+        assert s.session.tracks.len() == tracks + 1 && cues(s).len() == 5 && s.session.sections[0].from == 1 && !s.message.contains("later")
+        update(mut s, .Undo)
+        assert session_text(s) == was
+        // One that nobody has recorded is announced all the same.
+        assert s.session.set_section(4, 8, "Porch")
+        update(mut s, .Guide(.Make))
+        assert cues(s)[4] == ("Next Section", 4) && s.message.contains("Porch")
+    }
+}
+
+test "a word goes to the beat at the playhead, and stays when the guide is made" {
+    provide { std.sys.Host, Audio, GuideBench } {
+        assert GuideBench.prepare(engine_sizes()) == 0
+        let s = to_guide("guide-word-test")?
+        assert s.guide_rows().len() == GUIDE_BANK.len()
+        // Bar 3, a little late.
+        Audio.seek(4 * 48000 + 3000)
+        Audio.poll(mut s.engine)
+        update(mut s, .Guide(.Put { phrase: "Drums In" }))
+        assert cues(s) == [("Drums In", 2)] && s.session.clips[0].start == 4 * 48000 && s.undo_label() == "Undo Guide Word" && s.message.contains("bar 3, beat 1")
+        update(mut s, .Guide(.Make))
+        assert cues(s) == [("1", 0), ("2", 0), ("3", 0), ("4", 0), ("Drums In", 3), ("Chorus", 4)]
+        update(mut s, .Guide(.Put { phrase: "../bursts" }))
+        assert cues(s).len() == 6
+    }
+}
+
+test "in words it is made without a model, and bars that were named are those from before" {
+    provide { std.sys.Host, Audio, GuideBench } {
+        assert GuideBench.prepare(engine_sizes()) == 0
+        let s = to_guide("guide-words-test")?
+        assert request_compose(mut s, .Bar, "", "loop bars 5 to 8 and add a guide track").is_none()
+        let n = s.compose.log.len()
+        assert !s.asks() && s.compose.log[n - 1].stage == .Done && s.compose.log[n - 1].changed.contains("guide track") && !s.compose.trouble
+        assert cues(s).len() == 5 && s.session.loop_from == 5 && s.session.loop_to == 9
+        update(mut s, .Undo)
+        assert cues(s).is_empty()
+    }
+}
+
+test "a plan's music and its guide are one step, also if the model forgot the guide" {
+    provide { std.sys.Host, Audio, GuideBench } {
+        assert GuideBench.prepare(engine_sizes()) == 0
+        let s = to_guide("guide-plan-test")?
+        s.session.sections.clear()
+        forget_history(mut s)
+        let plan = read_plan(r#"{"say": "Keys.", "sections": [{"name": "Verse", "bar": 1, "bars": 4}, {"name": "Chorus", "bar": 5, "bars": 4}], "parts": [{"track": "Piano", "instrument": "Grand Piano", "bar": 1, "bars": 8, "chords": "C | F"}], "do": ["go to bar 5"]}"#)?
+        let said = "a verse and a chorus with a guide track"
+        open_exchange(mut s, .Bar, "", said)
+        s.compose.work = s.new_work()
+        finish_request(mut s, guide_ordered(plan, said), said, "")
+        assert !s.asks() && s.compose.reply == "Keys." && s.history.undo.len() == 1
+        assert cues(s) == [("1", 0), ("2", 0), ("3", 0), ("4", 0), ("Chorus", 4)] && s.session.midi_clips[0].start == s.session.bar_tick(1)
+        Audio.poll(mut s.engine)
+        assert s.bar_here() == 5
+        // Without the words nobody gets one, and neither does a question back.
+        assert guide_ordered(plan, "a verse and a chorus").r#do.len() == 1 && guide_ordered(plan, said).r#do.len() == 2 && guide_ordered(guide_ordered(plan, said), said).r#do.len() == 2
+        assert guide_ordered(Plan { ask: "Which?" }, said).r#do.is_empty()
+    }
+}
+
+test "a lock keeps a guide out, and the music of the plan stays" {
+    provide { std.sys.Host, Audio, GuideBench } {
+        assert GuideBench.prepare(engine_sizes()) == 0
+        let s = to_guide("guide-lock-test")?
+        s.session.sections[0].locked = true
+        forget_history(mut s)
+        let was = session_text(s)
+        assert request_compose(mut s, .Bar, "", "add a guide track").is_none()
+        assert s.compose.trouble && s.compose.reply.contains("lock") && session_text(s) == was
+        // A tool is told the same, and without a lock what came of it.
+        let work = s.new_work()
+        let why = try { run_mcp_tool(mut s, work, "AI Edit", .GuideTrack)? } catch { BadCall { why } => "refused: $why" }
+        assert why.contains("refused") && why.contains("lock") && cues(s).is_empty()
+        s.session.sections[0].locked = false
+        forget_history(mut s)
+        assert run_mcp_tool(mut s, work, "AI Edit", .GuideTrack)?.contains("Guide") && cues(s).len() == 5
+        assert s.undo_label() == "Undo AI Edit"
+    }
+}
+
+test "a whole song that was asked for with a guide gets one at its end, in the same step" {
+    provide { std.sys.Host, Audio, GuideBench } {
+        assert GuideBench.prepare(engine_sizes()) == 0
+        let s = to_guide("guide-song-test")?
+        s.session.sections.clear()
+        let outline = read_outline(r#"{"title": "Porch Light", "key": "C major", "tempo": 120, "tracks": [{"track": "Keys", "instrument": "Grand Piano"}], "sections": [{"name": "Verse 1", "bars": 2, "plays": ["Keys"], "chords": "C | F"}, {"name": "Bridge", "bars": 4, "plays": ["Keys"], "chords": "G | C"}]}"#)?.outline
+        let w = song_begun(s.session, "write a song with a guide track", outline)
+        for k in 0..w.steps.len() { w = w.with_step(k, STEP_DONE) }
+        s.session.song = .Some(w)
+        forget_history(mut s)
+        open_exchange(mut s, .Bar, "", "Compose it")
+        begin_writing(mut s)
+        write_on(mut s)
+        assert !s.asks() && s.compose.reply.contains("is written") && cues(s) == [("1", 0), ("2", 0), ("3", 0), ("4", 0), ("Bridge", 2)]
+        assert s.history.undo.len() == 1
+        // The outline has moved along, which is where the singing begins.
+        assert s.session.song is .Some(moved) && moved.span().from == 1
+    }
+}
+
+test "the voice is no part of a rough mix" {
+    provide { std.sys.Host, Audio, GuideBench } {
+        assert GuideBench.prepare(engine_sizes()) == 0
+        let s = to_guide("guide-mix-test")?
+        update(mut s, .Guide(.Make))
+        // Alone it is nothing to mix.
+        assert begin_mix(mut s, 1, false, false, .None) is .Some(why) && why.contains("nothing to mix")
+    }
+}

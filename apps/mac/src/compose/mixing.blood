@@ -55,7 +55,8 @@ pub fn begin_mix(mut s: State, work: u64, groups: bool, anew: bool, master: Opti
     if s.shut() is .Some(why) { return .Some(if why == .Recording { "CrimSound is recording. Mix when that is over." } else { "CrimSound is exporting, listening or asking something. Try again when that is over." }) }
     if s.writes_autos() { return .Some("Automation is being recorded. Stop playing first.") }
     for bus in s.buses() { if bus != MASTER_BUS && s.strip(bus).solo { return .Some("${s.strip(bus).name} is soloed, so the rest could not be heard. Turn solo off first.") } }
-    let tracks = s.open_tracks()
+    let voice = s.session.guide_track()
+    let tracks = [i for i in s.open_tracks() if voice != Option.Some(i)]
     if tracks.is_empty() { return .Some("There is nothing to mix yet: no track that can be heard has a clip.") }
     // What the person did last is a step of its own.
     commit(mut s)
@@ -74,11 +75,20 @@ priv fn listen_on(mut s: State) -> Option<str> needs { Audio, std.sys.Fs, std.sy
     let plain = s.compose.mixing.stage is .Faders
     if plain { for uid in s.compose.mixing.tracks { if s.place_of(uid) is .Some(i) { strips.push(CheckStrip { bus: i, sum: false }) } } }
     if plain && s.session.limiter.on { Audio.set_limiter(LimiterParams { on: false, ..s.session.limiter }) }
-    if begin_check(mut s, strips, 1, .None) is .Some(why) { Audio.set_limiter(s.session.limiter); return .Some(why) }
+    hear_guide(s, false)
+    if begin_check(mut s, strips, 1, .None) is .Some(why) { Audio.set_limiter(s.session.limiter); hear_guide(s, true); return .Some(why) }
     s.compose.mixing.round += 1
     s.compose.mixing.waits = true
     s.export.check.title = "Rough Mix, listening, round ${s.compose.mixing.round}"
     .None
+}
+
+/// The voice of a guide track is no part of the mix, so the engine leaves it out while that is listened to.
+priv fn hear_guide(s: State, on: bool) needs { Audio } {
+    let .Some(i) = s.session.guide_track() else { return }
+    let t = s.session.tracks[i].clone()
+    if !on { t.mute = true }
+    sync_strip(t, i)
 }
 
 /// Runs after every message: goes on once the engine is done.
@@ -86,6 +96,7 @@ pub fn serve_mixing(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if !s.compose.mixing.running || !s.compose.mixing.waits || s.export.check.running { return }
     s.compose.mixing.waits = false
     Audio.set_limiter(s.session.limiter)
+    hear_guide(s, true)
     let c = s.export.check.clone()
     if c.heard.is_empty() { end_mix(mut s, if c.stopped { "Mixing was stopped. The mix is as it was." } else { c.note }, true); return }
     match s.compose.mixing.stage {

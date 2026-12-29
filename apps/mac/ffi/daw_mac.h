@@ -234,6 +234,8 @@ int64_t daw_speech_text(uint8_t *out, size_t cap); // understood so far. The len
 void daw_speech_say(const uint8_t *text, size_t len);
 void daw_speech_hush(void);
 uint32_t daw_speech_saying(void);
+// The recording of a phrase of the guide track's voice. The length of its path, or 0 if it is not there.
+int64_t daw_guide_path(const uint8_t *phrase, size_t len, uint8_t *out, size_t cap);
 
 // Text fields of a catalog entry.
 // DAW_PLUGIN_ROLE is "effect", "instrument" or, for one that can be either, "both". DAW_PLUGIN_PLACE is an Audio Unit's id

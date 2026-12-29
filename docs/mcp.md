@@ -70,6 +70,7 @@ With **Let it work step by step** on, Compose gives such a program these tools: 
 | `get_automation` | A track's lanes and their points, in the units `write_automation` takes |
 | `analyze` | What some bars sound like, in numbers and words: see [below](#what-analyze-tells) |
 | `rough_mix` | Levels, places, EQ, low cuts and sends for the whole song by the role of each track, checked by listening, and with `master_lufs` the limiter driven to a loudness. It leaves faders alone that somebody has moved since the last one: see [Mixing](compose.md#mixing). Answers when it is done, which may take a minute |
+| `guide_track` | Makes or renews an audio track on which a voice counts in and says each section's name a bar before it: see [A guide track](compose.md#a-guide-track) |
 | `get_changes` | What the person has changed since the program last asked: tracks, bars, levels, effects, tempo, time signature, key, chords, sections and markers |
 | `edit_notes` | Changes some notes and leaves the rest: chosen by bars, beats, pitch, voice or drum, and then transposed, shifted, quantized, humanized, made louder or longer, muted, deleted, or with new ones beside them |
 | `edit_clips` | Moves, copies, splits, trims, repeats, mutes and deletes clips, and sets an audio clip's gain and fades |

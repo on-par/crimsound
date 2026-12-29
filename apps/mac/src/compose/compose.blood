@@ -189,12 +189,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     }
     if !acts.is_empty() {
         if here { s.compose.text = "" }
-        let before = s.history.now_id
-        let (changed, wrong) = do_acts(mut s, acts, "")
-        s.compose.reply = if wrong == "" { "Done." } else { wrong.clone() }
-        s.compose.trouble = wrong != ""
-        end_exchange(mut s, if s.compose.trouble { .Failed } else { .Done }, before, changed)
-        if wrong != "" { speak(mut s, here) }
+        finish_acts(mut s, said, acts)
         return
     }
     s.compose.spoken = spoken
@@ -211,7 +206,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     if p.wire == .Offline {
         match read_phrase(said, s.compose.chords, s.session.signature_at(s.bar_here())) {
             .Make { plan } => {
-                finish_request(mut s, plan, said, "")
+                finish_request(mut s, guide_ordered(plan, said), said, "")
                 if here && !s.compose.trouble { s.compose.text = "" }
             }
             _ => fail_request(mut s, "I know simple phrases only, such as \"play Am F C G on strings\", \"a house beat for 8 bars\" or \"tempo 96\". Choose a provider in the settings for more.")
@@ -285,7 +280,19 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let named = s.tempo_missed(said, s.session.bar_tick(s.first_bar(plan)))
     if named is .Some(bpm) { plan.with_tempo(s.session.bpm.to_f64(), bpm) }
     log("info", "compose.plan", "status=0 provider=${p.id} seconds=$seconds parts=${plan.parts.len()}")
-    finish_request(mut s, plan, said, answer)
+    finish_request(mut s, guide_ordered(plan, said), said, answer)
+}
+
+priv fn finish_acts(mut s: State, said: str, acts: Vec<PhraseAct>) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let here = s.asked_here()
+    let before = s.history.now_id
+    let put = s.session.guide_needs_bar()
+    let (changed, wrong) = do_acts(mut s, acts, "")
+    s.compose.reply = if wrong != "" { wrong.clone() } else if has_guide(acts) { s.guide_said(put) } else { "Done." }
+    s.compose.trouble = wrong != ""
+    if has_guide(acts) && wrong == "" { keep_turn(mut s, said, s.compose.reply) }
+    end_exchange(mut s, if s.compose.trouble { .Failed } else { .Done }, before, changed)
+    if wrong != "" { speak(mut s, here) }
 }
 
 /// The words come back, to be changed and sent again.
@@ -449,6 +456,8 @@ pub fn State.way_of(s: State, act: PhraseAct) -> ActWay {
             .Command { command: .Solo { track: s.session.tracks[i].uid, on } }
         }
         .MixAll { .. } => .Cannot { why: "Ask for the mix alone: it takes a moment." }
+        // `do_acts` takes the recordings into the project first.
+        .Guide => .Cannot { why: "Ask for the guide track by itself." }
         _ => {
             let next = s.session.clone()
             try { let _ = mix_by_words(mut next, act)? } catch { NoMix { why } => return .Cannot { why } }
@@ -457,20 +466,44 @@ pub fn State.way_of(s: State, act: PhraseAct) -> ActWay {
     }
 }
 
+priv fn has_guide(acts: Vec<PhraseAct>) -> bool { acts.any(|a| a == .Guide) }
+
+/// The plan with an order for a guide if the person's words want one and there is music: a model that missed it does not matter.
+priv fn guide_ordered(plan: Plan, said: str) -> Plan {
+    let out = plan.clone()
+    if plan.is_question() || plan.is_empty() || !asks_guide(said) || plan.r#do.any(|o| read_order(o) == .Some(.Guide)) { return out }
+    out.r#do.push("guide track")
+    out
+}
+
+/// The same act for a song that begins a bar later.
+priv fn act_later(act: PhraseAct) -> PhraseAct { match act { .GoTo { bar } => .GoTo { bar: bar + 1 }, .LoopBars { from, to } => .LoopBars { from: from + 1, to: to + 1 }, _ => act.clone() } }
+
 /// Does all of it in order, as part of the request's step of undo. What it changed in the song, and what went wrong.
+/// A guide comes first, since it may put a bar before the song. Whoever named bars meant those from before that.
 priv fn do_acts(mut s: State, acts: Vec<PhraseAct>, name: str) -> (str, str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let done = ""
     let wrong = ""
-    for act in acts {
-        let why = match s.way_of(act) {
+    let later = false
+    let order = [a.clone() for a in acts if a == .Guide]
+    for a in acts { if a != .Guide { order.push(a.clone()) } }
+    for given in order {
+        let act = if later { act_later(given) } else { given.clone() }
+        let puts = act == .Guide && s.session.guide_needs_bar()
+        let way = if act == .Guide { try { ActWay.Edit { next: guided(mut s)?, name: GUIDE_STEP.clone() } } catch { BadEdit { why } => ActWay.Cannot { why } } } else { s.way_of(act) }
+        let why = match way {
             .Nothing => ""
             .Cannot { why } => why.clone()
             .Send { msg } => { update(mut s, msg.clone()); "" }
-            .Edit { next, name: what } => if s.lock_refuses(.Session { next: next.clone(), name: "", said: "" }) is .Some(why) { why } else if carry_out(mut s, s.compose.work, if name == "" { what } else { name }, .Session { next: next.clone(), name: what.clone(), said: "" }).is_some() { "Nothing can be mixed while CrimSound records, asks something or exports." } else { "" }
+            .Edit { next, name: what } => if s.lock_refuses(.Session { next: next.clone(), name: "", said: "" }) is .Some(why) { why } else if carry_out(mut s, s.compose.work, if name == "" { what } else { name }, .Session { next: next.clone(), name: what.clone(), said: "" }).is_some() { "Nothing can be changed while CrimSound records, asks something or exports." } else { "" }
             .Command { command } => if s.lock_refuses(.Control { command }) is .Some(why) { why } else { match carry_out(mut s, s.compose.work, name, .Control { command }) {
                 .None => ""
                 .Some(refusal) => match refusal { .Recording => "Stop recording first.", .Busy => "Not while CrimSound asks something or exports.", _ => "That could not be done." }
             } }
+        }
+        if puts && why == "" {
+            later = true
+            if s.compose.wrote_from is .Some(at) && at > 0 { s.compose.wrote_from = .Some(at + s.session.bar_tick(1)) }
         }
         if why == "" { done = both(done, act_changes(act)) } else if !wrong.contains(why) { wrong = if wrong == "" { why } else { "$wrong $why" } }
     }

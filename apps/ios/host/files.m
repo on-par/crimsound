@@ -475,6 +475,25 @@ int64_t crimsound_files_take_path(const uint8_t *track, size_t track_len, uint8_
     return (int64_t)n;
 }
 
+static int64_t give_path(NSURL *url, uint8_t *out, size_t cap) {
+    if (!url) return -1;
+    const char *path = url.fileSystemRepresentation;
+    size_t n = strlen(path);
+    if (n > cap) return -1;
+    memcpy(out, path, n);
+    return (int64_t)n;
+}
+
+int64_t crimsound_files_guide_path(const uint8_t *phrase, size_t phrase_len, uint8_t *out, size_t cap) {
+    NSString *name = [[NSString alloc] initWithBytes:phrase length:phrase_len encoding:NSUTF8StringEncoding];
+    return give_path([NSBundle.mainBundle URLForResource:name withExtension:@"wav" subdirectory:@"voice"], out, cap);
+}
+
+int64_t crimsound_files_guide_copy_path(const uint8_t *file, size_t file_len, uint8_t *out, size_t cap) {
+    NSString *name = [[NSString alloc] initWithBytes:file length:file_len encoding:NSUTF8StringEncoding];
+    return give_path(name.length ? [takes_folder() URLByAppendingPathComponent:name isDirectory:NO] : nil, out, cap);
+}
+
 void crimsound_files_take_kept(void) {
     NSString *last = cut_off().lastObject;
     if (last) forget_take(last);

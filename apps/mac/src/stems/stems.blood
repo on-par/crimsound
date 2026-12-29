@@ -1,10 +1,10 @@
-/// Splitting a song into vocals, drums, bass and all the rest, each on a track of its own. `ffi/stems.m` has it worked out
+/// Splitting a song into the instruments that are heard in it, each on a track of its own. `ffi/stems.m` has it worked out
 /// in the background, from the whole recording. When it is done, every clip that plays the recording on the track it was
 /// asked on gets one like it on each of the new tracks, so that cuts, fades and warping need not be made again.
 namespace daw
 
-/// The files that `stems/split.py` writes, and what their tracks are called.
-pub const STEMS: [str; 4] = ["Vocals", "Drums", "Bass", "Other"]
+/// The files that `stems/split.py` may write, and what their tracks are called. Its `stems.txt` says which it found.
+priv const STEMS: [str; 15] = ["Vocals", "Drums", "Bass", "Acoustic Guitar", "Electric Guitar", "Piano", "Keys", "Strings", "Woodwinds", "Brass", "Plucked Strings", "Mallets", "Harmonica", "Accordion", "Other"]
 
 /// As in `stems/split.py`, in seconds.
 priv const LONGEST: u64 = 900
@@ -43,7 +43,7 @@ pub fn split_song(mut s: State) needs { Audio } {
         s.message = "A song of up to ${LONGEST / 60} minutes can be split into stems"
         return
     }
-    if !room_for_stems(mut s) { return }
+    if !room_for_stems(mut s, 1) { return }
     // While one is being split, this only offers to stop it.
     if !s.stems.running {
         s.stems.last += 1
@@ -52,9 +52,9 @@ pub fn split_song(mut s: State) needs { Audio } {
     Audio.app_split(s.stems.last, std.bytes.of_str(s.audio_path(file)))
 }
 
-priv fn room_for_stems(mut s: State) -> bool {
-    if s.session.tracks.len() + STEMS.len() <= MAX_TRACKS { return true }
-    s.message = "$MAX_TRACKS tracks is the limit, and stems need ${STEMS.len()} more"
+priv fn room_for_stems(mut s: State, count: u64) -> bool {
+    if s.session.tracks.len() + count <= MAX_TRACKS { return true }
+    s.message = "$MAX_TRACKS tracks is the limit, and stems need more"
     false
 }
 
@@ -102,11 +102,13 @@ pub fn place_stems(mut s: State, id: u64, folder: str) needs { Audio, std.sys.Fs
     let song: Vec<u64> = []
     for i in 0..s.session.clips.len() { if s.session.tracks[s.session.clips[i].track].uid == job.track && s.session.one_recording(s.session.clips[i]) == .Some(job.file.clone()) { song.push(i) } }
     if song.is_empty() { s.message = "The song is no longer on its track, so its stems are left out"; return }
-    if !room_for_stems(mut s) { return }
+    let stems = found_stems(folder)
+    if stems.is_empty() { s.message = "The splitter left no stems"; return }
+    if !room_for_stems(mut s, stems.len()) { return }
     commit(mut s)
     let title = std.text.strip_suffix(job.file, ".wav") ?? job.file.clone()
     let sources: Vec<u64> = []
-    for stem in STEMS {
+    for stem in stems {
         // It has said why.
         let .Some((source, _)) = take_file(mut s, "$folder/$stem.wav", "$title $stem.wav") else { return }
         // Without its copy it would play a file that is about to go.
@@ -114,25 +116,31 @@ pub fn place_stems(mut s: State, id: u64, folder: str) needs { Audio, std.sys.Fs
         sources.push(source)
     }
     let below = s.session.clips[song[0]].track
-    let first = insert_audio_tracks(mut s, [stem_name(s, x) for x in STEMS], below)
-    for k in 0..STEMS.len() {
+    let first = insert_audio_tracks(mut s, [stem_name(s, x) for x in stems], below)
+    for k in 0..stems.len() {
         // As loud, and in the same place. Together they sound like the song, so effects on it are not repeated.
         s.session.tracks[first + k].db = s.session.tracks[below].db
         s.session.tracks[first + k].pan = s.session.tracks[below].pan
         for i in song {
             let c = s.session.with_recording(s.session.clips[i], sources[k])
             c.track = first + k
-            if c.name != "" { c.name = "${c.name} ${STEMS[k]}" }
+            if c.name != "" { c.name = "${c.name} ${stems[k]}" }
             s.session.clips.push(c)
         }
     }
     for i in song { s.session.clips[i].mute = true }
     fill_loaded(mut s)
     sync_engine(s)
-    reveal_strip(mut s, first + STEMS.len() - 1)
+    reveal_strip(mut s, first + stems.len() - 1)
     s.message = "The stems are on the tracks below ${s.session.tracks[below].name}, whose clip is muted"
     s.history.label = "Split into Stems"
     commit(mut s)
+}
+
+/// What the splitter found, in the order of its list. A name that it cannot have written is left out.
+priv fn found_stems(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let list = std.sys.Fs.read_text("$folder/stems.txt") ?? ""
+    [x.clone() for x in list.split("\n") if STEMS.any(|stem| stem == x)]
 }
 
 /// "Vocals", or with a number behind it if there is such a track.

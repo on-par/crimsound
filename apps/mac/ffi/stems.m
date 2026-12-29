@@ -30,10 +30,10 @@ static LocalKit *stems_kit(void) {
     kit.folder = @"Stems";
     kit.runner = @"split.py";
     kit.event = @"stems.setup";
-    kit.room = 2000000000;
+    kit.room = 3000000000;
     kit.title = @"Stems";
     kit.name = @"stem splitting";
-    kit.asks = @"To split songs on this Mac, CrimSound needs to install Demucs and the software that runs it. This happens once. It downloads about 250 MB and takes about 800 MB of space.\n\nYou can keep working while it installs. Your songs stay on this Mac.";
+    kit.asks = @"To split songs on this Mac, CrimSound needs to install Demucs, a model that recognizes instruments, and the software that runs them. This happens once. It downloads about 700 MB and takes about 1.3 GB of space.\n\nYou can keep working while it installs. Your songs stay on this Mac.";
     kit.broken = @"Stem splitting could not be set up";
     kit.missing = @"Stem splitting is not set up yet";
     kit.ready = @"Stem splitting is ready";

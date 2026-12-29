@@ -236,7 +236,7 @@ void daw_app_choose_audio(void) {
 }
 
 void daw_app_choose_song(void) {
-    choose_files(@[UTTypeAudio], false, @"Split", @"Choose a song, such as an MP3, to split into vocals, drums, bass and the rest");
+    choose_files(@[UTTypeAudio], false, @"Split", @"Choose a song, such as an MP3, to split into its instruments");
 }
 
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap) {

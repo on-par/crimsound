@@ -4,6 +4,7 @@
 // Only one thread renders at a time: the device's, or a bounce's while the graph is detached.
 #include "internal.h"
 #include "host_time.h"
+#include "pack.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -492,6 +493,7 @@ void daw_audio_poll(DawStatus *out) {
 
 void daw_audio_play(void) {
     uint64_t pos;
+    pack_warm();
     engine_ahead(&pos, &(uint64_t){0}, &(uint64_t){0});
     clips_prepare(pos);
     atomic_store(&playing, true);

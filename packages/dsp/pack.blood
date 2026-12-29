@@ -1,0 +1,135 @@
+/// The sounds of a pack, which is a file of recordings that the person downloads. Plus is the first. `scripts/plus.py`
+/// writes it and says what is in it. It is only ever read, and what is damaged in it plays nothing.
+///
+/// The rules of `synth_render` hold here too: no heap, no locks, no services, nothing out of bounds.
+namespace daw
+
+/// Oscillator one's sources that are in the pack, in its order. Projects save these numbers.
+pub const JAZZ_BASS: u32 = 15
+pub const STEEL_STRING: u32 = 16
+pub const HOLLOWBODY: u32 = 17
+pub const SEVENTIES_TINES: u32 = 18
+pub const STRING_SECTIONS: u32 = 19
+pub const CHOIR_PAD: u32 = 20
+
+priv const PACKED: u32 = JAZZ_BASS
+priv const LAST_WAVE: u32 = CHOIR_PAD
+/// The kit is the pack's last instrument, and no source of an oscillator.
+priv const LIVE_ROW: u32 = LAST_WAVE + 1
+
+/// What a pack begins with: this, its version, how many instruments it has, and 0.
+priv const PACK_MAGIC: u64 = 0x31505343
+priv const PACK_HEAD: u64 = 16
+
+/// Whether these bytes are a pack that has every instrument there is a number for.
+pub fn is_pack(bank: [u8]) -> bool {
+    let rows = (LIVE_ROW - PACKED + 1).to_u64()
+    if bank.len() < PACK_HEAD + rows * 128 * 16 { return false }
+    bank_word(bank, 0) == PACK_MAGIC && bank_word(bank, 4) == 1 && bank_word(bank, 8) >= rows
+}
+
+/// Whether a sound needs the pack to be itself.
+pub fn SynthParams.is_plus(p: SynthParams) -> bool { p.kit == LIVE || (p.kit == 0 && p.wave >= PACKED && p.wave <= LAST_WAVE) }
+
+/// The preset that plays while the pack is not there, for the one of the pack that has the same kit or source.
+pub fn SynthParams.stand_in(p: SynthParams) -> u64 {
+    if p.kit != 0 { return MAPLE_PRESET }
+    match p.wave { JAZZ_BASS => 19, STEEL_STRING => 16, HOLLOWBODY => 18, SEVENTIES_TINES => 21, STRING_SECTIONS => 22, _ => 4 }
+}
+
+/// What to play with these bytes: the sound itself, or what stands in for it, as much louder or softer as it was made.
+pub fn SynthParams.playable(p: SynthParams, bank: [u8]) -> SynthParams {
+    if !p.is_plus() || is_pack(bank) { return p }
+    let ix = p.stand_in()
+    let q = preset(ix)
+    if p.kit != 0 { return SynthParams { kit: q.kit, ..p } }
+    let own = preset(LIVE_PRESET + 1 + (p.wave - PACKED).to_u64())
+    SynthParams { level_db: LEVEL_DB.clamp(q.level_db + p.level_db - own.level_db), ..q }
+}
+
+priv fn packed(bank: [u8], wave: u32, key: u32, strike: u32, turn: u32) -> Recording {
+    if wave > LIVE_ROW || !is_pack(bank) { return Recording {} }
+    let i = PACK_HEAD + ((wave - PACKED).to_u64() * 128 + (key & 127).to_u64()) * 16
+    let (offset, layers, turns) = (bank_word(bank, i), bank_word(bank, i + 4), bank_word(bank, i + 12))
+    if turns == 0 || layers > 16 { return Recording {} }
+    layer(bank, wave, offset + turn.to_u64() % turns * layers * LAYER, layers, strike.to_f32())
+}
+
+/// A recorded drum while it sounds. The shim allocates it zeroed, and `on` is 0 then. `cut` is what its level keeps per
+/// frame, and that is all of it until something stops it.
+@repr(C) @derive(Copy)
+pub struct LiveDrum {
+    on: u32 = 0
+    pitch: u32 = 0
+    order: u64 = 0
+    level: f32 = 0.0
+    cut: f32 = 0.0
+    rate: f32 = 0.0
+    speed: f32 = 0.0
+    take: u64 = 0
+    loop_at: u64 = 0
+    blocks: u64 = 0
+    reel: Reel = Reel {}
+}
+
+/// What a drum keeps per frame at 48 kHz once another hat is struck, or once it is struck again.
+priv const HAT_CUT: f32 = 0.995
+priv const STRUCK_CUT: f32 = 0.9985
+
+pub fn LiveDrum.stop(mut d: LiveDrum, keep: f32) { if d.on != 0 { d.cut = std.f32.min(d.cut, keep_at(keep, d.rate)) } }
+
+/// Strikes a drum of the pack's kit. False if it has none on this key.
+pub fn hit_live(mut drums: [LiveDrum], bank: [u8], mix: DrumMix, pitch: u32, velocity: u8, turn: u32, order: u64, rate: f32) -> bool {
+    let rec = packed(bank, LIVE_ROW, pitch, velocity.to_u32(), turn)
+    if rec.take == 0 { return false }
+    let kind = drum_kind(pitch)
+    let hat = kind == 7 || kind == 8
+    let at: u64 = 0
+    let first: u64 = std.u64.MAX
+    for i in 0..drums.len() {
+        let d = drums[i]
+        let other = drum_kind(d.pitch)
+        if hat && (other == 7 || other == 8) { drums[i].stop(HAT_CUT) } else if d.pitch == pitch && kind != 9 && kind != 10 { drums[i].stop(STRUCK_CUT) }
+        let since = if d.on == 0 { 0 } else { d.order }
+        if since < first {
+            first = since
+            at = i
+        }
+    }
+    let own = mix.tone(kind)
+    let force = velocity.to_f32() / 127.0
+    // The velocity's gain is already the take's own, and this is the kits' curve.
+    drums[at] = LiveDrum {
+        on: 1, pitch, order, level: force * (0.35 + 0.65 * force) * gain_of(own.db) * rec.gain, cut: 1.0, rate
+        speed: std.f32.min(rec.speed * std.f32.exp2(own.semitones / 12.0) / per_48k(rate), 32.0)
+        take: rec.take, loop_at: rec.loop_at, blocks: rec.end, reel: rec.reels[0]
+    }
+    true
+}
+
+/// Adds frames `from..to` of every sounding drum, `level` times as loud.
+pub fn run_live(mut drums: [LiveDrum], bank: [u8], level: f32, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
+    for i in 0..drums.len() {
+        if drums[i].on != 0 { drums[i].run(bank, level, from, to, mut l, mut r) }
+    }
+}
+
+priv fn LiveDrum.run(mut d: LiveDrum, bank: [u8], level: f32, from: u64, to: u64, mut l: [f32], mut r: [f32]) {
+    let step = d.speed.to_f64()
+    for i in from..to {
+        if d.reel.at >= 32.0 {
+            d.reel.go_on(bank, d.take, d.loop_at, d.blocks)
+            d.reel.at -= 32.0
+            // The last block is silent, and its loop is what ends a take.
+            if d.reel.fade <= 0.0001 { d.on = 0; return }
+        }
+        let a = std.num.min(d.reel.at.to_u64(), 31)
+        let t = (d.reel.at - a.to_f64()).to_f32()
+        d.level *= d.cut
+        let loud = d.level * level
+        l[i] += between(d.reel.l[a], d.reel.l[a + 1], d.reel.l[a + 2], d.reel.l[a + 3], t) * loud
+        r[i] += between(d.reel.r[a], d.reel.r[a + 1], d.reel.r[a + 2], d.reel.r[a + 3], t) * loud
+        d.reel.at += step
+    }
+    if d.level < 0.00001 { d.on = 0 }
+}

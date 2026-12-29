@@ -212,23 +212,31 @@ int32_t daw_app_drag_file(const uint8_t *name, size_t name_len, const uint8_t *d
 }
 
 // Not modal, like the folder chooser.
-void daw_app_choose_audio(void) {
+static void choose_files(NSArray<UTType *> *types, bool several, NSString *prompt, NSString *message) {
     @autoreleasepool {
         if (panel) {
             [panel makeKeyAndOrderFront:nil];
             return;
         }
         panel = [NSOpenPanel openPanel];
-        panel.allowsMultipleSelection = YES;
-        panel.allowedContentTypes = @[UTTypeAudio, UTTypeMIDI];
-        panel.prompt = @"Import";
-        panel.message = @"Choose audio files to put on the selected track, or MIDI files for tracks of their own";
+        panel.allowsMultipleSelection = several;
+        panel.allowedContentTypes = types;
+        panel.prompt = prompt;
+        panel.message = message;
         [panel beginWithCompletionHandler:^(NSModalResponse answer) {
             if (answer == NSModalResponseOK) queue_files(panel.URLs, (DawPlace){0, 0, 0});
             else daw_log("debug", "app.import", (int32_t)answer, "no file was chosen");
             panel = nil;
         }];
     }
+}
+
+void daw_app_choose_audio(void) {
+    choose_files(@[UTTypeAudio, UTTypeMIDI], true, @"Import", @"Choose audio files to put on the selected track, or MIDI files for tracks of their own");
+}
+
+void daw_app_choose_song(void) {
+    choose_files(@[UTTypeAudio], false, @"Split", @"Choose a song, such as an MP3, to split into vocals, drums, bass and the rest");
 }
 
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap) {

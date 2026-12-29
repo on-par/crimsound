@@ -37,7 +37,7 @@ test-heard:
 test-gate:
 	@./apps/mac/scripts/test-gate.sh
 
-# What the setup of local vocals leaves when it is cut off, without a network.
+# What the setups of local vocals and of stems leave when they are cut off, without a network.
 test-vocals:
 	@./apps/mac/scripts/test-vocals.sh
 

@@ -69,10 +69,19 @@ void daw_app_vocal(uint64_t job, const uint8_t *score, size_t len, const uint8_t
 // from 0. All parts of a job come at once.
 int64_t daw_app_next_vocal(uint64_t *job, uint64_t *part, uint8_t *out, size_t cap);
 // Whether what local vocals need is installed.
-enum { DAW_VOCALS_MISSING = 0, DAW_VOCALS_INSTALLING = 1, DAW_VOCALS_READY = 2 };
+enum { DAW_LOCAL_MISSING = 0, DAW_LOCAL_INSTALLING = 1, DAW_LOCAL_READY = 2 };
 uint32_t daw_app_vocals_state(void);
 // Asks the user whether to install it, or shows how far that is. Does nothing if it is there.
 void daw_app_vocals_setup(void);
+// Splits a WAV into stems on this Mac, in the background, one at a time. `job` is the caller's number for it. While one is
+// under way it asks whether to stop it.
+void daw_app_split(uint64_t job, const uint8_t *path, size_t len);
+// The folder with the stems of the next job that is done, and the length of its path, which is 0 if there is none. It is
+// the caller's to remove. `percent` is how far the job under way is, or -1 if there is none.
+int64_t daw_app_next_split(uint64_t *job, int32_t *percent, uint8_t *out, size_t cap);
+// As those for vocals.
+uint32_t daw_app_stems_state(void);
+void daw_app_stems_setup(void);
 // Looks into an audio file, in the background, one at a time. `listen` is for its key and its peaks, of the first 30 seconds.
 enum { DAW_LOOK_IDLE, DAW_LOOK_RUNNING, DAW_LOOK_DONE };
 typedef struct {
@@ -95,6 +104,8 @@ int32_t daw_app_try_sound(const uint8_t *path, size_t len, double stretch, uint6
 void daw_app_hush_sound(void);
 int32_t daw_app_tried(void); // to be asked often: DAW_PLUGIN_LOADING while it is read, 0, or once why it cannot be played
 void daw_app_choose_audio(void);
+// The same for one song that is to be split into stems.
+void daw_app_choose_song(void);
 // The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);
 // Lets the mouse button that is held drag a file of this name and content out of the window. 0, or why it cannot.

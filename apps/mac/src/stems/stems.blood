@@ -1,0 +1,147 @@
+/// Splitting a song into vocals, drums, bass and all the rest, each on a track of its own. `ffi/stems.m` has it worked out
+/// in the background, from the whole recording. When it is done, every clip that plays the recording on the track it was
+/// asked on gets one like it on each of the new tracks, so that cuts, fades and warping need not be made again.
+namespace daw
+
+/// The files that `stems/split.py` writes, and what their tracks are called.
+pub const STEMS: [str; 4] = ["Vocals", "Drums", "Bass", "Other"]
+
+/// As in `stems/split.py`, in seconds.
+priv const LONGEST: u64 = 900
+
+/// What is being split: a recording of the project, and the `uid` of the track it is on.
+pub struct SplitJob { id: u64, file: str, track: u64 }
+
+pub struct Stems {
+    job: Option<SplitJob> = .None
+    last: u64 = 0
+    /// Whether the splitter was at work when it was last asked, and what the message then said of it.
+    running: bool = false
+    said: str = ""
+    /// The next file that is chosen is to be split.
+    choosing: bool = false
+    /// Whether the splitter is installed, as `State.vocals_state`.
+    state: u32 = 0
+}
+
+/// Splits the song of the selected clip, or without one asks for a file.
+pub fn split_song(mut s: State) needs { Audio } {
+    let .Some(ix) = s.audio_clip() else {
+        s.compare.choosing = false
+        s.sampling.choosing = 0
+        s.stems.choosing = true
+        Audio.app_choose_song()
+        return
+    }
+    let .Some(file) = s.session.one_recording(s.session.clips[ix]) else {
+        s.message = "This clip has takes of several recordings: flatten them, or consolidate it, to split it into stems"
+        return
+    }
+    let track = s.session.clips[ix].track
+    if refuse_frozen(mut s, track) { return }
+    if s.session.recorded_frames(s.session.clips[ix]) > LONGEST * s.session.rate.to_u64() {
+        s.message = "A song of up to ${LONGEST / 60} minutes can be split into stems"
+        return
+    }
+    if !room_for_stems(mut s) { return }
+    // While one is being split, this only offers to stop it.
+    if !s.stems.running {
+        s.stems.last += 1
+        s.stems.job = .Some(SplitJob { id: s.stems.last, file: file.clone(), track: s.session.tracks[track].uid })
+    }
+    Audio.app_split(s.stems.last, std.bytes.of_str(s.audio_path(file)))
+}
+
+priv fn room_for_stems(mut s: State) -> bool {
+    if s.session.tracks.len() + STEMS.len() <= MAX_TRACKS { return true }
+    s.message = "$MAX_TRACKS tracks is the limit, and stems need ${STEMS.len()} more"
+    false
+}
+
+/// Puts a file that was chosen to be split on a track of its own, and splits it.
+pub fn take_song(mut s: State, path: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.stems.choosing = false
+    if is_midi_file(path) { s.message = "Choose a song as audio, such as an MP3, to split it into stems"; return }
+    commit(mut s)
+    let track = s.session.tracks.len()
+    if import_file(mut s, path, mut track, s.engine.position).is_none() { return }
+    s.history.label = "Import Audio"
+    commit(mut s)
+    split_song(mut s)
+}
+
+/// Says how far the splitter is, and puts its stems on tracks once nothing is under way that they would disturb.
+pub fn poll_stems(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.engine.recording != 0 || s.export.running() || s.ask.is_some() || s.history.open.is_some() { return }
+    if s.drag is .Nothing {} else { return }
+    let (id, percent) = (0u64, 0i32)
+    let room = Vec.filled<u8>(MAX_PATH, 0)
+    let n = Audio.app_next_split(mut id, mut percent, mut room.items.slice_mut(0, MAX_PATH))
+    let was = s.stems.running
+    s.stems.running = percent >= 0
+    if n > 0 {
+        let folder = std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()])
+        place_stems(mut s, id, folder)
+        try { std.sys.Fs.remove_tree(folder)? } catch { e => log("warn", "stems.folder", "status=io $e $folder stays") }
+    } else if s.stems.running {
+        // What else there is to say stays there to be read.
+        if was && s.message != s.stems.said { return }
+        s.stems.said = "Splitting into stems: $percent%"
+        s.message = s.stems.said.clone()
+    } else if was {
+        // It was stopped, or has said why it could not go on.
+        s.stems.job = .None
+        if s.message == s.stems.said { s.message = "The song was not split" }
+    }
+}
+
+/// Puts the stems in a folder on tracks below the one that they were asked on, and mutes what they were made from.
+pub fn place_stems(mut s: State, id: u64, folder: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let .Some(job) = std.mem.take(mut s.stems.job) else { s.message = "The stems of a song in another project are not needed any more"; return }
+    if job.id != id { return }
+    let song: Vec<u64> = []
+    for i in 0..s.session.clips.len() { if s.session.tracks[s.session.clips[i].track].uid == job.track && s.session.one_recording(s.session.clips[i]) == .Some(job.file.clone()) { song.push(i) } }
+    if song.is_empty() { s.message = "The song is no longer on its track, so its stems are left out"; return }
+    if !room_for_stems(mut s) { return }
+    commit(mut s)
+    let title = std.text.strip_suffix(job.file, ".wav") ?? job.file.clone()
+    let sources: Vec<u64> = []
+    for stem in STEMS {
+        // It has said why.
+        let .Some((source, _)) = take_file(mut s, "$folder/$stem.wav", "$title $stem.wav") else { return }
+        // Without its copy it would play a file that is about to go.
+        if !(std.sys.Fs.exists(s.audio_path(s.session.sources[source].file)) ?? false) { s.message = "The stems could not be written into the project"; return }
+        sources.push(source)
+    }
+    let below = s.session.clips[song[0]].track
+    let first = insert_audio_tracks(mut s, [stem_name(s, x) for x in STEMS], below)
+    for k in 0..STEMS.len() {
+        // As loud, and in the same place. Together they sound like the song, so effects on it are not repeated.
+        s.session.tracks[first + k].db = s.session.tracks[below].db
+        s.session.tracks[first + k].pan = s.session.tracks[below].pan
+        for i in song {
+            let c = s.session.with_recording(s.session.clips[i], sources[k])
+            c.track = first + k
+            if c.name != "" { c.name = "${c.name} ${STEMS[k]}" }
+            s.session.clips.push(c)
+        }
+    }
+    for i in song { s.session.clips[i].mute = true }
+    fill_loaded(mut s)
+    sync_engine(s)
+    reveal_strip(mut s, first + STEMS.len() - 1)
+    s.message = "The stems are on the tracks below ${s.session.tracks[below].name}, whose clip is muted"
+    s.history.label = "Split into Stems"
+    commit(mut s)
+}
+
+/// "Vocals", or with a number behind it if there is such a track.
+priv fn stem_name(s: State, stem: str) -> str {
+    let name = stem.clone()
+    let n: u64 = 1
+    while s.session.tracks.any(|t| t.name == name) {
+        n += 1
+        name = "$stem $n"
+    }
+    name
+}

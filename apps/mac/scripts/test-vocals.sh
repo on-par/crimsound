@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Tests vocals/setup.sh without a network: curl, uv and shasum are stand-ins. `make test-vocals`.
+# Tests vocals/setup.sh and stems/setup.sh without a network: curl, uv and shasum are stand-ins. `make test-vocals`.
 set -euo pipefail
 setup=${0:A:h}/../vocals/setup.sh
 out=$(mktemp -d)
@@ -30,7 +30,7 @@ S
 printf '#!/bin/bash\nmkdir -p bank/Chiaki\n' >$out/bin/unzip
 chmod +x $out/bin/*
 
-run() { FAKE=$out HOME=$out/home PATH=$out/bin:/usr/bin:/bin bash $setup >$out/steps 2>$out/log }
+run() { FAKE=$out HOME=$out/home PATH=$out/bin:/usr/bin:/bin bash ${1:-$setup} >$out/steps 2>$out/log }
 bad() { echo "test-vocals: $1" >&2; cat $out/steps $out/log >&2; exit 1 }
 
 touch $out/offline
@@ -54,4 +54,19 @@ cmp -s $vocals/render.py ${setup:h}/render.py || bad "the renderer is not there"
 touch $out/broken
 run && bad "a broken second run passed"
 [[ ! -e $vocals/render.py ]] || bad "a broken second run looks ready"
+
+# The splitter into stems keeps to the same.
+stems=${0:A:h}/../stems/setup.sh
+there="$out/home/Library/Application Support/CrimSound/Stems"
+rm $out/broken
+touch $out/offline
+run $stems && bad "stems: a download that was cut off passed"
+[[ ! -e $there/split.py && $(cat $there/htdemucs.safetensors.part) == ha ]] || bad "stems: it looks ready, or what had arrived is gone"
+rm $out/offline
+run $stems || bad "stems: it did not finish"
+cmp -s $there/split.py ${stems:h}/split.py || bad "stems: the splitter is not there"
+[[ -e $there/htdemucs.safetensors && ! -e $there/cache ]] || bad "stems: the model is missing, or it left what is not needed"
+touch $out/broken
+run $stems && bad "stems: a broken second run passed"
+[[ ! -e $there/split.py ]] || bad "stems: a broken second run looks ready"
 echo "test-vocals: ok"

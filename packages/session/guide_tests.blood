@@ -59,7 +59,7 @@ test "the count goes by the signature, and what cannot be said is left out" {
     assert s.with_guide()?.clips.len() == 2
     s.sources.clear()
     let why = try { let _ = s.with_guide()?; "" } catch { BadEdit { why } => why }
-    assert why.contains("could not be spoken")
+    assert why.contains("recordings")
     let empty = try { let _ = Session.new().guide_words()?; "" } catch { BadEdit { why } => why }
     assert empty.contains("nothing to guide through")
 }
@@ -67,12 +67,59 @@ test "the count goes by the signature, and what cannot be said is left out" {
 test "without sections the markers are announced, and other recordings are nobody's guide" {
     let s = guided_song(1)?
     s.sections.clear()
-    assert s.set_marker(5 * BAR_TICKS, "Drop / big")
-    assert s.guide_words()? == ["1", "2", "3", "4", "Drop / big"] && guide_stem("Drop / big") == "guide voice - Drop - big"
+    assert s.set_marker(5 * BAR_TICKS, "Drop / big") && s.set_marker(6 * BAR_TICKS, "fix the bass here")
+    assert s.guide_words()? == ["1", "2", "3", "4", "Drop"]
     s.tracks.push(new_track(.Audio, 1, 0))
     s.tracks[1].name = "Guide"
     s.sources.push(Source { file: "Guide vocal.wav", frames: 96000 })
     s.clips.push(Clip.of(1, 96000, s.sources.len() - 1, 0, 96000))
     let g = s.with_guide()?
     assert g.tracks.len() == 3 && g.guide_track() == .Some(2) && g.clips[0].track == 1
+}
+
+test "a section is announced by the phrase that is closest to its name" {
+    let all: [(str, str); 16] = [("Verse 2", "Verse 2"), ("verse two", "Verse 2"), ("Verse 9", "Verse"), ("CHORUS", "Chorus"), ("Big Final Chorus!", "Final Chorus"), ("Pre Chorus 1", "Pre-Chorus 1"), ("prechorus 2", "Pre-Chorus 2"), ("Middle 8", "Bridge"), ("Guitar solo (loud)", "Guitar Solo"), ("Piano Solo", "Keyboard Solo"), ("B", "B Section"), ("Breakdown", "Breakdown"), ("Bridge II", "Bridge 2"), ("Chorus x2", "Chorus"), ("Outro", "Outro"), ("Build-Up", "Build")]
+    for (name, phrase) in all { assert guide_phrase(name) == .Some(phrase.clone()) }
+    for name in ["", "Porch", "Part 2", "Grapes", "?"] { assert guide_phrase(name).is_none() }
+    // Each is recorded once, and says itself.
+    for i in 0..GUIDE_BANK.len() { assert guide_phrase(GUIDE_BANK[i]) == .Some(GUIDE_BANK[i].clone()) && is_guide_phrase(GUIDE_BANK[i]); for k in 0..i { assert GUIDE_BANK[k] != GUIDE_BANK[i] } }
+    assert is_guide_phrase("12") && !is_guide_phrase("13") && !is_guide_phrase("Porch")
+    let s = guided_song(1)?
+    assert s.set_section(5, 9, "Porch")
+    assert s.guide_words()? == ["1", "2", "3", "4", "Next Section"] && s.guide_unknown() == ["Porch"]
+}
+
+test "words that were put somewhere stay when the guide is made again, and nothing is said over them" {
+    let s = guided_song(0)?
+    let second = s.rate.to_u64()
+    for w in ["Stop", "Drums In"] { s.sources.push(Source { file: "${guide_stem(w, true)}-48000.wav", frames: second }) }
+    assert s.beat_near(BAR_TICKS + PPQ + PPQ / 3) == BAR_TICKS + PPQ && s.beat_near(BAR_TICKS + PPQ + PPQ / 2) == BAR_TICKS + 2 * PPQ
+    // A word alone makes the track, and is no beginning of the song.
+    let w = s.with_word("Stop", 2 * BAR_TICKS)?
+    assert w.guide_track() == .Some(1) && w.tracks[1].name == "Guide" && w.guide_needs_bar() && s.with_word("Stop", 0)?.guide_needs_bar()
+    let g = w.with_guide()?
+    assert g.tracks.len() == 2 && said(g) == ["1 001.01.01", "2 001.02.01", "3 001.03.01", "4 001.04.01", "Stop 004.01.01", "Chorus 005.01.01"]
+    // Where the voice announces something the word takes its place, also the next time, and the one before gives way.
+    let over = g.with_word("Drums In", 4 * BAR_TICKS)?.with_word("Stop", 4 * BAR_TICKS + PPQ)?
+    let again = over.with_guide()?
+    assert said(again) == said(over) && said(again).len() == 7 && said(again)[5] == "Drums In 005.01.01"
+    for c in again.clips { if c.name == "Drums In" { assert c.frames == second / 2 && c.fade_out > 0 } }
+    let none = try { let _ = s.with_word("Hold", 0)?; "" } catch { BadEdit { why } => why }
+    assert none.contains("recordings")
+}
+
+test "a song that was moved goes into its project's text with all that only the Mac's app knows" {
+    let s = guided_song(0)?
+    let p = project_of(s)
+    p.snap = "1/8"
+    p.record_offset_ms = 12.0
+    p.loop_merge = true
+    p.export.rate = 44100
+    p.roll.swing = 0.25
+    let song = session_of(p)
+    // A file that nothing plays is not in a project.
+    song.sources = s.sources.clone()
+    let q = read_project(with_session(write_project(p), song.with_guide()?)?)?
+    assert q.snap == p.snap && q.record_offset_ms == 12.0 && q.loop_merge && q.export.rate == 44100 && q.roll.swing == 0.25
+    assert q.clips.len() == 5 && q.sections[0].from == 1
 }

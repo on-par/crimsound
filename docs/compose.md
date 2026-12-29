@@ -130,10 +130,12 @@ It sets no compressor, sidechain, de-esser or gate: all of these depend on a thr
 "Add a guide track" at the bar, `"do": ["guide track"]` in a plan, the tool `guide_track` and **Track > Make Guide Track** are the same: an audio track on which a voice counts the beats of the bar before the song and says the name of each section one bar before it begins. The section that the song begins with is not announced, as the count is there.
 
 - `Session.with_guide` in `packages/session/guide.blood` decides what is said and where, and no model does. It goes by the sections on the timeline, else by those of an outline, else by the markers. If the music begins with bar 1, an empty bar is inserted before it, on all tracks. In 6/8 and the like the count is in threes once eighths are too fast to say.
-- `ffi/guide.m` has the words spoken into files by the voice of this Mac, and nothing leaves it. That takes about 0.2 seconds for each, on the main thread's time, so the request stays in flight until it is done (`guiding.blood`), and music and guide are one step of undo.
+- The voice is recorded: `packages/session/voice` has a file for each phrase of `GUIDE_BANK` and for the numbers up to 12, and both apps bring them along. `guide_phrase` finds the one for a name: the same words, or the longest phrase in it, so "Verse 9" is announced as "verse". A section with none is announced as "next section", and the reply says so. A marker with none is left out. `scripts/guide-voice.py` makes the recordings, with a model whose licence allows giving them to others, which that of macOS's voices does not.
+- Only what is needed is copied into the project, at its sample rate. Music and guide are one step of undo.
+- A phrase that the person has put somewhere, with **Track > Add Guide Word at Playhead** or on the iPhone, is on the same track and stays when the guide is made again. Nothing else is said meanwhile.
 - A model that forgets it does not matter: `asks_guide` reads the person's words too. For a whole song it reads those the song was asked for with, and the guide is made after the last step.
 - The bars that a plan's `do` or the person names are those from before the inserted bar.
-- Asked for again, it takes the place of the last one, on the same track whatever that is called now. It does not follow sections that are renamed later until then. Its files are known by their names, `guide voice - Chorus.wav`, and those that are there are used again.
+- Asked for again, it takes the place of the last one, on the same track whatever that is called now. It does not follow sections that are renamed later until then. Its files are known by their names, `guide voice - Chorus.wav`, or `guide word - Stop.wav` for those that the person has put, and those that are there are used again.
 - A rough mix leaves it out. Mix Check and exports have it, unless it is muted. A locked section or track that it would change refuses it, as anything else.
 
 ## Versions

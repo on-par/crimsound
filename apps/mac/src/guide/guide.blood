@@ -1,70 +1,33 @@
-/// The guide track: a voice that counts in and says what section comes. What it says, and where, is `packages/session`'s.
-/// Here its words are spoken into files by this Mac (`ffi/guide.m`) and taken into the project. That takes a moment, so
-/// whoever wants a guide begins with `begin_voice` and goes on once `voice_came` has an answer.
+/// The guide track: a voice that counts in and says what section comes. What it says, and where, is `packages/session`'s,
+/// and so are its recordings. Here they are taken into the project, and the menu makes the track.
 namespace daw
 
-/// Who waits for the voice: the person, from the menu, the request in flight, or a tool.
-@derive(Copy, Eq, std.Default)
-pub enum GuideFor { @std.Default(default) Nobody, Person, Request, Tool }
-
-@derive(std.Default)
-pub struct Guide {
-    whose: GuideFor = .Nobody
-    /// Whose steps of undo it is for, see `fold_step`.
-    work: u64 = 0
-    /// What is being spoken, and the project it is for.
-    words: Vec<str> = []
-    dir: str = ""
-}
-
-/// Has all spoken that these songs need and the project has no recording of. Returns why not, or nothing.
-pub fn begin_voice(mut s: State, whose: GuideFor, work: u64, songs: Vec<Session>) -> Option<str> needs { Audio } {
-    if s.guide.whose != .Nobody { return .Some("A guide track is being made already.") }
-    let words: Vec<str> = []
-    for song in songs {
-        let all = try { song.guide_words()? } catch { BadEdit { why } => return .Some(why) }
-        for w in all { if !words.contains(w) && !s.has_voice(w) { words.push(w.clone()) } }
-    }
-    if !words.is_empty() { if Audio.speech_render(std.bytes.of_str(std.text.join(words, "\n"))) != 0 { return .Some(NO_VOICE.clone()) } }
-    s.guide = Guide { whose, work, words, dir: s.project.dir.clone() }
-    .None
-}
-
-pub const NO_VOICE: str = "This Mac's voice did not answer, so there is no guide track."
-
-/// Whether the project has these words, in a file that the engine could read.
-priv fn State.has_voice(s: State, text: str) -> bool { if s.session.guide_source(text) is .Some(i) { i < s.loaded.len() && s.loaded[i].id >= 0 } else { false } }
-
-/// Nothing while the voice speaks. Then "", with its files in the project, or why there is no guide. After that nobody waits.
-pub fn voice_came(mut s: State) -> Option<str> needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    let status = if s.guide.words.is_empty() { 0 } else { Audio.speech_rendered() }
-    if status > 0 { return .None }
-    let g = std.mem.take(mut s.guide)
-    // Another project was opened meanwhile.
-    let why = if g.dir != s.project.dir { "The project is another one now, so there is no guide track." } else if status < 0 { NO_VOICE.clone() } else { take_words(mut s, g.words) }
-    if !g.words.is_empty() { Audio.speech_render_cancel() }
-    .Some(why)
-}
-
-priv fn take_words(mut s: State, words: Vec<str>) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } {
+/// Takes the recordings of these phrases into the project, unless it has them. Returns why not, or "".
+pub fn take_phrases(mut s: State, phrases: Vec<str>, placed: bool = false) -> str needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let said = s.message.clone()
     let room = Vec.filled<u8>(MAX_PATH, 0)
-    for i in 0..words.len() {
-        let n = Audio.speech_render_file(i.to_u32(), mut room.items.slice_mut(0, MAX_PATH))
-        // Of words that cannot be spoken there is no file.
-        if n <= 0 { continue }
-        if take_file(mut s, std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()]), "${guide_stem(words[i])}.wav").is_none() { return s.message.clone() }
-        // The voice's own file goes at once, so one that has no copy would fall silent.
-        let source = s.session.sources.len() - 1
-        if !(std.sys.Fs.exists(s.audio_path(s.session.sources[source].file)) ?? false) { return "The guide's voice could not be written into the project." }
+    for p in phrases {
+        if s.has_phrase(p, placed) { continue }
+        let n = Audio.guide_path(std.bytes.of_str(p), mut room.items.slice_mut(0, MAX_PATH))
+        if n <= 0 { return "CrimSound does not find its recording of \"$p\", so there is no guide." }
+        if take_file(mut s, std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()]), "${guide_stem(p, placed)}.wav").is_none() { return s.message.clone() }
     }
+    s.message = said
     ""
 }
 
-/// Whoever waited does no longer.
-pub fn drop_voice(mut s: State) needs { Audio } { s.guide = Guide {}; Audio.speech_render_cancel() }
+/// Whether the project has this phrase, in a file that the engine could read.
+priv fn State.has_phrase(s: State, phrase: str, placed: bool) -> bool { if s.session.guide_source(phrase, placed) is .Some(i) { i < s.loaded.len() && s.loaded[i].id >= 0 } else { false } }
 
-/// The song with its guide, or why there is none.
-pub fn State.guided(s: State) -> Session fails { BadEdit } { s.session.with_guide()? }
+/// The song with its guide, whose recordings are in the project after this.
+pub fn guided(mut s: State) -> Session needs { Audio, std.sys.Fs, std.sys.Stdio } fails { BadEdit } {
+    // Refused first, so that nothing is copied for it.
+    if s.session.guide_track() is .Some(i) { if s.session.tracks[i].frozen != "" { fail BadEdit { why: "The guide track is frozen. Unfreeze it first." } } }
+    let phrases = s.session.guide_words()?
+    let why = take_phrases(mut s, phrases)
+    if why != "" { fail BadEdit { why } }
+    s.session.with_guide()?
+}
 
 pub const GUIDE_STEP: str = "Guide Track"
 
@@ -73,24 +36,38 @@ pub fn State.guide_said(s: State, put: bool) -> str {
     let name = if s.session.guide_track() is .Some(i) { s.session.tracks[i].name.clone() } else { "Guide" }
     let bar = if put { " The song begins a bar later now, to make room for the count." } else { "" }
     let none = if s.session.sections.is_empty() && s.session.markers.is_empty() && s.session.song.is_none() { " The song has no sections to announce yet: name them, and make the guide track again." } else { "" }
-    "The guide is on the track ${name_quoted(name)}.$bar$none"
+    let unknown = s.session.guide_unknown()
+    let other = if unknown.is_empty() { "" } else { " It says \"${std.text.lower(GUIDE_OTHER)}\" for ${std.text.join([name_quoted(x) for x in unknown], ", ")}, which the voice has not recorded." }
+    "The guide is on the track ${name_quoted(name)}.$bar$none$other"
 }
 
 /// From the menu.
-pub fn ask_guide(mut s: State) needs { Audio } {
-    let song = s.session.clone()
-    s.message = begin_voice(mut s, .Person, 0, [song]) ?? "Speaking the guide..."
+priv fn make_guide(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let put = s.session.guide_needs_bar()
+    let next = try { guided(mut s)? } catch { BadEdit { why } => { s.message = why; return } }
+    put_guide(mut s, move next, GUIDE_STEP)
+    s.message = s.guide_said(put)
 }
 
-/// With every tick, once nothing is under way that a change would disturb.
-pub fn serve_guide(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
-    if s.guide.whose != .Person || s.shut().is_some() || s.holds_something() { return }
-    let .Some(why) = voice_came(mut s) else { return }
+/// Puts a phrase at the beat closest to the playhead.
+priv fn put_word(mut s: State, phrase: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !is_guide_phrase(phrase) { return }
+    let why = take_phrases(mut s, [phrase.clone()], true)
     if why != "" { s.message = why; return }
-    let put = s.session.guide_needs_bar()
-    let next = try { s.guided()? } catch { BadEdit { why } => { s.message = why; return } }
+    let at = s.session.beat_near(s.ticks_at(s.engine.position))
+    let next = try { s.session.with_word(phrase, at)? } catch { BadEdit { why } => { s.message = why; return } }
+    put_guide(mut s, move next, "Guide Word")
+    s.message = "\"$phrase\" is said at ${s.session.beat_said(at)}."
+}
+
+priv fn put_guide(mut s: State, move next: Session, step: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     commit(mut s)
-    put_session(mut s, next, GUIDE_STEP)
+    put_session(mut s, move next, step)
     commit(mut s)
-    s.message = s.guide_said(put)
+}
+
+/// The list of phrases to put at the playhead.
+pub fn State.guide_rows(s: State) -> Vec<MenuRow> {
+    // A line where another kind of section begins.
+    [MenuRow { text: p.clone(), picked: false, msg: .Guide(.Put { phrase: p.clone() }), rule: p is "Pre-Chorus" | "Bridge" | "Interlude" | "Break" | "A Section" | "All In", off: s.engine.recording != 0 } for p in GUIDE_BANK]
 }

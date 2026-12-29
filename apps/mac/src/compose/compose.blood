@@ -83,8 +83,6 @@ pub struct Compose {
     finished: Option<Finished> = .None
     /// The rough mix that runs, or what the last one came to.
     mixing: Mixing = Mixing {}
-    /// What waits for the voice of a guide track.
-    guided: Guided = .Nothing
     /// `History.last_id` as it was seen last: it only goes down when another song is opened.
     seen_id: u64 = 0
 }
@@ -108,7 +106,7 @@ pub fn serve_compose(mut s: State, ticked: bool) needs { Audio, std.sys.Fs, std.
     if s.compose.listening { hear(mut s) }
     if s.compose.accounts.sign_in == .Checking { read_sign_in(mut s) }
     // Not while the timeline is held by a drag, a take or an export.
-    if s.asks() && s.drag is .Nothing && s.history.open.is_none() && s.engine.recording == 0 && !s.export.running() && s.ask.is_none() { if s.guide.whose == .Request { serve_guided(mut s) } else { read_reply(mut s) } }
+    if s.asks() && s.drag is .Nothing && s.history.open.is_none() && s.engine.recording == 0 && !s.export.running() && s.ask.is_none() { read_reply(mut s) }
 }
 
 // Asking
@@ -123,7 +121,6 @@ pub fn cancel_compose(mut s: State) needs { Audio } {
 
 /// Gives up the request in flight, and leaves the microphone alone.
 priv fn drop_request(mut s: State) needs { Audio } {
-    drop_guided(mut s)
     if s.compose.job == .Song { stop_song(mut s); return }
     Audio.ask_cancel(ASK_SLOT)
     // What it has done is taken back once the engine has stopped.
@@ -193,7 +190,7 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     }
     if !acts.is_empty() {
         if here { s.compose.text = "" }
-        begin_acts(mut s, said, acts)
+        finish_acts(mut s, said, acts)
         return
     }
     s.compose.spoken = spoken
@@ -210,9 +207,8 @@ priv fn run_request(mut s: State, from: From, req: str, said: str) needs { Audio
     if p.wire == .Offline {
         match read_phrase(said, s.compose.chords, s.session.signature_at(s.bar_here())) {
             .Make { plan } => {
-                if here { s.compose.text = "" }
-                begin_answer(mut s, plan, said, "")
-                if here && s.compose.trouble && s.compose.text == "" { s.compose.text = said.clone() }
+                finish_request(mut s, guide_ordered(plan, said), said, "")
+                if here && !s.compose.trouble { s.compose.text = "" }
             }
             _ => fail_request(mut s, "I know simple phrases only, such as \"play Am F C G on strings\", \"a house beat for 8 bars\" or \"tempo 96\". Choose a provider in the settings for more.")
         }
@@ -294,7 +290,7 @@ priv fn read_reply(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let named = s.tempo_missed(said, s.session.bar_tick(s.first_bar(plan)))
     if named is .Some(bpm) { plan.with_tempo(s.session.bpm.to_f64(), bpm) }
     log("info", "compose.plan", "status=0 provider=${p.id} seconds=$seconds parts=${plan.parts.len()}")
-    begin_answer(mut s, plan, said, answer)
+    finish_request(mut s, guide_ordered(plan, said), said, answer)
 }
 
 priv fn finish_acts(mut s: State, said: str, acts: Vec<PhraseAct>) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -302,8 +298,6 @@ priv fn finish_acts(mut s: State, said: str, acts: Vec<PhraseAct>) needs { Audio
     let before = s.history.now_id
     let put = s.session.guide_needs_bar()
     let (changed, wrong) = do_acts(mut s, acts, "")
-    s.compose.asked = ""
-    s.compose.request = ""
     s.compose.reply = if wrong != "" { wrong.clone() } else if has_guide(acts) { s.guide_said(put) } else { "Done." }
     s.compose.trouble = wrong != ""
     if has_guide(acts) && wrong == "" { keep_turn(mut s, said, s.compose.reply) }
@@ -482,13 +476,24 @@ pub fn State.way_of(s: State, act: PhraseAct) -> ActWay {
             .Command { command: .Solo { track: s.session.tracks[i].uid, on } }
         }
         .MixAll { .. } => .Cannot { why: "Ask for the mix alone: it takes a moment." }
-        .Guide => try { .Edit { next: s.guided()?, name: GUIDE_STEP.clone() } } catch { BadEdit { why } => .Cannot { why } }
+        // `do_acts` takes the recordings into the project first.
+        .Guide => .Cannot { why: "Ask for the guide track by itself." }
         _ => {
             let next = s.session.clone()
             try { let _ = mix_by_words(mut next, act)? } catch { NoMix { why } => return .Cannot { why } }
             .Edit { next, name: "Mix" }
         }
     }
+}
+
+priv fn has_guide(acts: Vec<PhraseAct>) -> bool { acts.any(|a| a == .Guide) }
+
+/// The plan with an order for a guide if the person's words want one and there is music: a model that missed it does not matter.
+priv fn guide_ordered(plan: Plan, said: str) -> Plan {
+    let out = plan.clone()
+    if plan.is_question() || plan.is_empty() || !asks_guide(said) || plan.r#do.any(|o| read_order(o) == .Some(.Guide)) { return out }
+    out.r#do.push("guide track")
+    out
 }
 
 /// The same act for a song that begins a bar later.
@@ -505,7 +510,8 @@ priv fn do_acts(mut s: State, acts: Vec<PhraseAct>, name: str) -> (str, str) nee
     for given in order {
         let act = if later { act_later(given) } else { given.clone() }
         let puts = act == .Guide && s.session.guide_needs_bar()
-        let why = match s.way_of(act) {
+        let way = if act == .Guide { try { ActWay.Edit { next: guided(mut s)?, name: GUIDE_STEP.clone() } } catch { BadEdit { why } => ActWay.Cannot { why } } } else { s.way_of(act) }
+        let why = match way {
             .Nothing => ""
             .Cannot { why } => why.clone()
             .Send { msg } => { update(mut s, msg.clone()); "" }

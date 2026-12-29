@@ -32,6 +32,9 @@ ditto $mac/vocals $new/Contents/Resources/Vocals
 ditto $mac/stems $new/Contents/Resources/Stems
 ditto $mac/local $new/Contents/Resources/local
 
+# The voice of the guide track.
+ditto packages/session/voice $new/Contents/Resources/Guide
+
 icons=build/CrimSound.iconset
 rm -rf $icons
 mkdir $icons

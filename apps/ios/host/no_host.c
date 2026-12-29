@@ -143,6 +143,14 @@ int64_t crimsound_files_take_path(const uint8_t *track, size_t track_len, uint8_
     return n < (int)cap ? n : -1;
 }
 void crimsound_files_take_kept(void) {}
+int64_t crimsound_files_guide_path(const uint8_t *phrase, size_t phrase_len, uint8_t *out, size_t cap) {
+    int n = snprintf((char *)out, cap, "packages/session/voice/%.*s.wav", (int)phrase_len, (const char *)phrase);
+    return n < (int)cap && access((const char *)out, R_OK) == 0 ? n : -1;
+}
+int64_t crimsound_files_guide_copy_path(const uint8_t *file, size_t file_len, uint8_t *out, size_t cap) {
+    int n = snprintf((char *)out, cap, "%s/%.*s", takes, (int)file_len, (const char *)file);
+    return n < (int)cap ? n : -1;
+}
 void crimsound_player_set_end(uint64_t frame) { (void)frame; }
 void crimsound_player_poll(DawStatus *out) { daw_audio_poll(out); }
 int64_t crimsound_player_folder(uint8_t *out, size_t cap) { (void)out, (void)cap; return 0; }

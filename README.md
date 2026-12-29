@@ -447,19 +447,30 @@ For an acoustic sound, try **Maple Kit**. In Compose, say “Set up a maple drum
 
 **Pads**, beside it, has 16 pads with a sound each, on the keys from C2 (36) up. Drop files on the track or its rack, and they fill the pads from the lit one on; **Load...** and **Play in a Sampler** on a clip fill the lit one. Click a pad to hear it. Each has its own **Level**, **Pan**, **Tune** and **Send**, which goes to the one return you choose for all pads. Pads in the same **Choke** group cut each other off, as a closed hat does an open one. A pad plays to its end however short its note is, ten seconds at most, and stops with the song. The piano roll writes the pads' names on its keys. A pad whose file is missing is amber and silent. What pads send is lost while the track is frozen, since its file has only the track itself. The iPhone plays pads too, but does not edit them.
 
+## The Main track
+
+**Main**, above all tracks, automates what belongs to the whole song. Its row has the time signatures: click a bar to choose the one that counts from there on, and drag a change by its name to another bar. A click on a change opens the same list, with **Remove Change**. **Auto** (T) unfolds the lane of the [tempo](#tempo-changes) under it.
+
+The button beside **Auto** says what happens when you set the tempo or the time signature while the song plays, on Main or in the top bar:
+
+- **Read**: it changes what holds at the playhead, and writes no change.
+- **Latch**: it writes a change at the playhead. A tempo counts from the next beat, a time signature from the next bar, and both until the next change there is. Go on dragging and it writes one for every beat.
+
+Neither can be changed while you record.
+
 ## Tempo changes
 
 **Transport > Add Tempo Change at Playhead** puts one at the nearest bar line, up to 256 of them. Setting the tempo in the top bar changes the one that holds at the playhead, and **Remove Tempo Change** takes that one away. Notes, automation, the loop, the click and hosted plugins follow; audio stays where it is, unless it is warped.
 
 A tempo jumps, or it glides there from the change before, evenly in time: **Transport > Glide to Tempo Change** switches the one that holds at the playhead. For a slowing end, add a change where the slowing begins, and one with a glide where it ends.
 
-**View > Tempo Lane** (T) shows the tempo as a line above the tracks. A click adds a change there, a drag moves it, a double click or Delete takes it away. An Option-click on a point lets the tempo glide there or jump again, and so does its right-click menu. Shift lets go of the grid and of whole beats per minute. The first point is the tempo the project begins with, and only goes up and down.
+**View > Tempo Lane** (T), or **Auto** on the [Main track](#the-main-track), shows the tempo as a line above the tracks. The bar at its left sets the tempo at the playhead, as the top bar does. A click adds a change there, a drag moves it, a double click or Delete takes it away. An Option-click on a point lets the tempo glide there or jump again, and so does its right-click menu. Shift lets go of the grid and of whole beats per minute. The first point is the tempo the project begins with, and only goes up and down.
 
 The project format is at version 33. A project says the lowest version that has all it holds: 33 at another sample rate than 48 kHz, 32 with more plugins on a strip than version 31 had room for, 31 with a track that plays hardware, 30 with drum pads, 29 with a sampler, 28 with a marker or a section, 27 with a punch or a pre-roll, 26 with a frozen track, 25 with warp markers or a clip that is stretched the second way, 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Time signatures
 
-A click on the signature in the top bar, beside the tempo, opens a list from 2/4 to 12/8. It sets the one that holds at the playhead. **Transport > Add Time Signature Change at Playhead** begins another at the nearest bar line, up to 256 of them, and **Remove Time Signature Change** takes away the one that holds at the playhead. The timeline's ruler marks each.
+A click on the signature in the top bar, beside the tempo, opens a list from 2/4 to 12/8. It sets the one that holds at the playhead. **Transport > Add Time Signature Change at Playhead** begins another at the nearest bar line, up to 256 of them, and **Remove Time Signature Change** takes away the one that holds at the playhead. The row of the [Main track](#the-main-track) shows them all, to click and drag.
 
 The ruler, the grids, the loop, the count-in, the click and hosted plugins count in the signature of each bar, with the accent on its first beat. The tempo is always in quarter notes: at 120 BPM a bar of 6/8 lasts a second and a half. Notes, clips and automation stay where they are when a signature changes, and the bars move beneath them. The loop keeps its bar numbers.
 

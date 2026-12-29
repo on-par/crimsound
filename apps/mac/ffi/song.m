@@ -16,7 +16,9 @@ static const CGFloat beat = 160, row = 7;
 @property NSInteger resumeAt;
 @property NSArray<NSString *> *words;
 @property NSArray<NSValue *> *ranges;
-@property NSInteger ppq, beatSteps, barSteps, selected, start, duration, pitch;
+// The song's sections, in ticks from the sheet's first bar, which is `firstBar` of the song.
+@property NSArray<NSDictionary *> *places;
+@property NSInteger firstBar, ppq, beatSteps, barSteps, selected, start, duration, pitch;
 @property NSPoint anchor;
 @property BOOL resizing;
 @end
@@ -32,20 +34,47 @@ static const CGFloat beat = 160, row = 7;
     self.status.stringValue = [NSString stringWithFormat:@"%lu syllables   •   Drag to move or change pitch. Drag the right edge to resize.   •   Grid ¼ beat", self.words.count];
 }
 
+// Where the `count`th section of this name begins, or -1. "Chorus" is also the name of "Chorus 1".
+- (NSInteger)placeOf:(NSString *)name count:(NSInteger)count {
+    for (int exact = 1; exact >= 0; exact--) {
+        NSInteger k = 0;
+        for (NSDictionary *p in self.places) {
+            NSString *there = p[@"name"];
+            BOOL same = [there caseInsensitiveCompare:name] == NSOrderedSame;
+            if (!exact) same = same || [there.lowercaseString hasPrefix:[name.lowercaseString stringByAppendingString:@" "]];
+            if (same && k++ == count) return [p[@"start"] integerValue];
+        }
+    }
+    return -1;
+}
+
 // Keep the unchanged prefix and suffix on their notes. Insertions use a rest
-// first, then move only the notes that would collide.
+// first, then move only the notes that would collide. A new word under a heading
+// goes to that section, and a new line to a bar of its own.
 - (void)reconcile {
     NSString *text = self.editor.string;
     NSMutableArray *words = [NSMutableArray array], *ranges = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *from = [NSMutableArray array]; // for each word where it belongs: a tick, -1 for a new line, -2 for none
+    NSMutableDictionary<NSString *, NSNumber *> *seen = [NSMutableDictionary dictionary];
+    __block NSInteger place = -2;
     NSRegularExpression *tokens = [NSRegularExpression regularExpressionWithPattern:@"[^\\s-]+" options:0 error:nil];
     [text enumerateSubstringsInRange:NSMakeRange(0, text.length) options:NSStringEnumerationByLines
         usingBlock:^(NSString *line, NSRange range, NSRange full, BOOL *stop) {
             (void)full; (void)stop;
             NSString *trim = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            if ([trim hasPrefix:@"["] && [trim hasSuffix:@"]"]) return;
+            if ([trim hasPrefix:@"["] && [trim hasSuffix:@"]"]) {
+                NSString *name = [[trim substringWithRange:NSMakeRange(1, trim.length < 2 ? 0 : trim.length-2)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                NSInteger count = seen[name.lowercaseString].integerValue;
+                seen[name.lowercaseString] = @(count+1);
+                place = [self placeOf:name count:count];
+                return;
+            }
+            NSInteger at = place >= 0 ? place : -1;
             for (NSTextCheckingResult *m in [tokens matchesInString:text options:0 range:range]) {
                 [words addObject:[text substringWithRange:m.range]];
                 [ranges addObject:[NSValue valueWithRange:m.range]];
+                [from addObject:@(at)];
+                at = place = -2;
             }
         }];
     NSInteger a = 0, b = self.words.count, c = words.count;
@@ -68,7 +97,10 @@ static const CGFloat beat = 160, row = 7;
         }
         self.spare = nil;
         NSDictionary *prev = i ? self.notes[i-1] : nil;
-        NSInteger at = i ? [prev[@"start"] integerValue] + [prev[@"len"] integerValue] : self.ppq/4;
+        NSInteger at = i ? [prev[@"start"] integerValue] + [prev[@"len"] integerValue] : 0;
+        NSInteger bar = self.ppq/4 * MAX(self.barSteps ?: 16, 1), wish = from[i].integerValue;
+        if (wish >= 0) at = MAX(at, wish);
+        else if (wish == -1 && i) at = (at + self.ppq/2 + bar - 1) / bar * bar;
         [self.notes insertObject:[@{@"start":@(at), @"len":@(self.ppq/2), @"pitch":prev[@"pitch"] ?: @60,
             @"velocity":@90, @"channel":@0} mutableCopy] atIndex:i];
     }
@@ -110,10 +142,19 @@ static const CGFloat beat = 160, row = 7;
     NSDictionary *label = @{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName:NSColor.whiteColor};
     NSInteger perBeat = MAX(self.beatSteps ?: 4, 1), perBar = MAX(self.barSteps ?: 16, 1); // in quarters of a quarter note
+    for (NSDictionary *p in self.places) {
+        NSRect r = NSMakeRect([p[@"start"] doubleValue]*beat/self.ppq, 208, [p[@"len"] doubleValue]*beat/self.ppq-2, 20);
+        if (!NSIntersectsRect(r, dirty)) continue;
+        [[NSColor colorWithWhite:1 alpha:.10] setFill];
+        NSRectFill(r);
+        // The name stays in sight while its section does.
+        CGFloat x = MAX(NSMinX(r), NSMinX(self.visibleRect));
+        [p[@"name"] drawAtPoint:NSMakePoint(x+6, 210) withAttributes:label];
+    }
     for (NSInteger j = floor(NSMinX(dirty)*4/beat); j <= NSMaxX(dirty)*4/beat; j++) {
         [[NSColor colorWithWhite:1 alpha:j%perBar==0 ? .36 : j%perBar%perBeat==0 ? .18 : .06] setFill];
         NSRectFill(NSMakeRect(j*beat/4, 0, 1, 230));
-        if (j%perBar%perBeat==0) [[NSString stringWithFormat:@"%ld.%ld", (long)(j/perBar+1), (long)(j%perBar/perBeat+1)]
+        if (j%perBar%perBeat==0) [[NSString stringWithFormat:@"%ld.%ld", (long)(j/perBar+MAX(self.firstBar,1)), (long)(j%perBar/perBeat+1)]
             drawAtPoint:NSMakePoint(j*beat/4+5, 5) withAttributes:label];
     }
     NSArray *names = @[@"C",@"C♯",@"D",@"D♯",@"E",@"F",@"F♯",@"G",@"G♯",@"A",@"A♯",@"B"];
@@ -179,14 +220,14 @@ NSPopUpButton *vocals_voice_menu(NSRect frame); // vocals_voices.m
 static NSData *editSong(NSDictionary *sheet) {
     NSAlert *dialog = [NSAlert new];
     dialog.messageText = @"Lyrics & melody";
-    dialog.informativeText = @"Put [Verse] or [Chorus] on its own line. Split syllables with hyphens. Use + for a held vowel. Gaps are rests.";
-    if ([sheet[@"draft"] length] && [sheet[@"lyrics"] length])
-        dialog.informativeText = [@"Apply replaces the words of the selected clip. To keep them, cancel, deselect it and open the draft again. " stringByAppendingString:dialog.informativeText];
+    dialog.informativeText = @"Words under a heading such as [Verse 1] are sung in that section, and nothing is sung between. Split syllables with hyphens. Use + for a held vowel.";
     NSView *panel = [[NSView alloc] initWithFrame:NSMakeRect(0,0,840,435)];
     SongGrid *grid = [SongGrid new];
     grid.ppq = [sheet[@"ppq"] integerValue];
     grid.beatSteps = [sheet[@"beat"] integerValue];
     grid.barSteps = [sheet[@"bar"] integerValue];
+    grid.places = sheet[@"places"];
+    grid.firstBar = [sheet[@"from"] integerValue];
     grid.notes = [sheet[@"notes"] mutableCopy];
     grid.status = [NSTextField labelWithString:@""];
     grid.status.frame = NSMakeRect(0,244,840,22);
@@ -197,43 +238,25 @@ static NSData *editSong(NSDictionary *sheet) {
     grid.editor.font = [NSFont systemFontOfSize:17];
     grid.editor.textContainerInset = NSMakeSize(10,8);
     grid.editor.string = sheet[@"lyrics"];
-    // A bare MIDI selection starts with one editable placeholder per note.
-    if (!grid.editor.string.length && grid.notes.count) {
-        NSMutableArray *la = [NSMutableArray array];
-        for (NSUInteger i=0; i<grid.notes.count; i++) [la addObject:@"la"];
-        grid.editor.string = [la componentsJoinedByString:@" "];
-    }
     NSMutableArray *initial = [NSMutableArray array];
     for (NSUInteger i=0; i<grid.notes.count; i++) [initial addObject:@""];
     grid.words = initial;
     [panel addSubview:scroll(grid.editor,NSMakeRect(0,272,840,131),NO)];
     [panel addSubview:scroll(grid,NSMakeRect(0,0,840,242),YES)];
     NSTextField *hint = [NSTextField labelWithString:
-        @"Select words to sing, or place the cursor in a section. Long sections split into 30-second phrases."];
+        @"Apply & Sing sings all of it, or the sections you highlight words in."];
     hint.frame = NSMakeRect(0,410,560,20);
     [panel addSubview:hint];
     [panel addSubview:vocals_voice_menu(NSMakeRect(566,406,276,26))];
     [grid reconcile];
-    if (grid.words.count != initial.count) {
-        NSAlert *fit = [NSAlert new];
-        fit.messageText = @"The number of melody notes has changed";
-        fit.informativeText = @"Fit the lyrics to the notes in order? Extra notes at the end will be removed or missing notes added when you apply.";
-        [fit addButtonWithTitle:@"Fit Lyrics"];
-        [fit addButtonWithTitle:@"Cancel"];
-        if (fit.runModal != NSAlertFirstButtonReturn) return NSData.data;
-    }
-    // New words go over the old ones as an edit does, so that lines which stay keep their notes.
-    if ([sheet[@"draft"] length]) {
-        grid.editor.string = sheet[@"draft"];
-        [grid reconcile];
-    }
+    grid.editor.selectedRange = NSMakeRange(0, 0);
     grid.editor.delegate = grid;
     [grid follow];
     dialog.accessoryView = panel;
     dialog.window.initialFirstResponder = grid.editor;
-    [dialog addButtonWithTitle:@"Apply"];
-    [dialog addButtonWithTitle:@"Cancel"];
     [dialog addButtonWithTitle:@"Apply & Sing"];
+    [dialog addButtonWithTitle:@"Cancel"];
+    [dialog addButtonWithTitle:@"Apply"];
     for (;;) {
         NSModalResponse answer = dialog.runModal;
         if (answer != NSAlertFirstButtonReturn && answer != NSAlertThirdButtonReturn) return NSData.data;
@@ -242,23 +265,15 @@ static NSData *editSong(NSDictionary *sheet) {
             continue;
         }
         NSInteger first = 0, stop = 0;
-        if (answer == NSAlertThirdButtonReturn) {
+        if (answer == NSAlertFirstButtonReturn) {
             NSRange selection = grid.editor.selectedRange;
-            if (!selection.length) {
-                NSUInteger from = 0, to = grid.editor.string.length;
-                NSRegularExpression *headers = [NSRegularExpression regularExpressionWithPattern:@"(?m)^[ \\t]*\\[[^\\n]+\\][ \\t]*$" options:0 error:nil];
-                for (NSTextCheckingResult *m in [headers matchesInString:grid.editor.string options:0 range:NSMakeRange(0,to)]) {
-                    if (m.range.location <= selection.location) from = NSMaxRange(m.range);
-                    else { to = m.range.location; break; }
-                }
-                selection = NSMakeRange(from,to-from);
-            }
+            if (!selection.length) selection = NSMakeRange(0, grid.editor.string.length);
             for (NSValue *v in grid.ranges) {
                 if (NSMaxRange(v.rangeValue) <= selection.location) first++;
                 if (v.rangeValue.location < NSMaxRange(selection)) stop++;
             }
-            if (first >= stop || [grid.words[first] isEqual:@"+"]) {
-                grid.status.stringValue = @"Start the selection with a syllable, not a hold.";
+            if (first >= stop) {
+                grid.status.stringValue = @"Highlight words to sing, or nothing to sing all of it.";
                 continue;
             }
         }

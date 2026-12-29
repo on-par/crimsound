@@ -1,0 +1,48 @@
+namespace daw
+
+test "a render window accounts for tempo changes and leaves long songs intact" {
+    let s = State.new()
+    let c = MidiClip { track: 2, start: 0, len: 64 * PPQ, notes: [
+        Note { start: 0, len: PPQ, pitch: 60, velocity: 90 }
+        Note { start: 58 * PPQ, len: PPQ, pitch: 62, velocity: 90 }
+    ] }
+    assert vocal_score(s, MidiClip { len: 59 * PPQ, ..c.clone() }) != ""
+    s.session.tempos = [TempoMark { at: BAR_TICKS, bpm: 60.0 }]
+    assert vocal_score(s, MidiClip { len: 59 * PPQ, ..c.clone() }) == ""
+}
+
+test "phrases split at rests without separating held vowels" {
+    let s = State.new()
+    let c = MidiClip { track: 2, start: 0, len: 64 * PPQ, lyrics: "let go +", notes: [
+        Note { start: PPQ, len: PPQ, pitch: 60, velocity: 90 }
+        Note { start: 59 * PPQ, len: PPQ, pitch: 62, velocity: 90 }
+        Note { start: 60 * PPQ, len: PPQ, pitch: 64, velocity: 90 }
+    ] }
+    let batch = vocal_phrases(s, c)
+    assert batch.len() == 2 && batch[0].words == "let" && batch[1].words == "go +"
+    assert batch[1].frame == 1410000
+    assert batch[1].sings == 1416000
+    assert vocal_phrases(s, MidiClip { lyrics: "+ let go", ..c.clone() }).is_empty()
+    assert vocal_phrases(s, MidiClip { lyrics: "let", ..c.clone() }).is_empty()
+}
+
+test "phrases do not cut a word in two, and tell which syllables are one" {
+    let s = State.new()
+    let c = MidiClip { track: 2, start: 0, len: 64 * PPQ, lyrics: "let mem-o-ries", notes: [
+        Note { start: PPQ, len: PPQ, pitch: 60, velocity: 90 }
+        Note { start: 57 * PPQ, len: PPQ, pitch: 62, velocity: 90 }
+        Note { start: 58 * PPQ, len: PPQ, pitch: 64, velocity: 90 }
+        Note { start: 62 * PPQ, len: PPQ, pitch: 64, velocity: 90 }
+    ] }
+    let batch = vocal_phrases(s, c)
+    assert batch.len() == 2 && batch[0].words == "let" && batch[1].words == "mem- o- ries"
+}
+
+test "singing again replaces what was sung there and leaves the rest" {
+    let s = State.new()
+    s.session.sources = [Source { file: "Vocal (sung).wav", frames: 480000 }, Source { file: "Guitar.wav", frames: 480000 }]
+    s.session.clips = [Clip.of(0, 0, 0, 0, 48000), Clip.of(0, 96000, 0, 0, 48000), Clip.of(1, 96000, 1, 0, 48000)]
+    let job = VocalJob { id: 1, name: "Vocal (sung)", below: 0, places: [VocalPlace { at: 90000, sings: 96000 }], spans: [VocalSpan { from: 96000, to: 192000 }], bpm: 120.0, tempos: [] }
+    clear_sung(mut s.session, job, [Clip.of(0, 90000, 0, 0, 60000)])
+    assert [(c.track, c.start) for c in s.session.clips] == [(0u64, 0u64), (1u64, 96000u64)]
+}

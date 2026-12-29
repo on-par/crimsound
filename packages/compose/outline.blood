@@ -83,7 +83,8 @@ Answer with ONE JSON object and nothing else:
 - "sections": in order, at most {sections}, each 1 to {bars} bars, mostly 4, 8 or 16. Every name once: Intro, Verse 1, Chorus 1, Verse 2, Chorus 2, Bridge, Chorus 3, Outro, or what suits the style. "energy" goes from 1 to 5: let the song rise and fall. "purpose" says in a sentence what the section does and how it differs from those before it.
 - "tracks": 3 to 8 usually, at most {voices}, with telling names. "instrument" is one of: {presets}. Studio Kit, Maple Kit, Analog Kit and Hard Kit are drums. "role" says how it plays. "plays" of a section names those tracks that play there: leave some out where there is little energy.
 - "chords" of a section: bars with | between; chords in one bar share it evenly; % repeats. They go round until the section is full, so 4 or 8 bars are enough. Sections of one kind share them; a bridge has its own.
-- "vocal": only if the person wants words, lyrics or singing: the name of one more track in "tracks", with Flute or another soft lead as its instrument to play the melody until it is sung, that gets the words. Otherwise "".
+- "vocal": only if the person wants words, lyrics or singing: the name of one more track in "tracks", such as Vocal, with Flute or another soft lead as its instrument to play the melody until it is sung. Otherwise "".
+- With a "vocal", decide where it sings: name it in "plays" of those sections and of no other. Verses, choruses and a bridge are usually sung; an intro, a solo, an interlude and an outro usually are not. Each sung section also has "lyrics": all its words, original, one sung line per line ("\n" between), every word split into its syllables with hyphens as in "to-mor-row", without a heading. About one line for every two bars, and never more than one syllable a beat, so that there is room to breathe. A chorus that returns has the same words, written out each time. Leave "lyrics" out of sections that are not sung.
 - A guide track, which counts in and says what section comes, is made by the app once the song is written. If the person asks for one, leave it out of "tracks" and add no bars for it.
 - If the project has music already, the song comes after it. Fit its key and tempo unless other ones are asked for.
 - If the person changes an outline that is shown to you, answer with the whole outline and leave alone what they did not speak of.
@@ -114,7 +115,9 @@ pub fn read_outline(answer: str) -> OutlineRead fails { BadPlan } {
     let o = Outline { title: short_line(a.title, 80), key: a.key.trim(), tempo: a.tempo, signature: a.signature.trim(), tracks: a.tracks.clone(), vocal: a.vocal.trim(), sections: a.sections.clone() }
     if o.title == "" { o.title = "Untitled" }
     for t in mut o.tracks { t.track = short_line(t.track, 48); t.role = short_line(t.role, 240) }
-    for x in mut o.sections { x.name = short_line(x.name, 40); x.purpose = short_line(x.purpose, 400); x.chords = x.chords.trim() }
+    for x in mut o.sections { x.name = short_line(x.name, 40); x.purpose = short_line(x.purpose, 400); x.chords = x.chords.trim(); x.lyrics = if o.vocal == "" { "" } else { x.lyrics.trim() } }
+    // What has words is sung.
+    for i in 0..o.sections.len() { if o.sections[i].lyrics != "" { o.set_sings(i, true) } }
     check_outline(o)?
     OutlineRead { say: short_line(a.say, 300), ask: "", outline: o }
 }
@@ -143,6 +146,11 @@ pub fn check_outline(o: Outline) fails { BadPlan } {
         if x.plays.is_empty() { fail BadPlan { why: "${x.name}: \"plays\" names no track." } }
         for t in x.plays { if !o.has_track(t) { fail BadPlan { why: "${x.name}: \"${short_line(t, 40)}\" is not one of \"tracks\"." } } }
         if x.chords == "" { fail BadPlan { why: "${x.name} has no chords." } }
+        if x.lyrics != "" {
+            let (words, room) = (syllables(x.lyrics).len(), x.bars * (signature_named(o.signature) ?? Signature {}).bar_ticks() * 2 / PPQ)
+            if words == 0 || x.lyrics.trim().starts_with("+") { fail BadPlan { why: "${x.name}: \"lyrics\" has no words to sing." } }
+            if words > room || x.lyrics.len() > 4096 { fail BadPlan { why: "${x.name}: $words syllables do not fit into ${x.bars} bars. Write fewer lines, or make it longer." } }
+        }
         let _ = try { chords_filling(x.chords, x.bars).read()? } catch { BadPlan { why } => fail BadPlan { why: "${x.name}: $why" } }
     }
 }
@@ -161,7 +169,7 @@ pub fn song_told(s: Session) -> str {
     let .Some(w) = s.song else { return "" }
     let parts: Vec<str> = []
     let places = s.song_places()
-    for i in 0..places.len() { parts.push("${places[i].0} bars ${places[i].1 + 1}-${places[i].2} (energy ${w.outline.sections[i].energy}${if w.steps[i + 1] == STEP_DONE { "" } else { ", not written" }})") }
+    for i in 0..places.len() { parts.push("${places[i].0} bars ${places[i].1 + 1}-${places[i].2} (energy ${w.outline.sections[i].energy}${if w.outline.sings(i) { ", sung" } else { "" }}${if w.steps[i + 1] == STEP_DONE { "" } else { ", not written" }})") }
     "The song \"${w.outline.title}\": ${std.text.join(parts, ", ")}.\n"
 }
 
@@ -249,7 +257,10 @@ pub fn step_request(s: Session, w: SongWork, k: u64) -> str {
         if like_before(w, ix) is .Some(i) { ask.push("- \"${o.sections[i].name}\" is of the same kind and written, see its notes: keep its motifs and its groove, and change what the outline says, or a little.\n") }
         if ix > 0 { ask.push("- It comes after \"${o.sections[ix - 1].name}\"${if w.steps[ix] == STEP_DONE { ", whose notes you see: go on from there" } else { "" }}.\n") }
         if ix + 1 < o.sections.len() { ask.push("- It leads to \"${o.sections[ix + 1].name}\", of energy ${o.sections[ix + 1].energy}.${if o.sections[ix + 1].energy > x.energy { " A \"fill\" at the end helps." } else { "" }}\n") } else { ask.push("- It ends the song: let it come to rest.\n") }
-        if o.vocal != "" { for t in x.plays { if same_name(t, o.vocal) { ask.push(SUNG.replace("{track}", o.vocal).replace("{name}", x.name)) } } }
+        if o.sings(ix) {
+            ask.push("- ${o.vocal} is sung. ${if x.lyrics == "" { "Write new words for \"${x.name}\" that go on with the song's story" } else { "Its words are agreed on: keep every one of them, in this order, and add only + where a vowel is held:\n${x.lyrics}\nSet them to a melody" }}")
+            ask.push(SUNG.replace("{track}", o.vocal).replace("{name}", x.name))
+        }
         ask.push("- Leave out \"tempo\", \"signature\", \"key\", \"chords\" of the song, \"transitions\", \"remove\", \"do\", \"ask\" and \"versions\". How it is mixed comes later.")
     }
     if step == .Links {
@@ -263,8 +274,12 @@ pub fn step_request(s: Session, w: SongWork, k: u64) -> str {
     compose_request(shown, Here { bar }, [], ask)
 }
 
-priv const SUNG: str = r#"- {track} is sung. Write new words for "{name}" that go on with the song's story, and give them to that track's one part, over the whole section: "lyrics": "[{name}]\nStay a-while +" beside "notes". One note for each syllable: words are split with hyphens, + holds a vowel over another note, and every sung line is a line of its own. No chords, "repeat" or overlaps in it, pitches from C3 to C5, notes at least 0.25 beats long. Mix short and long notes, stress what is stressed, and breathe between the lines.
+priv const SUNG: str = r#", and give them to that track's one part, over the whole section: "lyrics": "[{name}]\nStay a-while +" beside "notes". One note for each syllable: words are split with hyphens, + holds a vowel over another note, and every sung line is a line of its own. No chords, "repeat" or overlaps in it, pitches from C3 to C5, notes at least 0.25 beats long. Mix short and long notes, stress what is stressed, and breathe between the lines.
+- While {track} sings, the other tracks leave it room: no other melody in its range, except between its lines.
 "#
+
+/// The words alone, to compare them however they are split and held.
+priv fn plain_words(text: str) -> str { std.text.lower(std.text.join([w.clone() for w in syllables(text) if w != "+"], "")).replace("\u{2019}", "'").replace(",", "").replace(".", "") }
 
 /// Reads the answer to a step and holds it to what the step may do. With `last` it takes what is good of an answer that
 /// lacks something, since it is not asked for again.
@@ -296,6 +311,12 @@ pub fn read_step(s: Session, w: SongWork, k: u64, answer: str, last: bool = fals
                 out.parts.push(q)
             }
             if out.parts.is_empty() { fail BadPlan { why: "There is no part for \"${x.name}\"." } }
+            if o.sings(ix) && !last {
+                let sung = ""
+                for q in out.parts { if same_name(q.track, o.vocal) { sung.push("${q.lyrics}\n") } }
+                if syllables(sung).is_empty() { fail BadPlan { why: "${o.vocal} sings in \"${x.name}\": give its part \"lyrics\", with a note for each syllable." } }
+                if x.lyrics != "" && plain_words(sung) != plain_words(x.lyrics) { fail BadPlan { why: "The words of \"${x.name}\" are agreed on. Sing exactly these: ${x.lyrics}" } }
+            }
             for t in x.plays {
                 let there = false
                 for q in out.parts { there = there || same_name(q.track, t) }

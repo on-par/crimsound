@@ -94,7 +94,7 @@ To look again, start the program against a server of your own in place of its mo
 One answer cannot hold a song. So a request for one gets an outline first, and then a request for each section.
 
 1. `asks_whole_song` reads the person's words: "write a whole song about rain", "make me a slow ballad", "outline a waltz". Only what is certain counts. While a song has an outline, **Outline** beside the bar shows its page.
-2. The provider is asked with `outline_rules` for an `Outline`: title, key, tempo, time signature, up to 16 tracks with their sounds and what they are for, and the sections, each with its bars, energy from 1 to 5, purpose, tracks and chords. Nothing is written yet. On the page, sections get longer or shorter, louder or quieter, or go; words change the rest ("make the bridge shorter and call it Break").
+2. The provider is asked with `outline_rules` for an `Outline`: title, key, tempo, time signature, up to 16 tracks with their sounds and what they are for, and the sections, each with its bars, energy from 1 to 5, purpose, tracks, chords and, if it is sung, its [words](#vocals). Nothing is written yet. On the page, sections get longer or shorter, louder or quieter, or go; words change the rest ("make the bridge shorter and call it Break").
 3. **Compose It**, or "compose it", begins. The song stands behind all music there is. The first step needs no provider: `tracks_plan` makes the tracks and sets the tempo, the signature, the key, the chord track and the sections on the timeline from the outline.
 4. Then `SongRun` asks for one section at a time, for the transitions, and for a rough mix. `step_request` has the outline, what the step is to write, and the project with what was written so far, so that a second verse can take up the first. `read_step` refuses a plan that writes outside the section's bars or on other tracks, and takes no tempo, chords or instruments from it, since the outline has settled them.
 5. It is done, or it rests: when somebody stops it, when it has used the minutes or requests of **Settings > Compose** (`compose_song_minutes`, 30, and `compose_song_requests`, 40), or when two steps in a row fail. **Go On** writes the rest.
@@ -300,22 +300,18 @@ A built-in program that writes a plan is given its text and nothing else: as few
 
 - 96 parts a plan, 512 bars a part, 4 minutes for an answer, 8 step by step.
 
-## Songwriting on Mac
+## Vocals
 
-Press **Song** in the Compose bar. With no MIDI clip selected, ask for an original verse and chorus, or press **Edit…** to start by hand. The new vocal melody gets its own MIDI track at the current bar or loop start. Select that clip to revise it. Try “keep the verse and rhythm, give the chorus a higher ending”.
+The words of a song and their melody are the clips of one MIDI track that have lyrics, a clip for each section that is sung. Where there is no such clip, nobody sings. There are three ways to them:
 
-Song uses the configured Compose provider and the checked JSON plan path, even when step-by-step tools are enabled. Sending a Song request includes the selected melody and its complete lyric text alongside normal project and conversation context. Recent answers can travel with subsequent requests. Use **New** to clear conversation context before switching providers. Typing in the lyric editor alone requires no provider. Local rendering is separate.
+- **In the outline of a whole song.** Press **Vocals** at the top of its page, or ask for a song with singing. Each section then says **Sung** or not: click to change it. The outline has the words of the sung sections, to read and to change in words ("a sadder second verse") before anything is written. `read_step` holds the melody of a section to the words that were agreed on.
+- **By request.** Turn on **Vocals** in the bar, or just ask: "write lyrics about leaving home", "sing about the sea" (`asks_vocals`). The answer has one part for each section (`VOCAL_RULES`), and `vocal_plan` holds each to the whole of its section, on the vocal's one track. Sections that are not spoken of keep what they have.
+- **By hand.** **Lyrics…** opens all that is sung in the [lyrics editor](vocal-generation.md#sing-from-the-lyrics-editor).
 
-A Song answer supplies one original vocal part, with one note per syllable, C3–C5 and at least a quarter beat per note. The app chooses the destination, checks for other clips in the way and refuses a stale answer if the project changed. Ask for a complete revised part. The provider can change timing, so check the result and use Undo if needed. AI revisions require a bar-aligned clip on a uniquely named track. Use a single unlooped melody without takes, controllers, hidden or overlapping notes. The editor accepts up to 1024 syllables and 32 KB of text.
+Without sections the voice begins at the loop, or else with the song. It never begins at the playhead, which is at the end after one has listened (`vocal_bar`).
 
-The editor keeps the words on the MIDI clip in project format 12. The notes in time order supply pitch, onset and duration. Each Apply or accepted plan makes one undo step when it changes the project. Projects without lyrics still use the earlier format they need. See [Local vocals](vocal-generation.md#sing-from-the-lyrics-editor) for editing and rendering.
+If the local singer is installed it sings what was written at once. Otherwise **Sing** installs it.
 
-### Lyrics from a description
+A request for vocals sends the words and notes of the vocal and the names and bars of the sections, beside what every request sends. It is answered with one plan, also when step-by-step tools are on. The app refuses the answer if the project changed meanwhile. Each syllable has one note, from C3 to C5 and at least a quarter beat long. Typing in the editor needs no provider.
 
-Press **Lyrics** instead of **Song** and describe the song: “a slow country song about leaving home, with a hopeful chorus”. The provider writes a title and words with sections, split into syllables, and no music (`packages/compose/lyrics.blood`). They open in the lyrics editor, with a melody to start from (`packages/compose/melody.blood`): a phrase for each line, in the key of the song's notes or else C major, with held notes and rests. The same line of a chorus gets the same melody each time. Words typed or pasted into the editor by hand still get plain notes in a row.
-
-- **Apply** puts them on a new vocal track, as one step of undo. If the selected clip has lyrics already, they take the place of its words, and lines that stay keep their notes. A selected clip without lyrics is never written over. Then **Song** can write the melody: “write a melody for these words”.
-- Until then they are a draft, which changes nothing in the project. After **Cancel**, **Draft…** in the bar opens it again as it was written. The next lyrics replace it, **New** throws it away, and it is not saved with the project.
-- “Make the second verse sadder” changes the draft or the selected clip's lyrics. A lyrics request sends those words, the track names and tempo, and the recent conversation, but no notes.
-
-It needs a provider, and works at the Mac's bar only, not from paired devices.
+The words are kept on the MIDI clips since project format 12, and in the outline since format 35. The notes in time order go with the syllables. A sung clip that is cut takes its own words along.

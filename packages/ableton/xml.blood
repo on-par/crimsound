@@ -1,0 +1,172 @@
+/// A walk through XML, once, from front to back, without a tree in memory: a Live Set may have a hundred megabytes of it.
+///
+/// `next` goes to the next child of the element one is in, and says no at its end, which it leaves behind. Whoever is given a
+/// child has to finish with it, by walking its children to the end or with `skip`:
+///
+///     while x.next() { if x.is("Name") { name = x.value() } else { x.skip() } }
+namespace daw
+
+pub struct Xml {
+    data: Vec<u8>
+    at: u64 = 0
+    /// The tag come to last: where its name begins and ends, and its attributes end.
+    name_from: u64 = 0
+    name_to: u64 = 0
+    tag_to: u64 = 0
+    /// That tag ends by itself, as `<a/>` does.
+    alone: bool = false
+    /// The text ended too soon. From then on there is nothing more.
+    broken: bool = false
+}
+
+priv const LESS: u8 = 60
+priv const MORE: u8 = 62
+priv const SLASH: u8 = 47
+priv const QUOTE: u8 = 34
+priv const TICK: u8 = 39
+
+pub fn Xml.next(mut x: Xml) -> bool {
+    if x.alone { x.alone = false; return false }
+    let end = x.data.len()
+    loop {
+        while x.at < end && x.data[x.at] != LESS { x.at += 1 }
+        if x.at + 1 >= end { x.at = end; x.broken = true; return false }
+        let kind = x.data[x.at + 1]
+        if kind == SLASH { x.pass(">"); return false }
+        // Declarations, comments and what is in CDATA tell nothing here.
+        if kind == 63 { x.pass("?>"); continue }
+        if kind == 33 {
+            if x.has("<!--") { x.pass("-->") } else if x.has("<![CDATA[") { x.pass("]]>") } else { x.pass(">") }
+            continue
+        }
+        break
+    }
+    x.at += 1
+    x.name_from = x.at
+    while x.at < end && x.data[x.at] > 32 && x.data[x.at] != SLASH && x.data[x.at] != MORE { x.at += 1 }
+    x.name_to = x.at
+    // A > may stand in an attribute.
+    let quote: u8 = 0
+    while x.at < end {
+        let b = x.data[x.at]
+        if quote != 0 { if b == quote { quote = 0 } } else if b == QUOTE || b == TICK { quote = b } else if b == MORE { break }
+        x.at += 1
+    }
+    if x.at >= end { x.broken = true; return false }
+    x.alone = x.data[x.at - 1] == SLASH
+    x.tag_to = x.at
+    x.at += 1
+    true
+}
+
+/// Leaves the element come to last, with all that is in it.
+pub fn Xml.skip(mut x: Xml) {
+    let depth: u64 = 1
+    while depth > 0 && !x.broken { if x.next() { depth += 1 } else { depth -= 1 } }
+}
+
+priv fn Xml.has(x: Xml, text: str) -> bool {
+    if x.at + text.len() > x.data.len() { return false }
+    for i in 0..text.len() { if x.data[x.at + i] != text.byte(i) { return false } }
+    true
+}
+
+/// Goes to behind the next `text`.
+priv fn Xml.pass(mut x: Xml, text: str) {
+    while x.at < x.data.len() { if x.has(text) { x.at += text.len(); return }; x.at += 1 }
+    x.broken = true
+}
+
+/// Whether the element come to last has this name.
+pub fn Xml.is(x: Xml, name: str) -> bool {
+    if x.name_to - x.name_from != name.len() { return false }
+    for i in 0..name.len() { if x.data[x.name_from + i] != name.byte(i) { return false } }
+    true
+}
+
+pub fn Xml.name(x: Xml) -> str { std.text.from_utf8_slice(x.data.view_of()[x.name_from..x.name_to]) ?? "" }
+
+/// An attribute of the element come to last, or nothing if it has none of this name.
+pub fn Xml.attr(x: Xml, name: str) -> str {
+    let i = x.name_to
+    while i < x.tag_to {
+        while i < x.tag_to && (x.data[i] <= 32 || x.data[i] == SLASH) { i += 1 }
+        let from = i
+        while i < x.tag_to && x.data[i] != 61 { i += 1 }
+        let to = i
+        while i < x.tag_to && x.data[i] != QUOTE && x.data[i] != TICK { i += 1 }
+        if i >= x.tag_to { return "" }
+        let quote = x.data[i]
+        i += 1
+        let start = i
+        while i < x.tag_to && x.data[i] != quote { i += 1 }
+        let same = to - from == name.len()
+        if same { for k in 0..name.len() { same = same && x.data[from + k] == name.byte(k) } }
+        if same { return unescaped(x.data.view_of()[start..i]) }
+        i += 1
+    }
+    ""
+}
+
+/// What the element says, which in a Live Set is its attribute `Value`. Leaves it.
+pub fn Xml.value(mut x: Xml) -> str {
+    let out = x.attr("Value")
+    x.skip()
+    out
+}
+
+pub fn Xml.flag(mut x: Xml) -> bool { x.value() == "true" }
+
+pub fn Xml.number(mut x: Xml, otherwise: f64) -> f64 { number_in(x.value(), otherwise) }
+
+/// A number, or `otherwise` for what is none or has no end.
+pub fn number_in(text: str, otherwise: f64) -> f64 {
+    let n = try { std.num.parse_f64(text)? } catch { _ => return otherwise }
+    if std.f64.is_finite(n) { n } else { otherwise }
+}
+
+/// Text with what stands for signs, such as `&amp;`, turned into them.
+priv fn unescaped(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 38 { out.push_byte(bytes[i]); i += 1; continue }
+        let end = i + 1
+        while end < bytes.len() && end - i < 12 && bytes[end] != 59 { end += 1 }
+        if end >= bytes.len() || bytes[end] != 59 { out.push_byte(bytes[i]); i += 1; continue }
+        let word = std.text.from_utf8_slice(bytes[i + 1..end]) ?? ""
+        match word {
+            "amp" => out.push_str("&")
+            "lt" => out.push_str("<")
+            "gt" => out.push_str(">")
+            "quot" => out.push_str("\"")
+            "apos" => out.push_str("'")
+            _ => push_code(mut out, code_in(word))
+        }
+        i = end + 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The number of a sign, as in `#38` or `#x26`, or 0.
+priv fn code_in(word: str) -> u32 {
+    if word.len() < 2 || word.byte(0) != 35 { return 0 }
+    let hex = word.byte(1) == 120 || word.byte(1) == 88
+    let code: u32 = 0
+    for i in (if hex { 2u64 } else { 1u64 })..word.len() {
+        let b = word.byte(i).to_u32()
+        let digit: u32 = if b >= 48 && b <= 57 { b - 48 } else if hex && b >= 97 && b <= 102 { b - 87 } else if hex && b >= 65 && b <= 70 { b - 55 } else { return 0 }
+        code = code * (if hex { 16u32 } else { 10u32 }) + digit
+        if code > 0x10ffff { return 0 }
+    }
+    if code >= 0xd800 && code < 0xe000 { 0 } else { code }
+}
+
+priv fn push_code(mut out: std.bytes.Bytes, c: u32) {
+    if c == 0 { return }
+    if c < 0x80 { out.push_byte(c.to_u8()); return }
+    if c < 0x800 { out.push_byte((0xc0 + c / 64).to_u8()); out.push_byte((0x80 + c % 64).to_u8()); return }
+    if c < 0x10000 { out.push_byte((0xe0 + c / 4096).to_u8()) } else { out.push_byte((0xf0 + c / 262144).to_u8()); out.push_byte((0x80 + c / 4096 % 64).to_u8()) }
+    out.push_byte((0x80 + c / 64 % 64).to_u8())
+    out.push_byte((0x80 + c % 64).to_u8())
+}

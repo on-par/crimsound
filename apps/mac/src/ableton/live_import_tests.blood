@@ -1,0 +1,66 @@
+namespace daw
+
+priv extern service LiveBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// A mono WAV file of silence, 16 bits.
+priv fn silent_wav(rate: u64, frames: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(44 + frames * 2)
+    out.push_str("RIFF")
+    put(mut out, 36 + frames * 2, 4)
+    out.push_str("WAVEfmt ")
+    for (x, n) in [(16u64, 4u64), (1, 2), (1, 2), (rate, 4), (rate * 2, 4), (2, 2), (16, 2)] { put(mut out, x, n) }
+    out.push_str("data")
+    put(mut out, frames * 2, 4)
+    for _i in 0..frames { put(mut out, 0, 2) }
+    out
+}
+
+/// Recorded at 100 and lying on beats 4 to 8.
+priv fn live_clip(file: str) -> str { "<AudioClip Time=\"4\"><CurrentStart Value=\"4\" /><CurrentEnd Value=\"8\" /><Loop><LoopStart Value=\"0\" /><LoopEnd Value=\"4\" /><StartRelative Value=\"0\" /><LoopOn Value=\"false\" /></Loop><Name Value=\"\" /><SampleRef><FileRef><RelativePath Value=\"Samples/$file\" /><Path Value=\"/gone/x Project/Samples/$file\" /></FileRef><DefaultDuration Value=\"132300\" /><DefaultSampleRate Value=\"44100\" /></SampleRef><IsWarped Value=\"true\" /><WarpMarkers><WarpMarker SecTime=\"0\" BeatTime=\"0\" /><WarpMarker SecTime=\"2.4\" BeatTime=\"4\" /></WarpMarkers></AudioClip>" }
+
+priv fn live_track(id: u64, clip: str) -> str { "<AudioTrack Id=\"$id\"><Name><EffectiveName Value=\"T$id\" /><UserName Value=\"T$id\" /></Name><DeviceChain><MainSequencer><Sample><ArrangerAutomation><Events>$clip</Events></ArrangerAutomation></Sample></MainSequencer></DeviceChain></AudioTrack>" }
+
+test "a set becomes a project of its own, with its audio wherever that is in the Live project" {
+    provide { std.sys.Host, Audio, LiveBench } {
+        assert LiveBench.prepare(engine_sizes()) == 0
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let live = "${tmp.path()}/x Project"
+        std.sys.Fs.make_dir_all("$live/Ableton Project Info")?
+        std.sys.Fs.make_dir_all("$live/Samples/Moved")?
+        std.sys.Fs.make_dir_all("$live/Backup")?
+        std.sys.Fs.write_atomic("$live/Samples/here.wav", silent_wav(44100, 132300).view_of())?
+        std.sys.Fs.write_atomic("$live/Samples/Moved/Moved.WAV", silent_wav(44100, 132300).view_of())?
+        let text = "<Ableton Creator=\"Ableton Live 12.0\"><LiveSet><Tracks>${live_track(1, live_clip("here.wav"))}${live_track(2, live_clip("moved.wav"))}${live_track(3, live_clip("lost.wav"))}</Tracks><MainTrack><DeviceChain><Mixer><Tempo><Manual Value=\"125\" /></Tempo></Mixer></DeviceChain></MainTrack></LiveSet></Ableton>"
+        let path = "$live/Backup/Tune.als"
+        std.sys.Fs.write(path, std.compress.gzip.compress(std.bytes.of_str(text)))?
+        std.sys.Fs.write_atomic("$live/bad.als", std.bytes.of_str("no set"))?
+        let s = State.new()
+        s.support = "${tmp.path()}/support"
+        s.session.bpm = 99.0
+        forget_history(mut s)
+        // It is an experiment, and off.
+        assert !(Settings {}).ableton && !s.applies(.ImportLive)
+        update(mut s, .Project(.OpenProject { dir: path.clone() }))
+        assert s.session.bpm == 99.0 && s.ask is .Some(.Notice { .. })
+        update(mut s, .Project(.Answer { reply: .Yes }))
+        update(mut s, .Settings(.ToggleAbleton))
+        assert s.applies(.ImportLive)
+        // One that cannot be read leaves all as it is.
+        update(mut s, .Project(.OpenProject { dir: "$live/bad.als" }))
+        assert s.session.bpm == 99.0 && s.ask is .Some(.Notice { .. })
+        update(mut s, .Project(.Answer { reply: .Yes }))
+        update(mut s, .Project(.OpenProject { dir: path.clone() }))
+        assert s.session.bpm == 125.0 && s.session.rate == 44100 && s.session.tracks.len() == 3 && s.session.tracks[2].name == "T3"
+        assert s.session.clips.len() == 3 && s.project.untitled && s.edited()
+        for c in s.session.clips { assert c.start == s.session.frames_of(4 * PPQ) && c.warp == 100.0 && c.stretch == 800_000 && s.session.frames_of(8 * PPQ) - c.end() <= 1 }
+        // Copies at the song's tempo are made of the recordings that are there.
+        for file in ["here.wav", "moved.wav"] { assert std.sys.Fs.exists(s.audio_path(file))? }
+        assert !std.sys.Fs.exists(s.audio_path("lost.wav"))?
+        if s.ask is .Some(.Notice { text, .. }) { assert text.contains("1 of 3 audio files") && text.contains("lost.wav") } else { assert false }
+        assert s.storable() && std.sys.Fs.exists(path)? && std.sys.Fs.exists("$live/Samples/here.wav")?
+        Audio.app_unlock(s.scratch.lock)
+    }
+}

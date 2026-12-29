@@ -95,13 +95,25 @@ When nothing was opened, a **start page** offers a new project, a project to ope
 
 **A project runs at 44.1, 48, 88.2 or 96 kHz.** It says its rate in the top bar, under the time signature. A click there chooses another one as long as the project has no audio; from the first file or take on it stays. What new projects get is chosen in the settings under **Audio**: 48 kHz unless you change it, which is also what every project from before there was a choice has. Recording, the instruments and effects, plugins, freezing and bouncing run at the project's rate, files that are imported are converted to it, and an export has it unless you choose another. The same settings sound as high and last as long at every rate. They do not sound the same to the last bit, and higher rates take more work and more disk. A singer of [local vocals](docs/vocal-generation.md) is rendered at 48 kHz and converted. The iPhone app plays, records and exports a project at its rate, and makes new ones at 48 kHz.
 
-**File** has New, New from [Template](#templates), Open, Open Recent, Open the Demo Song, Save, Save As, Save Project as Template and Revert to Saved. New projects go to `~/Music/CrimSound/`, or to `projects/` when run from the repository.
+**File** has New, New from [Template](#templates), Open, Open Recent, Open the Demo Song, Save, Save As, Save Project as Template, Revert to Saved and [Import Ableton Live Set](#ableton-live-sets). New projects go to `~/Music/CrimSound/`, or to `projects/` when run from the repository.
 
 - Saving replaces `project.json` in one step and keeps the one before as `project.json.bak`. If the file there is not the one you opened or saved last, CrimSound asks before it replaces it.
 - **Save As** makes a complete new project with copies of all its audio, and goes on there. A project it replaces goes to the Trash.
 - A project that is damaged or comes from a newer CrimSound is refused with the reason, and the open one stays.
 - The title and the bar beside the logo show the name and whether there are unsaved changes. New, Open and Quit ask about them.
 - 20 seconds after a change, unsaved work is written to a recovery file in `~/Library/Application Support/CrimSound/Sessions/`, never into the project. After a crash the next launch offers it.
+
+### Ableton Live sets
+
+This is an experiment and off at first: switch on **Settings > General > Experiments > Ableton Live import**. Then **File > Import Ableton Live Set...** makes a new project of an `.als` file, as does dropping one on the window. It reads sets of Live 8 to 12. The set stays as it is, and the project is not saved until you save it.
+
+- **What comes over:** the tempo with its changes and glides, time signatures, locators as markers, and the loop. Tracks with their names, colours, level, pan, mute, solo, groups and sends. MIDI clips with their notes and loops. Audio clips with their warp markers, loops, gain, transposition and fades.
+- **If the arrangement is empty,** the scenes of the Session View are laid out one after the other, each as a section. Otherwise the clips of the Session View stay behind.
+- **What does not:** effects, instruments, plugins and automation other than the tempo's. MIDI tracks get one of CrimSound's sounds, chosen by the track's name and its drum rack. A return track with a reverb or a delay gets that of the rack, and one with another effect is muted, as it would only add the dry sound.
+- **Audio** is copied into the project. It is looked for where the set says, then in the Live project's folder. Clips whose file is not found stay, but are silent: in Live, **File > Collect All and Save** puts all of it into the project's folder.
+- CrimSound has 64 tracks, 16 groups, which cannot be in one another, and 4 returns, and a tempo from 40 to 240 BPM. After the import a message says what was left out or changed.
+
+A set with a lot of audio takes a while, and the window waits for it.
 
 ## Shortcuts
 

@@ -68,12 +68,17 @@ pub enum ArrangeMsg {
     TempoLane { p: Pointer }
     GlideTempo { at: u64 }
     DropTempo { at: u64 }
+    /// The time signatures on the Main track: the pointer there, with where in the window it is, and what a bar's list offers.
+    SignatureLane { p: Pointer, at: ui.Rect }
+    SignatureFrom { bar: u64, to: Signature }
+    DropSignature { bar: u64 }
+    NextMainMode
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
 pub fn ArrangeMsg.aside(m: ArrangeMsg) -> bool {
     match m {
-        .CopyClips | .PickTool { .. } | .NextSnap | .Zoom { .. } | .ZoomFit | .Scroll { .. } | .Wheel { .. } | .LoopStrip { .. } | .HoverLoop { .. } | .PunchStrip { .. } | .HoverPunch { .. } | .Ruler { .. } | .FocusChord | .TypeChord { .. } | .ToggleMarkers | .BeginClipName | .ClipMenu { .. } | .ShowSilence { .. } | .SilenceLevel { .. } | .SilenceTime { .. } | .ToggleTempoLane => true
+        .CopyClips | .PickTool { .. } | .NextSnap | .Zoom { .. } | .ZoomFit | .Scroll { .. } | .Wheel { .. } | .LoopStrip { .. } | .HoverLoop { .. } | .PunchStrip { .. } | .HoverPunch { .. } | .Ruler { .. } | .FocusChord | .TypeChord { .. } | .ToggleMarkers | .BeginClipName | .ClipMenu { .. } | .ShowSilence { .. } | .SilenceLevel { .. } | .SilenceTime { .. } | .ToggleTempoLane | .NextMainMode => true
         .Chords { p } => p.kind != .Up
         _ => false
     }
@@ -86,7 +91,7 @@ pub fn ArrangeMsg.gesture(m: ArrangeMsg, _s: State) -> Option<Gesture> {
         .ClipPitch { .. } => .Some(.ClipPitch)
         .NudgeClips { .. } => .Some(.Nudge)
         .ClipFade { out, .. } => .Some(.ClipFade { out })
-        .Lane { p, .. } | .TakeLane { p, .. } | .TempoLane { p } => if p.kind == .Up { .None } else { .Some(.Pointer) }
+        .Lane { p, .. } | .TakeLane { p, .. } | .TempoLane { p } | .SignatureLane { p, .. } => if p.kind == .Up { .None } else { .Some(.Pointer) }
         _ => .None
     }
 }
@@ -121,6 +126,8 @@ pub fn ArrangeMsg.step_name(m: ArrangeMsg, s: State) -> Option<str> {
         .Pack => "Pack Takes"
         .Chords { .. } | .EndChord { .. } => "Edit Chords"
         .SongKey { .. } => "Set Key"
+        .SignatureFrom { .. } => "Time Signature"
+        .DropSignature { .. } => "Remove Signature Change"
         .Lane { p, .. } => match p.kind {
             .Down => "Add Clip"
             .Move => if s.drag is .Clip { grip, .. } { match grip { .Body => "Move Clip", .Left | .Right => "Trim Clip", .Slip => "Slip Clip", .FadeIn | .FadeOut => "Clip Fade" } } else { return .None }
@@ -195,6 +202,10 @@ pub fn update_arrange(mut s: State, move m: ArrangeMsg) needs { Audio, std.sys.F
         .TempoLane { p } => tempo_pointer(mut s, p)
         .GlideTempo { at } => glide_tempo(mut s, at)
         .DropTempo { at } => drop_tempo(mut s, at)
+        .SignatureLane { p, at } => signature_pointer(mut s, p, at)
+        .SignatureFrom { bar, to } => put_signature(mut s, bar, to)
+        .DropSignature { bar } => drop_signature(mut s, bar)
+        .NextMainMode => next_main_mode(mut s)
         .Ruler { p } => {
             if p.kind == .Down { s.drag = .Playhead }
             if p.kind != .Up && s.drag is .Playhead { seek(mut s, s.frame_at(p.x)) }

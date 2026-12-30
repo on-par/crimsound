@@ -223,6 +223,12 @@ typedef struct {
 int32_t daw_audio_set_tempos(const DawTempo *tempos, size_t count, const DawSignature *signatures, size_t signature_count);
 void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
+// Once, when playback comes to frame `at`, it goes on at `to` without a gap, or stops there. It comes before a loop that
+// ends at the same place, and waits as long as that takes: until it is replaced or taken back with DAW_LEAP_NONE. A take
+// does not leap.
+enum { DAW_LEAP_NONE, DAW_LEAP_GO, DAW_LEAP_STOP };
+void daw_audio_set_leap(uint32_t what, uint64_t at, uint64_t to);
+uint32_t daw_audio_leap_waits(void); // whether the last one has yet to be taken
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
 void daw_audio_set_count_in(uint32_t on);
 void daw_audio_set_bus(uint32_t bus, float gain, float pan, uint32_t mute, uint32_t solo);

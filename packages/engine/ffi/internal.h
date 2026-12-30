@@ -365,6 +365,7 @@ uint64_t engine_position(void);
 bool engine_rolling(void);   // the playhead moves, or is about to
 // Where the playhead is or will jump to next, and the loop it is in, or 0 and 0. Any thread.
 void engine_ahead(uint64_t *pos, uint64_t *from, uint64_t *to);
+bool engine_leap(uint64_t *at, uint64_t *to); // the leap that waits. False if none does. Any thread
 // The transport as somebody else's clock has it, for the next block. Any thread, but only one at a time.
 typedef enum {
     CUE_REST, // stands still at `beat`, unless a take holds

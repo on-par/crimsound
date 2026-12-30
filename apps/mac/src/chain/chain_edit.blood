@@ -1,0 +1,131 @@
+/// Adding, removing and moving the effects of a strip's chain. What that does to a strip is in packages/session/chain.blood, and
+/// what it does to a running plugin in `plugins/inserts`.
+namespace daw
+
+/// A device being dragged, and the place in a chain it would go to: the strip, and in front of which of its devices.
+@derive(Copy, Eq)
+pub struct Carry { bus: u64, device: u32, to: Option<(u64, u64)> = .None }
+
+/// How far the chain of a strip is scrolled in the rack, in points. That of any other strip is at its beginning.
+@derive(Copy)
+pub struct ChainAt { bus: u64 = 0, left: f32 = 0.0 }
+
+pub fn State.carries(s: State, bus: u64, d: u32) -> bool { if s.carry is .Some(c) { c.bus == bus && c.device == d } else { false } }
+
+/// What a device of a strip is called.
+pub fn State.device_name_on(s: State, bus: u64, d: u32) -> str {
+    let .Some(slot) = device_slot(d) else { return effect_name(d) }
+    if s.strip(bus).insert_in(slot) is .Some(ix) { s.strip(bus).inserts[ix].name.clone() } else { "Plugin" }
+}
+
+/// Whether a strip could have one more of CrimSound's effects. Only what one voice sings or plays can be tuned.
+pub fn State.can_have(s: State, bus: u64, d: u32) -> bool { s.strip(bus).takes_device(d) && (d != TUNE_DEVICE || s.tunes(bus)) }
+
+/// Where a device is in the chain of its strip.
+pub fn State.place_of_device(s: State, bus: u64, d: u32) -> Option<u64> {
+    let all = s.strip(bus).devices()
+    for i in 0..all.len() { if all[i] == d { return .Some(i) } }
+    .None
+}
+
+pub fn add_effect_to(mut s: State, bus: u64, d: u32, at: Option<u64>) needs { Audio } {
+    if d >= FX_DEVICES { return }
+    let name = s.strip(bus).name.clone()
+    if !s.strip(bus).takes_device(d) { s.message = "$name has ${effect_name(d)} already"; reveal_device(mut s, bus, d); return }
+    if !s.can_have(bus, d) { s.message = "Only audio tracks can be tuned"; return }
+    change_strip(mut s, bus) { mut t => t.add_effect(d, at) }
+    let fx = s.strip(bus).fx
+    set_fx(mut s, bus, fx)
+    s.message = "${effect_name(d)} added to $name"
+    reveal_device(mut s, bus, d)
+}
+
+pub fn drop_effect_of(mut s: State, bus: u64, d: u32) needs { Audio } {
+    s.carry = .None
+    finish_passes(mut s)
+    change_strip(mut s, bus) { mut t => t.drop_effect(d) }
+    s.point = .None
+    s.drag = .Nothing
+    renew_strip(mut s, bus)
+    s.message = "${effect_name(d)} removed from ${s.strip(bus).name}"
+}
+
+/// Tells the engine all that a change of CrimSound's own effects may touch.
+priv fn renew_strip(mut s: State, bus: u64) needs { Audio } {
+    let fx = s.strip(bus).fx
+    set_fx(mut s, bus, fx)
+    sync_autos(s, bus)
+    sync_keys(s)
+}
+
+/// Whether a dragged device could go to another strip.
+pub fn State.takes_from(s: State, bus: u64, d: u32, to_bus: u64) -> bool {
+    if bus == to_bus { return true }
+    if d >= FX_DEVICES { s.free_insert(to_bus).is_some() } else { s.can_have(to_bus, d) }
+}
+
+pub fn move_device(mut s: State, bus: u64, d: u32, to_bus: u64, at: u64) needs { Audio, std.sys.Stdio } {
+    s.carry = .None
+    let .Some(from) = s.place_of_device(bus, d) else { return }
+    let name = s.device_name_on(bus, d)
+    if bus == to_bus {
+        let to = std.num.min(if at > from { at - 1 } else { at }, s.strip(bus).devices().len() - 1)
+        if to == from { return }
+        change_strip(mut s, bus) { mut t => t.place_device(d, .Some(to)) }
+        sync_chain(s.strip(bus), bus)
+        s.message = "$name is now ${to + 1} of ${s.strip(bus).devices().len()} in the chain"
+        reveal_device(mut s, bus, d)
+        return
+    }
+    if device_slot(d) is .Some(slot) { move_insert(mut s, bus, slot, to_bus, at); return }
+    if !s.can_have(to_bus, d) {
+        s.message = if s.strip(to_bus).takes_device(d) { "Only audio tracks can be tuned" } else { "${s.strip(to_bus).name} has $name already" }
+        return
+    }
+    finish_passes(mut s)
+    let (from_fx, key) = (s.strip(bus).fx, s.strip(bus).key(d == GATE_DEVICE))
+    let lanes = [l.clone() for l in s.strip(bus).autos if l.target.kind == FX && l.target.device() == .Some(d)]
+    let room = MAX_AUTO_LANES - std.num.min(s.strip(to_bus).autos.len(), MAX_AUTO_LANES)
+    change_strip(mut s, to_bus) { mut t =>
+        t.place_device(d, .Some(at))
+        t.fx = t.fx.with_device(d, from_fx)
+        for i in 0..std.num.min(room, lanes.len()) { t.autos.push(lanes[i].clone()) }
+    }
+    // What it listens to comes along, unless the two would wait for each other.
+    if d == COMP_DEVICE || d == GATE_DEVICE {
+        if s.session.bus_of(key.source) is .Some(source) { if s.session.key_refused(to_bus, source).is_none() { put_key(mut s.session, to_bus, d == GATE_DEVICE, key) } }
+    }
+    change_strip(mut s, bus) { mut t => t.drop_effect(d) }
+    s.point = .None
+    s.drag = .Nothing
+    for b in [bus, to_bus] { renew_strip(mut s, b) }
+    let lost = lanes.len().saturating_sub(room)
+    s.message = "$name moved to ${s.strip(to_bus).name}${lost_text(lost)}"
+}
+
+/// What is said of automation lanes that had no place on another strip.
+pub fn lost_text(lost: u64) -> str { if lost == 0 { "" } else { ", without $lost automation ${if lost == 1 { "lane" } else { "lanes" }}: that strip is full" } }
+
+/// What a right click on a device offers.
+pub fn State.device_rows(s: State, bus: u64, d: u32) -> Vec<MenuRow> {
+    let rows: Vec<MenuRow> = []
+    let .Some(at) = s.place_of_device(bus, d) else { return rows }
+    let count = s.strip(bus).devices().len()
+    let here = if s.menu is .Some(m) { m.at } else { ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    if device_slot(d) is .Some(slot) {
+        let x = s.strip(bus).inserts[s.strip(bus).insert_in(slot) ?? 0]
+        rows.push(MenuRow { text: "Open Editor", picked: false, msg: .Plugins(.EditInsert { bus, slot }), off: x.status != 0 })
+        rows.push(MenuRow { text: if x.bypass { "Switch On" } else { "Bypass" }, picked: false, msg: .Chain(.SwitchDevice { bus, device: d }) })
+        rows.push(MenuRow { text: "Presets", picked: false, msg: .Plugins(.ShowPresets { bus, slot, at: here }), note: "›" })
+        rows.push(MenuRow { text: "Replace...", picked: false, msg: .Plugins(.PickPlugin { bus, slot }) })
+    } else {
+        rows.push(MenuRow { text: "Show in Rack", picked: false, msg: .Chain(.ShowDevice { bus, device: d }) })
+        rows.push(MenuRow { text: if s.strip(bus).fx.runs(d) { "Switch Off" } else { "Switch On" }, picked: false, msg: .Chain(.SwitchDevice { bus, device: d }) })
+    }
+    rows.push(MenuRow { text: "Move Earlier", picked: false, msg: .Chain(.MoveDevice { bus, device: d, to_bus: bus, at: at.saturating_sub(1) }), off: at == 0, rule: true })
+    rows.push(MenuRow { text: "Move Later", picked: false, msg: .Chain(.MoveDevice { bus, device: d, to_bus: bus, at: at + 2 }), off: at + 1 == count })
+    rows.push(MenuRow { text: "Add Effect Before...", picked: false, msg: .Chain(.PickDevice { bus, at: .Some(at) }), rule: true })
+    rows.push(MenuRow { text: "Add Effect After...", picked: false, msg: .Chain(.PickDevice { bus, at: .Some(at + 1) }) })
+    rows.push(MenuRow { text: "Remove", picked: false, msg: .Chain(.DropDevice { bus, device: d }), rule: true })
+    rows
+}

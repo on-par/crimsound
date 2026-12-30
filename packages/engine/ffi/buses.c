@@ -1,5 +1,6 @@
 // The mixer. Every track, aux return, group and the master is one Bus: rack (in Blood), plugin
-// inserts, sends, fader, meter.
+// inserts, sends, fader, meter. Rack and inserts are one chain of devices, in the order of Plan.chain: below, "rack -> inserts"
+// stands for all of it.
 //
 //   clips, input, instrument -> rack -> inserts -> wait -> gate -+-> pre-fader sends
 //                                                         +-> fader, pan -+-> post-fader sends
@@ -9,7 +10,7 @@
 //   master -> rack -> inserts -> fader -> limiter -> loudness -> output
 //
 // What a compressor or a gate listens to instead leaves a track or a group behind its inserts, before the wait there, and
-// meets its listener in the rack. A listener that would be too early waits before its rack.
+// meets its listener where that is in the chain. A listener that would be too early waits before its rack.
 //
 // The waits make up for what racks and plugins delay on the paths beside them (delays.c).
 #include "internal.h"
@@ -152,17 +153,22 @@ static const float *key_of(const Plan *plan, uint32_t bus, uint32_t which, float
     return out;
 }
 
-static void run_rack(const Plan *plan, uint32_t bus, const Clock *c, const Autos *autos, float *l, float *r, uint32_t n) {
+// What a stretch of the rack needs to know beside its effects.
+typedef struct {
+    const Autos *autos;
+    const float *comp, *gate; // what these two listen to, or NULL
+    float *space;
+    bool seen; // the EQ is looked at
+} RackRun;
+
+// Runs some of the rack's effects, on audio that is `now` late.
+static void run_devices(uint32_t bus, const RackRun *with, const PluginTime *now, const uint32_t *devices, uint32_t count, float *l, float *r, uint32_t n) {
     Bus *b = &buses[bus];
-    const uint32_t lag = plan->arrive[bus];
-    float comp_keys[2 * CHUNK], gate_keys[2 * CHUNK];
-    const float *comp = key_of(plan, bus, DAW_KEY_COMP, comp_keys, n), *gate_key = key_of(plan, bus, DAW_KEY_GATE, gate_keys, n);
-    const PluginTime then = time_behind(c, lag, autos), *now = &then;
     uint32_t params[MAX_PARAM_WORDS];
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(b->params[i]);
-    float *space = atomic_load_explicit(&b->space, memory_order_acquire);
-    const Autos *a = now->autos && now->autos->kinds & 1u << DAW_AUTO_FX ? now->autos : NULL;
-    const bool seen = !c->offline && scoped(bus);
+    const Autos *a = with->autos;
+    bool seen = false;
+    for (uint32_t i = 0; with->seen && i < count; i++) seen |= devices[i] == EQ_DEVICE;
     float heard[2 * CHUNK];
     for (uint32_t from = 0, to; from < n; from = to) {
         to = autos_step(a, now->pos, now->rolling, from, n);
@@ -172,32 +178,66 @@ static void run_rack(const Plan *plan, uint32_t bus, const Clock *c, const Autos
             float value = daw_auto_value(DAW_AUTO_FX, lane->param, lane_height(a, lane, now->rolling ? now->pos + to : now->pos, now->rolling));
             memcpy(&params[lane->param], &value, sizeof value);
         }
-        float reduction = daw_dsp_strip(b->state, params, engine_rate(), (float)now->tempo, space, space ? daw_dsp_space(engine_rate()) : 0, l + from, to - from, r + from, to - from, seen ? heard : NULL, seen ? 2 * (to - from) : 0,
-                                       comp ? comp + 2 * from : NULL, comp ? 2 * (to - from) : 0, gate_key ? gate_key + 2 * from : NULL, gate_key ? 2 * (to - from) : 0);
+        const float *comp = with->comp, *gate = with->gate;
+        float reduction = daw_dsp_strip(b->state, params, devices, count, engine_rate(), (float)now->tempo, with->space, with->space ? daw_dsp_space(engine_rate()) : 0, l + from, to - from, r + from, to - from, seen ? heard : NULL, seen ? 2 * (to - from) : 0,
+                                       comp ? comp + 2 * from : NULL, comp ? 2 * (to - from) : 0, gate ? gate + 2 * from : NULL, gate ? 2 * (to - from) : 0);
         if (seen) scope_add(heard, heard + (to - from), to - from);
         if (isnan(reduction)) atomic_fetch_add_explicit(&b->faults, 1, memory_order_relaxed);
         else raise_peak(&meters[bus].reduction, reduction);
-        float gate, ess, bands[4];
-        daw_dsp_dynamics(b->state, &gate, &ess, bands, 4);
-        for (int k = 0; k < 4; k++) raise_peak(&meters[bus].bands[k], bands[k]);
-        raise_peak(&meters[bus].gate, gate);
-        raise_peak(&meters[bus].ess, ess);
+        // Only what ran has a new value for these.
+        float took_gate, took_ess, bands[4];
+        daw_dsp_dynamics(b->state, &took_gate, &took_ess, bands, 4);
+        for (uint32_t i = 0; i < count; i++) {
+            if (devices[i] == GATE_DEVICE) raise_peak(&meters[bus].gate, took_gate);
+            if (devices[i] == ESS_DEVICE) raise_peak(&meters[bus].ess, took_ess);
+            for (int k = 0; devices[i] == MULTI_DEVICE && k < 4; k++) raise_peak(&meters[bus].bands[k], bands[k]);
+        }
+    }
+}
+
+// The devices of a bus in their order: effects of the rack, as many at once as follow each other, and plugins.
+static void run_rack(const Plan *plan, uint32_t bus, const Clock *c, const Autos *autos, float *l, float *r, uint32_t n) {
+    Bus *b = &buses[bus];
+    uint32_t lag = plan->arrive[bus];
+    float comp_keys[2 * CHUNK], gate_keys[2 * CHUNK];
+    const RackRun with = {
+        .autos = autos && autos->kinds & 1u << DAW_AUTO_FX ? autos : NULL,
+        .comp = key_of(plan, bus, DAW_KEY_COMP, comp_keys, n), .gate = key_of(plan, bus, DAW_KEY_GATE, gate_keys, n),
+        .space = atomic_load_explicit(&b->space, memory_order_acquire), .seen = !c->offline && scoped(bus),
+    };
+    const uint8_t *chain = plan->chain[bus];
+    for (uint32_t at = 0; at < DAW_CHAIN && chain[at];) {
+        const uint32_t slot = chain[at] - 1u - DAW_RACK_DEVICES;
+        if (chain[at] > DAW_RACK_DEVICES) {
+            plugins_run(bus, slot, c, lag, autos, l, r, n);
+            lag += plan->slots[bus][slot];
+            at++;
+            continue;
+        }
+        uint32_t devices[DAW_RACK_DEVICES], count = 0, delayed = 0;
+        for (; at < DAW_CHAIN && chain[at] && chain[at] <= DAW_RACK_DEVICES && count < DAW_RACK_DEVICES; at++) {
+            devices[count++] = chain[at] - 1u;
+            if (chain[at] - 1u == TUNE_DEVICE) delayed = plan->racks[bus];
+        }
+        const PluginTime now = time_behind(c, lag, autos);
+        run_devices(bus, &with, &now, devices, count, l, r, n);
+        lag += delayed;
     }
     float pitch, note;
     daw_dsp_pitch(b->state, &pitch, &note);
     atomic_store_explicit(&meters[bus].pitch, pitch, memory_order_relaxed);
     atomic_store_explicit(&meters[bus].note, note, memory_order_relaxed);
-    plugins_run(bus, c, lag + plan->racks[bus], autos, l, r, n);
 }
 
 // Blood keeps something per thread, which is allocated on its first use there. The device's thread does
 // that here, on its first callback, which is silent, instead of in the middle of a block.
 void buses_greet(void) {
     pool_here(); // kept per thread, too
+    static const uint32_t usual[DAW_RACK_DEVICES] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     float l[1] = {0}, r[1] = {0};
     uint32_t params[MAX_PARAM_WORDS];
     for (uint32_t i = 0; i < param_words; i++) params[i] = GET(buses[DAW_BUS_MASTER].params[i]);
-    if (nobodys) daw_dsp_strip(nobodys, params, engine_rate(), 120, NULL, 0, l, 1, r, 1, NULL, 0, NULL, 0, NULL, 0);
+    if (nobodys) daw_dsp_strip(nobodys, params, usual, DAW_RACK_DEVICES, engine_rate(), 120, NULL, 0, l, 1, r, 1, NULL, 0, NULL, 0, NULL, 0);
 }
 
 static void run_fader(Bus *b, uint32_t least, float gain, float pan, float *l, float *r, uint32_t n) {

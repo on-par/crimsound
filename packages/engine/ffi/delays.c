@@ -13,6 +13,7 @@ Line send_lines[DAW_MAX_TRACKS], pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_M
 static const Plan no_delay; // before the first plan, when nothing is rendered
 static _Atomic(const Plan *) live = &no_delay;
 static struct { uint32_t from, pre; } wishes[DAW_BUSES][DAW_KEYS]; // main thread
+static uint8_t chains[DAW_BUSES][DAW_CHAIN]; // main thread, as in Plan
 static Plan *retired;
 
 const Plan *plan_now(void) { return atomic_load_explicit(&live, memory_order_acquire); }
@@ -78,12 +79,26 @@ static uint32_t add_slots(Plan *p, uint32_t bus) {
     return sum;
 }
 
+static const uint8_t listeners[DAW_KEYS] = {[DAW_KEY_COMP] = COMP_DEVICE, [DAW_KEY_GATE] = GATE_DEVICE};
+
+// Once the racks and the slots are known: the order of a bus's devices, and what is late by when it listens.
+static void put_chain(Plan *p, uint32_t bus) {
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < DAW_CHAIN; i++) {
+        uint32_t d = chains[bus][i] ? chains[bus][i] - 1u : i;
+        p->chain[bus][i] = (uint8_t)(d + 1);
+        for (int k = 0; k < DAW_KEYS; k++)
+            if (d == listeners[k]) p->leads[bus][k] = sum;
+        sum += d >= DAW_RACK_DEVICES ? p->slots[bus][d - DAW_RACK_DEVICES] : d == TUNE_DEVICE ? p->racks[bus] : 0;
+    }
+}
+
 // How late the audio of a bus is if what it listens to is to be there in time. `own` is how late it is by itself.
 static uint32_t arrival(const Plan *p, uint32_t bus, uint32_t own) {
     uint32_t at = own;
     for (int k = 0; k < DAW_KEYS; k++) {
         uint32_t from = p->keys[bus][k].from, late = from ? p->leave[from - 1] : 0;
-        if (late > p->racks[bus]) at = most(at, late - p->racks[bus]);
+        if (late > p->leads[bus][k]) at = most(at, late - p->leads[bus][k]);
     }
     return at;
 }
@@ -142,6 +157,7 @@ void plan_update(void) {
     for (uint32_t b = 0; b < DAW_BUSES; b++) {
         // What an instrument delays comes before the rack.
         rest[b] = add_slots(&next, b) - next.slots[b][DAW_INSTRUMENT_SLOT];
+        put_chain(&next, b);
         for (int k = 0; k < DAW_KEYS; k++) next.keys[b][k] = (Key){wishes[b][k].from, wishes[b][k].from ? wishes[b][k].pre : 0, 0};
     }
     order(&next);
@@ -201,7 +217,7 @@ void plan_update(void) {
             Key *key = &next.keys[b][k];
             if (!key->from) continue;
             next.taps[key->from - 1] |= key->pre ? TAP_PRE : TAP_POST;
-            uint32_t there = next.arrive[b] + next.racks[b], ripe = next.leave[key->from - 1];
+            uint32_t there = next.arrive[b] + next.leads[b][k], ripe = next.leave[key->from - 1];
             key->wait = wait_in(&key_lines[b][k], there > ripe ? there - ripe : 0);
         }
     }
@@ -239,6 +255,23 @@ void daw_audio_set_key(uint32_t bus, uint32_t key, uint32_t source, uint32_t pre
     wishes[bus][key].pre = pre != 0;
     plan_update();
     if (from && plan_now()->keys[bus][key].from != from) daw_log("warn", "key.set", (int32_t)bus, "what it listens to waits for the bus itself: left out");
+}
+
+void daw_audio_set_chain(uint32_t bus, const uint32_t *devices, size_t count) {
+    if (bus >= DAW_BUSES) {
+        daw_log("warn", "chain.set", DAW_ERR_LIMIT, "no such bus");
+        return;
+    }
+    uint8_t want[DAW_CHAIN];
+    bool in[DAW_CHAIN] = {0};
+    uint32_t n = 0;
+    for (size_t i = 0; i < count; i++)
+        if (devices[i] < DAW_CHAIN && !in[devices[i]]) in[devices[i]] = true, want[n++] = (uint8_t)(devices[i] + 1);
+    for (uint32_t d = 0; d < DAW_CHAIN; d++)
+        if (!in[d]) want[n++] = (uint8_t)(d + 1);
+    if (memcmp(chains[bus], want, sizeof want) == 0) return;
+    memcpy(chains[bus], want, sizeof want);
+    plan_update();
 }
 
 void plan_poll(void) {
@@ -297,6 +330,7 @@ void delays_free(void) {
 #undef FREE_ALL
     lines_free(&direct_line, 1);
     memset(wishes, 0, sizeof wishes);
+    memset(chains, 0, sizeof chains);
     const Plan *last = atomic_exchange(&live, &no_delay);
     if (last != &no_delay) free((void *)last);
     while (retired) {

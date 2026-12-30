@@ -8,6 +8,8 @@ The mix is worked out by several threads, `packages/engine/ffi/pool.m`. The audi
 
 The audio of the one strip whose EQ is on the screen, before and after it, goes into a ring of atomic floats that the UI thread reads and analyses. Nothing waits for it: a picture that was overwritten while it was read is wrong for a frame.
 
+A strip's effects run in the order of `Plan.chain`, which a change replaces with the whole plan, so no block sees half of one. `run_rack` in `buses.c` gives CrimSound's own effects that follow each other to `daw_dsp_strip` in one call, and calls `plugins_run` for each plugin between them. The order goes into the plan's delays too: `Plan.leads` has how late the sound is when it comes to the compressor and the gate, or what they listen to would be early.
+
 A sound that is tried out in the browser is `packages/engine/ffi/preview.c`. Another thread reads the whole file and stretches it to the tempo, and the main thread hands it over through one atomic pointer. The audio thread only adds it to the master, from the next bar on while the transport rolls, and in no bounce. One that was replaced is freed two blocks later.
 
 What MIDI hardware is to hear, `midi_out_send` puts into a ring with the time it is to leave, worked out from the time the block is heard, the delay of the whole mix and how late the hardware is. A thread of its own, in `apps/mac/ffi/midi_output.m`, gives it to CoreMIDI, which waits until then. Only that thread knows which keys are down on which device, and ends them if the track goes elsewhere, the ring overflows or no block was rendered for half a second. What is rendered to a file sends nothing.

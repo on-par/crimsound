@@ -1,0 +1,67 @@
+/// The order of a strip's effects in the real engine: what is bounced with one order is compared with another.
+namespace companion
+
+priv extern service Order {
+    fn plugin(bus: u32, slot: u32, frames: u32, gain: f32) = "crimsound_test_plugin"
+}
+
+/// The first track alone, with a compressor that has a lot to do and an EQ.
+priv fn squeezed(b: Bench) -> daw.Session {
+    let s = only(b, [0])
+    s.tracks[0].fx.comp = daw.CompParams { on: true, threshold_db: -40.0, ratio: 8.0 }
+    s.tracks[0].fx.eq = daw.EqParams { on: true, low_db: 12.0 }
+    s
+}
+
+test "the order of a chain is the one that is heard" {
+    provide { std.sys.Host, Engine, Lab, Order } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        let s = squeezed(b)
+        let usual = mix(b, s)
+        // Written out it is the same to the last bit.
+        s.tracks[0].chain = [daw.EQ_DEVICE, daw.COMP_DEVICE]
+        assert !silent(usual) && apart(mix(b, s), usual) == 0.0
+        s.tracks[0].chain = [daw.COMP_DEVICE, daw.EQ_DEVICE]
+        assert apart(mix(b, s), usual) > 0.01
+        // A plugin that is twice as loud: behind the compressor that is all it does, before it that is squeezed.
+        s.tracks[0].inserts = [daw.Insert { slot: 0, id: "loud", name: "Loud" }]
+        s.tracks[0].chain = [daw.EQ_DEVICE, daw.COMP_DEVICE, daw.slot_device(0)]
+        Order.plugin(0, 0, 0, 2.0)
+        assert apart(mix(b, s), [x * 2.0 for x in usual]) <= HAIR * 2.0
+        s.tracks[0].chain = [daw.slot_device(0), daw.EQ_DEVICE, daw.COMP_DEVICE]
+        let before = mix(b, s)
+        assert apart(before, [x * 2.0 for x in usual]) > 0.01
+        s.tracks[0].chain = [daw.EQ_DEVICE, daw.slot_device(0), daw.COMP_DEVICE]
+        // The EQ does not care for the level.
+        assert apart(mix(b, s), before) < 0.0001
+        Order.plugin(0, 0, 0, 1.0)
+    }
+}
+
+test "a late plugin before or behind a compressor leaves it in time, also with what it listens to" {
+    provide { std.sys.Host, Engine, Lab, Order } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        let s = squeezed(b)
+        s.tracks[1].mute = false
+        s.tracks[1].db = -20.0
+        s.tracks[0].comp_key = daw.SideKey { source: s.tracks[1].uid }
+        s.tracks[0].inserts = [daw.Insert { slot: 0, id: "late", name: "Late" }, daw.Insert { slot: 1, id: "later", name: "Later" }]
+        let (first, second) = (daw.slot_device(0), daw.slot_device(1))
+        let chains: Vec<Vec<u32>> = [[first, second, daw.EQ_DEVICE, daw.COMP_DEVICE], [first, daw.COMP_DEVICE, second, daw.EQ_DEVICE], [daw.EQ_DEVICE, daw.COMP_DEVICE, second, first]]
+        for chain in chains {
+            s.tracks[0].chain = chain.clone()
+            let on_time = mix(b, s)
+            Order.plugin(0, 0, 700, 1.0)
+            Order.plugin(0, 1, 90, 1.0)
+            let late = mix(b, s)
+            for slot in 0..2u32 { Order.plugin(0, slot, 0, 1.0) }
+            assert !silent(on_time) && apart(late, on_time) <= HAIR
+        }
+    }
+}

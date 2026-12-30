@@ -213,6 +213,11 @@ void daw_audio_set_send(uint32_t bus, uint32_t aux, float gain, uint32_t pre);
 // master. Either way it is heard when the group is soloed. While it plays, a change of route crossfades.
 void daw_audio_set_route(uint32_t track, uint32_t group, uint32_t through);
 void daw_audio_set_fx(uint32_t bus, const void *params);
+// The order in which a bus's sound goes through its devices: the rack's effects, by their numbers in packages/dsp/chain.blood,
+// and DAW_RACK_DEVICES and its slot for a plugin. What is not named comes last. Until it is set, the rack comes before the plugins.
+#define DAW_RACK_DEVICES 12
+#define DAW_CHAIN (DAW_RACK_DEVICES + DAW_INSERTS)
+void daw_audio_set_chain(uint32_t bus, const uint32_t *devices, size_t count);
 // What a bus's compressor or gate listens to instead of its own sound: a track or a group, before or after its fader, or
 // DAW_NO_KEY. Sources are rendered first. One that waits for its own listener cannot be: it is logged and left out.
 #define DAW_KEY_COMP 0

@@ -16,9 +16,10 @@ priv fn part_of(s: Session, clips: Vec<MidiClip>, from: u64) -> MidiPart {
     p
 }
 
-/// Names a part after its track, and has it ask for a sound like the track's.
-priv fn dress(mut p: MidiPart, t: Track) {
-    p.name = t.name.clone()
+/// Names a part after its track, and has it ask for a sound like that of the track whose instrument it plays.
+priv fn dress(mut p: MidiPart, s: Session, track: u64) {
+    p.name = s.tracks[track].name.clone()
+    let t = s.tracks[s.sounds_on(track)]
     // What a plugin sounds like is not known.
     if t.insert_in(INSTRUMENT_SLOT).is_some() { return }
     p.program = program_for(t.synth)
@@ -78,7 +79,7 @@ pub fn midi_of_clips(s: Session, chosen: Vec<u64>) -> MidiSong {
         let clips = [s.midi_clips[i].clone() for i in chosen if s.midi_clips[i].track == t]
         if clips.is_empty() { continue }
         let p = part_of(s, clips, from)
-        dress(mut p, s.tracks[t])
+        dress(mut p, s, t)
         song.parts.push(p)
     }
     song.tempos = tempos_from(s, from, to)
@@ -87,20 +88,47 @@ pub fn midi_of_clips(s: Session, chosen: Vec<u64>) -> MidiSong {
     song
 }
 
-/// All that these tracks play, from the first bar: without their muted clips.
+/// All that these tracks play, from the first bar: without their muted clips. One that hears another plays the notes of that
+/// as well. One that plays another's instrument has a part of its own, with the sound of that one.
 pub fn midi_of_tracks(s: Session, chosen: Vec<u64>) -> MidiSong {
     let song = MidiSong {}
     for t in chosen {
-        let clips = [c.clone() for c in s.midi_clips if c.track == t && !c.mute]
-        if clips.is_empty() { continue }
-        let p = part_of(s, clips, 0)
-        dress(mut p, s.tracks[t])
+        let p = MidiPart {}
+        for i in s.parts_heard(t) {
+            let clips = [c.clone() for c in s.midi_clips if c.track == i && !c.mute]
+            if !clips.is_empty() { p.join(part_of(s, clips, 0)) }
+        }
+        if p.end == 0 { continue }
+        dress(mut p, s, t)
         song.parts.push(p)
     }
     song.tempos = tempos_from(s, 0, std.u64.MAX)
     song.meters = meters_from(s, 0, std.u64.MAX)
     apart(mut song)
     song
+}
+
+/// The track itself and all whose notes it hears, by way of others too. One that plays this track's instrument has a part of its own.
+priv fn Session.parts_heard(s: Session, track: u64) -> Vec<u64> {
+    let out: Vec<u64> = [track]
+    for i in s.feeds(track) { if s.played_track(i) != .Some(track) && !s.tracks[i].mute { out.push(i) } }
+    let at: u64 = 1
+    while at < out.len() {
+        for k in s.feeds(out[at]) { if !out.contains(k) && !s.tracks[k].mute { out.push(k) } }
+        at += 1
+    }
+    out
+}
+
+/// Adds the notes and controllers of another part.
+priv fn MidiPart.join(mut p: MidiPart, more: MidiPart) {
+    let first = p.end == 0
+    p.end = std.num.max(p.end, more.end)
+    for n in more.notes { p.notes.push(n) }
+    for e in more.controls { p.controls.push(e) }
+    if first { return }
+    p.notes.sort_by { a, b => a.start.cmp(b.start) }
+    sort_controls(mut p.controls)
 }
 
 /// Drawn notes are all on the first channel, where every track's sound would take the place of the one before. So each

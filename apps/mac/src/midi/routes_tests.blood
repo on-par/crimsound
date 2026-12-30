@@ -1,0 +1,86 @@
+/// Choosing which track hears which.
+namespace daw
+
+priv extern service RouteBench { fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare" }
+
+/// Three MIDI tracks: A, B and C.
+priv fn three() -> State needs { Audio, RouteBench, std.sys.Fs, std.sys.Stdio } {
+    let _ = RouteBench.prepare(engine_sizes())
+    let s = State.new()
+    s.session.tracks = [new_track(.Midi, i, s.session.auxes.len()) for i in 1..4u64]
+    let names: [str; 3] = ["A", "B", "C"]
+    for i in 0..3u64 { s.session.tracks[i].name = names[i].clone() }
+    number_tracks(mut s.session)
+    forget_history(mut s)
+    s
+}
+
+test "a track hears another, moves with it, and undo brings back the route that a deleted track took along" {
+    provide { std.sys.Host, Audio, RouteBench } {
+        let s = three()
+        let b = s.session.tracks[1].uid
+        update(mut s, .Midi(.Hear { track: 0, uid: b }))
+        assert s.session.heard_track(0) == .Some(1) && s.input_said(0) == "B" && instrument_of(s.session.tracks[1]) == SYNTH_INSTRUMENT
+        assert engine_midi_routes(s.session)[0] == (EngineMidiRoute { hears: 1, into: LIVE_TRACK, deaf: 1 })
+        select_track(mut s, 1)
+        update(mut s, .Tracks(.DeleteTrack))
+        assert s.session.tracks.len() == 2 && s.session.tracks[0].hears == 0 && s.input_said(0) == "All sources"
+        update(mut s, .Undo)
+        assert s.session.heard_track(0) == .Some(1)
+        update(mut s, .Midi(.Hear { track: 0, uid: 0 }))
+        assert s.input_said(0) == "No input" && s.session.tracks[0].hears == 0
+        update(mut s, .Midi(.MidiFrom { track: 0, from: "Keys" }))
+        assert s.input_said(0) == "Keys" && !s.session.tracks[0].no_input
+        update(mut s, .Undo)
+        update(mut s, .Undo)
+        assert s.input_said(0) == "B"
+    }
+}
+
+test "a track plays another's instrument until it gets one of its own, and circles are refused with a reason" {
+    provide { std.sys.Host, Audio, RouteBench } {
+        let s = three()
+        let uids = [t.uid for t in s.session.tracks]
+        update(mut s, .Midi(.PlayInto { track: 0, uid: uids[1] }))
+        update(mut s, .Midi(.PlayInto { track: 1, uid: uids[2] }))
+        assert instrument_of(s.session.tracks[0]) == TRACK_INSTRUMENT && s.out_said(0) == "B" && s.session.sounds_on(0) == 2
+        update(mut s, .Midi(.PlayInto { track: 2, uid: uids[0] }))
+        assert s.session.tracks[2].out.track == 0 && s.message.contains("circle")
+        update(mut s, .Midi(.Hear { track: 0, uid: uids[2] }))
+        assert s.session.tracks[0].hears == 0 && s.message.contains("circle")
+        let rows = s.menu_rows(.MidiOut { track: 2 })
+        assert [r.text.clone() for r in rows if r.off && r.text.contains("(")] == ["A (plays on this one)", "B (plays on this one)"]
+        assert [r.text.clone() for r in s.menu_rows(.MidiOut { track: 0 }) if r.picked] == ["B"]
+        assert [r.text.clone() for r in s.menu_rows(.MidiFrom { track: 0 }) if r.picked] == ["All sources"]
+        update(mut s, .Synth(.UseSynth { track: 0 }))
+        assert instrument_of(s.session.tracks[0]) == SYNTH_INSTRUMENT && s.session.feeds(1).is_empty()
+        update(mut s, .Midi(.PlayOn { track: 1, to: "Synth" }))
+        assert s.session.tracks[1].plays_hardware() && s.session.feeds(2).is_empty()
+    }
+}
+
+test "what others hear or play is not frozen or bounced away, with a reason" {
+    provide { std.sys.Host, Audio, RouteBench } {
+        let s = three()
+        for track in 0..3u64 { s.session.midi_clips.push(MidiClip { track, start: 0, len: 1920, notes: [Note { start: 0, len: 480, pitch: 60, velocity: 90 }] }) }
+        update(mut s, .Midi(.Hear { track: 0, uid: s.session.tracks[1].uid }))
+        update(mut s, .Freeze(.Toggle { track: 1 }))
+        assert s.session.tracks[1].frozen == "" && s.message == "A plays the notes of B, and would lose them"
+        update(mut s, .Midi(.PlayInto { track: 2, uid: s.session.tracks[1].uid }))
+        update(mut s, .Freeze(.Toggle { track: 2 }))
+        assert s.session.tracks[2].frozen == "" && s.message.contains("no sound of its own")
+        s.freeze.panel = .Some(BouncePlan { track: 0 })
+        start_bounce(mut s)
+        assert s.freeze.job.is_none() && s.message.contains("Freeze it instead")
+    }
+}
+
+test "notes of another track are not moved by the record offset" {
+    provide { std.sys.Host, Audio, RouteBench } {
+        let s = three()
+        s.record.offset_ms = 10.0
+        take_event(mut s, TakeEvent { frame: 1000, status: 0x90, a: 60, b: 90, source: SOURCE_TRACK + 1 })
+        take_event(mut s, TakeEvent { frame: 1000, status: 0x90, a: 62, b: 90, source: 0 })
+        assert [n.start.to_i64() - s.record_late() for n in s.record.take_notes] == [1000, 520]
+    }
+}

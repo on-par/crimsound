@@ -3,6 +3,7 @@
 ///
 /// The file is named after everything that sound is made from. If that changes all the same, as with the tempo, the name
 /// changes with it, and like one that is missing the file is made again. What a sidechain listened to is in it as it was.
+/// What other tracks play on its instrument belongs to what it is made from.
 namespace daw
 
 priv const HEAD: str = "frozen-"
@@ -21,11 +22,28 @@ priv fn without(text: str, unused: str) -> str { text.replace(unused, "") }
 
 /// The file for a track as it is.
 pub fn Session.frozen_name(s: Session, track: u64) -> str {
+    let text = s.sound_text(track)
+    for i in s.sounding_feeds(track) {
+        // Of these only the notes count, and which way they come.
+        let t = s.tracks[i]
+        let bare = Track { name: "", kind: .Midi, note_fx: t.note_fx, playing: t.playing.clone(), autos: [a.clone() for a in t.autos if a.target.kind == NOTE_FX], auto_mode: t.auto_mode }
+        let only = Session { tracks: [bare], auxes: [], master: Track { name: "" }, bpm: s.bpm, key: s.key, rate: s.rate }
+        for c in s.midi_clips { if c.track == i { let own = c.clone(); own.track = 0; only.midi_clips.push(own) } }
+        text.push(" <${t.uid}>${[s.tracks[k].uid for k in s.hearers(i)]} ${t.plays_track() || (t.insert_in(INSTRUMENT_SLOT).is_some() && !t.plays_hardware())} ${only.sound_text(0)}")
+    }
+    "$HEAD${mark_of(std.bytes.of_str(text))}.wav"
+}
+
+/// All that the sound of a track comes from, but for what other tracks play on it.
+priv fn Session.sound_text(s: Session, track: u64) -> str {
     let t = track_file(s.tracks[track])
     let said = TrackFile { name: "", db: 0.0, pan: 0.0, mute: false, solo: false, fx: t.fx, inserts: [InsertFile { slot: x.slot, id: x.id.clone(), name: "", bypass: x.bypass, state: x.state.clone() } for x in t.inserts], kind: t.kind.clone(), synth: t.synth, comp_key: t.comp_key, gate_key: t.gate_key, chain: t.chain.clone(), note_fx: t.note_fx, sampler: if t.synth.wave == OWN_SOUND { t.sampler.clone() } else { .None }, pads: if t.synth.wave == PADS { t.pads.clone() } else { .None } }
     said.autos = [AutoFile { kind: a.kind, slot: a.slot, param: a.param, name: "", hand: 0.0, points: a.points.clone() } for a in t.autos if a.kind != VOLUME && a.kind != PAN && a.kind != SEND && !a.points.is_empty() && t.auto_mode != "off"]
     if s.midi_clips.any(|c| c.track == track && !c.mute && c.is_marked()) { said.playing = PartPlaying { staves: 0, transpose: 0, ..t.playing.clone() } }
-    let text = "${without(without(std.json.encode(said), ",\"playing\":${std.json.encode(PartPlaying {})}"), ",\"chain\":[]")}${s.bpm}"
+    let bare = without(std.json.encode(said), ",\"hears\":0,\"no_input\":false")
+    bare = without(without(bare, ",\"track\":0"), ",\"playing\":${std.json.encode(PartPlaying {})}")
+    bare = without(bare, ",\"chain\":[]")
+    let text = "${bare}${s.bpm}"
     if t.note_fx.scale.on || said.autos.any(|a| a.kind == NOTE_FX) { if s.key is .Some(k) { text.push(" k${k.root}:${k.scale}") } }
     for m in s.tempos { text.push(" ${m.at}${if m.ramp { "~" } else { ":" }}${m.bpm}") }
     for c in s.clips {
@@ -48,14 +66,16 @@ pub fn Session.frozen_name(s: Session, track: u64) -> str {
         f.take = 0
         text.push(without(without(std.json.encode(f), ",\"marks\":0"), ",\"dynamics\":[]"))
     }
-    "$HEAD${mark_of(std.bytes.of_str(text))}.wav"
+    text
 }
 
-/// Where the last clip that sounds on a track ends, in frames, or 0.
+/// Where the last clip that sounds on a track ends, in frames, or 0. Those of tracks that it hears sound on it too.
 pub fn Session.track_end(s: Session, track: u64) -> u64 {
     let end: u64 = 0
+    let these = s.sounding_feeds(track)
+    these.push(track)
     for c in s.clips { if c.track == track && !c.mute { end = std.num.max(end, c.end()) } }
-    for c in s.midi_clips { if c.track == track && !c.mute { end = std.num.max(end, s.frames_of(c.end())) } }
+    for c in s.midi_clips { if these.contains(c.track) && !c.mute { end = std.num.max(end, s.frames_of(c.end())) } }
     end
 }
 

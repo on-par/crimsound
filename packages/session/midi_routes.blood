@@ -1,0 +1,78 @@
+/// MIDI between tracks: what one plays, from its clips and live, reaches another after its MIDI effects and before its
+/// instrument.
+///
+/// It can be said from either end. A track that `hears` another leaves that one its sound, one that plays `out.track` has no
+/// sound of its own. Both name the other by its `uid`, so nothing changes when tracks move. What is heard is played first, so
+/// tracks cannot hear each other in a circle. `tidy_groups` drops what became impossible.
+namespace daw
+
+/// Whether it plays the instrument of another track.
+pub fn Track.plays_track(t: Track) -> bool { t.is_midi() && t.out.to == "" && t.out.track != 0 }
+/// Whether its own instrument is silent, as something else is played.
+pub fn Track.plays_elsewhere(t: Track) -> bool { t.plays_hardware() || t.plays_track() }
+
+/// The place of a MIDI track.
+pub fn Session.midi_track(s: Session, uid: u64) -> Option<u64> {
+    if s.bus_of(uid) is .Some(b) { if b < AUX_BUS && s.tracks[b].is_midi() { return .Some(b) } }
+    .None
+}
+
+/// The track that this one hears.
+pub fn Session.heard_track(s: Session, track: u64) -> Option<u64> { if s.tracks[track].is_midi() { s.midi_track(s.tracks[track].hears) } else { .None } }
+
+/// The track whose instrument this one plays.
+pub fn Session.played_track(s: Session, track: u64) -> Option<u64> { if s.tracks[track].plays_track() { s.midi_track(s.tracks[track].out.track) } else { .None } }
+
+/// The tracks whose notes come to this one, whichever end says so.
+pub fn Session.feeds(s: Session, track: u64) -> Vec<u64> { [i for i in 0..s.tracks.len() if i != track && (s.heard_track(track) == .Some(i) || s.played_track(i) == .Some(track))] }
+
+/// All of them, with those that come by way of others.
+pub fn Session.all_feeds(s: Session, track: u64) -> Vec<u64> { s.follow_feeds(track, true) }
+
+/// The same without what a mute keeps from getting there.
+pub fn Session.sounding_feeds(s: Session, track: u64) -> Vec<u64> { s.follow_feeds(track, false) }
+
+priv fn Session.follow_feeds(s: Session, track: u64, muted: bool) -> Vec<u64> {
+    let out = [i for i in s.feeds(track) if muted || !s.tracks[i].mute]
+    let at: u64 = 0
+    while at < out.len() {
+        for k in s.feeds(out[at]) { if !out.contains(k) && (muted || !s.tracks[k].mute) { out.push(k) } }
+        at += 1
+    }
+    out
+}
+
+/// The tracks that get what this one plays.
+pub fn Session.hearers(s: Session, track: u64) -> Vec<u64> { [i for i in 0..s.tracks.len() if s.feeds(i).contains(track)] }
+
+/// The track whose instrument plays what is on this one: itself, or the last of those that it is passed on to.
+pub fn Session.sounds_on(s: Session, track: u64) -> u64 {
+    let at = track
+    for _ in 0..s.tracks.len() { let .Some(next) = s.played_track(at) else { return at }; at = next }
+    at
+}
+
+/// Why the notes of `from` cannot come to a track, or nothing.
+pub fn Session.feed_refused(s: Session, track: u64, from: u64) -> Option<str> {
+    if track == from { return .Some("A track plays its own notes anyway") }
+    if !s.tracks[track].is_midi() || !s.tracks[from].is_midi() { return .Some("Only MIDI tracks pass notes on to each other") }
+    if s.all_feeds(from).contains(track) { return .Some("${s.tracks[from].name} already gets what ${s.tracks[track].name} plays: the notes would go round in a circle") }
+    .None
+}
+
+/// Drops what is heard of or played on tracks that are gone or no MIDI tracks, and what closes a circle.
+pub fn tidy_midi_routes(mut s: Session) {
+    let kept: Vec<(u64, u64, bool)> = []
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].hears != 0 { kept.push((i, s.tracks[i].hears, false)) }
+        // Hardware goes before a track.
+        if s.tracks[i].out.track != 0 && s.tracks[i].out.to == "" { kept.push((i, s.tracks[i].out.track, true)) }
+        s.tracks[i].hears = 0
+        s.tracks[i].out.track = 0
+    }
+    for (track, uid, plays) in kept {
+        let .Some(other) = s.midi_track(uid) else { continue }
+        if (if plays { s.feed_refused(other, track) } else { s.feed_refused(track, other) }).is_some() { continue }
+        if plays { s.tracks[track].out.track = uid } else { s.tracks[track].hears = uid }
+    }
+}

@@ -1,0 +1,96 @@
+namespace daw
+
+/// Keys, Bass, Pad and a voice. The bass plays the pad's instrument, and the pad hears the keys.
+priv fn wired() -> Session {
+    let s = Session.new()
+    s.tracks = [new_track(.Midi, 1, 2), new_track(.Midi, 2, 2), new_track(.Midi, 3, 2), new_track(.Audio, 1, 2)]
+    let names: [str; 4] = ["Keys", "Bass", "Pad", "Voice"]
+    for i in 0..4u64 { s.tracks[i].name = names[i].clone() }
+    number_tracks(mut s)
+    s.tracks[1].out.track = s.tracks[2].uid
+    s.tracks[2].hears = s.tracks[0].uid
+    s
+}
+
+test "MIDI between tracks is saved in a version of its own, by whom it means and not where that stands" {
+    let s = wired()
+    let bare = Session.new()
+    bare.tracks = [new_track(.Midi, 1, 2)]
+    assert project_of(bare).version < ROUTE_VERSION && project_of(s).version == ROUTE_VERSION
+    bare.tracks[0].no_input = true
+    assert project_of(bare).version == ROUTE_VERSION
+    let back = session_of(read_project(write_project(project_of(s)))?)
+    assert back.feeds(2) == [0, 1] && back.heard_track(2) == .Some(0) && back.played_track(1) == .Some(2) && !back.tracks[1].no_input
+    assert session_of(read_project(write_project(project_of(bare)))?).tracks[0].no_input
+    // The pad goes to the top.
+    let pad = s.tracks.remove(2)?
+    s.tracks.insert(0, pad)?
+    tidy_groups(mut s)
+    assert s.feeds(0) == [1, 2] && s.hearers(1) == [0] && s.sounds_on(2) == 0
+}
+
+test "a track that goes takes what named it along, and one that is no MIDI track is not heard" {
+    let s = wired()
+    let _ = s.tracks.remove(2)?
+    tidy_groups(mut s)
+    assert s.tracks[1].out == (MidiOut {}) && !s.tracks[1].plays_elsewhere()
+    let t = wired()
+    let _ = t.tracks.remove(0)?
+    tidy_groups(mut t)
+    assert t.tracks[1].hears == 0 && t.feeds(1) == [0]
+    t.tracks[1].hears = t.tracks[2].uid
+    t.tracks[2].hears = t.tracks[0].uid
+    tidy_groups(mut t)
+    assert t.tracks[1].hears == 0 && t.tracks[2].hears == 0
+}
+
+test "tracks do not hear each other in a circle, whoever says so" {
+    let s = wired()
+    assert (s.feed_refused(0, 2) ?? "").contains("circle") && (s.feed_refused(1, 2) ?? "").contains("circle")
+    assert s.feed_refused(0, 0).is_some() && s.feed_refused(3, 0).is_some() && s.feed_refused(0, 3).is_some()
+    assert s.feed_refused(1, 0).is_none() && s.feed_refused(2, 0).is_none()
+    // A file that has one all the same.
+    s.tracks[0].hears = s.tracks[2].uid
+    s.tracks[1].hears = s.tracks[1].uid
+    let back = session_of(read_project(write_project(project_of(s)))?)
+    for i in 0..3u64 { assert !back.all_feeds(i).contains(i) }
+    assert back.all_feeds(2).len() + back.all_feeds(0).len() == 3
+}
+
+test "a template keeps what its tracks play to each other" {
+    let s = wired()
+    let g = s.add_group() ?? 9
+    for i in 0..3u64 { s.tracks[i].enter(.Some(g)) }
+    let song = Session.new()
+    song.tracks = [new_track(.Midi, 1, 2), new_track(.Midi, 2, 2), new_track(.Midi, 3, 2)]
+    number_tracks(mut song)
+    let .Ok(added) = song.add_template(s.track_template(GROUP_BUS + g)) else { assert false; return }
+    assert added.tracks == [3, 4, 5] && song.feeds(5) == [3, 4] && song.feeds(2).is_empty()
+    // Alone it means nobody, and not whoever has that number in the song.
+    let .Ok(alone) = song.add_template(s.track_template(2)) else { assert false; return }
+    assert song.tracks[alone.tracks[0]].hears == 0
+}
+
+test "a frozen track's file depends on the notes that other tracks play on it" {
+    let s = wired()
+    s.midi_clips = [MidiClip { track: 1, start: 0, len: 3840, notes: [Note { start: 0, len: 960, pitch: 40, velocity: 90 }] }]
+    let was = s.frozen_name(2)
+    assert s.track_end(2) == s.frames_of(3840) && s.track_end(0) == 0
+    s.tracks[1].db = -3.0
+    s.tracks[1].synth.cutoff_hz = 500.0
+    s.tracks[0].name = "Other"
+    assert s.frozen_name(2) == was
+    s.midi_clips[0].notes[0].pitch = 41
+    let moved = s.frozen_name(2)
+    assert moved != was
+    s.tracks[1].note_fx.chord.on = true
+    assert s.frozen_name(2) != moved
+    // One that is mute is not heard.
+    s.tracks[1].mute = true
+    s.tracks[0].mute = true
+    assert s.track_end(2) == 0
+    let quiet = s.frozen_name(2)
+    s.tracks[1].out.track = 0
+    s.tracks[2].hears = 0
+    assert s.frozen_name(2) == quiet
+}

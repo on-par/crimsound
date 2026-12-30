@@ -1,0 +1,118 @@
+/// MIDI between tracks: choosing which one a track hears, or whose instrument it plays. What that means is in
+/// `packages/session/midi_routes.blood`.
+namespace daw
+
+/// Which track hears which. Always all of it, as a track that moves has another number for the others.
+pub fn sync_midi_routes(s: State) needs { Audio } {
+    let _ = Audio.midi_set_routes(engine_midi_routes(s.session).view_of())
+    Audio.midi_in_follow_routes()
+}
+
+/// Has a track get the notes of another one instead of what is played live, or with 0 of nobody.
+pub fn hear_track(mut s: State, track: u64, uid: u64) needs { Audio } {
+    if refuse_frozen(mut s, track) { return }
+    let name = s.session.tracks[track].name.clone()
+    if uid == 0 {
+        s.session.tracks[track].hears = 0
+        s.session.tracks[track].no_input = true
+        sync_midi_routes(s)
+        s.message = "$name hears no MIDI"
+        return
+    }
+    let .Some(from) = s.session.midi_track(uid) else { return }
+    if refuse_frozen(mut s, from) { return }
+    if s.session.feed_refused(track, from) is .Some(why) { s.message = why; return }
+    s.session.tracks[track].hears = uid
+    s.session.tracks[track].no_input = false
+    sync_midi_routes(s)
+    s.message = "$name also plays what ${s.session.tracks[from].name} plays"
+}
+
+/// Has a track hear what is played live again. False if it is frozen.
+pub fn hear_devices(mut s: State, track: u64) -> bool needs { Audio } {
+    if refuse_frozen(mut s, track) { return false }
+    s.session.tracks[track].hears = 0
+    s.session.tracks[track].no_input = false
+    sync_midi_routes(s)
+    true
+}
+
+/// Has a track play the instrument of another one, with its own silent.
+pub fn play_into(mut s: State, track: u64, uid: u64) needs { Audio } {
+    let .Some(to) = s.session.midi_track(uid) else { return }
+    if refuse_frozen(mut s, track) || refuse_frozen(mut s, to) { return }
+    if s.session.feed_refused(to, track) is .Some(why) { s.message = why; return }
+    s.session.tracks[track].out.to = ""
+    s.session.tracks[track].out.track = uid
+    let _ = sync_instrument(s.session.tracks[track], track, s.session.rate)
+    sync_midi_routes(s)
+    s.message = "${s.session.tracks[track].name} plays the instrument of ${s.session.tracks[to].name}"
+}
+
+/// Has a track play neither hardware nor another track. The caller tells the engine of its instrument.
+pub fn drop_out(mut s: State, track: u64) needs { Audio } {
+    s.session.tracks[track].out.to = ""
+    s.session.tracks[track].out.track = 0
+    sync_out(s.session.tracks[track], track, s.session.rate)
+    sync_midi_routes(s)
+}
+
+/// Why a track cannot fall silent, or nothing.
+pub fn State.heard_by(s: State, track: u64) -> Option<str> {
+    let all = [i for i in s.session.hearers(track) if s.session.heard_track(i) == .Some(track)]
+    if all.is_empty() { .None } else { .Some("${s.session.tracks[all[0]].name} plays the notes of ${s.session.tracks[track].name}, and would lose them") }
+}
+
+/// What a MIDI track listens to.
+pub fn State.input_said(s: State, track: u64) -> str {
+    let t = s.session.tracks[track]
+    if s.session.heard_track(track) is .Some(i) { s.session.tracks[i].name.clone() } else if t.no_input { "No input" } else if t.midi_from == "" { "All sources" } else { t.midi_from.clone() }
+}
+
+/// What a MIDI track plays.
+pub fn State.out_said(s: State, track: u64) -> str {
+    let t = s.session.tracks[track]
+    if s.session.played_track(track) is .Some(i) { s.session.tracks[i].name.clone() } else if t.out.to == "" { "Its own instrument" } else { t.out.to.clone() }
+}
+
+/// Adds what is no device to the inputs: nothing, and the other tracks, with those off that already hear this one.
+pub fn State.push_heard_rows(s: State, mut rows: Vec<MenuRow>, track: u64) {
+    let t = s.session.tracks[track]
+    if t.no_input || t.hears != 0 { for r in mut rows { r.picked = false } }
+    rows.push(MenuRow { text: "No input", picked: t.no_input, msg: .Midi(.Hear { track, uid: 0 }) })
+    let first = true
+    for i in 0..s.session.tracks.len() {
+        let x = s.session.tracks[i]
+        if i == track || !x.is_midi() { continue }
+        let refused = s.session.feed_refused(track, i).is_some()
+        rows.push(MenuRow { text: if refused { "${x.name} (hears this one)" } else { x.name.clone() }, picked: t.hears == x.uid, off: refused, rule: first, msg: .Midi(.Hear { track, uid: x.uid }) })
+        first = false
+    }
+}
+
+/// Adds the other tracks to what one can play.
+pub fn State.push_played_rows(s: State, mut rows: Vec<MenuRow>, track: u64) {
+    let own = s.session.tracks[track].out.track
+    if own != 0 { for r in mut rows { r.picked = false } }
+    let first = true
+    for i in 0..s.session.tracks.len() {
+        let x = s.session.tracks[i]
+        if i == track || !x.is_midi() { continue }
+        let refused = s.session.feed_refused(i, track).is_some()
+        rows.push(MenuRow { text: if refused { "${x.name} (plays on this one)" } else { x.name.clone() }, picked: own == x.uid, off: refused, rule: first, msg: .Midi(.PlayInto { track, uid: x.uid }) })
+        first = false
+    }
+}
+
+/// The rack's page for a track that plays another one's instrument.
+pub fn draw_played_track(s: State, track: u64, mut v: ui.View<Msg>) {
+    let t = s.session.tracks[track]
+    let to = s.out_said(track)
+    v.col("rows", ui.Box { w: .Fixed { pt: 500.0 }, gap: 4.0 }) { mut v =>
+        v.row("where", ui.Box { h: .Fixed { pt: ROW_H }, gap: GAP }) { mut v =>
+            out_choice(s, t, track, 220.0, 70.0, ROW_H, mut v)
+            small_chip(mut v, "effects", "MIDI Effects", t.note_fx.any(), AMBER, 110.0, ROW_H, .Synth(.ShowSynth { page: .Effects }))
+        }
+        v.text("help", "Its notes go to $to, after its MIDI effects. Its own instrument is silent.", v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+    }
+}

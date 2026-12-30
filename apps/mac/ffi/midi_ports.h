@@ -9,7 +9,7 @@
 #define MIDI_BUS_NAME @"CrimSound Bus"
 
 NSString *midi_endpoint_name(MIDIEndpointRef endpoint);
-// After what a track plays has changed: one that plays the bus does not hear it, or a note would go round without an end.
+// After what a track plays has changed: one that plays the bus, or is heard by one that does, does not hear it, or a note would go round without an end.
 void midi_input_refilter(uint32_t track);
 
 void midi_out_start(MIDIClientRef client);

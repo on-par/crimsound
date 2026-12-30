@@ -137,8 +137,14 @@ typedef struct {
 } DawPoint;
 
 // What sounds on a track besides its audio clips.
-// Hardware is played over MIDI, and the strip itself is silent.
-enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT, DAW_HARDWARE_INSTRUMENT };
+// Hardware is played over MIDI, and the strip itself is silent. So it is with the instrument of another track.
+enum { DAW_NO_INSTRUMENT, DAW_SYNTH_INSTRUMENT, DAW_PLUGIN_INSTRUMENT, DAW_HARDWARE_INSTRUMENT, DAW_TRACK_INSTRUMENT };
+
+// What a track hears besides its clips, and whose instrument it plays. Both are tracks, or DAW_LIVE for none. One that is
+// `deaf` hears nothing that is played live, neither devices nor typing.
+typedef struct {
+    uint32_t hears, into, deaf;
+} DawMidiRoute;
 
 typedef struct {
     uint64_t start, end; // timeline frames, end exclusive
@@ -152,7 +158,9 @@ typedef struct {
 } DawControl;
 
 // What was played into a take. `frame` counts on from the take's first frame through every pass of the
-// loop. `source` tells players apart; a status of 0xff says that one was unplugged.
+// loop. `source` tells players apart; a status of 0xff says that one was unplugged. From DAW_FROM_TRACK on it is another
+// track that is heard, whose events are at the frame they belong to.
+#define DAW_FROM_TRACK 66
 typedef struct {
     uint64_t frame;
     uint8_t status, a, b, source;
@@ -385,6 +393,9 @@ void daw_midi_set_note_fx(uint32_t track, const void *params, uint32_t scale);
 void daw_midi_set_lateness(uint32_t track, uint32_t frames);
 // Replaces a track's notes and controllers, each sorted by time.
 int32_t daw_midi_set_notes(uint32_t track, const DawNote *notes, size_t count, const DawControl *controls, size_t control_count);
+// Which tracks hear what others play, after the MIDI effects of those and before their instruments, for all tracks at once.
+// Those past `count` hear none. A circle is cut open and logged.
+int32_t daw_midi_set_routes(const DawMidiRoute *routes, size_t count);
 // Chooses the track that hears CoreMIDI and musical typing.
 void daw_midi_set_live(uint32_t track);
 // Ends every note, puts controllers to rest and stops what rings in the racks.

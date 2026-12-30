@@ -1,0 +1,251 @@
+/// MIDI between tracks in the real engine: when it arrives, that every note ends, and what a take has of it. Hardware tells
+/// what a track is given.
+namespace companion
+
+@repr(C) @derive(Copy, Eq)
+priv struct Given { frame: i64 = 0, track: u32 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
+
+@repr(C) @derive(Copy)
+priv struct Taken { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, source: u8 = 0 }
+
+priv extern service Routes {
+    fn set_cores(cores: u32) = "daw_audio_set_cores"
+    fn bounced() -> i32 = "crimsound_test_bounced"
+    fn read(path: [u8], mut out: [f32]) -> i64 = "crimsound_test_read"
+    fn render(blocks: u32, afresh: u32) = "crimsound_test_render_on"
+    fn sent(mut out: [Given]) -> u64 = "crimsound_test_sent"
+    fn allocations() -> u32 = "crimsound_test_allocations"
+    fn panic() = "daw_midi_panic"
+    fn send(track: u32, status: u32, a: u32, b: u32) = "daw_midi_send"
+    fn set_live(track: u32) = "daw_midi_set_live"
+    fn record(midi: u32) -> i32 = "daw_audio_record_start"
+    fn record_stop(mut out: daw.EngineClip) = "daw_audio_record_stop"
+    fn taken(mut out: [Taken]) -> u64 = "daw_midi_take_events"
+}
+
+priv fn given(track: u32) -> Vec<Given> needs { Routes } {
+    let room = Vec.filled<Given>(8192, Given {})
+    let n = Routes.sent(mut room.items.slice_mut(0, 8192))
+    [room[i] for i in 0..n if room[i].track == track]
+}
+
+/// Two tracks for hardware, 0 of which hears the other or gets what it plays, and a bar at 120 on the second: a chord that is
+/// held, a note a beat in, and the pedal.
+priv fn pair(plays: bool) -> daw.Session {
+    let s = daw.Session.new()
+    s.tracks = [daw.new_track(.Midi, 1, s.auxes.len()), daw.new_track(.Midi, 2, s.auxes.len())]
+    daw.number_tracks(mut s)
+    s.tracks[0].out.to = "Synth"
+    if plays { s.tracks[1].out.track = s.tracks[0].uid } else { s.tracks[1].out.to = "Synth"; s.tracks[0].hears = s.tracks[1].uid }
+    let notes: Vec<daw.Note> = [daw.Note { start: 0, len: 3800, pitch: 60, velocity: 90 }, daw.Note { start: 0, len: 3800, pitch: 64, velocity: 80 }, daw.Note { start: 960, len: 401, pitch: 72, velocity: 70 }]
+    s.midi_clips = [daw.MidiClip { track: 1, start: 0, len: 3840, notes, controls: [daw.Control { at: 100, status: daw.CONTROL_CHANGE, a: 64, b: 127 }, daw.Control { at: 3000, status: daw.CONTROL_CHANGE, a: 64, b: 0 }] }]
+    s
+}
+
+/// When a track is given which notes, and the pedal when it goes down.
+priv fn notes_given(all: Vec<Given>, track: u32) -> Vec<(i64, u8, u8, u8)> {
+    [(m.frame, m.status, m.a, m.b) for m in all if m.track == track && (m.status == 0x90 || m.status == 0x80 || (m.status == 0xb0 && m.b != 0))]
+}
+
+/// The keys that are down after all of it, and where the pedal is.
+priv fn left_down(all: Vec<Given>) -> (Vec<u8>, u8) {
+    let down: Vec<u8> = []
+    let pedal: u8 = 0
+    for m in all {
+        if m.status == 0 { down.clear(); pedal = 0 }
+        if m.status == 0x90 { assert !down.contains(m.a); down.push(m.a) }
+        if m.status == 0x80 { down = [p for p in down if p != m.a] }
+        if m.status == 0xb0 && m.a == 64 { pedal = m.b }
+    }
+    (down, pedal)
+}
+
+test "a track gets what another one plays in the same block and at the same frame, wherever they stand" {
+    provide { Engine, Routes } {
+        let _ = Engine.init(daw.engine_sizes())
+        Routes.set_cores(1)
+        for turned in [false, true] {
+            let s = pair(false)
+            if turned {
+                // The one that is heard comes first.
+                let first = s.tracks.remove(0)?
+                s.tracks.push(first)
+                s.midi_clips[0].track = 0
+            }
+            sync_engine(s, [])
+            Routes.render(4, 1)
+            Engine.seek(0)
+            assert Engine.play() == 0
+            Routes.render(190, 1)
+            let room = Vec.filled<Given>(8192, Given {})
+            let n = Routes.sent(mut room.items.slice_mut(0, 8192))
+            let all = [room[i] for i in 0..n]
+            assert notes_given(all, 0) == notes_given(all, 1) && notes_given(all, 0).len() >= 7
+            Engine.stop()
+            Routes.render(4, 0)
+        }
+    }
+}
+
+test "what comes from another track ends on a stop, a loop, a mute, a panic, another route and when it goes" {
+    provide { Engine, Routes } {
+        let _ = Engine.init(daw.engine_sizes())
+        Routes.set_cores(1)
+        for plays in [false, true] {
+            for how in ["stop", "mute", "panic", "route", "none", "deleted"] {
+                let s = pair(plays)
+                s.loop_on = true
+                s.loop_from = 0
+                s.loop_to = 1
+                sync_engine(s, [])
+                Engine.seek(0)
+                assert Engine.play() == 0
+                // Around the end of the loop, and a little way into it again.
+                Routes.render(30, 1)
+                let all = given(0)
+                assert left_down(all) == ([60, 64], 127)
+                Routes.render(180, 0)
+                for m in given(0) { all.push(m) }
+                assert left_down(all) == ([60, 64], 127) && [m for m in all if m.status == 0x90].len() == 5
+                match how {
+                    "mute" => Engine.set_bus(1, 1.0, 0.0, 1, 0)
+                    "panic" => { Routes.panic(); Engine.stop() }
+                    "route" => { let _ = Engine.set_midi_routes([]) }
+                    "none" => { let _ = Engine.set_instrument(1, daw.NO_INSTRUMENT) }
+                    "deleted" => { let _ = s.tracks.pop()?; s.midi_clips.clear(); daw.tidy_groups(mut s); sync_engine(s, []) }
+                    _ => Engine.stop()
+                }
+                Routes.render(4, 0)
+                for m in given(0) { all.push(m) }
+                assert left_down(all) == ([], 0)
+                Engine.stop()
+                Routes.render(4, 0)
+            }
+        }
+    }
+}
+
+test "what is played live goes through too, and leaves alone what the other track holds itself" {
+    provide { Engine, Routes } {
+        let _ = Engine.init(daw.engine_sizes())
+        Routes.set_cores(1)
+        let s = pair(true)
+        sync_engine(s, [])
+        Routes.render(4, 1)
+        let _ = given(0)
+        Routes.send(0, 0x90, 50, 100)
+        Routes.send(1, 0x90, 50, 100)
+        Routes.send(1, 0x90, 52, 100)
+        Routes.render(8, 1)
+        let all = given(0)
+        assert left_down(all).0.len() == 2
+        // The other instrument is changed, which silences it.
+        s.tracks[1].out = daw.MidiOut { to: "Synth" }
+        s.tracks[0].hears = s.tracks[1].uid
+        sync_engine(s, [])
+        Routes.render(4, 0)
+        let after = given(0)
+        assert [m for m in after if m.status == 0xb0 && m.a >= 120].is_empty()
+        for m in after { all.push(m) }
+        assert left_down(all).0 == [50]
+        Routes.send(0, 0x80, 50, 0)
+        Routes.render(8, 0)
+        for m in given(0) { all.push(m) }
+        assert left_down(all).0.is_empty()
+    }
+}
+
+test "a circle that gets into the engine all the same is cut, and more notes than fit all end" {
+    provide { Engine, Routes } {
+        let _ = Engine.init(daw.engine_sizes())
+        Routes.set_cores(1)
+        let s = pair(true)
+        let notes: Vec<daw.Note> = []
+        // 480 in one block from each of two, where 768 events fit.
+        for t in 1..3u64 { let _ = t; for i in 0..480u64 { notes.push(daw.Note { start: i / 128 * 5, len: 4, pitch: (i % 128).to_u32(), velocity: 90 }) } }
+        s.tracks.push(daw.new_track(.Midi, 3, s.auxes.len()))
+        daw.number_tracks(mut s)
+        s.tracks[2].out.track = s.tracks[0].uid
+        s.midi_clips = [daw.MidiClip { track: t, start: 960, len: 3840, notes: notes.clone() } for t in 1..3u64]
+        for c in mut s.midi_clips { c.tidy() }
+        sync_engine(s, [])
+        let _ = Engine.set_midi_routes([daw.EngineMidiRoute { hears: 1 }, daw.EngineMidiRoute { hears: 2, into: 0 }, daw.EngineMidiRoute { hears: 0, into: 2 }])
+        let before = Routes.allocations()
+        Engine.seek(0)
+        assert Engine.play() == 0
+        Routes.render(80, 1)
+        let all = given(0)
+        Engine.stop()
+        Routes.render(8, 0)
+        for m in given(0) { all.push(m) }
+        assert left_down(all).0.is_empty() && Routes.allocations() == before
+        sync_engine(s, [])
+        Engine.seek(0)
+        assert Engine.play() == 0
+        Routes.render(80, 1)
+        Engine.stop()
+        Routes.render(8, 0)
+        assert left_down(given(0)).0.is_empty()
+    }
+}
+
+priv fn bounced(s: daw.Session, path: str) -> Vec<f32> needs { Engine, Routes } {
+    sync_engine(s, [])
+    Engine.bounce_clear()
+    assert Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str(path)) == 0
+    assert Engine.bounce_start(daw.BounceSpec { from: 0, to: 96000, tail: daw.TAIL_NONE }) == 0
+    assert Routes.bounced() == 0
+    let out = Vec.filled<f32>(192000, 0.0)
+    assert Routes.read(std.bytes.of_str(path), mut out.items.slice_mut(0, 192000)) > 0
+    out
+}
+
+test "an export has the notes of one track on another's instrument, to the last bit as if they were its own, and a solo keeps them" {
+    provide { std.sys.Host, Engine, Routes } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let _ = Engine.init(daw.engine_sizes())
+        Routes.set_cores(1)
+        let s = pair(true)
+        s.tracks[0].out = daw.MidiOut {}
+        s.tracks[0].synth = daw.preset(3)
+        let own = s.clone()
+        own.midi_clips[0].track = 0
+        own.tracks[1].out = daw.MidiOut {}
+        let a = bounced(s, "${tmp.path()}/a.wav")
+        let b = bounced(own, "${tmp.path()}/b.wav")
+        let peak: f32 = 0.0
+        let same = true
+        for i in 0..a.len() { peak = std.f32.max(peak, a[i].abs()); same = same && a[i] == b[i] }
+        assert peak > 0.01 && same
+        s.tracks[1].solo = true
+        assert bounced(s, "${tmp.path()}/c.wav") == a
+        s.tracks[1].mute = true
+        let quiet = bounced(s, "${tmp.path()}/d.wav")
+        for x in quiet { assert x == 0.0 }
+    }
+}
+
+test "a take on a track has the notes it hears, where they were played, and nothing of the keyboard" {
+    provide { Engine, Routes } {
+        let _ = Engine.init(daw.engine_sizes())
+        Routes.set_cores(1)
+        sync_engine(pair(false), [])
+        Routes.set_live(0)
+        Routes.render(4, 1)
+        Engine.seek(0)
+        assert Routes.record(1) == 0
+        Routes.render(4, 1)
+        Routes.send(daw.LIVE_TRACK, 0x90, 40, 100)
+        Routes.render(100, 0)
+        let room = Vec.filled<Taken>(256, Taken {})
+        let n = Routes.taken(mut room.items.slice_mut(0, 256))
+        let ons = [(room[i].frame, room[i].a, room[i].b) for i in 0..n if room[i].status == 0x90]
+        assert ons == [(0, 60, 90), (0, 64, 80), (24000, 72, 70)]
+        assert [room[i].frame for i in 0..n if room[i].status == 0x80] == [34025]
+        for i in 0..n { assert room[i].source == 67 }
+        let span = daw.EngineClip {}
+        Routes.record_stop(mut span)
+        Routes.set_live(daw.LIVE_TRACK)
+    }
+}

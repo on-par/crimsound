@@ -3,7 +3,7 @@
 # the packages. Safe to run again. LAME names another folder with lib/libmp3lame.0.dylib.
 set -euo pipefail
 cd "${0:A:h}/.."
-wanted=0.0.22 # the version package.lock is locked to
+wanted=0.0.27 # the version package.lock is locked to
 LAME=${LAME:-/opt/homebrew/opt/lame}
 path=($HOME/.blood/bin $path) # as in the Makefile
 

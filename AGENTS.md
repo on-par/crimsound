@@ -112,7 +112,7 @@ Tests go beside the code as `*_tests.blood`.
 
 ## Working at the same time
 
-- Give each stream its own git worktree. The store (`.blood/`), `build/` and `projects/` are inside it, so builds do not disturb each other. Settings and recovery files in `~/Library/Application Support/CrimSound` are shared, so run one app at a time.
+- Give each stream its own git worktree. `build/` and `projects/` are inside it, and Blood keeps a store for each worktree in `~/.cache/blood`, so builds do not disturb each other. Settings and recovery files in `~/Library/Application Support/CrimSound` are shared, so run one app at a time.
 - These files are shared by every feature. Make small additions, do not reorder or reformat, and merge changes to them early:
   - `apps/mac/src/app/state.blood`, `msg.blood`, `update.blood`, `commands.blood`
   - `packages/session/project_file.blood`, the saved format, `session.blood`, what the app holds of it, and `session_file.blood`, which turns one into the other. `apps/mac/src/project/project.blood` adds what only the app has
@@ -124,10 +124,10 @@ Tests go beside the code as `*_tests.blood`.
 ## What Blood does that may surprise you
 
 - The Mac app and `packages/` are in the one namespace `daw`, across all folders. There are no imports. A name can be declared once per package, `priv` or not, tests included. The iPhone app has a namespace of its own, `companion`, and writes `daw.read_project`.
-- `blood check` accepts a package that uses names its `package.blood` does not depend on. `scripts/check-modules.sh` is what refuses it.
+- `blood check` refuses a package that uses names its `package.blood` does not depend on, in tests too. `scripts/check-modules.sh` does the same for the modules inside an app.
 - Only the `@export`s of the program's own package are linked. That is why `apps/mac/src/engine/roots.blood` exists.
 - A `pub` method on another package's type cannot be called with a dot. Write a plain function.
 - Blood's UIKit host, `ui.ios.Surface` with `BloodViewController`, follows one finger. `View.on_drag` gets its moves in both directions, `v.scroll` only the vertical ones. `apps/ios/host/main.m` adds the pinch, as an event of its own.
 - The repository's root has no package, so there `blood build` needs the entry: `blood build daw.main`. `blood check` and `blood test` cover every app and package.
-- Blood's Mac window tells its views of the left button only. `daw_app_take_right_clicks` in `apps/mac/ffi/window.m` passes on right clicks, and clicks with Control as if they were right ones; in a view, `right_click` opens a list where the pointer is.
+- Blood's Mac window takes a click with Control for a left one. `daw_app_take_control_clicks` in `apps/mac/ffi/window.m` makes it a right one; in a view, `right_click` opens a list where the pointer is.
 - `blood guide list` has the language's documentation, offline. `blood map PATH --sig` prints what a file offers.

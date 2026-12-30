@@ -1,6 +1,6 @@
 # CrimSound
 
-A native macOS multitrack recorder and MIDI sequencer, written in Blood 0.0.22 with a small CoreAudio shim in C and Objective-C.
+A native macOS multitrack recorder and MIDI sequencer, written in Blood 0.0.27 with a small CoreAudio shim in C and Objective-C.
 
 ```sh
 make setup                           # first time on a Mac: checks the build tools, installs Blood if missing, fetches the packages
@@ -21,7 +21,7 @@ make release                         # both, and uploads to TestFlight: see docs
 make clean                           # removes build/
 ```
 
-On a new Mac, run `make setup` first, then `make run` or `make app`. It installs Blood 0.0.22 only if there is no Blood yet, tells you what else is missing and how to get it, and can be run again at any time.
+On a new Mac, run `make setup` first, then `make run` or `make app`. It installs Blood 0.0.27 only if there is no Blood yet, tells you what else is missing and how to get it, and can be run again at any time.
 
 `make` looks for Blood in `~/.blood/bin` first, then on your `PATH`. To do without `make`: `blood build daw.main -o build/crimsound`, then `./build/crimsound path/to/project`.
 
@@ -31,7 +31,7 @@ On a new Mac, run `make setup` first, then `make run` or `make app`. It installs
 
 ## The iPhone app
 
-`apps/ios` mixes a project on an iPhone, and controls CrimSound on a Mac, for iOS 17 or later. It has five pages:
+`apps/ios` mixes a project on an iPhone, and controls CrimSound on a Mac, for iOS 17.4 or later. It has five pages:
 
 - **Home** is where it begins: mix on this iPhone, control a Mac, or compose. It also has the download of the [Plus sounds](#plus-sounds). The app starts with a new project, or with the one it had open last. **New Project** begins one at once, with the same tracks as on the Mac, and shows it on **Timeline**. **Open the Demo** opens the example in `apps/ios/example`, which plays the app's own instruments, and **Back to** the project from before. The button with the three dots, also on **Mixer** and **Timeline**, is the project menu: a new project, opening one, the demo, and saving.
 - **Mixer** mixes the open project without a Mac: see [Mixing on the iPhone](#mixing-on-the-iphone).

@@ -2,7 +2,7 @@
 # Builds build/CrimSound.app from build/crimsound, build/crimsound-mcp and build/crimsound-plugin-check, which it compiles first unless SKIP_BUILD is set.
 # BLOOD names another compiler command, LAME another folder with lib/libmp3lame.0.dylib.
 set -euo pipefail
-cd "${0:A:h}/../../.." # the repository: Blood's store and build/ are there
+cd "${0:A:h}/../../.." # the repository: build/ is there
 mac=apps/mac
 program=build/crimsound
 helper=build/crimsound-mcp
@@ -14,10 +14,7 @@ LAME=${LAME:-/opt/homebrew/opt/lame}
 # Compiles all three at once. Blood lets one store serve one build at a time, and building two programs by turns in one
 # makes it start over with each, so the helper has a store of its own in build/.
 compile() {
-    local store=.blood/store-main/k2-cache helper_log=$helper.log checker_log=$checker.log helper_pid checker_pid failed=0
-    # Blood reads its store in small pieces, one after another, which can take minutes on an external disk. Reading the
-    # large files from end to end first has them in memory. It only saves time, so it may fail.
-    [[ ! -d $store ]] || { find $store -type f -size +512k -print0 | xargs -0 -n 1 -P 4 cat } >/dev/null 2>&1 &
+    local helper_log=$helper.log checker_log=$checker.log helper_pid checker_pid failed=0
     ${=BLOOD:-blood} --db build/helper-store build crimsound_mcp.main -o $helper >$helper_log 2>&1 & helper_pid=$!
     $mac/scripts/build-checker.sh $checker >$checker_log 2>&1 & checker_pid=$!
     ${=BLOOD:-blood} build daw.main -o $program || failed=1

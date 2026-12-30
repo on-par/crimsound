@@ -96,6 +96,36 @@ void daw_app_unlock(int32_t lock) {
     if (lock >= 0) close(lock);
 }
 
+// Where a sheet goes, or nil without a window. One behind a file panel waits until that is gone.
+static NSWindow *sheet_place(void) {
+    NSWindow *w = app_window();
+    if (w.miniaturized) [w deminiaturize:nil];
+    while (w.attachedSheet && ![w.attachedSheet isKindOfClass:NSSavePanel.class]) w = w.attachedSheet;
+    return w;
+}
+
+void app_ask(NSAlert *alert, void (^then)(NSInteger answer)) {
+    void (^done)(NSModalResponse) = ^(NSModalResponse answer) {
+        [alert.window orderOut:nil];
+        // Later, as the same one cannot come up again while it goes.
+        if (then) dispatch_async(dispatch_get_main_queue(), ^{ then(answer); });
+    };
+    NSWindow *w = sheet_place();
+    if (w) [alert beginSheetModalForWindow:w completionHandler:done];
+    else done(alert.runModal);
+}
+
+void app_ask_file(NSOpenPanel *chooser, void (^then)(NSURL *file)) {
+    void (^done)(NSModalResponse) = ^(NSModalResponse answer) {
+        [chooser orderOut:nil];
+        NSURL *file = answer == NSModalResponseOK ? chooser.URL : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ then(file); });
+    };
+    NSWindow *w = sheet_place();
+    if (w) [chooser beginSheetModalForWindow:w completionHandler:done];
+    else [chooser beginWithCompletionHandler:done];
+}
+
 // Panels, which are not modal: the choice is picked up by the next poll.
 
 typedef struct {
@@ -375,6 +405,7 @@ static void give_key(NSMenuItem *item, NSString *key) {
         // A plugin that ignores Delete must not lose us a clip.
         if (typed && edit > 2) return;
     }
+    if (app_window().attachedSheet) return;
     if (picked_count == 32) {
         daw_log("warn", "app.menu", DAW_ERR_LIMIT, "too many commands wait");
         return;
@@ -385,6 +416,10 @@ static void give_key(NSMenuItem *item, NSString *key) {
 // A text field of ours takes the keys of the Edit menu, so its items become keys again.
 - (void)type:(NSMenuItem *)item {
     NSWindow *w = app_window();
+    if (w.attachedSheet) {
+        [self pick:item];
+        return;
+    }
     static const struct { const char *key; uint16_t code; } keys[] = {{"z", 6}, {"Z", 6}, {"x", 7}, {"c", 8}, {"v", 9}, {"a", 0}};
     NSInteger edit = [item.representedObject integerValue];
     if (NSApp.currentEvent.type == NSEventTypeKeyDown || edit < 1 || edit > 6) return;
@@ -399,7 +434,8 @@ static void give_key(NSMenuItem *item, NSString *key) {
     NSInteger edit = [item.representedObject integerValue];
     NSWindow *key = NSApp.keyWindow;
     if (edit > 0 && key && !app_view(key) && key.firstResponder != key && [key.firstResponder respondsToSelector:edit_action(edit)]) return YES;
-    return item.tag >= 0;
+    // What a sheet asks comes first.
+    return item.tag >= 0 && !app_window().attachedSheet;
 }
 @end
 

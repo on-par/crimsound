@@ -59,7 +59,7 @@ static void failed(NSString *reason) {
     alert.messageText = @"The song could not be split";
     if (reason.length > 600) reason = [reason substringFromIndex:reason.length - 600];
     alert.informativeText = reason.length ? reason : @"The splitter stopped before it was done.";
-    [alert runModal];
+    app_ask(alert, nil);
 }
 
 static void start_split(uint64_t job, NSString *path) {
@@ -69,7 +69,8 @@ static void start_split(uint64_t job, NSString *path) {
         busy.informativeText = @"Its stems go on tracks below it when they are ready.";
         [busy addButtonWithTitle:@"Keep Splitting"];
         [busy addButtonWithTitle:@"Stop"];
-        if (busy.runModal == NSAlertSecondButtonReturn && task.running) [task terminate];
+        NSTask *it = task;
+        app_ask(busy, ^(NSInteger answer) { if (answer == NSAlertSecondButtonReturn && it.running) [it terminate]; });
         return;
     }
     LocalKit *kit = stems_kit();

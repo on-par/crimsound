@@ -252,20 +252,24 @@ void local_set_up(LocalKit *kit, dispatch_block_t then) {
     if (room.longLongValue > 0 && room.longLongValue < kit.room) {
         ask.messageText = [@"Not enough space for " stringByAppendingString:kit.name];
         ask.informativeText = [NSString stringWithFormat:@"Setup needs %.1f GB of free space, and this Mac has %.1f GB. Free up some space and try again.", kit.room / 1e9, room.doubleValue / 1e9];
-        [ask runModal];
+        app_ask(ask, nil);
         return;
     }
     ask.messageText = [NSString stringWithFormat:@"Set up %@?", kit.name];
     ask.informativeText = kit.asks;
     [ask addButtonWithTitle:@"Install"];
     [ask addButtonWithTitle:@"Not Now"];
-    if (ask.runModal != NSAlertFirstButtonReturn) return;
-    if (!setup) {
-        setup = setups[kit.slot] = [LocalSetup new];
-        setup.kit = kit;
-    }
-    setup.then = then;
-    [setup start];
+    app_ask(ask, ^(NSInteger answer) {
+        LocalSetup *setup = setups[kit.slot];
+        // It may have been asked twice.
+        if (answer != NSAlertFirstButtonReturn || setup.task) return;
+        if (!setup) {
+            setup = setups[kit.slot] = [LocalSetup new];
+            setup.kit = kit;
+        }
+        setup.then = then;
+        [setup start];
+    });
 }
 
 uint32_t local_state(LocalKit *kit) { return setups[kit.slot].task ? DAW_LOCAL_INSTALLING : local_ready(kit) ? DAW_LOCAL_READY : DAW_LOCAL_MISSING; }

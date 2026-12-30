@@ -217,7 +217,39 @@ static NSScrollView *scroll(NSView *view, NSRect frame, BOOL horizontal) {
 
 NSPopUpButton *vocals_voice_menu(NSRect frame); // vocals_voices.m
 
-static NSData *editSong(NSDictionary *sheet) {
+// What the answer hands over: nothing if it was cancelled, or nil if the editor has to stay and says why.
+static NSData *answered(SongGrid *grid, NSInteger answer) {
+    if (answer != NSAlertFirstButtonReturn && answer != NSAlertThirdButtonReturn) return NSData.data;
+    if (!grid.words.count || grid.words.count > 1024 || [grid.editor.string lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 32768) {
+        grid.status.stringValue = @"Enter 1–1024 syllables and at most 32 KB of text.";
+        return nil;
+    }
+    NSInteger first = 0, stop = 0;
+    if (answer == NSAlertFirstButtonReturn) {
+        NSRange selection = grid.editor.selectedRange;
+        if (!selection.length) selection = NSMakeRange(0, grid.editor.string.length);
+        for (NSValue *v in grid.ranges) {
+            if (NSMaxRange(v.rangeValue) <= selection.location) first++;
+            if (v.rangeValue.location < NSMaxRange(selection)) stop++;
+        }
+        if (first >= stop) {
+            grid.status.stringValue = @"Highlight words to sing, or nothing to sing all of it.";
+            return nil;
+        }
+    }
+    return [NSJSONSerialization dataWithJSONObject:@{@"lyrics":grid.editor.string, @"notes":grid.notes,
+        @"first":@(first), @"stop":@(stop)} options:0 error:nil] ?: NSData.data;
+}
+
+static void askSong(NSAlert *dialog, SongGrid *grid) {
+    app_ask(dialog, ^(NSInteger answer) {
+        result = answered(grid, answer);
+        if (result) app_wake_ui();
+        else askSong(dialog, grid);
+    });
+}
+
+static void editSong(NSDictionary *sheet) {
     NSAlert *dialog = [NSAlert new];
     dialog.messageText = [NSString stringWithFormat:@"Lyrics & melody of “%@”", sheet[@"track"]];
     dialog.informativeText = @"Words under a heading such as [Verse 1] are sung in that section, and nothing is sung between. Split syllables with hyphens. Use + for a held vowel.";
@@ -257,36 +289,14 @@ static NSData *editSong(NSDictionary *sheet) {
     [dialog addButtonWithTitle:@"Apply & Sing"];
     [dialog addButtonWithTitle:@"Cancel"];
     [dialog addButtonWithTitle:@"Apply"];
-    for (;;) {
-        NSModalResponse answer = dialog.runModal;
-        if (answer != NSAlertFirstButtonReturn && answer != NSAlertThirdButtonReturn) return NSData.data;
-        if (!grid.words.count || grid.words.count > 1024 || [grid.editor.string lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 32768) {
-            grid.status.stringValue = @"Enter 1–1024 syllables and at most 32 KB of text.";
-            continue;
-        }
-        NSInteger first = 0, stop = 0;
-        if (answer == NSAlertFirstButtonReturn) {
-            NSRange selection = grid.editor.selectedRange;
-            if (!selection.length) selection = NSMakeRange(0, grid.editor.string.length);
-            for (NSValue *v in grid.ranges) {
-                if (NSMaxRange(v.rangeValue) <= selection.location) first++;
-                if (v.rangeValue.location < NSMaxRange(selection)) stop++;
-            }
-            if (first >= stop) {
-                grid.status.stringValue = @"Highlight words to sing, or nothing to sing all of it.";
-                continue;
-            }
-        }
-        return [NSJSONSerialization dataWithJSONObject:@{@"lyrics":grid.editor.string, @"notes":grid.notes,
-            @"first":@(first), @"stop":@(stop)} options:0 error:nil] ?: NSData.data;
-    }
+    askSong(dialog, grid);
 }
 
 void daw_app_lyric_open(const uint8_t *bytes, size_t len) {
     NSData *data = [NSData dataWithBytes:bytes length:len];
     result = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
-        result = editSong([NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil]);
+        editSong([NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil]);
     });
 }
 

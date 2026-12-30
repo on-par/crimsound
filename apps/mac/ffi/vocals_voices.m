@@ -9,7 +9,7 @@
 NSURL *vocals_home(void); // vocals_setup.m
 NSPopUpButton *vocals_voice_menu(NSRect frame); // for song.m, and the others for vocals.m
 NSString *vocals_voice(void);
-NSString *vocals_add_converter(void);
+void vocals_add_converter(void (^then)(NSString *voice)); // nil if none was added
 
 static NSString *const CHOICE = @"vocalVoice", *const FIRST = @"sing:Chiaki:natural:", *const ADD = @"add";
 
@@ -86,7 +86,7 @@ NSString *vocals_voice(void) {
 
 static void keep(NSString *voice) { [NSUserDefaults.standardUserDefaults setObject:voice forKey:CHOICE]; }
 
-static NSURL *ask_for(NSString *message, BOOL folders) {
+static void ask_for(NSString *message, BOOL folders, void (^then)(NSURL *chosen)) {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.message = message;
     panel.prompt = @"Add";
@@ -94,7 +94,7 @@ static NSURL *ask_for(NSString *message, BOOL folders) {
     UTType *onnx = [UTType typeWithFilenameExtension:@"onnx"];
     // A folder is no .onnx file: with that type alone the panel lets no folder be chosen, and Add stays grey.
     if (onnx) panel.allowedContentTypes = folders ? @[onnx, UTTypeFolder] : @[onnx];
-    return panel.runModal == NSModalResponseOK ? panel.URL : nil;
+    app_ask_file(panel, then);
 }
 
 // Copies what was chosen to the voices. Returns its place there, or nil and says why.
@@ -109,25 +109,24 @@ static NSURL *copy_in(NSURL *from, NSString *folder) {
         NSAlert *there = [NSAlert new];
         there.messageText = @"There is already a voice of this name";
         there.informativeText = @"CrimSound will use the one that is there. To add the other one, give it a new name first.";
-        [there runModal];
+        app_ask(there, nil);
         return to;
     }
     if ([fm copyItemAtURL:from toURL:to error:&error]) return to;
     [fm removeItemAtURL:to error:nil];
-    [[NSAlert alertWithError:error] runModal];
+    app_ask([NSAlert alertWithError:error], nil);
     return nil;
 }
 
-NSString *vocals_add_converter(void) {
-    NSURL *file = ask_for(@"Choose a trusted RVC v2 ONNX voice you have permission to use.", NO);
-    NSString *voice = file ? copy_in(file, @"voices").path : nil;
-    if (voice) keep(voice);
-    return voice;
+void vocals_add_converter(void (^then)(NSString *voice)) {
+    ask_for(@"Choose a trusted RVC v2 ONNX voice you have permission to use.", NO, ^(NSURL *file) {
+        NSString *voice = file ? copy_in(file, @"voices").path : nil;
+        if (voice) keep(voice);
+        then(voice);
+    });
 }
 
-static void add_voice(void) {
-    NSURL *chosen = ask_for(@"Choose the folder of a DiffSinger singer, or an RVC v2 ONNX voice. Add only voices you trust and have permission to use.", YES);
-    if (!chosen) return;
+static void add_voice(NSURL *chosen) {
     if ([chosen.pathExtension.lowercaseString isEqualToString:@"onnx"]) {
         NSURL *file = copy_in(chosen, @"voices");
         if (file) keep(file.path);
@@ -140,7 +139,7 @@ static void add_voice(void) {
         NSAlert *no = [NSAlert new];
         no.messageText = @"This folder has no DiffSinger singer";
         no.informativeText = @"Choose the folder with the file dsconfig.yaml in it. If the singer came as a zip file, open it in the Finder first.";
-        [no runModal];
+        app_ask(no, nil);
         return;
     }
     singer = copy_in(singer, @"bank");
@@ -155,8 +154,10 @@ static void add_voice(void) {
 - (void)chosen {
     NSString *voice = self.selectedItem.representedObject;
     if ([voice isEqualToString:ADD]) {
-        add_voice();
-        fill(self);
+        ask_for(@"Choose the folder of a DiffSinger singer, or an RVC v2 ONNX voice. Add only voices you trust and have permission to use.", YES, ^(NSURL *file) {
+            if (file) add_voice(file);
+            fill(self);
+        });
     } else if (voice) keep(voice);
 }
 @end

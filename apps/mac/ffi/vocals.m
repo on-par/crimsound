@@ -9,7 +9,7 @@ NSURL *vocals_home(void);
 void vocals_set_up(dispatch_block_t then);
 void vocals_renew(void);
 NSString *vocals_voice(void); // vocals_voices.m
-NSString *vocals_add_converter(void);
+void vocals_add_converter(void (^then)(NSString *voice));
 void app_wake_ui(void); // window.m
 
 @interface SungPart : NSObject {
@@ -38,34 +38,32 @@ static NSAlert *notice(NSString *title, NSString *detail) {
     return alert;
 }
 
-static NSString *choose(NSString *message, UTType *type, NSURL *folder) {
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.message = message;
-    panel.allowedContentTypes = @[type];
-    if (folder) panel.directoryURL = folder;
-    return panel.runModal == NSModalResponseOK ? panel.URL.path : nil;
-}
-
-// The voice for a recording, after asking. Only a converter can do this. The one chosen last is offered first.
-static NSString *converter(void) {
+// The voice for a recording, after asking, or nil. Only a converter can do this. The one chosen last is offered first.
+static void converter(void (^then)(NSString *voice)) {
     NSString *voice = vocals_voice();
-    if ([voice hasPrefix:@"sing:"]) return vocals_add_converter();
+    if ([voice hasPrefix:@"sing:"]) {
+        vocals_add_converter(then);
+        return;
+    }
     NSAlert *ask = notice([NSString stringWithFormat:@"Convert to “%@”?", voice.lastPathComponent.stringByDeletingPathExtension], @"The audio keeps its words, pitch and timing.");
     [ask addButtonWithTitle:@"Convert"];
     [ask addButtonWithTitle:@"Other Voice…"];
     [ask addButtonWithTitle:@"Cancel"];
-    NSModalResponse answer = ask.runModal;
-    if (answer == NSAlertThirdButtonReturn) return nil;
-    return answer == NSAlertSecondButtonReturn ? vocals_add_converter() : voice;
+    app_ask(ask, ^(NSInteger answer) {
+        if (answer == NSAlertSecondButtonReturn) vocals_add_converter(then);
+        else then(answer == NSAlertFirstButtonReturn ? voice : nil);
+    });
 }
 
 // `job` is what render.py reads as job.json, without the voice: phrases to sing, or `wav`, which may be missing, to convert.
+// What is missing is asked for, and then it begins again with that: something else may be rendered by then.
 static void start_vocal(uint64_t number, NSDictionary *job) {
     if (render) {
         NSAlert *busy = notice(@"A vocal is being rendered", @"It goes on a track, in time with the song, when it is ready.");
         [busy addButtonWithTitle:@"Keep Rendering"];
         [busy addButtonWithTitle:@"Cancel Render"];
-        if (busy.runModal == NSAlertSecondButtonReturn && render.running) [render terminate];
+        NSTask *it = render;
+        app_ask(busy, ^(NSInteger answer) { if (answer == NSAlertSecondButtonReturn && it.running) [it terminate]; });
         return;
     }
     if (!vocals_ready()) {
@@ -78,17 +76,30 @@ static void start_vocal(uint64_t number, NSDictionary *job) {
     NSUInteger count = [job[@"phrases"] count];
     if (!count) {
         count = 1;
-        if (![job[@"wav"] length]) full[@"wav"] = choose(@"Select a dry vocal WAV up to 30 seconds. The result goes to the playhead. To sing a melody or convert audio in its place, cancel and select its clip.", UTTypeWAV, nil);
-        if (!full[@"wav"]) return;
-        full[@"voice"] = converter();
+        if (![job[@"wav"] length]) {
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.message = @"Select a dry vocal WAV up to 30 seconds. The result goes to the playhead. To sing a melody or convert audio in its place, cancel and select its clip.";
+            panel.allowedContentTypes = @[UTTypeWAV];
+            app_ask_file(panel, ^(NSURL *file) {
+                full[@"wav"] = file.path;
+                if (file) start_vocal(number, full);
+            });
+            return;
+        }
+        if (!job[@"voice"]) {
+            converter(^(NSString *voice) {
+                full[@"voice"] = voice;
+                if (voice) start_vocal(number, full);
+            });
+            return;
+        }
     } else full[@"voice"] = vocals_voice();
-    if (!full[@"voice"]) return;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *dir = [home URLByAppendingPathComponent:[@"Renders/" stringByAppendingString:NSUUID.UUID.UUIDString]];
     NSError *error = nil;
     if (![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&error]
         || ![[NSJSONSerialization dataWithJSONObject:full options:0 error:&error] writeToURL:[dir URLByAppendingPathComponent:@"job.json"] options:0 error:&error]) {
-        [[NSAlert alertWithError:error] runModal];
+        app_ask([NSAlert alertWithError:error], nil);
         return;
     }
     render = [NSTask new];
@@ -117,12 +128,12 @@ static void start_vocal(uint64_t number, NSDictionary *job) {
             if (!task.terminationStatus && done.count == count) return;
             NSString *reason = [NSString stringWithContentsOfURL:log encoding:NSUTF8StringEncoding error:nil];
             if (reason.length > 600) reason = [reason substringFromIndex:reason.length - 600];
-            [notice(done.count ? @"Only a part of the vocal was rendered" : @"Vocal render failed", reason.length ? reason : @"Check the local voice installation.") runModal];
+            app_ask(notice(done.count ? @"Only a part of the vocal was rendered" : @"Vocal render failed", reason.length ? reason : @"Check the local voice installation."), nil);
         });
     };
     if (![render launchAndReturnError:&error]) {
         render = nil;
-        [[NSAlert alertWithError:error] runModal];
+        app_ask([NSAlert alertWithError:error], nil);
     }
 }
 

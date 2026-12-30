@@ -12,6 +12,7 @@ void app_wake_ui(void); // window.m
 static _Atomic uint64_t claims[DAW_MIDI_DEVICES][DAW_CLAIM_WORDS];
 _Static_assert(DAW_CLAIM_WORDS == CHANNELS * 5, "two words for controllers, two for keys and one for the bend on every channel");
 static _Atomic uint32_t learning;
+static _Atomic uint64_t left; // the places whose controls work nothing: a bit per place
 static DawSurfaceEvent events[RING];
 static _Atomic uint32_t head, tail;
 
@@ -29,9 +30,12 @@ static void push(uint32_t source, uint32_t kind, uint32_t channel, uint32_t numb
     app_wake_ui(); // which looks only twice a second while nothing moves
 }
 
+static bool left_alone(uint32_t source) { return atomic_load_explicit(&left, memory_order_relaxed) >> source & 1; }
+
 // True if the message is for a control. The end of a note never is, as one that began before its key was claimed must end.
 // But if the key is claimed, the app hears of it too: some controls are on for as long as a key is down.
 static bool takes(uint32_t source, uint8_t status, uint8_t a, uint8_t b) {
+    if (left_alone(source)) return false;
     uint32_t channel = status & 15u, wants = atomic_load_explicit(&learning, memory_order_relaxed);
     uint32_t kind, word = channel * 5, bit = a & 63;
     float value;
@@ -64,7 +68,7 @@ uint32_t daw_surface_bytes(uint32_t source, uint64_t host_time, const uint8_t *b
         if (byte >= 0x80) {
             // To any device: 7f, which one, 06, the command.
             const uint8_t *x = exclusive[source].bytes;
-            if (byte == 0xf7 && exclusive[source].open && exclusive[source].len >= 4 && x[0] == 0x7f && x[2] == 6) push(source, DAW_SURFACE_MACHINE, 0, x[3], 1);
+            if (byte == 0xf7 && exclusive[source].open && exclusive[source].len >= 4 && x[0] == 0x7f && x[2] == 6 && !left_alone(source)) push(source, DAW_SURFACE_MACHINE, 0, x[3], 1);
             exclusive[source].open = byte == 0xf0;
             exclusive[source].len = 0;
             status = byte < 0xf0 ? byte : 0; // other system messages are skipped with their data
@@ -92,6 +96,8 @@ void daw_surface_claim(uint32_t place, const uint64_t *words, size_t count) {
     if (place >= DAW_MIDI_DEVICES || count != DAW_CLAIM_WORDS) return daw_log("warn", "surface.claim", DAW_ERR_LIMIT, "no such place");
     for (size_t i = 0; i < count; i++) atomic_store_explicit(&claims[place][i], words[i], memory_order_relaxed);
 }
+
+void surface_leave(uint64_t places) { atomic_store(&left, places); }
 
 void daw_surface_learn(uint32_t what) { atomic_store(&learning, what); }
 

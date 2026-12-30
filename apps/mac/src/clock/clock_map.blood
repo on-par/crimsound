@@ -1,0 +1,85 @@
+/// The song's time while it follows somebody else's MIDI clock: which beat comes when, in seconds of the engine's timeline.
+/// It is laid as the song plays. What has been played stays as it was, and what is still to come is bent until the song is
+/// where the clock has it.
+namespace daw
+
+/// From `at` seconds on, where the song is at `beat` quarter notes, it goes at `bpm`.
+@derive(Copy, Eq)
+pub struct ClockBend { at: f64 = 0.0, beat: f64 = 0.0, bpm: f64 = 120.0 }
+
+/// In order, the first at 0 and 0.
+pub struct ClockMap { bends: Vec<ClockBend> = [ClockBend {}] }
+
+/// How far off the song may be, in ms, before anything is done about it.
+priv const CLOSE_MS: f64 = 3.0
+/// It catches up twenty times as slowly as it is off, so at a tempo at most a twentieth from the clock's, in no less and no
+/// more than so many seconds.
+priv const CATCH_LEAST: f64 = 0.25
+priv const CATCH_MOST: f64 = 2.0
+/// More bends than this are forgotten but for the last seconds.
+priv const BENDS_MOST: u64 = 200
+priv const REMEMBERED: f64 = 10.0
+
+pub fn clock_bpm(bpm: f64) -> f64 { std.f64.clamp(bpm, BPM_MIN.to_f64(), BPM_MAX.to_f64()) }
+
+/// One tempo from the beginning on.
+pub fn flat_map(bpm: f64) -> ClockMap { ClockMap { bends: [ClockBend { bpm: clock_bpm(bpm) }] } }
+
+/// The bend that holds where `before` says it has come.
+priv fn ClockMap.bend_at(m: ClockMap, come: |ClockBend| -> bool) -> ClockBend {
+    let (lo, hi) = (0u64, m.bends.len())
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if come(m.bends[mid]) { lo = mid } else { hi = mid }
+    }
+    m.bends[lo]
+}
+
+pub fn ClockMap.beat_at(m: ClockMap, at: f64) -> f64 {
+    let b = m.bend_at { x => x.at <= at }
+    b.beat + (at - b.at) * b.bpm / 60.0
+}
+
+pub fn ClockMap.time_of(m: ClockMap, beat: f64) -> f64 {
+    let b = m.bend_at { x => x.beat <= beat }
+    b.at + (beat - b.beat) * 60.0 / b.bpm
+}
+
+pub fn ClockMap.last(m: ClockMap) -> ClockBend { m.bends[m.bends.len() - 1] }
+
+/// Bends what comes after `from` so that the song gets to where the clock has it, which is at `beat` then and goes on at
+/// `bpm`. With `anew` whatever was planned for that time is from an earlier pass of the loop, or from another place. False if
+/// all is well as it is.
+pub fn ClockMap.steer(mut m: ClockMap, from: f64, beat: f64, bpm: f64, anew: bool) -> bool {
+    let to = clock_bpm(bpm)
+    let last = m.last()
+    // On its way to the clock, it is off as planned: what counts is where that way ends.
+    let at = if anew { from } else { std.f64.max(from, last.at) }
+    let off = (beat + (at - from) * to / 60.0 - m.beat_at(at)) * 60_000.0 / to
+    let faster = (last.bpm / to - 1.0).abs()
+    if last.at <= at && off.abs() < CLOSE_MS && faster < (if anew { 0.0005 } else { 0.01 }) { return false }
+    let here = m.beat_at(from)
+    let lag = beat - here
+    let over = std.f64.clamp(lag.abs() * 60.0 / to * 20.0, CATCH_LEAST, CATCH_MOST)
+    let catch_up = clock_bpm(to + lag * 60.0 / over)
+    m.bends = [b for b in m.bends if b.at < from]
+    // Its beginning has a tempo, too.
+    if m.bends.is_empty() { m.bends.push(ClockBend { at: 0.0, beat: 0.0, bpm: catch_up }) } else { m.bends.push(ClockBend { at: from, beat: here, bpm: catch_up }) }
+    let start = m.last()
+    m.bends.push(ClockBend { at: from + over, beat: start.beat + (from + over - start.at) * catch_up / 60.0, bpm: to })
+    true
+}
+
+/// Forgets how the song got to where it was some seconds before `now`, if there is much of that. What is earlier then has
+/// one tempo.
+pub fn ClockMap.shorten(mut m: ClockMap, now: f64) {
+    if m.bends.len() <= BENDS_MOST { return }
+    let kept = [b for b in m.bends if b.at >= std.f64.max(now - REMEMBERED, 0.001)]
+    if kept.is_empty() { return }
+    let mean = kept[0].beat / kept[0].at * 60.0
+    m.bends = [ClockBend { bpm: clock_bpm(mean) }]
+    for b in kept { m.bends.push(b) }
+}
+
+/// The same for the engine, whose timeline has `hz` frames a second.
+pub fn ClockMap.tempos(m: ClockMap, hz: f64) -> Vec<EngineTempo> { [EngineTempo { frame: std.f64.round(b.at * hz).to_u64(), beat: b.beat, bpm: b.bpm, to: b.bpm } for b in m.bends] }

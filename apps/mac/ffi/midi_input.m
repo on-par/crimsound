@@ -21,6 +21,7 @@ static struct {
 } filters[DAW_MAX_TRACKS];
 static uint64_t masks[DAW_MAX_TRACKS]; // the places each track hears
 static NSArray<NSString *> *unheard, *unlearned; // whose switch for tracks, or for controls, is off
+static NSDictionary<NSString *, NSNumber *> *clocks; // whose switch for the clock is on, and how late the song is behind it, in ms
 
 // CoreMIDI's own thread.
 static void on_packets(const MIDIPacketList *list, void *ctx, void *source) {
@@ -79,10 +80,18 @@ void midi_input_refilter(uint32_t track) {
 
 // `release` if a switch was moved: when a port comes, nobody holds keys on it yet.
 static void apply_all(bool release) {
-    uint64_t deaf = 0;
-    for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++)
-        if (sources[i].name && [unlearned containsObject:sources[i].name]) deaf |= 1ull << i;
+    uint64_t deaf = 0, timed = 0;
+    float late[DAW_MIDI_DEVICES] = {0};
+    for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++) {
+        if (!sources[i].name) continue;
+        if ([unlearned containsObject:sources[i].name]) deaf |= 1ull << i;
+        NSNumber *ms = clocks[sources[i].name];
+        if (!ms) continue;
+        timed |= 1ull << i;
+        late[i] = ms.floatValue / 1000;
+    }
     surface_leave(deaf);
+    follow_listen(timed, late);
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
         if (release) midi_input_refilter(t);
         else apply_filter(t, false);
@@ -215,6 +224,16 @@ void daw_midi_set_inputs(const uint8_t *not_played, size_t not_played_len, const
 void daw_midi_in_follow_routes(void) {
     @autoreleasepool {
         for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) midi_input_refilter(t);
+    }
+}
+
+void daw_midi_set_clocks(const uint8_t *names, size_t len, const float *ms, size_t count) {
+    @autoreleasepool {
+        NSArray<NSString *> *all = midi_lines(names, len);
+        NSMutableDictionary *next = [NSMutableDictionary dictionary];
+        for (NSUInteger i = 0; i < all.count && i < count; i++) next[all[i]] = @(ms[i]);
+        clocks = next;
+        apply_all(false);
     }
 }
 

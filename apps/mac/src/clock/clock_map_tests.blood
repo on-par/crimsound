@@ -1,0 +1,44 @@
+namespace daw
+
+test "times and beats are each other's inverse, over every bend" {
+    let m = ClockMap { bends: [ClockBend { bpm: 120.0 }, ClockBend { at: 10.0, beat: 20.0, bpm: 90.0 }, ClockBend { at: 12.0, beat: 23.0, bpm: 240.0 }] }
+    assert m.beat_at(5.0) == 10.0 && m.beat_at(12.0) == 23.0 && m.beat_at(13.0) == 27.0 && m.time_of(27.0) == 13.0
+    for i in 0..200u64 { let t = i.to_f64() * 0.1; assert (m.time_of(m.beat_at(t)) - t).abs() < 1e-9 }
+}
+
+/// Where a clock is that is `late` seconds ahead of the song at second 4.
+priv fn ahead(late: f64, bpm: f64, t: f64) -> f64 { 8.0 + late * 2.0 + (t - 4.0) * bpm / 60.0 }
+
+test "the song is where the clock has it soon after a bend, and nothing before that has moved" {
+    for (late, bpm) in [(0.03f64, 120.0f64), (-0.03, 120.0), (0.1, 125.0), (-0.1, 100.0), (0.0, 140.0)] {
+        let m = flat_map(120.0)
+        assert m.steer(4.2, ahead(late, bpm, 4.2), bpm, false)
+        for i in 0..42u64 { assert m.beat_at(i.to_f64() * 0.1) == i.to_f64() * 0.2 }
+        assert (m.beat_at(6.5) - ahead(late, bpm, 6.5)).abs() < 1e-6 && (m.beat_at(60.0) - ahead(late, bpm, 60.0)).abs() < 1e-6 && m.last().bpm == bpm
+        // Only forward, and hardly faster or slower than the clock.
+        for b in m.bends { if b.at >= 4.2 { assert (b.bpm / bpm - 1.0).abs() < 0.21 } }
+        // On its way there is nothing more to do, nor once it is there.
+        assert !m.steer(4.4, ahead(late, bpm, 4.4), bpm, false) && !m.steer(20.0, ahead(late, bpm, 20.0) + 0.004, bpm, false)
+        assert m.steer(20.0, ahead(late, bpm, 20.0) + 0.02, bpm, false)
+    }
+}
+
+test "another pass of a loop forgets how the one before went" {
+    let m = flat_map(120.0)
+    assert m.steer(8.0, 16.0, 100.0, false) && m.beat_at(4.0) == 8.0
+    // Back at second 2, with the clock still at 100.
+    assert m.steer(2.0, 4.0, 100.0, true)
+    assert m.beat_at(2.0) == 4.0 && m.last().bpm == 100.0 && m.last().at < 5.0
+    assert !m.steer(2.3, m.beat_at(2.3), 100.0, false)
+}
+
+test "a long time is remembered in short" {
+    let m = flat_map(120.0)
+    for i in 1..600u64 { assert m.steer(i.to_f64() * 3.0, m.beat_at(i.to_f64() * 3.0) + 0.02, if i % 2 == 0 { 119.0 } else { 121.5 }, true) }
+    let now = 1800.0f64
+    let (at, near) = (m.beat_at(now), m.beat_at(now - 5.0))
+    m.shorten(now)
+    assert m.bends.len() < 12 && (m.beat_at(now) - at).abs() < 1e-6 && (m.beat_at(now - 5.0) - near).abs() < 1e-6 && m.beat_at(0.0) == 0.0
+    let last = -1.0f64
+    for t in m.tempos(48000.0) { assert t.beat > last && t.bpm >= 20.0 && t.bpm <= 400.0; last = t.beat }
+}

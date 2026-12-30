@@ -63,6 +63,14 @@ double tempo_at(uint64_t frame, double *beat) {
     return bpm;
 }
 
+uint64_t tempo_frame(double beat) {
+    size_t count, k = 0;
+    const DawTempo *marks = marks_now(&count);
+    while (k + 1 < count && marks[k + 1].beat <= beat) k++;
+    double frames = glide_frames(&marks[k], slope_of(marks, count, k), beat - marks[k].beat);
+    return marks[k].frame + (uint64_t)llround(fmax(frames, 0));
+}
+
 static const DawSignature *signatures_now(size_t *count) {
     const TempoMap *map = atomic_load_explicit(&live, memory_order_acquire);
     *count = map ? map->signature_count : 1;

@@ -336,6 +336,7 @@ uint64_t midi_heard_by(uint32_t track);
 void engine_flush_denormals(void); // on a thread that only ever renders
 // tempo.c: the tempo at a frame, and the beat it is on. Real-time safe.
 double tempo_at(uint64_t frame, double *beat);
+uint64_t tempo_frame(double beat); // the other way round
 // The bar that a beat is in: where it begins, and its signature. Real-time safe.
 DawSignature signature_at(double beat);
 void tempo_poll(void); // frees maps the renderer has let go of
@@ -357,6 +358,14 @@ uint64_t engine_position(void);
 bool engine_rolling(void);   // the playhead moves, or is about to
 // Where the playhead is or will jump to next, and the loop it is in, or 0 and 0. Any thread.
 void engine_ahead(uint64_t *pos, uint64_t *from, uint64_t *to);
+// The transport as somebody else's clock has it, for the next block. Any thread, but only one at a time.
+typedef enum {
+    CUE_REST, // stands still at `beat`, unless a take holds
+    CUE_ROLL, // rolls from `beat` on, so that it is heard at `host`, or from the next block on if that is over
+    CUE_JOIN, // rolls as if `beat` had been heard at `host`
+} Cue;
+void engine_cue(Cue what, double beat, uint64_t host); // a `beat` below 0 is where the playhead is
+void engine_halt(void); // stops, but for a take that holds. The UI finishes one that rolls
 void engine_interrupt(void); // stops, and has the UI finish a take
 bool engine_take_open(void); // a take is on, even if it is still being counted in
 bool engine_recording(void); // the take's first frame has been rendered and it goes on

@@ -1,0 +1,296 @@
+/// What `ffi/follow.c` makes of a clock's bytes, with times made up: no CoreMIDI, no device, and nothing renders.
+namespace daw
+
+priv extern service FollowBench {
+    fn pretend(devices: u32) = "daw_midi_in_test"
+    fn send(source: u32, host_time: u64, bytes: [u8]) -> u32 = "daw_surface_bytes"
+    /// Makes a time the present, and gives it as the host counts it.
+    fn at(seconds: f64) -> u64 = "daw_midi_follow_test"
+}
+
+pub const CLOCK_TICK: u8 = 0xf8
+pub const CLOCK_START: u8 = 0xfa
+pub const CLOCK_GO_ON: u8 = 0xfb
+pub const CLOCK_STOP: u8 = 0xfc
+
+/// Numbers between -1 and 1 that are the same in every run.
+pub struct Shaky { seed: u32 = 7 }
+pub fn Shaky.next(mut k: Shaky) -> f64 { k.seed = k.seed.wrapping_mul(1664525).wrapping_add(1013904223); (k.seed >> 8).to_f64() / 8388608.0 - 1.0 }
+
+/// A device that sends a clock to "Device `source`". `t` is its time in seconds, `jitter` how far a tick may be off.
+priv struct Sender { source: u32 = 1, t: f64 = 1000.0, bpm: f64 = 120.0, jitter: f64 = 0.0, shaky: Shaky = Shaky {} }
+
+priv fn at_host(t: f64) -> u64 needs { FollowBench } { FollowBench.at(t) }
+
+priv fn feed(source: u32, t: f64, bytes: Vec<u8>) needs { FollowBench } { let _ = FollowBench.send(source, at_host(t), bytes) }
+
+priv fn Sender.say(mut d: Sender, byte: u8) needs { FollowBench } { feed(d.source, d.t, [byte]) }
+
+/// Ticks, each at the end of its step.
+priv fn Sender.tick(mut d: Sender, count: u64) needs { FollowBench } {
+    for _ in 0..count {
+        d.t += 60.0 / d.bpm / 24.0
+        feed(d.source, d.t + d.shaky.next() * d.jitter, [CLOCK_TICK])
+    }
+}
+
+priv fn state_at(t: f64) -> ClockState needs { Audio, FollowBench } {
+    let c = ClockState {}
+    Audio.midi_follow_state(at_host(t), at_host(t), mut c)
+    c
+}
+
+priv fn hear_clocks(names: str, ms: Vec<f32>) needs { Audio } { Audio.midi_set_clocks(std.bytes.of_str(names), ms) }
+
+/// Leaves nothing behind for other tests.
+priv fn end_follow() needs { Audio, FollowBench } { FollowBench.pretend(0); hear_clocks("", []); let _ = FollowBench.at(0.0) }
+
+/// Listens to the clocks of "Device 1", as late as is said, and of "Device 2".
+priv fn listen(ms: f32) needs { Audio, FollowBench } {
+    FollowBench.pretend(4)
+    Audio.midi_follow(FOLLOW_OFF)
+    hear_clocks("", [])
+    hear_clocks("Device 1\nDevice 2", [ms, 0.0])
+}
+
+/// How far the beat is off at a time, in ms.
+priv fn off_ms(c: ClockState, beat: f64) -> f64 { (c.beat - beat).abs() * 60_000.0 / c.bpm }
+
+test "a regular clock gives its tempo, and the beat that the first tick after a start begins" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        for bpm in [40.0f64, 97.3, 120.0, 174.0, 300.0] {
+            listen(0.0)
+            let d = Sender { bpm }
+            d.tick(11)
+            assert state_at(d.t).known == 0 && state_at(d.t).ticks == 1
+            d.tick(40)
+            let c = state_at(d.t)
+            assert c.known == 1 && c.rolling == 0 && (c.bpm / bpm - 1.0).abs() < 0.0001 && c.place == 1
+            d.say(CLOCK_START)
+            assert state_at(d.t).rolling == 0
+            d.tick(1)
+            let begun = d.t
+            d.tick(24 * 9)
+            c = state_at(d.t)
+            assert c.rolling == 1 && c.from == 0.0 && off_ms(c, 9.0) < 0.1 && off_ms(state_at(begun + 0.1), 0.1 * bpm / 60.0) < 0.2
+        }
+        end_follow()
+    }
+}
+
+test "ticks that come unevenly hardly move the tempo or the beat" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        for (jitter, tempo_off, beat_off) in [(0.001f64, 0.0006f64, 0.7f64), (0.004, 0.0025, 2.8)] {
+            listen(0.0)
+            let d = Sender { bpm: 126.0, jitter }
+            d.tick(48)
+            d.say(CLOCK_START)
+            d.tick(1)
+            for beat in 1..200u64 {
+                d.tick(24)
+                if beat < 6 { continue }
+                let c = state_at(d.t)
+                assert (c.bpm / 126.0 - 1.0).abs() < tempo_off
+                assert off_ms(c, beat.to_f64()) < beat_off
+            }
+        }
+        end_follow()
+    }
+}
+
+test "another tempo is there within a beat, whether it jumps or glides, and no beat is lost" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        for (from, to) in [(120.0f64, 126.0f64), (120.0, 90.0), (90.0, 180.0), (174.0, 87.0)] {
+            listen(0.0)
+            let d = Sender { bpm: from, jitter: 0.0005 }
+            d.tick(48)
+            d.say(CLOCK_START)
+            d.tick(1 + 24 * 8)
+            d.bpm = to
+            d.tick(24 * 2)
+            let c = state_at(d.t)
+            assert (c.bpm / to - 1.0).abs() < 0.015
+            assert off_ms(c, 10.0) < 3.0
+        }
+        listen(0.0)
+        let d = Sender { bpm: 100.0, jitter: 0.0005 }
+        d.tick(48)
+        d.say(CLOCK_START)
+        d.tick(1)
+        for _ in 0..24 * 16u64 { d.tick(1); d.bpm += 40.0 / (24.0 * 16.0); let c = state_at(d.t); assert (c.bpm - d.bpm).abs() < 3.5 }
+        assert off_ms(state_at(d.t), 16.0) < 5.0
+        end_follow()
+    }
+}
+
+test "ticks that are lost, come twice or are held up cost the song nothing" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        listen(0.0)
+        let d = Sender { bpm: 120.0, jitter: 0.0005 }
+        d.tick(48)
+        d.say(CLOCK_START)
+        d.tick(1 + 24 * 4)
+        // Three are lost.
+        d.t += 3.0 * 60.0 / 120.0 / 24.0
+        d.tick(21)
+        assert off_ms(state_at(d.t), 5.0) < 1.5
+        // Two too many.
+        d.say(CLOCK_TICK)
+        d.say(CLOCK_TICK)
+        d.tick(24)
+        assert off_ms(state_at(d.t), 6.0) < 1.5
+        // Five come at once, 100 ms late: meanwhile and afterwards the song goes on.
+        let held = d.t
+        d.t += 6.0 * 60.0 / 120.0 / 24.0
+        for _ in 0..6 { d.say(CLOCK_TICK) }
+        assert off_ms(state_at(held + 0.125), 6.25) < 1.5
+        d.tick(18)
+        let c = state_at(d.t)
+        assert off_ms(c, 7.0) < 1.5 && (c.bpm - 120.0).abs() < 0.3
+        end_follow()
+    }
+}
+
+test "stop, go on and the place in the song" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        listen(0.0)
+        let d = Sender {}
+        d.tick(30)
+        d.say(CLOCK_START)
+        d.tick(25)
+        let first = state_at(d.t).starts
+        d.say(CLOCK_STOP)
+        assert state_at(d.t).rolling == 0 && state_at(d.t).beat == 0.0
+        d.tick(10)
+        // Where the song stands is for the engine to know.
+        d.say(CLOCK_GO_ON)
+        d.tick(1)
+        assert state_at(d.t).from == -1.0 && state_at(d.t).rolling == 1 && state_at(d.t).starts == first + 1
+        // To go on again means nothing.
+        d.say(CLOCK_GO_ON)
+        d.tick(24)
+        assert state_at(d.t).starts == first + 1 && off_ms(state_at(d.t), 1.0) < 0.2
+        d.say(CLOCK_STOP)
+        // The place at bar 9, which is 128 sixteenths, with a tick between its bytes.
+        feed(1, d.t, [0xf2, 0, CLOCK_TICK, 1])
+        d.say(CLOCK_GO_ON)
+        d.tick(25)
+        assert state_at(d.t).from == 32.0 && off_ms(state_at(d.t), 1.0) < 0.2
+        // While it plays, the song is there with the next tick.
+        feed(1, d.t, [0xf2, 16, 0])
+        d.tick(1)
+        assert state_at(d.t).from == 4.0 && state_at(d.t).beat.abs() < 0.001 && state_at(d.t).starts == first + 3
+        // One that is cut off is none.
+        feed(1, d.t, [0xf2, 16, 0xf6, 5])
+        d.tick(1)
+        assert state_at(d.t).starts == first + 3
+        end_follow()
+    }
+}
+
+test "a clock that begins its ticks anew with the song sets the beat at once" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        listen(0.0)
+        let d = Sender { bpm: 120.0 }
+        d.tick(60)
+        d.t += 0.009
+        d.say(CLOCK_START)
+        d.tick(1)
+        let begun = d.t
+        assert off_ms(state_at(begun), 0.0) < 0.1
+        d.tick(12)
+        assert off_ms(state_at(d.t), 0.5) < 0.2 && (state_at(d.t).bpm - 120.0).abs() < 0.1
+        end_follow()
+    }
+}
+
+test "a clock that falls silent stops the song once, and may come back" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        listen(0.0)
+        let d = Sender {}
+        d.tick(30)
+        d.say(CLOCK_START)
+        d.tick(25)
+        let had = state_at(d.t).losses
+        assert state_at(d.t + 0.4).rolling == 1
+        let c = state_at(d.t + 0.6)
+        assert c.rolling == 0 && c.ticks == 0 && c.known == 0 && c.losses == had + 1 && state_at(d.t + 0.7).losses == had + 1
+        d.t += 3.0
+        d.tick(20)
+        assert state_at(d.t).known == 1 && state_at(d.t).rolling == 0
+        // The same if nobody looked meanwhile.
+        d.say(CLOCK_GO_ON)
+        d.tick(20)
+        d.t += 2.0
+        d.tick(1)
+        assert state_at(d.t).rolling == 0 && state_at(d.t).losses == had + 2
+        // A clock that rests between songs is no loss.
+        d.t += 2.0
+        assert state_at(d.t).ticks == 0 && state_at(d.t).losses == had + 2
+        end_follow()
+    }
+}
+
+test "one clock is followed at a time, and only those that are switched on" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        listen(0.0)
+        let (one, two, three) = (Sender { bpm: 100.0 }, Sender { source: 2, bpm: 140.0 }, Sender { source: 3, bpm: 60.0 })
+        three.tick(30)
+        three.say(CLOCK_START)
+        three.tick(1)
+        assert state_at(three.t).place == MIDI_PLACES.to_u32() && state_at(three.t).ticks == 0
+        for _ in 0..40 { one.tick(1); two.t = one.t - 0.005; two.say(CLOCK_TICK) }
+        assert state_at(one.t).place == 1 && (state_at(one.t).bpm - 100.0).abs() < 0.1
+        // While the first only ticks, the second starts its song.
+        two.t = one.t
+        two.say(CLOCK_START)
+        two.tick(30)
+        assert state_at(two.t).place == 2 && state_at(two.t).rolling == 1 && (state_at(two.t).bpm - 140.0).abs() < 0.1
+        // Now the first cannot take over, nor stop it.
+        one.t = two.t
+        one.say(CLOCK_START)
+        one.say(CLOCK_STOP)
+        assert state_at(two.t).place == 2 && state_at(two.t).rolling == 1
+        // Switched off, it is let go of.
+        hear_clocks("Device 1", [0.0])
+        assert state_at(two.t).rolling == 0 && state_at(two.t).place == MIDI_PLACES.to_u32()
+        end_follow()
+    }
+}
+
+test "times that run backwards, far ahead or in bytes that mean nothing do no harm" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        listen(0.0)
+        let d = Sender { bpm: 120.0 }
+        d.tick(48)
+        d.say(CLOCK_START)
+        d.tick(25)
+        // One from an hour ahead, one from an hour ago.
+        feed(1, d.t + 3600.0, [CLOCK_TICK])
+        d.tick(30)
+        feed(1, d.t - 900.0, [CLOCK_TICK])
+        d.tick(150)
+        let c = state_at(d.t)
+        assert c.known == 1 && (c.bpm - 120.0).abs() < 0.5
+        let shaky = Shaky {}
+        for _ in 0..20000 {
+            d.t += (shaky.next() + 1.0) * 0.01
+            feed(1 + (shaky.next().abs() * 2.0).to_u32(), d.t + shaky.next() * 0.1, [(shaky.next().abs() * 127.0).to_u8(), (0xf0 + (shaky.next().abs() * 15.99).to_u32()).to_u8()])
+            let c = state_at(d.t)
+            assert c.bpm >= 19.9 && c.bpm <= 400.1 && std.f64.is_finite(c.beat)
+        }
+        end_follow()
+    }
+}
+
+test "the delay of a port puts the song later" {
+    provide { std.sys.Host, Audio, FollowBench } {
+        listen(50.0)
+        let d = Sender { bpm: 120.0 }
+        d.tick(48)
+        d.say(CLOCK_START)
+        d.tick(1 + 24 * 4)
+        assert off_ms(state_at(d.t + 0.05), 4.0) < 0.2
+        end_follow()
+    }
+}

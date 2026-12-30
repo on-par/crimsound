@@ -1,0 +1,297 @@
+/// Following an external MIDI clock, the `Ext` button. `ffi/follow.c` hears the clock and has the engine start and stop with it.
+/// Here the song's tempo is bent after it. The project does not notice: its frames stay those of its own tempo, and only what
+/// goes to the engine or comes from it is counted by the clock's, with `to_engine` and `from_engine`.
+namespace daw
+
+pub struct Clock {
+    /// The button is pressed.
+    on: bool = false
+    map: ClockMap = ClockMap {}
+    /// What the clock says: the port it comes from, whether it ticks, and its tempo, 0 while that is not known.
+    port: str = ""
+    ticks: bool = false
+    bpm: f64 = 0.0
+    /// The beat the song was at when the clock started last, less what a loop or the person has moved it by since.
+    base: f64 = 0.0
+    starts: u32 = 0
+    losses: u32 = 0
+    /// A take is ready and waits for the clock to start.
+    waits: bool = false
+    /// Where the playhead was at the last look, and since when audio lies in its place, in seconds of the engine's timeline.
+    seen: f64 = 0.0
+    laid: f64 = 0.0
+    /// The beat it started from, if the tempo was fitted in that moment.
+    stood: Option<f64> = .None
+    /// The song has jumped.
+    jumped: bool = false
+    /// When the map was last made to fit a clock that does not play, in `EngineStatus.now_ms`.
+    rested_ms: u64 = 0
+}
+
+/// How late or early the song may be set, in ms.
+pub const DELAY_MOST: f32 = 250.0
+/// Further off than this the song does not catch up, it jumps.
+priv const JUMP_MS: f64 = 150.0
+/// How far ahead of what is heard the map is bent: what is changed has to be there before the audio thread is.
+priv const AHEAD: f64 = 0.12
+/// How far a clip that plays on may be out of its place, in seconds, before it jumps there.
+priv const AUDIO_OFF: f64 = 0.015
+priv const REST_MS: u64 = 500
+
+/// Whether there is an input whose clock may be followed.
+pub fn State.has_clock(s: State) -> bool {
+    for p in s.settings.midi_ins { if p.sync { return true } }
+    false
+}
+
+/// A frame of the project as the engine counts them, and the other way round.
+pub fn State.to_engine(s: State, frame: u64) -> u64 { if s.clock.on { std.f64.round(s.engine_time(frame) * s.session.hz()).to_u64() } else { frame } }
+
+pub fn State.from_engine(s: State, frame: u64) -> u64 {
+    if !s.clock.on { return frame }
+    std.f64.round(s.session.frames_exact(s.clock.map.beat_at(frame.to_f64() / s.session.hz()) * PPQ.to_f64())).to_u64()
+}
+
+priv fn State.engine_time(s: State, frame: u64) -> f64 { s.clock.map.time_of(s.session.ticks_exact(frame) / PPQ.to_f64()) }
+
+/// What the engine reports, in the project's frames.
+pub fn State.read_clocked(mut s: State) {
+    if !s.clock.on { return }
+    let e = s.engine
+    let end = s.from_engine(e.rec_start + e.rec_frames)
+    s.engine.position = s.from_engine(e.position)
+    s.engine.rec_start = s.from_engine(e.rec_start)
+    s.engine.rec_frames = end - s.engine.rec_start
+}
+
+pub fn State.span_heard(s: State, span: EngineClip) -> EngineClip {
+    if !s.clock.on { return span }
+    let start = s.from_engine(span.start)
+    EngineClip { start, frames: s.from_engine(span.start + span.frames) - start, ..span }
+}
+
+/// The tempo that is heard.
+pub fn State.tempo_heard(s: State) -> f32 { if s.clock.on && s.clock.bpm > 0.0 { s.clock.bpm.to_f32() } else { s.tempo_here() } }
+
+/// Where a stretch of audio goes that is at frame `start` in the project. It keeps its own speed. One that sounds already was
+/// put into its place at `laid`, and is right there and not at its beginning.
+priv fn State.audio_moves(s: State, start: u64) -> i64 {
+    let at = s.engine_time(start)
+    let hz = s.session.hz()
+    if at >= s.clock.laid { return std.f64.round(at * hz).to_i64() - start.to_i64() }
+    let there = s.from_engine(std.f64.round(s.clock.laid * hz).to_u64())
+    std.f64.round(s.clock.laid * hz).to_i64() - there.to_i64()
+}
+
+@overflow(wrap)
+priv fn slide(at: u64, by: i64) -> u64 { if by < 0 { at - (-by).to_u64() } else { at + by.to_u64() } }
+
+/// What a track plays, by the clock.
+pub fn State.clock_regions(s: State, regions: Vec<EngineRegion>, ramps: Vec<EngineRamp>) -> (Vec<EngineRegion>, Vec<EngineRamp>) {
+    if !s.clock.on { return (regions.clone(), ramps.clone()) }
+    let (out, slid): (Vec<EngineRegion>, Vec<EngineRamp>) = ([], [])
+    for r in regions {
+        let by = s.audio_moves(r.start)
+        let start = r.start.to_i64() + by
+        let first = slid.len().to_u32()
+        // What would be before the beginning is left out.
+        let cut = std.num.max(-start, 0)
+        // The clock may be faster than the audio: then the next clip begins before this one is over.
+        let end = std.num.min(r.end.to_i64() + by, s.to_engine(r.end).to_i64())
+        if end <= start + cut { continue }
+        for i in r.first..r.first + r.count {
+            let x = ramps[i.to_u64()]
+            // A ramp may begin before the timeline does, as a negative number.
+            slid.push(EngineRamp { from: slide(x.from, by), to: slide(x.to, by), ..x })
+        }
+        out.push(EngineRegion { start: (start + cut).to_u64(), end: end.to_u64(), src: r.src + cut.to_u64(), first, ..r })
+    }
+    (out, slid)
+}
+
+/// Tells the engine where everything is now.
+priv fn lay_out_time(s: State) needs { Audio, std.sys.Stdio } {
+    sync_tempo(s)
+    for i in 0..s.session.tracks.len() { sync_regions(s, i) }
+}
+
+priv fn State.now(s: State, at: u64) -> ClockState needs { Audio } {
+    let c = ClockState {}
+    Audio.midi_follow_state(at, 0, mut c)
+    c
+}
+
+/// Presses or lets go of `Ext`.
+pub fn toggle_clock(mut s: State) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before ${if s.clock.on { "letting go of" } else { "following" }} the clock"; return }
+    if s.clock.on { leave_clock(mut s); s.message = "The song plays at its own tempo again"; return }
+    if !s.has_clock() { s.message = "Switch Sync on for a MIDI input first, in Settings > MIDI"; return }
+    let here = s.engine.position
+    // A clock that comes back to us while ours goes out would only be our own.
+    let own = false
+    for p in s.settings.midi_outs { own = own || (p.sync && s.midi_outputs.contains(p.name)) }
+    let c = s.now(0)
+    let joins = c.rolling != 0 && !own
+    if !joins { Audio.stop() }
+    s.clock = Clock { on: true, map: flat_map(if c.known != 0 { c.bpm } else { s.tempo_here().to_f64() }), starts: c.starts, losses: c.losses }
+    s.clock.see(s, c)
+    sync_ports(s)
+    Audio.set_count_in(0)
+    lay_out_time(s)
+    Audio.seek(s.to_engine(here))
+    Audio.midi_follow(FOLLOW_ON)
+    if joins {
+        if c.from >= 0.0 { s.clock.base = c.from } else { s.clock.base = 0.0; go_to_beat(mut s, s.session.ticks_exact(here) / PPQ.to_f64()) }
+        join_clock(mut s)
+    }
+    s.message = s.clock_said()
+}
+
+/// Lets go of the clock, wherever it is. The song goes on at its own tempo if it plays.
+pub fn leave_clock(mut s: State) needs { Audio, std.sys.Stdio } {
+    if !s.clock.on { return }
+    Audio.midi_follow(FOLLOW_OFF)
+    s.clock = Clock {}
+    sync_ports(s)
+    Audio.set_count_in(flag(s.session.count_in))
+    lay_out_time(s)
+    Audio.seek(s.engine.position)
+}
+
+pub fn State.clock_said(s: State) -> str {
+    let from = if s.clock.port == "" { "the clock" } else { s.clock.port.clone() }
+    if !s.clock.ticks { "Waiting for the clock" } else if s.engine.playing == 0 { "Waiting for $from to start" } else { "Following $from" }
+}
+
+/// The person has stopped the song. It stays so until the clock starts the next time.
+pub fn rest_from_clock(s: State) needs { Audio } { if s.clock.on { Audio.midi_follow(FOLLOW_STARTS) } }
+
+/// Play, while the clock is followed: goes along with it if it plays. It cannot be started from here.
+pub fn play_by_clock(mut s: State) needs { Audio } {
+    if s.now(0).rolling != 0 { join_clock(mut s) }
+    s.arrange.follows = true
+    s.message = s.clock_said()
+}
+
+/// Has the song be where the clock is, now.
+priv fn join_clock(mut s: State) needs { Audio } {
+    let c = s.now(0)
+    Audio.midi_follow_join(std.f64.max(s.clock.base + c.beat, 0.0), c.host)
+    s.clock.jumped = true
+}
+
+/// The clock counts beats and does not know which. So the song can go to any, and stays in step.
+priv fn go_to_beat(mut s: State, beat: f64) needs { Audio } {
+    let c = s.now(0)
+    s.clock.base += std.f64.round(beat - (s.clock.base + c.beat))
+}
+
+/// Goes to a frame of the project, while it plays only by whole beats if a clock is followed.
+pub fn seek_clocked(mut s: State, frame: u64) needs { Audio } {
+    if !s.clock.on || s.engine.playing == 0 { Audio.seek(s.to_engine(frame)); return }
+    go_to_beat(mut s, s.session.ticks_exact(frame) / PPQ.to_f64())
+    join_clock(mut s)
+}
+
+/// Holds the take that is about to begin until the clock starts, or lets it join a clock that plays. Without a clock, or
+/// while the song plays, nothing is held.
+pub fn hold_take(mut s: State) needs { Audio } {
+    if !s.clock.on || s.engine.playing != 0 { return }
+    Audio.hold()
+    s.clock.waits = true
+}
+
+/// The take is on. Returns what is to be said if it waits.
+pub fn State.take_held(mut s: State) -> Option<str> needs { Audio } {
+    if !s.clock.waits { return .None }
+    if s.now(0).rolling != 0 { join_clock(mut s); return .None }
+    .Some("Ready to record. ${s.clock_said()}")
+}
+
+priv fn Clock.see(mut k: Clock, s: State, c: ClockState) {
+    k.ticks = c.ticks != 0
+    if c.known != 0 { k.bpm = c.bpm }
+    k.port = if c.place.to_u64() < s.surface.names.len() { s.surface.names[c.place.to_u64()].clone() } else { "" }
+}
+
+/// Looks where the clock is, and has the song follow. After every tick.
+pub fn serve_clock(mut s: State) needs { Audio, std.sys.Stdio } {
+    if !s.clock.on { return }
+    let w = EngineWhere {}
+    Audio.where(mut w)
+    let c = s.now(w.host)
+    s.clock.see(s, c)
+    if c.losses != s.clock.losses {
+        s.clock.losses = c.losses
+        s.message = "The clock${if s.clock.port == "" { "" } else { " of ${s.clock.port}" }} has stopped coming, so the song has stopped"
+    }
+    // Something new is on its way to the audio thread.
+    if w.pending != 0 { return }
+    let at = w.frame.to_f64() / s.session.hz()
+    let anew = std.mem.take(mut s.clock.jumped) || at < s.clock.seen
+    if c.starts != s.clock.starts {
+        s.clock.starts = c.starts
+        let stood = std.mem.take(mut s.clock.stood) ?? s.clock.map.beat_at(w.cued.to_f64() / s.session.hz())
+        s.clock.base = if c.from >= 0.0 { c.from } else { stood }
+        anew = true
+        if s.engine.playing != 0 { s.message = s.clock_said() }
+    }
+    if s.engine.playing == 0 { if c.rolling == 0 { fit_resting(mut s, c) }; return }
+    if s.clock.waits { s.clock.waits = false; s.message = "Recording" }
+    if w.host == 0 || c.known == 0 || c.rolling == 0 { s.clock.jumped = anew; return }
+    follow_beat(mut s, w, at, s.clock.base + c.beat, c.bpm, anew)
+}
+
+/// The song is at `at`, and is to be at `beat`.
+priv fn follow_beat(mut s: State, w: EngineWhere, at: f64, beat: f64, bpm: f64, anew: bool) needs { Audio, std.sys.Stdio } {
+    let have = s.clock.map.beat_at(at)
+    let from = at + AHEAD + 2.0 * w.block.to_f64() / s.session.hz()
+    let (first, end) = (s.session.bar_tick(s.session.loop_from).to_f64() / PPQ.to_f64(), s.session.bar_tick(s.session.loop_to).to_f64() / PPQ.to_f64())
+    let loops = s.session.loop_on && end > first && have < end && s.engine.recording == 0
+    let want = beat
+    if loops {
+        // The clock goes straight on, and the song goes round.
+        let rounds = std.f64.round((want - have) / (end - first))
+        want -= rounds * (end - first)
+        s.clock.base -= rounds * (end - first)
+    }
+    // Nothing is bent beyond the loop's end, but not forgotten either.
+    if loops && s.clock.map.beat_at(from) >= end { s.clock.jumped = anew; return }
+    s.clock.seen = at
+    if ((want - have) * 60_000.0 / bpm).abs() > JUMP_MS && s.engine.recording == 0 {
+        Audio.midi_follow_join(std.f64.max(want, 0.0), w.host)
+        s.clock.jumped = true
+        return
+    }
+    let bent = s.clock.map.steer(from, want + (from - at) * bpm / 60.0, bpm, anew)
+    // Clips that play on keep their own speed. Once they are too far from their place, they are put there.
+    let hz = s.session.hz()
+    let gone = (s.from_engine((from * hz).to_u64()).to_f64() - s.from_engine((s.clock.laid * hz).to_u64()).to_f64()) / hz
+    let moved = anew || from < s.clock.laid || (gone - (from - s.clock.laid)).abs() > AUDIO_OFF
+    if moved { s.clock.laid = from }
+    if s.engine.recording == 0 { s.clock.map.shorten(at) }
+    if bent { lay_out_time(s) } else if moved { for i in 0..s.session.tracks.len() { sync_regions(s, i) } }
+}
+
+/// While neither plays, the whole song gets the clock's tempo, so that it starts with it.
+priv fn fit_resting(mut s: State, c: ClockState) needs { Audio, std.sys.Stdio } {
+    if (s.engine.recording != 0 && !s.clock.waits) || s.engine.now_ms < s.clock.rested_ms + REST_MS { return }
+    let bpm = clock_bpm(if c.known != 0 { c.bpm } else { s.clock.map.last().bpm })
+    if s.clock.map.bends.len() == 1 && (s.clock.map.last().bpm / bpm - 1.0).abs() < 0.002 { return }
+    s.clock.rested_ms = s.engine.now_ms
+    let beat = s.session.ticks_exact(s.engine.position) / PPQ.to_f64()
+    s.clock.map = flat_map(bpm)
+    s.clock.laid = 0.0
+    s.clock.seen = 0.0
+    lay_out_time(s)
+    // If it has just started, it did so from a place by the old tempo.
+    s.clock.stood = if Audio.midi_follow_rest(beat) != 0 { .None } else { .Some(beat) }
+}
+
+/// True once a take rolls no more because the clock has stopped, started anew or fallen silent.
+pub fn State.clock_ends_take(s: State) -> bool { s.clock.on && !s.clock.waits && s.engine.recording != 0 && s.engine.playing == 0 && s.engine.count_in == 0 }
+
+pub fn set_delay(mut s: State, name: str, ms: f32) needs { Audio } {
+    let port = MidiPort { late_ms: std.f32.round(std.f32.clamp(ms, -DELAY_MOST, DELAY_MOST)), ..port_of(s.settings.midi_ins, name) }
+    keep_port(mut s, false, port)
+}

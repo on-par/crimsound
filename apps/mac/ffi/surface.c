@@ -60,6 +60,7 @@ static bool takes(uint32_t source, uint8_t status, uint8_t a, uint8_t b) {
 
 uint32_t daw_surface_bytes(uint32_t source, uint64_t host_time, const uint8_t *bytes, size_t len) {
     if (source >= DAW_MIDI_DEVICES) return 0;
+    follow_bytes(source, host_time, bytes, len);
     uint8_t status = 0, data[2];
     uint32_t have = 0, played = 0;
     for (size_t i = 0; i < len; i++) {

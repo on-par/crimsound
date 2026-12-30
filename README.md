@@ -466,9 +466,24 @@ CrimSound makes three ports of its own, which are there for as long as it runs:
 
 If a second CrimSound runs, only the first has them.
 
-**Settings > MIDI** lists all ports with their switches, by name. An input has **Track**, for MIDI tracks to hear it, and **Remote**, for its controls to be learned and to work CrimSound's. With **Remote** off, all that it sends is played, also what was mapped before. An output has **Track**, for MIDI tracks to play it, and **Sync**. That one is off at first and gives it the MIDI clock, with start, stop and the place in the song, for sequencers and drum machines to follow the tempo, its changes and the loop. The clock runs while the song plays. This **Remote** has nothing to do with the [iPhone app](#the-iphone-app), which has a page of its own.
+**Settings > MIDI** lists all ports with their switches, by name. An input has **Track**, for MIDI tracks to hear it, **Remote**, for its controls to be learned and to work CrimSound's, and **Sync**, for CrimSound to [follow its clock](#following-another-clock). With **Remote** off, all that it sends is played, also what was mapped before. An output has **Track**, for MIDI tracks to play it, and **Sync**. That one is off at first and gives it the MIDI clock, with start, stop and the place in the song, for sequencers and drum machines to follow the tempo, its changes and the loop. The clock runs while the song plays. This **Remote** has nothing to do with the [iPhone app](#the-iphone-app), which has a page of its own.
 
 MIDI over the network, with other Macs, iPads and programs, is set up in macOS's Audio MIDI Setup, which a button there opens: macOS lets no other program do it. In its MIDI Studio, choose **Configure Network Driver** and switch a session on. It is then a port in both lists.
+
+#### Following another clock
+
+Switch **Sync** on for an input, and the top bar has a button **Ext**. While it is pressed, CrimSound starts, stops and goes to a place in the song as the device or program at that input says, and plays at the tempo of its clock. A clock that comes unevenly is evened out. The first beat after a start is late by as long as your output takes, some hundredths of a second, and the song has caught up within the next few beats. After a jump in the clock's tempo that takes about two seconds. **Delay**, beside the switch, has the song later than that clock, or earlier, by up to 250 ms. **Ext** is green while the clock ticks and amber while CrimSound waits for it. *Follow External Clock* can also be given a key or be learned by a button.
+
+- **The project stays as it is.** Following writes no tempo into it and is no step of undo. Tempo changes in the song are not played: the clock has them. Let go of **Ext**, and the song has its own tempo again.
+- **Recordings are not stretched.** They begin in their place and keep their speed, and one that gets out of time with the clock is put right as it plays, which can be heard. Set the project's tempo near the clock's if the song has recordings.
+- **The loop** goes round here while the clock goes straight on, and stays on its beats.
+- **Recording** has no count-in. **Record** waits for the clock to start, or joins it at once if it plays. The take ends when the clock stops, jumps or starts anew. It begins where the clock does, not at a punch, and does not go round in the loop.
+- **By hand**: stop the song, and it rests until the clock starts the next time, or until you press play, which joins the clock where it is. Go elsewhere while it plays, and it goes there in step, by whole beats. Play does not start a clock that rests.
+- **A clock that stops coming** stops the song after half a second, and the bar at the bottom says so.
+
+One clock is followed at a time: the first that ticks, until another starts a song while it rests. CrimSound does not follow its own. While **Ext** is pressed, an output gets no clock if the input of the same name has **Sync** on, **CrimSound Bus** too, and other outputs do. While it is not, an input is not listened to if its output gets the clock. A device that sends CrimSound's clock back under another name is not noticed: do not switch **Sync** on for that input.
+
+Exporting, freezing and listening to the mix let go of **Ext**, as they render at the project's tempo. MIDI Time Code and Ableton Link are not supported.
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 

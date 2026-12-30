@@ -1,9 +1,9 @@
-// Live input: every CoreMIDI source, and the computer keyboard played as a piano.
+// Live input: every CoreMIDI source, CrimSound In, and the computer keyboard played as a piano.
 #include "mac.h"
 #import <Cocoa/Cocoa.h>
 #include <CoreAudio/HostTime.h>
 #include <CoreMIDI/CoreMIDI.h>
-#include "midi_output.h"
+#include "midi_ports.h"
 
 // A connected source keeps its place, which is its number on the audio thread, until it is unplugged.
 typedef struct {
@@ -14,11 +14,13 @@ typedef struct {
 static MIDIClientRef client;
 static MIDIPortRef port;
 static Source sources[DAW_MIDI_DEVICES];
-static uint32_t source_count, setup;
+static uint32_t source_count, setup; // without CrimSound's own
 static struct {
     NSString *source; // nil for all
     uint32_t channel;
 } filters[DAW_MAX_TRACKS];
+static uint64_t masks[DAW_MAX_TRACKS]; // the places each track hears
+static NSArray<NSString *> *unheard, *unlearned; // whose switch for tracks, or for controls, is off
 
 // CoreMIDI's own thread.
 static void on_packets(const MIDIPacketList *list, void *ctx, void *source) {
@@ -26,6 +28,12 @@ static void on_packets(const MIDIPacketList *list, void *ctx, void *source) {
     const MIDIPacket *packet = &list->packet[0];
     for (UInt32 i = 0; i < list->numPackets; i++, packet = MIDIPacketNext(packet))
         daw_surface_bytes((uint32_t)(uintptr_t)source, packet->timeStamp ? packet->timeStamp : AudioGetCurrentHostTime(), packet->data, packet->length);
+}
+
+// What is sent to CrimSound In, whose place is the first.
+static void on_sent(const MIDIPacketList *list, void *ctx, void *source) {
+    (void)source;
+    on_packets(list, NULL, ctx);
 }
 
 NSString *midi_endpoint_name(MIDIEndpointRef source) {
@@ -42,10 +50,35 @@ static uint32_t place_of(MIDIEndpointRef source) {
 }
 
 static void apply_filter(uint32_t track, bool release) {
-    uint64_t mask = filters[track].source ? 0 : UINT64_MAX;
-    for (uint32_t i = 0; filters[track].source && i < DAW_MIDI_DEVICES; i++)
-        if (sources[i].endpoint && [sources[i].name isEqualToString:filters[track].source]) mask |= 1ull << i;
+    NSString *only = filters[track].source;
+    uint64_t mask = only ? 0 : UINT64_MAX;
+    for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++) {
+        NSString *name = sources[i].name;
+        if (!name) continue;
+        if (only && [name isEqualToString:only]) mask |= 1ull << i;
+        if ([unheard containsObject:name] || ([name isEqualToString:MIDI_BUS_NAME] && midi_out_wants(track, name))) mask &= ~(1ull << i);
+    }
+    masks[track] = mask;
     midi_accept(track, mask, filters[track].channel, release);
+}
+
+void midi_input_refilter(uint32_t track) {
+    uint64_t was = masks[track];
+    apply_filter(track, false);
+    // What it no longer hears may hold keys.
+    if (was & ~masks[track]) apply_filter(track, true);
+}
+
+// `release` if a switch was moved: when a port comes, nobody holds keys on it yet.
+static void apply_all(bool release) {
+    uint64_t deaf = 0;
+    for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++)
+        if (sources[i].name && [unlearned containsObject:sources[i].name]) deaf |= 1ull << i;
+    surface_leave(deaf);
+    for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
+        if (release) midi_input_refilter(t);
+        else apply_filter(t, false);
+    }
 }
 
 static void connect_sources(void) {
@@ -56,31 +89,34 @@ static void connect_sources(void) {
         if (at < DAW_MIDI_DEVICES && sources[at].endpoint) present[at] = true;
     }
     for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++) {
-        if (!sources[i].endpoint || present[i]) continue;
+        if (!sources[i].endpoint || present[i] || sources[i].endpoint == midi_ports_in()) continue;
         // Nobody will tell us that its keys were let go. An error only says that it is gone already.
         OSStatus st = MIDIPortDisconnectSource(port, sources[i].endpoint);
         daw_log("info", "midi.disconnect", st, sources[i].name.UTF8String);
         midi_device_gone(i);
         sources[i] = (Source){0};
-        source_count--;
     }
     for (ItemCount i = 0; i < count; i++) {
         MIDIEndpointRef source = MIDIGetSource(i);
-        if (!source || place_of(source) < DAW_MIDI_DEVICES) continue;
+        if (!source || place_of(source) < DAW_MIDI_DEVICES || midi_ports_hides(source)) continue;
         uint32_t at = place_of(0);
         if (at == DAW_MIDI_DEVICES) {
             daw_log("warn", "midi.connect", (int32_t)count, "more sources than can be connected");
             break;
         }
         NSString *name = midi_endpoint_name(source);
+        // First who may hear it, then what it says.
+        sources[at] = (Source){source, name};
+        apply_all(false);
         OSStatus st = MIDIPortConnectSource(port, source, (void *)(uintptr_t)at);
         daw_log(st == noErr ? "info" : "warn", "midi.connect", st, name.UTF8String);
-        if (st != noErr) continue;
-        sources[at] = (Source){source, name};
-        source_count++;
+        if (st != noErr) sources[at] = (Source){0};
     }
+    source_count = 0;
+    for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++)
+        source_count += sources[i].endpoint && sources[i].endpoint != midi_ports_in() && ![sources[i].name isEqualToString:MIDI_BUS_NAME];
     setup++;
-    for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) apply_filter(t, false);
+    apply_all(false);
 }
 
 static void on_setup(const MIDINotification *note, void *ctx) {
@@ -102,6 +138,8 @@ void midi_input_start(void) {
             return;
         }
         midi_out_start(client);
+        midi_ports_start(client, on_sent);
+        if (midi_ports_in()) sources[0] = (Source){midi_ports_in(), MIDI_IN_NAME};
         connect_sources();
         midi_out_setup();
         daw_log("info", "midi.start", 0, [NSString stringWithFormat:@"CoreMIDI ready, sources=%u", source_count].UTF8String);
@@ -111,6 +149,7 @@ void midi_input_start(void) {
 void midi_input_stop(void) {
     daw_midi_type_stop();
     midi_out_stop();
+    midi_ports_stop();
     // Takes its port and connections along.
     OSStatus st = client ? MIDIClientDispose(client) : noErr;
     if (st != noErr) daw_log("warn", "midi.stop", st, "");
@@ -156,6 +195,22 @@ void daw_midi_set_filter(uint32_t track, const uint8_t *source, size_t source_le
         apply_filter(track, true);
     }
 }
+
+void daw_midi_set_inputs(const uint8_t *not_played, size_t not_played_len, const uint8_t *not_learned, size_t not_learned_len) {
+    @autoreleasepool {
+        unheard = midi_lines(not_played, not_played_len);
+        unlearned = midi_lines(not_learned, not_learned_len);
+        apply_all(true);
+    }
+}
+
+void daw_midi_in_test(uint32_t devices) {
+    for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++)
+        sources[i] = i < devices ? (Source){i + 1, i ? [NSString stringWithFormat:@"Device %u", i] : MIDI_BUS_NAME} : (Source){0};
+    apply_all(true);
+}
+
+uint64_t daw_midi_in_heard(uint32_t track) { return masks[track]; }
 
 // Musical typing. The UI shell reports key presses but not releases, so while a key is down its
 // state is checked every few milliseconds.

@@ -2,7 +2,7 @@
 // each message with the time it is to leave. That thread knows what every track holds down on which device, so that whatever
 // becomes of the track, the device or the engine, the notes end.
 #include "mac.h"
-#include "midi_output.h"
+#include "midi_ports.h"
 #include <CoreAudio/HostTime.h>
 #include <mach/mach_init.h>
 #include <mach/semaphore.h>
@@ -37,7 +37,7 @@ static _Atomic uint32_t routes[DAW_MAX_TRACKS];
 static _Atomic uint64_t clocked; // the places that get the clock
 static NSString *names[DAW_MIDI_DEVICES];
 static struct { NSString *to; uint32_t channel; } wishes[DAW_MAX_TRACKS];
-static NSArray<NSString *> *clock_names;
+static NSArray<NSString *> *clock_names, *unplayed; // that get the clock, and whose switch for tracks is off
 static MIDIPortRef port;
 
 // The sending thread's own.
@@ -228,7 +228,7 @@ static uint32_t place_named(NSString *name) {
 }
 
 static void apply_route(uint32_t track) {
-    uint32_t at = place_named(wishes[track].to);
+    uint32_t at = [unplayed containsObject:wishes[track].to ?: @""] ? DAW_MIDI_DEVICES : place_named(wishes[track].to);
     atomic_store(&routes[track], at < DAW_MIDI_DEVICES ? (at + 1) << 8 | (wishes[track].channel - 1) : 0);
 }
 
@@ -248,7 +248,7 @@ void midi_out_setup(void) {
     ItemCount count = MIDIGetNumberOfDestinations();
     for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++) {
         MIDIEndpointRef own = atomic_load(&places[i]);
-        bool there = false;
+        bool there = own && own == midi_ports_feed();
         for (ItemCount k = 0; own && k < count; k++) there = there || MIDIGetDestination(k) == own;
         if (own && !there) {
             daw_log("info", "midi.out_gone", 0, names[i].UTF8String);
@@ -256,8 +256,9 @@ void midi_out_setup(void) {
             names[i] = nil;
         }
     }
-    for (ItemCount k = 0; k < count; k++) {
-        MIDIEndpointRef to = MIDIGetDestination(k);
+    for (ItemCount k = 0; k <= count; k++) {
+        MIDIEndpointRef to = k < count ? MIDIGetDestination(k) : midi_ports_feed();
+        if (to && midi_ports_hides(to)) continue;
         uint32_t i = 0, vacant = DAW_MIDI_DEVICES;
         for (; to && i < DAW_MIDI_DEVICES && atomic_load(&places[i]) != to; i++)
             if (!atomic_load(&places[i]) && vacant == DAW_MIDI_DEVICES) vacant = i;
@@ -311,14 +312,17 @@ void daw_midi_set_out(uint32_t track, const uint8_t *to, size_t len, uint32_t ch
         wishes[track].to = len ? [[NSString alloc] initWithBytes:to length:len encoding:NSUTF8StringEncoding] : nil;
         wishes[track].channel = channel;
         apply_route(track);
+        midi_input_refilter(track);
         wake();
     }
 }
 
-void daw_midi_set_clock(const uint8_t *lines, size_t len) {
+bool midi_out_wants(uint32_t track, NSString *to) { return [wishes[track].to isEqualToString:to]; }
+
+void daw_midi_set_outputs(const uint8_t *not_played, size_t not_played_len, const uint8_t *clock, size_t clock_len) {
     @autoreleasepool {
-        NSString *all = [[NSString alloc] initWithBytes:lines length:len encoding:NSUTF8StringEncoding];
-        clock_names = [all componentsSeparatedByString:@"\n"];
+        unplayed = midi_lines(not_played, not_played_len);
+        clock_names = midi_lines(clock, clock_len);
         apply_all();
     }
 }

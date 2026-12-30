@@ -355,6 +355,16 @@ static SEL edit_action(NSInteger edit) {
     }
 }
 
+// Who takes an item of the Edit menu in place of the arrangement: a text in a sheet, a panel or a plugin's window that
+// has the keyboard, or nil. A text does not undo by itself, its window does that for it.
+static id edit_taker(NSInteger edit) {
+    NSWindow *key = NSApp.keyWindow;
+    SEL action = edit_action(edit);
+    if (!action || !key || app_view(key) || key.firstResponder == key) return nil;
+    if ([key.firstResponder respondsToSelector:action]) return key.firstResponder;
+    return edit <= 2 && [key.firstResponder isKindOfClass:NSText.class] ? key : nil;
+}
+
 @interface MenuPicker : NSObject <NSMenuItemValidation>
 @end
 
@@ -397,9 +407,9 @@ static void give_key(NSMenuItem *item, NSString *key) {
     if (key && !app_view(key)) {
         // A panel, or a plugin's window: what is typed or selected there comes first.
         SEL action = edit_action(edit);
-        bool theirs = action && key.firstResponder != key && [key.firstResponder respondsToSelector:action];
-        if (theirs || [key isKindOfClass:NSSavePanel.class]) {
-            if (action) [NSApp sendAction:action to:nil from:item];
+        id taker = edit_taker(edit);
+        if (taker || [key isKindOfClass:NSSavePanel.class]) {
+            if (action) [NSApp sendAction:action to:taker from:item];
             return;
         }
         // A plugin that ignores Delete must not lose us a clip.
@@ -416,7 +426,7 @@ static void give_key(NSMenuItem *item, NSString *key) {
 // A text field of ours takes the keys of the Edit menu, so its items become keys again.
 - (void)type:(NSMenuItem *)item {
     NSWindow *w = app_window();
-    if (w.attachedSheet) {
+    if (w.attachedSheet || edit_taker([item.representedObject integerValue])) {
         [self pick:item];
         return;
     }
@@ -431,9 +441,7 @@ static void give_key(NSMenuItem *item, NSString *key) {
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     // While a panel or a plugin with text of its own is in front, the Edit menu is for that.
-    NSInteger edit = [item.representedObject integerValue];
-    NSWindow *key = NSApp.keyWindow;
-    if (edit > 0 && key && !app_view(key) && key.firstResponder != key && [key.firstResponder respondsToSelector:edit_action(edit)]) return YES;
+    if (edit_taker([item.representedObject integerValue])) return YES;
     // What a sheet asks comes first.
     return item.tag >= 0 && !app_window().attachedSheet;
 }
@@ -441,12 +449,24 @@ static void give_key(NSMenuItem *item, NSString *key) {
 
 static MenuPicker *picker;
 static NSMutableArray<NSMenuItem *> *ours; // one for every line that is an item, or nothing yet
-static NSMutableArray<NSString *> *our_keys;
+static NSMutableArray<NSArray<NSString *> *> *our_lines; // and these lines
 
 // The menu bar gets every key before a plugin's window or a panel does, and what it takes is lost to
 // them. So while one of those is in front, only keys with Command or Control are ours.
 static bool elsewhere(void) { return NSApp.keyWindow && !app_view(NSApp.keyWindow); }
-static NSString *key_now(NSString *key) { return elsewhere() && ![key containsString:@"cmd+"] && ![key containsString:@"ctrl+"] ? @"" : key; }
+
+// The key that an item has now. One that is off would still swallow it, so it has none, unless a text takes the
+// item: what the arrangement can do says nothing about that. Delete is no key of a text's menu.
+static NSString *key_now(NSArray<NSString *> *line) {
+    NSString *key = line[3];
+    NSInteger edit = line[5].integerValue;
+    if (!(line[4].intValue & 1) && !(edit < 7 && edit_taker(edit))) return @"";
+    return elsewhere() && ![key containsString:@"cmd+"] && ![key containsString:@"ctrl+"] ? @"" : key;
+}
+
+static void give_keys(void) {
+    for (NSUInteger i = 0; i < ours.count && i < our_lines.count; i++) give_key(ours[i], key_now(our_lines[i]));
+}
 
 static void follow_key_window(void) {
     static bool known;
@@ -455,8 +475,13 @@ static void follow_key_window(void) {
     for (NSNotificationName name in @[NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification])
         [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
             (void)note;
-            for (NSUInteger i = 0; i < ours.count && i < our_keys.count; i++) give_key(ours[i], key_now(our_keys[i]));
+            give_keys();
         }];
+    // The keyboard can go to a text, or leave it, inside a window. This is before the menu bar looks at the key.
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+        if (elsewhere() && e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) give_keys();
+        return e;
+    }];
 }
 
 // `line` is: number, title, key, flags (1 enabled, 2 ticked, 4 for a text field), and the place in the
@@ -465,8 +490,7 @@ static void fill_item(NSMenuItem *item, NSArray<NSString *> *line) {
     int flags = line[4].intValue;
     bool on = flags & 1;
     if (![item.title isEqualToString:line[2]]) item.title = line[2];
-    // One that is off would still swallow its key.
-    give_key(item, key_now(on ? line[3] : @""));
+    give_key(item, key_now(line));
     item.tag = on ? line[1].integerValue : -1;
     item.state = flags & 2 ? NSControlStateValueOn : NSControlStateValueOff;
     item.representedObject = @(line[5].integerValue);
@@ -509,8 +533,8 @@ int32_t daw_app_set_menus(const uint8_t *spec, size_t spec_len) {
             [lines addObject:line];
             [form appendString:[line[0] isEqualToString:@"I"] ? @"I" : text];
         }
-        our_keys = [NSMutableArray array];
-        for (NSArray<NSString *> *line in lines) if ([line[0] isEqualToString:@"I"]) [our_keys addObject:line[4].intValue & 1 ? line[3] : @""];
+        our_lines = [NSMutableArray array];
+        for (NSArray<NSString *> *line in lines) if ([line[0] isEqualToString:@"I"]) [our_lines addObject:line];
         if ([form isEqualToString:shape]) {
             NSUInteger n = 0;
             for (NSArray<NSString *> *line in lines) if ([line[0] isEqualToString:@"I"]) fill_item(ours[n++], line);

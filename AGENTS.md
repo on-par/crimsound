@@ -52,7 +52,7 @@ A module is a folder. One stream of work should stay inside one or two of them.
 | `apps/mac/src/automation` | Lanes, recording them, what settings are called | |
 | `apps/mac/src/roll` | The piano roll | |
 | `apps/mac/src/score` | The score in the piano roll's place, an experiment behind `Settings.notation`: ask `shows_score`. It uses the piano roll's clip, view, selection and drags. `score_keys` has the keys that write notes, `setup_view` how the track plays its marks, and `print` the export as PDF and MusicXML. A canvas holds 256 strokes, and nothing is painted on a view after its first canvas | `score_pdf.m` |
-| `apps/mac/src/midi` | Notes, controllers, takes, musical typing. `hardware` has tracks that play MIDI hardware, and its clock | `midi_input.m`, `midi_output.m`, `midi_output.h` |
+| `apps/mac/src/midi` | Notes, controllers, takes, musical typing. `hardware` has tracks that play MIDI hardware. `ports` has the switches of the ports, in the settings, and `midi_ports.m` CrimSound's own ports: In, Out and Bus | `midi_input.m`, `midi_output.m`, `midi_ports.m`, `midi_ports.h` |
 | `apps/mac/src/surface` | Hardware that works the controls: learning, picking up, the mappings in the settings and their page, MMC. A control on the screen learns by a call of `learns` after it is drawn | `surface.c` |
 | `apps/mac/src/record` | Inputs, arming, monitoring, takes. `punch` says where a take begins and ends and what is kept of it | `input.m`, `monitor.c`, `mac_input.h`; the recorder is the engine's |
 | `apps/mac/src/synth` | The instrument's page in the rack | |

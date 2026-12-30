@@ -425,9 +425,9 @@ A song has a key and a chord track, the row under the timeline's ruler. The butt
 
 Parts that [Compose](#compose) writes can follow the chords. Change one, and their notes under it are worked out again, in those bars and no others. Notes that you have moved, drawn or deleted stay as you left them, and the piano roll marks with an amber edge those of such a part that are not in the chord. Where you take the chords away, the notes stay. One undo takes back the chord and the notes together.
 
-Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave. Of the shortcuts, only those on these letters are off then; space, R, C, M and the rest go on working. Recording adds what you play to the clip under the playhead, or makes one.
+Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later, and [other programs](#midi-ports) can play it too. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave. Of the shortcuts, only those on these letters are off then; space, R, C, M and the rest go on working. Recording adds what you play to the clip under the playhead, or makes one.
 
-**Input** in the inspector chooses what a MIDI track listens to: all sources or one, all channels or one. It counts for playing live and for recording. Unplugging a keyboard lets go of the keys and pedal it held.
+**Input** in the inspector chooses what a MIDI track listens to: all sources that are on for tracks or one of them, all channels or one. It counts for playing live and for recording. Unplugging a keyboard lets go of the keys and pedal it held.
 
 **Learn MIDI** has a knob, fader or button of your hardware work one of CrimSound's. Right-click a fader, a pan, a send, a knob of the rack or of an instrument, the value of an automation lane, a mute, solo or record button, or a button for playing in the top bar, choose **Learn MIDI**, and move something on the hardware. **Learn for the Selected Track** has it work that setting of whichever track is selected, so eight knobs are enough for all of them. From then on that control is no longer played or recorded as MIDI.
 
@@ -437,9 +437,21 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 **Record offset** in the inspector shifts new recordings, MIDI and audio, by up to 100 ms, for gear that arrives late. It is one setting for the whole project.
 
-**Plays** in the inspector sends a MIDI track to hardware instead of an instrument of CrimSound's: any CoreMIDI destination, on one channel. Notes, pedal, wheels and MIDI effects go out in time with what you hear, played live or from clips, and stopping, muting, looping, **Panic** or another choice ends every note that is down. In the rack, **Late by** is how long after a note the hardware is heard, up to 200 ms: everything else then waits as long. CrimSound does not hear the hardware, so it is in no export and cannot be frozen; record it on an audio track. A project names the destination, and the track is silent while that is not connected.
+**Plays** in the inspector sends a MIDI track to hardware or another program instead of an instrument of CrimSound's: any CoreMIDI destination, on one channel. Notes, pedal, wheels and MIDI effects go out in time with what you hear, played live or from clips, and stopping, muting, looping, **Panic** or another choice ends every note that is down. In the rack, **Late by** is how long after a note the hardware is heard, up to 200 ms: everything else then waits as long. CrimSound does not hear the hardware, so it is in no export and cannot be frozen; record it on an audio track. A project names the destination, and the track is silent while that is not connected.
 
-**Settings > MIDI** also gives hardware the MIDI clock, with start, stop and the place in the song, for sequencers and drum machines to follow the tempo, its changes and the loop. The clock runs while the song plays.
+### MIDI ports
+
+CrimSound makes three ports of its own, which are there for as long as it runs:
+
+- **CrimSound In**: other programs send to it, and it is an input like a keyboard.
+- **CrimSound Out**: an output that other programs listen to. What a track plays on it arrives there when it is heard.
+- **CrimSound Bus**: whatever goes in comes out. A track can play it for another to hear or record, and its controllers can be learned by CrimSound's own knobs. A track that plays it does not hear it, or a note would go round without an end.
+
+If a second CrimSound runs, only the first has them.
+
+**Settings > MIDI** lists all ports with their switches, by name. An input has **Track**, for MIDI tracks to hear it, and **Remote**, for its controls to be learned and to work CrimSound's. With **Remote** off, all that it sends is played, also what was mapped before. An output has **Track**, for MIDI tracks to play it, and **Sync**. That one is off at first and gives it the MIDI clock, with start, stop and the place in the song, for sequencers and drum machines to follow the tempo, its changes and the loop. The clock runs while the song plays. This **Remote** has nothing to do with the [iPhone app](#the-iphone-app), which has a page of its own.
+
+MIDI over the network, with other Macs, iPads and programs, is set up in macOS's Audio MIDI Setup, which a button there opens: macOS lets no other program do it. In its MIDI Studio, choose **Configure Network Driver** and switch a session on. It is then a port in both lists.
 
 The rack of a MIDI track has an **Instrument** page: the built-in synth, CrimSound Poly16, or, with **Plugin...**, any installed Audio Unit or VST3 instrument. Its sound goes on through the same effects, plugins and sends as an audio track.
 

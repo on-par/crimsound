@@ -356,8 +356,12 @@ int64_t daw_midi_place_name(uint32_t place, uint8_t *out, size_t cap);
 // What a track with DAW_HARDWARE_INSTRUMENT plays: the destination of this name, on a channel from 1. Nothing while it is not
 // connected, or with an empty name.
 void daw_midi_set_out(uint32_t track, const uint8_t *to, size_t len, uint32_t channel);
-// The destinations that get the clock with start and stop, one name to a line.
-void daw_midi_set_clock(const uint8_t *lines, size_t len);
+// The switches of the ports, as names, one to a line. Sources that no track hears, and those whose controls work nothing here,
+// so that all they send is played. Destinations that no track plays, and those that get the clock with start and stop.
+void daw_midi_set_inputs(const uint8_t *not_played, size_t not_played_len, const uint8_t *not_learned, size_t not_learned_len);
+void daw_midi_set_outputs(const uint8_t *not_played, size_t not_played_len, const uint8_t *clock, size_t clock_len);
+// Audio MIDI Setup, the only place where macOS lets network sessions be set up.
+void daw_midi_open_setup(void);
 int64_t daw_midi_out_name(uint32_t ix, uint8_t *out, size_t cap); // as daw_midi_source_name; daw_midi_setup tells of these too
 // For tests, without CoreMIDI: there are destinations "Device 0" and on, a message is pushed as the engine does, 0 as its
 // status letting go, and what was sent since the last call is given.
@@ -369,6 +373,9 @@ typedef struct {
 void daw_midi_out_test(uint32_t devices);
 void daw_midi_out_push(uint32_t track, uint32_t status, uint32_t a, uint32_t b);
 uint64_t daw_midi_out_sent(DawSent *out, size_t cap);
+// For tests: the sources are CrimSound Bus and then "Device 1" and on, and which places a track hears, a bit for each.
+void daw_midi_in_test(uint32_t devices);
+uint64_t daw_midi_in_heard(uint32_t track);
 // What the source at a place no longer plays, but gives to daw_surface_take: for each of 16 channels two words with a bit
 // per controller, two with a bit per key, and one for the bend.
 #define DAW_CLAIM_WORDS 80

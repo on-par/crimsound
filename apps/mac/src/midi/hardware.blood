@@ -10,16 +10,18 @@ pub fn sync_out(t: Track, track: u64, rate: u32) needs { Audio } {
 /// Gives a track hardware to play, or with "" its own instrument again.
 pub fn play_on(mut s: State, track: u64, to: str) needs { Audio } {
     if refuse_frozen(mut s, track) { return }
+    drop_out(mut s, track)
     s.session.tracks[track].out.to = to.clone()
     let _ = sync_instrument(s.session.tracks[track], track, s.session.rate)
+    sync_midi_routes(s)
     let name = s.session.tracks[track].name.clone()
     s.message = if to == "" { "$name plays its own instrument" } else { "$name plays $to, on channel ${s.session.tracks[track].out.channel}" }
 }
 
-/// Takes away the plugin and the hardware that a track plays, for the synth to be heard.
+/// Takes away the plugin, the hardware and the other track that a track plays, for the synth to be heard.
 pub fn drop_others(mut s: State, track: u64) needs { Audio, std.sys.Stdio } {
     if s.session.tracks[track].insert_in(INSTRUMENT_SLOT).is_some() { remove_insert(mut s, track, INSTRUMENT_SLOT) }
-    s.session.tracks[track].out.to = ""
+    drop_out(mut s, track)
 }
 
 pub fn set_out_channel(mut s: State, track: u64, channel: u32) needs { Audio } {
@@ -38,7 +40,9 @@ pub fn State.out_missing(s: State, t: Track) -> bool { t.plays_hardware() && !s.
 /// Why a track cannot be rendered to a file, or nothing.
 pub fn State.sounds_outside(s: State, track: u64) -> Option<str> {
     let t = s.session.tracks[track]
-    if t.plays_hardware() { .Some("${t.name} plays ${t.out.to}, which CrimSound does not hear. Record it on an audio track") } else { .None }
+    if t.plays_hardware() { .Some("${t.name} plays ${t.out.to}, which CrimSound does not hear. Record it on an audio track") }
+        else if s.session.played_track(track) is .Some(i) { .Some("${t.name} plays the instrument of ${s.session.tracks[i].name}, and has no sound of its own") }
+        else { .None }
 }
 
 pub fn State.out_rows(s: State, track: u64) -> Vec<MenuRow> {
@@ -48,6 +52,7 @@ pub fn State.out_rows(s: State, track: u64) -> Vec<MenuRow> {
     for i in 0..offered.len() { rows.push(MenuRow { text: offered[i].clone(), picked: own == offered[i], msg: .Midi(.PlayOn { track, to: offered[i].clone() }), rule: i == 0 }) }
     if own != "" && !offered.contains(own) { rows.push(MenuRow { text: "$own (off)", picked: true, msg: .Midi(.PlayOn { track, to: own.clone() }), rule: offered.is_empty() }) }
     if rows.len() == 1 { rows.push(MenuRow { text: "No MIDI output is connected and switched on", picked: false, msg: .Mixer(.Release), rule: true, off: true }) }
+    s.push_played_rows(mut rows, track)
     rows
 }
 

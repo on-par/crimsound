@@ -340,8 +340,9 @@ typedef struct {
 } Heard;
 
 // A solo keeps the returns it feeds audible, and the group it goes through. The solo of a group is one of all its
-// tracks, also of those that go past it. A soloed return keeps its tracks feeding it, but takes their direct sound away.
-// A track that goes through a muted group is as good as muted, or its sends would go on.
+// tracks, also of those that go past it. The solo of a track that plays another one's instrument is one of that too. A
+// soloed return keeps its tracks feeding it, but takes their direct sound away. A track that goes through a muted group is
+// as good as muted, or its sends would go on.
 static void hear(Heard *h) {
     bool solo[DAW_MAX_GROUPS], mute[DAW_MAX_GROUPS], member[DAW_MAX_GROUPS] = {0};
     h->aux = any_solo(DAW_BUS_AUX, DAW_MAX_AUX);
@@ -352,10 +353,15 @@ static void hear(Heard *h) {
         h->any |= solo[g];
     }
     bool own[DAW_MAX_TRACKS];
-    for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) h->any |= own[t] = GET(buses[t].solo);
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
-        uint32_t route = h->route[t] = GET(buses[t].route), g = (route & ~THROUGH) - 1;
-        bool chosen = own[t] || (route && solo[g]), through = route & THROUGH;
+        uint32_t route = h->route[t] = GET(buses[t].route);
+        h->any |= own[t] = GET(buses[t].solo);
+        own[t] |= route && solo[(route & ~THROUGH) - 1];
+    }
+    midi_carry_solo(own);
+    for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
+        uint32_t route = h->route[t], g = (route & ~THROUGH) - 1;
+        bool chosen = own[t], through = route & THROUGH;
         if (through) member[g] |= own[t];
         h->open[t] = !GET(buses[t].mute) && (!h->any || chosen) && !(through && mute[g]);
         h->direct[t] = !h->aux || chosen;
@@ -517,6 +523,14 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     float (*aux_l)[CHUNK] = m.aux_l, (*aux_r)[CHUNK] = m.aux_r;
 
     if (!c->offline) monitor_begin(c, n);
+    // All of them before any sounds: one that hears another gets what that plays in this very chunk, whatever stage it is in.
+    const uint32_t *in_turn = midi_order();
+    for (uint32_t k = 0; k < DAW_MAX_TRACKS; k++) {
+        const uint32_t t = in_turn[k];
+        const PluginTime now = time_behind(c, 0, autos_of(t));
+        const bool mute = GET(buses[t].mute);
+        midi_collect(t, &now, mute && !(plan->taps[t] & TAP_PRE) && !(taps && taps->early_l[t]), mute, n);
+    }
     const uint32_t *next = plan->order;
     for (uint32_t i = 0; i < plan->stage_count; i++) {
         const Stage *s = &plan->stages[i];
@@ -527,11 +541,6 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
                 uint32_t g = plan->order[k] - DAW_BUS_GROUP;
                 line_run(&hold_lines[i][g], s->at_tracks - plan->stages[i - 1].at_tracks, m.group_l[g], m.group_r[g], n);
             }
-        }
-        for (uint32_t k = 0; k < s->tracks; k++) {
-            const uint32_t t = next[k];
-            const PluginTime now = time_behind(c, 0, autos_of(t));
-            midi_collect(t, &now, GET(buses[t].mute) && !(plan->taps[t] & TAP_PRE) && !(taps && taps->early_l[t]), n);
         }
         work_strips(&m, next, s->tracks, work_track);
         for (uint32_t k = 0; k < s->tracks; k++) mix_track(&m, *next++);

@@ -427,7 +427,7 @@ Parts that [Compose](#compose) writes can follow the chords. Change one, and the
 
 Arm a MIDI track to play it live. Every CoreMIDI source is connected, also ones plugged in later, and [other programs](#midi-ports) can play it too. With musical typing on, `A` to `'` are piano keys and `Z` and `X` change the octave. Of the shortcuts, only those on these letters are off then; space, R, C, M and the rest go on working. Recording adds what you play to the clip under the playhead, or makes one.
 
-**Input** in the inspector chooses what a MIDI track listens to: all sources that are on for tracks or one of them, all channels or one. It counts for playing live and for recording. Unplugging a keyboard lets go of the keys and pedal it held.
+**Input** in the inspector chooses what a MIDI track listens to: all sources that are on for tracks or one of them, all channels or one. It counts for playing live and for recording. Unplugging a keyboard lets go of the keys and pedal it held. With **No input** a track plays its clips only.
 
 **Learn MIDI** has a knob, fader or button of your hardware work one of CrimSound's. Right-click a fader, a pan, a send, a knob of the rack or of an instrument, the value of an automation lane, a mute, solo or record button, the tempo, or a button for playing in the top bar, choose **Learn MIDI**, and move something on the hardware. **Learn for the Selected Track** has it work that setting of whichever track is selected, so eight knobs are enough for all of them. From then on that control is no longer played or recorded as MIDI. Learn it for several controls, and it works them all.
 
@@ -448,13 +448,21 @@ The pedal, wheels, pitch bend and channel pressure are recorded with the notes a
 
 **Plays** in the inspector sends a MIDI track to hardware or another program instead of an instrument of CrimSound's: any CoreMIDI destination, on one channel. Notes, pedal, wheels and MIDI effects go out in time with what you hear, played live or from clips, and stopping, muting, looping, **Panic** or another choice ends every note that is down. In the rack, **Late by** is how long after a note the hardware is heard, up to 200 ms: everything else then waits as long. CrimSound does not hear the hardware, so it is in no export and cannot be frozen; record it on an audio track. A project names the destination, and the track is silent while that is not connected.
 
+**A MIDI track can play the notes of another one.** **Input** also lists the other MIDI tracks. A track that hears one of them plays what that one plays, from its clips and live, after its MIDI effects and before its instrument, and its own clips besides: two sounds for one part, say, or a chord track with an arpeggio on a second instrument. Nothing is played live on it meanwhile but what that track gets. **Plays** lists them too. There the notes go to the instrument of the other track, and the one they come from has no sound of its own: several parts on one instrument.
+
+- Both are heard in time to the sample, also over several tracks one after the other. Tracks cannot hear each other in a circle: the lists have such a track greyed out.
+- Muting the track that is heard ends its notes on the others. Soloing one that plays another's instrument lets that instrument be heard.
+- An armed track records what it hears, as notes of its own. Choose another input before you play that back, or each note sounds twice.
+- Moving or renaming tracks changes nothing. Deleting one that is heard or played on ends that, and undo brings it back.
+- Exports have it all. Freezing a track takes in the notes it hears. A track that others hear cannot be frozen, and one that hears others cannot be bounced in place: CrimSound says why. A MIDI file has the notes a track hears on its part too, without what MIDI effects make of them, as with a track's own.
+
 ### MIDI ports
 
 CrimSound makes three ports of its own, which are there for as long as it runs:
 
 - **CrimSound In**: other programs send to it, and it is an input like a keyboard.
 - **CrimSound Out**: an output that other programs listen to. What a track plays on it arrives there when it is heard.
-- **CrimSound Bus**: whatever goes in comes out. A track can play it for another to hear or record, and its controllers can be learned by CrimSound's own knobs. A track that plays it does not hear it, or a note would go round without an end.
+- **CrimSound Bus**: whatever goes in comes out. A track can play it for another to hear or record, and its controllers can be learned by CrimSound's own knobs. A track that plays it does not hear it, nor does one whose notes go to such a track, or a note would go round without an end.
 
 If a second CrimSound runs, only the first has them.
 
@@ -528,7 +536,7 @@ A tempo jumps, or it glides there from the change before, evenly in time: **Tran
 
 **View > Tempo Lane** (T), or **Auto** on the [Main track](#the-main-track), shows the tempo as a line above the tracks. The bar at its left sets the tempo at the playhead, as the top bar does. A click adds a change there, a drag moves it, a double click or Delete takes it away. An Option-click on a point lets the tempo glide there or jump again, and so does its right-click menu. Shift lets go of the grid and of whole beats per minute. The first point is the tempo the project begins with, and only goes up and down.
 
-The project format is at version 36. A project says the lowest version that has all it holds: 36 with a sound of Plus, 35 with words in the outline of a song, 34 with articulations, slurs or dynamics, 33 at another sample rate than 48 kHz, 32 with more plugins on a strip than version 31 had room for, 31 with a track that plays hardware, 30 with drum pads, 29 with a sampler, 28 with a marker or a section, 27 with a punch or a pre-roll, 26 with a frozen track, 25 with warp markers or a clip that is stretched the second way, 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
+The project format is at version 38. A project says the lowest version that has all it holds: 38 with MIDI between tracks or a track without MIDI input, 37 with effects in an order of their own, 36 with a sound of Plus, 35 with words in the outline of a song, 34 with articulations, slurs or dynamics, 33 at another sample rate than 48 kHz, 32 with more plugins on a strip than version 31 had room for, 31 with a track that plays hardware, 30 with drum pads, 29 with a sampler, 28 with a marker or a section, 27 with a punch or a pre-roll, 26 with a frozen track, 25 with warp markers or a clip that is stretched the second way, 24 with MIDI effects that are on or set, or their automation, 23 with a clip that has a name, a colour or a mute, or is reversed or normalized, 22 with a tempo that glides, 21 with the outline of a song, 20 with a part whose playing is set, 19 with a time signature other than 4/4, 18 with a multiband compressor, a stereo width or a reference song, 17 with a sidechain, 16 with a gate, de-esser, saturation or modulation that is on or set, 15 with a key or chords, 14 with a warped or transposed clip, 13 with the amp, 12 with lyrics, 11 with groups, 10 with auto-tuning, 9 with a level or tuning of a drum, 8 with a tempo change or a kit, else 7. CrimSound opens all versions up to its own.
 
 ## Time signatures
 

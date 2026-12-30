@@ -310,9 +310,13 @@ void midi_begin_chunk(uint32_t from);
 void midi_clock(const Clock *c, uint32_t n);
 uint32_t midi_lateness(uint32_t track); // of the hardware it plays, in frames, or 0
 // In two steps: what the track's instrument is to be sent, one track after the other, since live players share a list, and
-// then its sound, which may be worked out beside that of other tracks.
-void midi_collect(uint32_t track, const PluginTime *now, bool muted, uint32_t n);
+// then its sound, which may be worked out beside that of other tracks. The first step takes tracks in the order of `midi_order`,
+// all of them before the second: a track may hear what others play. One that is `shut` is not heard by them.
+const uint32_t *midi_order(void);
+void midi_collect(uint32_t track, const PluginTime *now, bool muted, bool shut, uint32_t n);
 void midi_render(uint32_t track, const PluginTime *now, float *l, float *r, uint32_t n);
+// Marks the tracks whose instruments those that are marked play.
+void midi_carry_solo(bool solo[DAW_MAX_TRACKS]);
 // Between these two a take collects what is played live.
 void midi_begin_take(void);
 void midi_end_take(void);
@@ -324,6 +328,8 @@ void midi_device_gone(uint32_t source);
 // Which sources, a bit each, and which channel, from 1 or 0 for all, a track listens to. `release` lets
 // go of what it has been hearing.
 void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool release);
+// Main thread: the tracks that get what this one plays, also by way of others, a bit each.
+uint64_t midi_heard_by(uint32_t track);
 
 // engine.c
 #define CHUNK 512

@@ -49,14 +49,22 @@ static uint32_t place_of(MIDIEndpointRef source) {
     return i;
 }
 
+// Whether what it hears gets to CrimSound Bus, on this track or on one that hears it.
+static bool plays_bus(uint32_t track) {
+    for (uint64_t left = midi_heard_by(track) | 1ull << track; left; left &= left - 1)
+        if (midi_out_wants((uint32_t)__builtin_ctzll(left), MIDI_BUS_NAME)) return true;
+    return false;
+}
+
 static void apply_filter(uint32_t track, bool release) {
     NSString *only = filters[track].source;
     uint64_t mask = only ? 0 : UINT64_MAX;
+    const bool bus = plays_bus(track);
     for (uint32_t i = 0; i < DAW_MIDI_DEVICES; i++) {
         NSString *name = sources[i].name;
         if (!name) continue;
         if (only && [name isEqualToString:only]) mask |= 1ull << i;
-        if ([unheard containsObject:name] || ([name isEqualToString:MIDI_BUS_NAME] && midi_out_wants(track, name))) mask &= ~(1ull << i);
+        if ([unheard containsObject:name] || (bus && [name isEqualToString:MIDI_BUS_NAME])) mask &= ~(1ull << i);
     }
     masks[track] = mask;
     midi_accept(track, mask, filters[track].channel, release);
@@ -201,6 +209,12 @@ void daw_midi_set_inputs(const uint8_t *not_played, size_t not_played_len, const
         unheard = midi_lines(not_played, not_played_len);
         unlearned = midi_lines(not_learned, not_learned_len);
         apply_all(true);
+    }
+}
+
+void daw_midi_in_follow_routes(void) {
+    @autoreleasepool {
+        for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) midi_input_refilter(t);
     }
 }
 

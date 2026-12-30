@@ -373,6 +373,8 @@ typedef struct {
 void daw_midi_out_test(uint32_t devices);
 void daw_midi_out_push(uint32_t track, uint32_t status, uint32_t a, uint32_t b);
 uint64_t daw_midi_out_sent(DawSent *out, size_t cap);
+// After `daw_midi_set_routes`: what gets to CrimSound Bus by way of other tracks must not come from there.
+void daw_midi_in_follow_routes(void);
 // For tests: the sources are CrimSound Bus and then "Device 1" and on, and which places a track hears, a bit for each.
 void daw_midi_in_test(uint32_t devices);
 uint64_t daw_midi_in_heard(uint32_t track);

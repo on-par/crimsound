@@ -51,18 +51,20 @@ static bool read_loop(Loop *out) {
 // that was taken back.
 typedef struct {
     uint64_t at, to;
+    uint32_t fade; // frames, or 0
     bool stops;
     uint32_t edits;
 } Leap;
 static _Atomic uint32_t leap_edits, leap_done;
 static _Atomic uint64_t leap_at, leap_to;
+static _Atomic uint32_t leap_fade;
 static _Atomic bool leap_stops;
 
 // False if there is none, or it was changed meanwhile.
 static bool read_leap(Leap *out) {
     uint32_t edits = atomic_load_explicit(&leap_edits, memory_order_acquire);
     if (edits % 2 || edits == atomic_load_explicit(&leap_done, memory_order_relaxed)) return false;
-    Leap seen = {atomic_load_explicit(&leap_at, memory_order_relaxed), atomic_load_explicit(&leap_to, memory_order_relaxed), atomic_load_explicit(&leap_stops, memory_order_relaxed), edits};
+    Leap seen = {atomic_load_explicit(&leap_at, memory_order_relaxed), atomic_load_explicit(&leap_to, memory_order_relaxed), atomic_load_explicit(&leap_fade, memory_order_relaxed), atomic_load_explicit(&leap_stops, memory_order_relaxed), edits};
     atomic_thread_fence(memory_order_acquire);
     if (edits != atomic_load_explicit(&leap_edits, memory_order_relaxed)) return false;
     *out = seen;
@@ -316,6 +318,9 @@ void engine_render_wide(float *out, uint32_t channels, uint32_t left, uint32_t r
     if (taking) tell_take_clock(atomic_load(&take_rolled), host_time + frames_to_host((uint64_t)still + latency));
     midi_begin_block((taking ? atomic_load(&roll_frame) + atomic_load(&take_rolled) : pos) - still, frames, host_time); // the place this block's first frame would have
     monitor_begin_block(frames, host_time);
+    // A crossfade ends with whatever takes playback elsewhere.
+    static uint64_t next_pos;
+    if (clips_fading() && pos != next_pos) clips_fade_cut();
     bool plays = rolling;
     Leap leap;
     bool leaps = rolling && !rec && read_leap(&leap);
@@ -330,13 +335,17 @@ void engine_render_wide(float *out, uint32_t channels, uint32_t left, uint32_t r
         n = engine_chunk(&live, n);
         midi_clock(&live, n);
         autos_send(&live, n);
+        if (!rolling) clips_fade_cut();
+        clips_fade_begin(n);
         render_chunk(&device, done, n);
+        clips_fade_end(n);
         clock_advance(&live, n);
         done += n;
         if (rolling) pos += n;
         if (rolling && leaps && pos == leap.at) {
             pos = leap.to;
             leaps = false;
+            clips_fade(leap.at, leap.fade);
             atomic_store_explicit(&leap_done, leap.edits, memory_order_release);
             if (leap.stops) {
                 plays = false;
@@ -345,6 +354,7 @@ void engine_render_wide(float *out, uint32_t channels, uint32_t left, uint32_t r
         } else if (rolling && looping && pos == to) pos = from;
         lead.left -= least(lead.left, n);
     }
+    next_pos = pos;
     atomic_store(&count_left, lead.left);
     if (taking) atomic_fetch_add(&take_rolled, frames - still);
     atomic_store(&position, pos);
@@ -673,13 +683,14 @@ void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end) {
     atomic_store_explicit(&loop_edits, edits + 2, memory_order_release);
 }
 
-void daw_audio_set_leap(uint32_t what, uint64_t at, uint64_t to) {
+void daw_audio_set_leap(uint32_t what, uint64_t at, uint64_t to, uint32_t fade) {
     if (what != DAW_LEAP_NONE && engine_rolling()) clips_prepare(to);
     uint32_t edits = atomic_load(&leap_edits);
     atomic_store_explicit(&leap_edits, edits + 1, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&leap_at, at, memory_order_relaxed);
     atomic_store_explicit(&leap_to, to, memory_order_relaxed);
+    atomic_store_explicit(&leap_fade, what == DAW_LEAP_GO ? fade : 0, memory_order_relaxed);
     atomic_store_explicit(&leap_stops, what == DAW_LEAP_STOP, memory_order_relaxed);
     // None is one that is over already.
     if (what == DAW_LEAP_NONE) atomic_store_explicit(&leap_done, edits + 2, memory_order_relaxed);

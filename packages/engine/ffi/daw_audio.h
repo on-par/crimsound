@@ -227,9 +227,11 @@ void daw_audio_set_metronome(uint32_t on);
 void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end);
 // Once, when playback comes to frame `at`, it goes on at `to` without a gap, or stops there. It comes before a loop that
 // ends at the same place, and waits as long as that takes: until it is replaced or taken back with DAW_LEAP_NONE. A take
-// does not leap.
+// does not leap. With `fade`, the clips at the old place go on for as many frames and fade out while those at the new one fade
+// in. Notes change over at once, and so do the clips of tracks that are told not to fade, such as a click.
 enum { DAW_LEAP_NONE, DAW_LEAP_GO, DAW_LEAP_STOP };
-void daw_audio_set_leap(uint32_t what, uint64_t at, uint64_t to);
+void daw_audio_set_leap(uint32_t what, uint64_t at, uint64_t to, uint32_t fade);
+void daw_audio_set_fading(uint32_t track, uint32_t on);
 uint32_t daw_audio_leap_waits(void); // whether the last one has yet to be taken
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
 void daw_audio_set_count_in(uint32_t on);

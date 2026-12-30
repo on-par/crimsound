@@ -3,7 +3,8 @@ namespace companion
 
 priv extern service Leaper {
     fn render(blocks: u32) -> f32 = "crimsound_test_render"
-    fn set_leap(what: u32, at: u64, to: u64) = "daw_audio_set_leap"
+    fn set_leap(what: u32, at: u64, to: u64, fade: u32) = "daw_audio_set_leap"
+    fn set_fading(track: u32, on: u32) = "daw_audio_set_fading"
     fn leap_waits() -> u32 = "daw_audio_leap_waits"
     fn play() = "daw_audio_play"
     fn stop() = "daw_audio_stop"
@@ -20,7 +21,7 @@ priv fn after_blocks(blocks: u32) -> (u64, bool) needs { Engine, Leaper } {
 /// Stands still at a frame, with nothing to repeat and no leap.
 priv fn rest_at(frame: u64) needs { Engine, Leaper } {
     Leaper.stop()
-    Leaper.set_leap(daw.LEAP_NONE, 0, 0)
+    Leaper.set_leap(daw.LEAP_NONE, 0, 0, 0)
     Engine.set_loop(0, 0, 0)
     Engine.seek(frame)
     let _ = Leaper.render(4)
@@ -30,7 +31,7 @@ test "playback leaps at the frame it was told, once, and comes before a loop" {
     provide { std.sys.Host, Engine, Leaper } {
         assert Engine.init(daw.engine_sizes()) == 0
         rest_at(0)
-        Leaper.set_leap(daw.LEAP_GO, 1000, 50_000)
+        Leaper.set_leap(daw.LEAP_GO, 1000, 50_000, 0)
         assert Leaper.leap_waits() != 0
         Leaper.play()
         // Two blocks are 1024 frames, 24 of them behind the leap.
@@ -42,18 +43,18 @@ test "playback leaps at the frame it was told, once, and comes before a loop" {
         Engine.set_loop(1, 0, 2048)
         Leaper.play()
         assert after_blocks(5) == (512, true)
-        Leaper.set_leap(daw.LEAP_GO, 2048, 90_000)
+        Leaper.set_leap(daw.LEAP_GO, 2048, 90_000, 0)
         assert after_blocks(4) == (90_512, true)
         assert after_blocks(4) == (92_560, true)
 
         // One that is taken back does nothing, and neither does one that lies behind.
         rest_at(0)
-        Leaper.set_leap(daw.LEAP_GO, 1000, 50_000)
-        Leaper.set_leap(daw.LEAP_NONE, 0, 0)
+        Leaper.set_leap(daw.LEAP_GO, 1000, 50_000, 0)
+        Leaper.set_leap(daw.LEAP_NONE, 0, 0, 0)
         assert Leaper.leap_waits() == 0
         Leaper.play()
         assert after_blocks(4) == (2048, true)
-        Leaper.set_leap(daw.LEAP_GO, 1000, 50_000)
+        Leaper.set_leap(daw.LEAP_GO, 1000, 50_000, 0)
         assert after_blocks(4) == (4096, true) && Leaper.leap_waits() != 0
         rest_at(0)
     }
@@ -63,7 +64,7 @@ test "a leap that stops stands at its goal, silent" {
     provide { std.sys.Host, Engine, Leaper } {
         assert Engine.init(daw.engine_sizes()) == 0
         rest_at(0)
-        Leaper.set_leap(daw.LEAP_STOP, 700, 30_000)
+        Leaper.set_leap(daw.LEAP_STOP, 700, 30_000, 0)
         Leaper.play()
         assert after_blocks(3) == (30_000, false) && after_blocks(4) == (30_000, false)
         assert Leaper.leap_waits() == 0
@@ -71,5 +72,73 @@ test "a leap that stops stands at its goal, silent" {
         Leaper.play()
         assert after_blocks(2) == (31_024, true)
         rest_at(0)
+    }
+}
+
+/// Two steady tones: 0.4 on a track up to frame 600,000, long enough to be read from disk, and 0.2 from there on another.
+priv fn two_songs(dir: str) needs { Engine, Ear } {
+    let s = daw.Session.new()
+    s.tracks = [daw.new_track(.Audio, i + 1, s.auxes.len()) for i in 0..2u64]
+    daw.number_tracks(mut s)
+    let ids: Vec<i32> = []
+    for (i, level) in [(0u64, 0.4f32), (1, 0.2)] {
+        let path = "$dir/song-$i.wav"
+        assert Ear.tone(std.bytes.of_str(path), level, 600_000) == 0
+        let clip = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str(path), mut clip) == 0
+        ids.push(clip.id)
+        s.sources.push(daw.Source { file: "song-$i.wav", frames: 600_000 })
+        s.clips.push(daw.Clip.of(i, i * 600_000, i, 0, 600_000))
+    }
+    sync_engine(s, ids)
+}
+
+/// How loud it is at most in the last of `blocks` blocks.
+priv fn loud_as(blocks: u32, want: f32) -> bool needs { Leaper } { (Leaper.render(blocks) - want).abs() < 0.002 }
+
+test "a leap can crossfade: the old place goes on and fades out while the new one fades in" {
+    provide { std.sys.Host, Engine, Leaper, Ear } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert Engine.init(daw.engine_sizes()) == 0
+        rest_at(0)
+        two_songs(dir.path())
+        rest_at(300_000)
+        // Eight blocks long, after four.
+        Leaper.set_leap(daw.LEAP_GO, 302_048, 700_000, 4096)
+        Leaper.play()
+        assert loud_as(4, 0.4)
+        // Of two that sound at once the powers add up to the same: cosine and sine of 3/8 of the way, and of 7/8.
+        assert loud_as(4, 0.4 * 0.8315 + 0.2 * 0.5556) && loud_as(4, 0.4 * 0.1951 + 0.2 * 0.9808)
+        assert loud_as(1, 0.2) && after_blocks(1) == (705_120, true)
+
+        // A stop in the middle ends both, and nothing of the old place is left when it plays again.
+        rest_at(300_000)
+        Leaper.set_leap(daw.LEAP_GO, 300_512, 700_000, 4096)
+        Leaper.play()
+        let _ = Leaper.render(4)
+        Leaper.stop()
+        assert loud_as(3, 0.0)
+        Leaper.play()
+        assert loud_as(3, 0.2)
+
+        // So does a jump: the third place is there at once, without the others.
+        rest_at(300_000)
+        Leaper.set_leap(daw.LEAP_GO, 300_512, 700_000, 4096)
+        Leaper.play()
+        let _ = Leaper.render(4)
+        Engine.seek(100_000)
+        assert loud_as(2, 0.4)
+
+        // A click changes over at once.
+        rest_at(300_000)
+        Leaper.set_fading(0, 0)
+        Leaper.set_leap(daw.LEAP_GO, 300_512, 700_000, 4096)
+        Leaper.play()
+        let _ = Leaper.render(1)
+        assert loud_as(2, 0.2 * 0.3827)
+        Leaper.set_fading(0, 1)
+        rest_at(0)
+        sync_engine(daw.Session.new(), [])
     }
 }

@@ -4,18 +4,21 @@
 namespace daw
 
 /// What happens at the end of a song: the next one follows, or the bars between the two repeat until somebody lets go of
-/// them, or playback stops at the beginning of the next.
+/// them, or playback stops at the beginning of the next, or the two sound at once for a while and one fades into the other.
 @derive(Copy, Eq, std.Json)
-pub enum SongEnd { Go, Hold, Stop }
+pub enum SongEnd { Go, Hold, Stop, Fade }
 
 /// The bars from `from` to before `to`, counted from 0. The last `gap` of them lie between its music and the next song, with
-/// a `click` on their beats or silent.
+/// a `click` on their beats or silent. If it fades into the next song, it does so in its last `fade` bars, which only a
+/// performance does: everywhere else the songs follow each other.
 @derive(Eq, std.Json)
-pub struct SetSong { name: str, from: u64, to: u64, gap: u64 = 0, end: SongEnd = .Go, click: bool = true }
+pub struct SetSong { name: str, from: u64, to: u64, gap: u64 = 0, end: SongEnd = .Go, click: bool = true, fade: u64 = 0 }
 
 pub const MAX_SONGS: u64 = 64
 /// The most bars between two songs.
 pub const MAX_GAP: u64 = 16
+/// The most bars that two songs sound at once.
+pub const MAX_FADE: u64 = 16
 /// The track that clicks between songs.
 pub const SET_CLICK: str = "Set Click"
 
@@ -27,7 +30,7 @@ pub fn songs_valid(all: Vec<SetSong>) -> bool {
     if all.len() > MAX_SONGS { return false }
     for i in 0..all.len() {
         let x = all[i]
-        if x.to <= x.from || x.to > MAX_BARS || x.gap >= x.to - x.from || x.gap > MAX_GAP || !name_fits(x.name) || (x.end == .Hold && x.gap == 0) || (i > 0 && x.from < all[i - 1].to) { return false }
+        if x.to <= x.from || x.to > MAX_BARS || x.gap >= x.to - x.from || x.gap > MAX_GAP || !name_fits(x.name) || (x.end == .Hold && x.gap == 0) || (x.end == .Fade) != (x.fade > 0) || (x.fade > 0 && (x.gap > 0 || x.fade > MAX_FADE || x.fade >= x.to - x.from)) || (i > 0 && x.from < all[i - 1].to) { return false }
     }
     true
 }
@@ -53,7 +56,16 @@ pub fn Session.bars_filled(s: Session) -> u64 {
 priv fn SetSong.at_edges(x: SetSong, from: u64, music: u64, to: u64) -> Option<SetSong> {
     if music <= from { return .None }
     let gap = std.num.min(to - music, MAX_GAP)
-    .Some(SetSong { from, to: music + gap, gap, end: if x.end == .Hold && gap == 0 { SongEnd.Go } else { x.end }, ..x.clone() })
+    let y = SetSong { from, to: music + gap, gap, end: if x.end == .Hold && gap == 0 { SongEnd.Go } else { x.end }, ..x.clone() }
+    y.fit_fade()
+    .Some(y)
+}
+
+/// A song that has become shorter fades for less, or not at all.
+priv fn SetSong.fit_fade(mut x: SetSong) {
+    if x.end != .Fade { x.fade = 0; return }
+    x.fade = if x.gap > 0 { 0 } else { std.num.min(x.fade, x.to - x.from - 1) }
+    if x.fade == 0 { x.end = .Go }
 }
 
 priv fn SetSong.roomed(x: SetSong, at: u64, count: u64) -> Option<SetSong> { x.at_edges(bar_roomed(x.from, at, count), if x.music_to() > at { x.music_to() + count } else { x.music_to() }, if x.to > at { x.to + count } else { x.to }) }
@@ -324,9 +336,11 @@ pub fn Session.split_song(mut s: Session, bar: u64) fails { BadEdit } {
     if s.songs.len() >= MAX_SONGS { fail bad("$MAX_SONGS songs is the limit.") }
     let name = "${x.name} 2"
     if s.section_at(bar) is .Some(k) { if s.sections[k].from == bar && guide_phrase(s.sections[k].name).is_none() { name = s.sections[k].name.clone() } }
-    s.songs[ix] = SetSong { to: bar, gap: 0, end: .Go, ..x.clone() }
+    s.songs[ix] = SetSong { to: bar, gap: 0, end: .Go, fade: 0, ..x.clone() }
     let out = [y.clone() for y in s.songs]
-    out.push(SetSong { name: place_name(name), from: bar, ..x })
+    let second = SetSong { name: place_name(name), from: bar, ..x }
+    second.fit_fade()
+    out.push(second)
     out.sort_by { a, b => a.from.cmp(b.from) }
     s.songs = out
 }
@@ -334,16 +348,18 @@ pub fn Session.split_song(mut s: Session, bar: u64) fails { BadEdit } {
 // From one song to the next
 
 /// Says what happens at the end of a song, and makes `gap` bars for it before the next, in the tempo and the time signature
-/// that the song ends in. Nothing lies between a song that stops and the next.
+/// that the song ends in. Nothing lies between a song that stops and the next. For one that fades into the next, `gap` is how
+/// many bars it takes.
 pub fn Session.set_song_end(mut s: Session, ix: u64, end: SongEnd, gap: u64, click: bool) fails { BadEdit } {
     if ix >= s.songs.len() { fail bad("There is no such song.") }
-    let want = match end { .Stop => 0, .Hold => std.num.clamp(gap, 1, MAX_GAP), .Go => std.num.min(gap, MAX_GAP) }
+    let want = match end { .Stop | .Fade => 0, .Hold => std.num.clamp(gap, 1, MAX_GAP), .Go => std.num.min(gap, MAX_GAP) }
     let next = s.clone()
     let x = s.songs[ix].clone()
     if want < x.gap { delete_bars(mut next, x.to - (x.gap - want), x.to, [])? }
     if want > x.gap { insert_bars(mut next, x.to, want - x.gap, [])? }
     // Room made behind the last bar is in no section, and a song that begins there has moved on.
-    next.songs[ix] = SetSong { to: x.music_to() + want, gap: want, end, click, ..x }
+    next.songs[ix] = SetSong { to: x.music_to() + want, gap: want, end, click, fade: if end == .Fade { std.num.clamp(gap, 1, MAX_FADE) } else { 0 }, ..x }
+    next.songs[ix].fit_fade()
     next.lay_clicks()?
     s = next
 }

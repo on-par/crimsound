@@ -94,8 +94,9 @@ static void add_source(const Source *s, uint64_t at, const float *g, bool offlin
     }
 }
 
-// Entering, a region that is already under way fades in; one that begins here keeps its attack.
-static void mix(const Regions *list, uint64_t pos, Splice splice, bool offline, float *l, float *r, uint32_t n) {
+// Entering, a region that is already under way fades in; one that begins here keeps its attack. `shape` has a gain for each of
+// the frames, or is NULL.
+static void mix(const Regions *list, uint64_t pos, Splice splice, const float *shape, bool offline, float *l, float *r, uint32_t n) {
     if (!list) return;
     const float over = (float)(n < SPLICE ? n : SPLICE);
     for (uint64_t i = first_at(list, pos); i < list->count && list->regions[i].start < pos + n; i++) { // by start
@@ -112,17 +113,62 @@ static void mix(const Regions *list, uint64_t pos, Splice splice, bool offline, 
                 float t = fminf(1, (float)(skip + f + 1) / over);
                 g[f] *= splice == ENTER ? t : 1 - t;
             }
+        for (uint32_t f = 0; shape && f < count; f++) g[f] *= shape[skip + f];
         add_source(s, k->src + (from - k->start), g, offline, l + skip, r + skip, count);
     }
+}
+
+// A leap that crossfades: what plays at the old place goes on from `at` and fades out, while the new one fades in. Audio thread
+// only, and between two chunks only the one that renders. `cut` ends it within the chunk, as a stop or another jump does.
+static struct { uint64_t at; uint32_t done, length; bool on, cut; } fade;
+static float fade_in[CHUNK], fade_out[CHUNK];
+static _Atomic uint64_t fade_at, fade_left; // the same for the thread that reads ahead
+static _Atomic bool keeps_out[DAW_MAX_TRACKS]; // which tracks change over at once instead
+
+static void tell_fade(void) {
+    atomic_store_explicit(&fade_at, fade.at, memory_order_relaxed);
+    atomic_store_explicit(&fade_left, fade.on ? fade.length - fade.done : 0, memory_order_relaxed);
+}
+
+void clips_fade(uint64_t at, uint32_t length) {
+    if (fade.on) fade.cut = true; // three at once are too many
+    else if (length) fade.at = at, fade.done = 0, fade.length = length, fade.on = true, fade.cut = false;
+    tell_fade();
+}
+
+void clips_fade_cut(void) { fade.cut = fade.on; }
+bool clips_fading(void) { return fade.on; }
+
+void clips_fade_begin(uint32_t n) {
+    for (uint32_t i = 0; fade.on && i < n; i++) {
+        float t = fminf(1, ((float)(fade.done + i) + 0.5f) / (float)fade.length) * (float)M_PI_2;
+        fade_in[i] = sinf(t), fade_out[i] = fade.done + i < fade.length ? cosf(t) : 0;
+    }
+}
+
+void clips_fade_end(uint32_t n) {
+    if (!fade.on) return;
+    fade.at += n;
+    fade.done += n;
+    if (fade.cut || fade.done >= fade.length) fade.on = fade.cut = false;
+    tell_fade();
+}
+
+void daw_audio_set_fading(uint32_t track, uint32_t on) {
+    if (track < DAW_MAX_TRACKS) atomic_store(&keeps_out[track], !on);
 }
 
 void clips_mix(uint32_t track, uint64_t pos, bool rolling, bool offline, float *l, float *r, uint32_t frames) {
     Player *p = &players[track];
     const Regions *list = atomic_load_explicit(&p->live, memory_order_acquire);
     bool same = rolling == p->rolling && list == p->seen && pos == p->next;
+    const bool fades = fade.on && !offline && track < DAW_MAX_TRACKS && !atomic_load_explicit(&keeps_out[track], memory_order_relaxed);
+    const float *in = fades ? fade_in : NULL;
+    if (fades) mix(list, fade.at, fade.cut ? LEAVE : STEADY, fade_out, offline, l, r, frames);
+    if (fades && fade.done == 0 && !fade.cut) same = true; // the leap itself
     // `seen` outlives the exchange that replaced it by a whole block, so it can still be heard out.
-    if (p->rolling && !same) mix(p->seen, p->next, LEAVE, offline, l, r, frames);
-    if (rolling) mix(list, pos, same ? STEADY : ENTER, offline, l, r, frames);
+    if (p->rolling && !same) mix(p->seen, p->next, LEAVE, in, offline, l, r, frames);
+    if (rolling) mix(list, pos, same ? STEADY : ENTER, fades && fade.cut ? NULL : in, offline, l, r, frames);
     p->seen = list;
     p->rolling = rolling;
     p->next = pos + frames;
@@ -134,6 +180,8 @@ void clips_reset(void) {
         players[t].next = 0;
         players[t].rolling = false;
     }
+    fade.on = fade.cut = false;
+    tell_fade();
 }
 
 static int32_t add(Source source, uint64_t start, DawClip *out) {
@@ -173,7 +221,10 @@ uint32_t clips_want(Want *out, uint32_t room) {
     bool leaps = engine_leap(&at, &land);
     bool turns = to > from && pos < to; // the playhead comes to the loop's end
     uint64_t left = turns && to - pos < AHEAD ? to - pos : AHEAD, again = turns && to - from < AHEAD ? to - from : AHEAD;
+    // What fades out is as urgent as what plays.
+    uint64_t old = atomic_load_explicit(&fade_at, memory_order_relaxed), rest = atomic_load_explicit(&fade_left, memory_order_relaxed);
     uint32_t n = 0;
+    for (int t = 0; rest && t < DAW_MAX_TRACKS; t++) n += want_stretch(atomic_load(&players[t].live), old, rest < AHEAD ? rest : AHEAD, 0, out + n, room - n, 0);
     for (int t = 0; t < PLAYERS; t++) {
         const Regions *list = atomic_load(&players[t].live);
         n += want_stretch(list, pos, left, 0, out + n, room - n, 0);
@@ -435,7 +486,7 @@ int32_t daw_audio_regions_write(const DawRegion *regions, size_t count, const Da
         while (held < CHUNKS * CHUNK && at < to) {
             float l[CHUNK] = {0}, r[CHUNK] = {0};
             uint32_t n = to - at < CHUNK ? (uint32_t)(to - at) : CHUNK;
-            mix(list, at, STEADY, true, l, r, n);
+            mix(list, at, STEADY, NULL, true, l, r, n);
             for (uint32_t f = 0; f < n; f++) {
                 woven[(held + f) * channels] = l[f];
                 woven[(held + f) * channels + channels - 1] = r[f];

@@ -29,7 +29,7 @@ pub struct Perform {
     told: Vec<str> = []
     /// What the engine was told last, so that it is told only what is new.
     loop_sent: Option<(u32, u64, u64)> = .None
-    leap_sent: Option<(u32, u64, u64)> = .None
+    leap_sent: Option<(u32, u64, u64, u32)> = .None
 }
 
 /// A section of a song, bars between those without a name, or the way to the next song.
@@ -173,12 +173,13 @@ pub fn State.loop_to_play(s: State) -> (u32, u64, u64) {
 priv fn State.leap_margin(s: State) -> u64 { (s.engine.latency + 2 * s.engine.block).to_u64() + (s.session.hz() * 0.06).to_u64() }
 
 /// The bar at whose beginning a jump that is asked for now happens. Never one behind the end of what repeats, as playback
-/// does not get there.
-pub fn State.leap_bar(s: State) -> u64 {
+/// does not get there. To another song it is early enough to fade into that, if the song does so at its end.
+pub fn State.leap_bar(s: State, to: u64) -> u64 {
     let bar = s.bar_playing()
     let at = bar + 1
     if s.perform.when == .Part { if s.part_here() is .Some(p) { at = p.to } }
     if s.perform.when == .Song { if s.song_here() is .Some(i) { let x = s.set_songs()[i].clone(); if bar < x.to { at = if bar < x.music_to() { x.music_to() } else { x.to } } } }
+    if s.song_here() is .Some(i) && s.perform.when != .Bar { let x = s.set_songs()[i].clone(); if x.end == .Fade && (to < x.from || to >= x.to) && bar < x.to - x.fade { at = std.num.min(at, x.to - x.fade) } }
     if s.repeating() is .Some(x) { at = std.num.min(at, x.1) }
     // Too late for this bar line.
     if s.bar_start(at) < s.engine.position + s.leap_margin() { at += 1 }
@@ -195,23 +196,55 @@ pub fn go_to_bar(mut s: State, bar: u64) needs { Audio } {
         seek(mut s, s.bar_start(bar))
         return
     }
-    s.perform.next = .Some(Jump { to: bar, at: s.leap_bar() })
+    s.perform.next = .Some(Jump { to: bar, at: s.leap_bar(bar) })
+}
+
+/// How many frames a leap to bar `to` fades for that happens at bar `at`: as many bars as the song does at its end, if that leads to
+/// another song. Behind the end of a song there is nothing of it left to fade out.
+priv fn State.fade_for(s: State, at: u64, to: u64) -> u32 {
+    let ix = s.session.song_at(at) ?? return 0
+    let x = s.session.songs[ix]
+    if x.end != .Fade || (to >= x.from && to < x.to) { return 0 }
+    std.num.min(s.bar_start(std.num.min(at + x.fade, x.to)) - s.bar_start(at), 1_000_000_000).to_u32()
+}
+
+/// Where a song that fades into the next goes over to it: at the first of its last bars, or, if that has passed because
+/// something still repeated, at the next bar line.
+priv fn State.fade_leap(s: State, ix: u64) -> Option<(u32, u64, u64, u32)> {
+    let x = s.session.songs[ix]
+    if x.end != .Fade || ix + 1 >= s.session.songs.len() { return .None }
+    let at = x.to - x.fade
+    if s.engine.position >= s.bar_start(at) {
+        at = s.bar_playing() + 1
+        if s.bar_start(at) < s.engine.position + s.leap_margin() { at += 1 }
+        if at >= x.to { return .None }
+    }
+    let to = s.session.songs[ix + 1].from
+    .Some((LEAP_GO, s.bar_start(at), s.bar_start(to), s.fade_for(at, to)))
+}
+
+/// Whether a track changes over at once where songs fade into each other: two clicks or two voices that count would only confuse.
+pub fn never_fades(name: str) -> bool {
+    let low = std.text.lower(name)
+    for w in ["click", "metronome", "guide", "cue", "count"] { if low.contains(w) { return true } }
+    false
 }
 
 /// The leap for the engine: to where playback was sent, or to rest at the end of a song that stops or of the last one.
-priv fn State.leap_to_play(s: State) -> (u32, u64, u64) {
-    let none = (LEAP_NONE, 0u64, 0u64)
+priv fn State.leap_to_play(s: State) -> (u32, u64, u64, u32) {
+    let none = (LEAP_NONE, 0u64, 0u64, 0u32)
     if !s.perform.open || s.engine.playing == 0 || s.engine.recording != 0 || s.clock.on { return none }
-    if s.perform.next is .Some(j) { return (LEAP_GO, s.bar_start(j.at), s.bar_start(j.to)) }
+    if s.perform.next is .Some(j) { return (LEAP_GO, s.bar_start(j.at), s.bar_start(j.to), s.fade_for(j.at, j.to)) }
     let ix = s.song_here() ?? return none
     let all = s.set_songs()
     let x = all[ix]
-    if !(x.end == .Stop || (ix + 1 == all.len() && x.end != .Hold)) { return none }
+    if !(x.end == .Stop || x.end == .Fade || (ix + 1 == all.len() && x.end != .Hold)) { return none }
     // What repeats at the end does so first.
     if s.loop_ahead() is .Some(l) { if l.1 <= x.to { return none } }
+    if x.end == .Fade && ix + 1 < all.len() { return s.fade_leap(ix) ?? none }
     let at = s.bar_start(x.to)
     if at <= s.engine.position { return none }
-    (LEAP_STOP, at, at)
+    (LEAP_STOP, at, at, 0)
 }
 
 /// Looks where playback is, and tells the engine where it goes next. With every message.
@@ -226,12 +259,16 @@ pub fn drive_set(mut s: State) needs { Audio } {
         return
     }
     if s.engine.playing == 0 { s.perform.next = .None }
-    if s.perform.next is .Some(j) { if s.engine.position > s.bar_start(j.at) + s.leap_margin() { s.perform.next = .Some(Jump { to: j.to, at: s.leap_bar() }) } }
+    if s.perform.next is .Some(j) { if s.engine.position > s.bar_start(j.at) + s.leap_margin() { s.perform.next = .Some(Jump { to: j.to, at: s.leap_bar(j.to) }) } }
     if s.perform.released is .Some(x) { if s.engine.position < s.bar_start(x.0) || s.engine.position >= s.bar_start(x.1) { s.perform.released = .None } }
     let l = s.loop_to_play()
     if s.perform.loop_sent != .Some(l) && s.engine.recording == 0 { Audio.set_loop(l.0, l.1, l.2); s.perform.loop_sent = .Some(l) }
     let x = s.leap_to_play()
-    if s.perform.leap_sent != .Some(x) { Audio.set_leap(x.0, x.1, x.2); s.perform.leap_sent = .Some(x) }
+    if s.perform.leap_sent != .Some(x) {
+        if x.3 > 0 { for k in 0..s.session.tracks.len() { Audio.set_fading(k.to_u32(), flag(!never_fades(s.session.tracks[k].name))) } }
+        Audio.set_leap(x.0, x.1, x.2, x.3)
+        s.perform.leap_sent = .Some(x)
+    }
 }
 
 /// Opens the performance view, or closes it and lets the arrangement's own loop count again.
@@ -250,7 +287,7 @@ pub fn show_performance(mut s: State, on: bool) needs { Audio } {
         s.typing = false
         drive_set(mut s)
     } else {
-        Audio.set_leap(LEAP_NONE, 0, 0)
+        Audio.set_leap(LEAP_NONE, 0, 0, 0)
         sync_loop(s)
     }
 }

@@ -30,6 +30,14 @@ OSStatus shape_stretch(const char *from, const char *to, uint64_t frames, double
 bool daw_sound_key(const float *mono, size_t frames, float rate, uint32_t *root, uint32_t *scale);
 void app_wake_ui(void); // window.m. Any thread
 
+#ifdef __OBJC__
+@class NSAlert, NSOpenPanel, NSURL;
+// shell.m. A question or a file panel as a sheet of the app's window, or of the sheet that is there. `then` is called once
+// it is answered. Never use runModal: until it returns the app has no ticks, and no program that calls it is answered.
+void app_ask(NSAlert *alert, void (^then)(NSInteger answer)); // `then` may be nil
+void app_ask_file(NSOpenPanel *panel, void (^then)(NSURL *file)); // nil if none was chosen
+#endif
+
 // surface.c, for midi_input.m, on CoreMIDI's thread. Whole messages of one device as they came: plays what is for no
 // control, and gives how many that were.
 uint32_t daw_surface_bytes(uint32_t source, uint64_t host_time, const uint8_t *bytes, size_t len);

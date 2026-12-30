@@ -54,9 +54,9 @@ static DawPlace place_of(NSView *view, NSPoint in_window) {
     (void)point;
     return nil;
 }
-// What was dragged out of this window does not come back into it as a file.
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return info.draggingSource ? NSDragOperationNone : NSDragOperationCopy; }
-- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return info.draggingSource ? NSDragOperationNone : NSDragOperationCopy; }
+// What was dragged out of this window does not come back into it as a file, and under a sheet nothing comes in.
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return info.draggingSource || self.window.attachedSheet ? NSDragOperationNone : NSDragOperationCopy; }
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return info.draggingSource || self.window.attachedSheet ? NSDragOperationNone : NSDragOperationCopy; }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
     NSArray<NSURL *> *urls = [info.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
     if (urls.count == 0) {

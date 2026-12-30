@@ -94,7 +94,9 @@ Of a clip that repeats, a change of only some rounds writes it out as plain note
 
 All that one connection changes is a single step of undo called "AI Edit", until the program calls `begin_step`, a minute passes without a change, or you change something yourself.
 
-A call is refused, with the reason in words, while you record, while CrimSound exports, listens to the mix or asks you something, and for changes also while automation is being recorded. Looking is always possible. So is a change to a track, or in the bars of a section, that the person has locked: `get_project` says which are, and gives their brief and rules for the song.
+A call is refused, with the reason in words, while you record, while the lyrics editor is open, while CrimSound exports, listens to the mix or asks you something about the project, and for changes also while automation is being recorded. Looking is always possible. So is a change to a track, or in the bars of a section, that the person has locked: `get_project` says which are, and gives their brief and rules for the song.
+
+Calls are only answered between two of the app's ticks, so nothing may keep the app from them. Questions that macOS draws are sheets, shown with `app_ask` and `app_ask_file` in `apps/mac/ffi/shell.m`, and never `runModal`, which returns only once it is answered. Those about installing or choosing a voice, and notices, do not stand in the way of a change. If a call is not answered in time, the helper closes the connection, and the app drops what it had not read: it is not carried out later.
 
 ## What `analyze` tells
 

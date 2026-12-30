@@ -1,0 +1,77 @@
+/// What hardware does to switches, kinds and whole numbers, and that every one of them can be learned.
+namespace daw
+
+/// Every setting that is only set by hand, on the strip that has it.
+priv fn by_hand_everywhere(s: State) -> Vec<(u64, Target)> {
+    let out: Vec<(u64, Target)> = []
+    for bus in s.buses() {
+        for kind in [FX, SYNTH, NOTE_FX, LIMITER] {
+            for param in 0..FX_WORDS { let t = Target { kind, param }; if by_hand(t) && s.reaches(bus, t) { out.push((bus, t)) } }
+        }
+    }
+    out
+}
+
+test "every choice goes to each of its places and back, and has a name and words for them" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        forget_history(mut s)
+        for d in USUAL_CHAIN { s.session.tracks[0].add_effect(d, .None) }
+        s.session.tracks[0].fx.echo.split = true
+        let all = by_hand_everywhere(s)
+        // The master has the limiter's three, the first track what effects have, and the MIDI track the synth's and its MIDI effects'.
+        let (master, track, midi) = ([x.1 for x in all if x.0 == MASTER_BUS], [x.1 for x in all if x.0 == 0], [x.1 for x in all if x.0 == 2])
+        assert master.len() == 3 && track.len() == 14 && midi.len() == 14
+        for (bus, t) in all {
+            assert name_by_hand(t) != ""
+            let count = choices_of(t)
+            if count == 0 { continue }
+            for step in 0..count {
+                // From the end, or the first would be where it is already.
+                let n = count - 1 - step
+                let at = n.to_f32() / (count - 1).to_f32()
+                if s.message_by_hand(bus, t, at) is .Some(m) { update(mut s, m) }
+                assert (s.height_by_hand(bus, t) - at).abs() < 0.0001 && text_by_hand(t, at) != ""
+                assert s.message_by_hand(bus, t, at).is_none()
+            }
+        }
+        // It is as if it had been clicked: a reverb brings what belongs to it, and an amp its own cabinet.
+        s.session.tracks[0].fx = FxParams {}
+        for d in USUAL_CHAIN { s.session.tracks[0].add_effect(d, .None) }
+        let wanted = s.session.tracks[0].fx.with_reverb(HALL)
+        if s.message_by_hand(0, REVERB_KIND, 1.0 / 5.0) is .Some(m) { update(mut s, m) }
+        assert s.session.tracks[0].fx.room == wanted.room && s.session.tracks[0].fx.reverb == wanted.reverb
+        assert text_by_hand(REVERB_KIND, 0.2) == "Hall" && text_by_hand(TUNE_KEY, 1.0) == "B" && text_by_hand(ARP_ORDER, 1.0) == "Played" && text_by_hand(UNISON_COUNT, 0.0) == "1" && text_by_hand(delay_note(false), 0.0) == "Free"
+    }
+}
+
+test "what a strip lacks is not reached, and a recorded sound is not taken away" {
+    provide { std.sys.Host, Audio } {
+        let s = State.new()
+        assert !s.reaches(0, REVERB_KIND) && !s.reaches(0, FIRST_WAVE) && !s.reaches(0, ARP_ORDER) && !s.reaches(0, LIMITER_ON) && s.reaches(MASTER_BUS, LIMITER_ON)
+        s.session.tracks[0].add_effect(DELAY_DEVICE, .None)
+        // The right side has a note of its own once the two are apart.
+        assert s.reaches(0, delay_note(false)) && !s.reaches(0, delay_note(true)) && s.reaches(0, DELAY_LINK)
+        assert s.reaches(2, FIRST_WAVE)
+        s.session.tracks[2].synth.wave = OWN_SOUND
+        assert !s.reaches(2, FIRST_WAVE) && s.reaches(2, SECOND_WAVE)
+        s.session.tracks[2].synth.kit = 1
+        assert !s.reaches(2, SECOND_WAVE) && s.reaches(2, ARP_ORDER) && s.reaches(2, Target.synth(drum_word(0, false)))
+    }
+}
+
+test "the next choice stays in its range and begins again, the other way round too" {
+    provide { std.sys.Host, Audio } {
+        let s = State.new()
+        s.session.tracks[2].synth.unison = 6
+        let sixth: f32 = 1.0 / 6.0
+        assert (s.next_by_hand(2, UNISON_COUNT, 0.0, 1.0) - 1.0).abs() < 0.001 && (s.next_by_hand(2, UNISON_COUNT, 1.0, 0.0) - 4.0 * sixth).abs() < 0.001
+        // From 2 to 4.
+        assert (s.next_by_hand(2, UNISON_COUNT, sixth, 3.0 * sixth) - sixth).abs() < 0.001 && (s.next_by_hand(2, UNISON_COUNT, 3.0 * sixth, sixth) - 3.0 * sixth).abs() < 0.001
+        s.session.tracks[2].synth.unison = 7
+        assert s.next_by_hand(2, UNISON_COUNT, 0.0, 1.0) == 0.0
+        s.session.tracks[2].synth.unison = 1
+        assert s.next_by_hand(2, UNISON_COUNT, 1.0, 0.0) == 1.0
+    }
+}

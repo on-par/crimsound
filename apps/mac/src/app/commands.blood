@@ -11,7 +11,7 @@ pub enum Act {
     Undo, Redo, History, Cut, Copy, Paste, Duplicate, Split, Loop, Warp, PitchUp, PitchDown, Markers, Delete, SelectAll, RenameClip, MuteClip, Reverse, Normalize, StripSilence, Consolidate, Quantize, MuteNotes
     Freeze, BounceInPlace, TrackTemplate, SaveStrip
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mix, Before, Guide, GuideWord, AddEffect, Mute, Solo, Arm, Automation, Takes
-    Play, Stop, Record, Rewind, Cycle, Punch, PreRoll, PostRoll, Click, CountIn, FollowClock, Compare, AddTempo, GlideTempo, RemoveTempo, AddSignature, RemoveSignature, AddMarker, NextMarker, LastMarker, Typing, Panic, Compose, Talk
+    Play, Stop, Record, Rewind, Cycle, Punch, PreRoll, PostRoll, Click, CountIn, FollowClock, Compare, AddTempo, GlideTempo, RemoveTempo, AddSignature, RemoveSignature, AddMarker, NextMarker, LastMarker, Typing, Panic, MidiMap, Compose, Talk
     InsertBars, DuplicateBars, DeleteBars, NameBars
     Inspector, Browser, Rack, Mixer, Roll, TempoLane, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
     Pointer, Scissors, Fade, Pencil
@@ -22,7 +22,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 117] = [
+pub const COMMANDS: [Command; 118] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -112,6 +112,7 @@ pub const COMMANDS: [Command; 117] = [
     Command { act: .LastMarker, id: "last-marker", title: "Go to Marker Before", menu: "Transport", key: "opt+left" }
     Command { act: .Typing, id: "typing", title: "Musical Typing", menu: "Transport", key: "cmd+k", rule: true }
     Command { act: .Panic, id: "panic", title: "Silence All Notes", menu: "Transport", key: "cmd+." }
+    Command { act: .MidiMap, id: "midi-map", title: "MIDI Mapping", menu: "Transport", key: "cmd+shift+m" }
     Command { act: .Compose, id: "compose", title: "Compose by Words", menu: "Transport", key: "cmd+j", rule: true }
     Command { act: .Talk, id: "talk", title: "Talk to Compose, While Held", menu: "Transport", key: "v" }
     Command { act: .Inspector, id: "inspector", title: "Inspector", menu: "View", key: "i" }
@@ -303,7 +304,7 @@ pub fn State.applies(s: State, act: Act) -> bool {
         .Consolidate => !recording && s.audio_clip().is_some()
         .Quantize => s.edits_notes() || s.audio_clip().is_some()
         .Warp | .Markers | .PitchUp | .PitchDown | .Reverse | .Normalize | .StripSilence => s.audio_clip().is_some()
-        .Delete => s.places.marker.is_some() || s.places.bars.is_some() || s.arrange.selected.is_some() || s.arrange.chord.is_some() || s.point.is_some() || s.roll_clip().is_some()
+        .Delete => s.surface.mapping || s.places.marker.is_some() || s.places.bars.is_some() || s.arrange.selected.is_some() || s.arrange.chord.is_some() || s.point.is_some() || s.roll_clip().is_some()
         .MuteNotes | .Taller | .Lower | .RollFit | .NudgeUp | .NudgeDown | .OctaveUp | .OctaveDown => s.edits_notes()
         .NudgeLeft | .NudgeRight | .BarLeft | .BarRight => s.edits_notes() || s.arrange.selected.is_some()
         .DeleteTrack => !recording && s.chosen_tracks().len() < s.session.tracks.len()
@@ -348,7 +349,7 @@ pub fn State.ticked(s: State, act: Act) -> bool {
         .Markers => s.arrange.markers.shown
         .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes, .Before => s.hears_before()
         .Freeze => t.frozen != ""
-        .Cycle => s.session.loop_on, .Punch => s.session.punch_on, .PreRoll => s.session.preroll > 0, .PostRoll => s.session.postroll > 0, .Click => s.session.metronome, .CountIn => s.session.count_in, .FollowClock => s.clock.on, .Compare => s.compare.on, .Typing => s.typing
+        .Cycle => s.session.loop_on, .Punch => s.session.punch_on, .PreRoll => s.session.preroll > 0, .PostRoll => s.session.postroll > 0, .Click => s.session.metronome, .CountIn => s.session.count_in, .FollowClock => s.clock.on, .Compare => s.compare.on, .Typing => s.typing, .MidiMap => s.surface.mapping
         .Inspector => s.show_inspector && !s.browser.open, .Browser => s.browser.open, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .TempoLane => s.arrange.tempo.open, .Diagnostics => s.show_hud
         .GlideTempo => if s.session.tempo_mark(s.ticks_at(s.engine.position)) is .Some(i) { s.session.tempos[i].ramp } else { false }
         _ => false
@@ -366,7 +367,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
     match act {
         .About => .ShowAbout, .Settings => .Settings(.ToggleSettings)
         .New => .Project(.NewProject), .Open => .Project(.OpenProject { dir: "" }), .Demo => .Project(.OpenDemo), .Save => .Project(.Save), .SaveAs => .Project(.SaveAs), .SaveTemplate => .Templates(.AskName { kind: .Project, bus: 0 }), .Revert => .Project(.Load), .Import => .Tracks(.Import), .ImportLive => .Project(.OpenLiveSet), .Vocal => s.vocal_message(), .Stems => .Stems(.Split), .Export => .Export(.OpenExport), .ExportMidi => .Export(.OpenMidi), .ExportScore => .Score(.OpenPrint)
-        .Undo => .Undo, .Redo => .Redo, .History => .Menu(.OpenMenu { kind: .History, at: ui.Rect.new(HISTORY_X, TOP_H, 0.0, 0.0) }), .Cut => .Arrange(.CutClips), .Copy => .Arrange(.CopyClips), .Paste => .Arrange(.PasteClips), .Duplicate => .Arrange(.DuplicateClip), .Split => .Arrange(.SplitClip), .Loop => .Arrange(.LoopClip), .Warp => .Arrange(.ToggleWarp), .Markers => .Arrange(.ToggleMarkers), .PitchUp => .Arrange(.StepPitch { by: 1 }), .PitchDown => .Arrange(.StepPitch { by: -1 }), .Delete => .Delete
+        .Undo => .Undo, .Redo => .Redo, .History => .Menu(.OpenMenu { kind: .History, at: ui.Rect.new(HISTORY_X, TOP_H, 0.0, 0.0) }), .Cut => .Arrange(.CutClips), .Copy => .Arrange(.CopyClips), .Paste => .Arrange(.PasteClips), .Duplicate => .Arrange(.DuplicateClip), .Split => .Arrange(.SplitClip), .Loop => .Arrange(.LoopClip), .Warp => .Arrange(.ToggleWarp), .Markers => .Arrange(.ToggleMarkers), .PitchUp => .Arrange(.StepPitch { by: 1 }), .PitchDown => .Arrange(.StepPitch { by: -1 }), .Delete => if s.surface.mapping { .Surface(.ForgetChosen) } else { .Delete }
         .RenameClip => .Arrange(.BeginClipName), .MuteClip => .Arrange(.MuteClips), .Reverse => .Arrange(.Reverse), .Normalize => .Arrange(.Normalize { db: -1.0, loudness: false }), .StripSilence => .Arrange(.ShowSilence { open: !s.arrange.silence.open }), .Consolidate => .Arrange(.Consolidate)
         .SelectAll => .SelectAllNotes, .Quantize => if s.edits_notes() { .Roll(.Quantize) } else { .Arrange(.QuantizeAudio { grid: 0 }) }, .MuteNotes => .Roll(.MuteNotes)
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)
@@ -376,7 +377,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .TrackUp => .Tracks(.MoveTrack { by: -1 }), .TrackDown => .Tracks(.MoveTrack { by: 1 })
         .Group => .Tracks(.Group), .Ungroup => .Tracks(.Ungroup), .Fold => .Tracks(.FoldGroup { group: s.session.tracks[track].group ?? 0 })
         .Mute => .Tracks(.MuteChosen), .Solo => .Tracks(.SoloChosen), .Arm => .Record(.Arm { track }), .Automation => .Auto(.ToggleAuto { track: s.strip_shown() }), .Takes => .Tracks(.ToggleTakes { track })
-        .FollowClock => .Clock(.Toggle), .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Punch => .Transport(.TogglePunch), .PreRoll => .Transport(.PreRoll { bars: if s.session.preroll > 0 { 0 } else { 2 } }), .PostRoll => .Transport(.PostRoll { bars: if s.session.postroll > 0 { 0 } else { 2 } }), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .TempoLane => .Arrange(.ToggleTempoLane), .AddSignature => .Transport(.AddSignature), .RemoveSignature => .Transport(.RemoveSignature), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic)
+        .FollowClock => .Clock(.Toggle), .Play => .Transport(.TogglePlay), .Stop => .Transport(.Stop), .Record => .Transport(.Record), .Rewind => .Transport(.Rewind), .Cycle => .Transport(.ToggleLoop), .Punch => .Transport(.TogglePunch), .PreRoll => .Transport(.PreRoll { bars: if s.session.preroll > 0 { 0 } else { 2 } }), .PostRoll => .Transport(.PostRoll { bars: if s.session.postroll > 0 { 0 } else { 2 } }), .Click => .Transport(.ToggleMetronome), .CountIn => .Transport(.ToggleCountIn), .Compare => .Mixer(.ToggleReference), .AddTempo => .Transport(.AddTempo), .RemoveTempo => .Transport(.RemoveTempo), .TempoLane => .Arrange(.ToggleTempoLane), .AddSignature => .Transport(.AddSignature), .RemoveSignature => .Transport(.RemoveSignature), .Typing => .Midi(.ToggleTyping), .Panic => .Midi(.Panic), .MidiMap => .Surface(.ToggleMapMode)
         .GlideTempo => .Arrange(.GlideTempo { at: if s.session.tempo_mark(s.ticks_at(s.engine.position)) is .Some(i) { s.session.tempos[i].at } else { 0 } })
         .Mix => .Compose(.Mix), .Guide => .Guide(.Make), .GuideWord => .Menu(.OpenMenu { kind: .GuideWord, at: ui.Rect.new(HISTORY_X, TOP_H, 0.0, 0.0) }), .Before => .Compose(.Before)
         .AddMarker => .Places(.AddMarker), .NextMarker => .Places(.JumpMarker { forward: true }), .LastMarker => .Places(.JumpMarker { forward: false })
@@ -415,7 +416,7 @@ pub fn shortcuts(s: State, mut v: ui.View<Msg>) {
         return
     }
     if s.in_dialog() { return }
-    if s.surface.learning.is_some() { v.key(ui.KeyIn.Escape, ui.Mods {}, .Surface(.StopLearning)) }
+    if s.surface.learning.is_some() && !s.surface.mapping { v.key(ui.KeyIn.Escape, ui.Mods {}, .Surface(.StopLearning)) }
     if s.compose.typing && s.composes() {
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Compose(.Send))
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Compose(.EndTyping))
@@ -426,6 +427,7 @@ pub fn shortcuts(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Browser(.EndSearch))
         return
     }
+    if s.surface.mapping { v.key(ui.KeyIn.Escape, ui.Mods {}, .Surface(.ToggleMapMode)) }
     if s.typing {
         for i in 0..TYPED.len() { bind(mut v, Chord { key: .Char { ch: TYPED.byte(i).to_u32() }, mods: ui.Mods {} }, .Midi(.TypeKey { ix: i })) }
         bind(mut v, Chord { key: .Char { ch: 'z' }, mods: ui.Mods {} }, .Midi(.Octave { by: -1 }))

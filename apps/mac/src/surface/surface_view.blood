@@ -1,25 +1,92 @@
 /// The settings' page about MIDI: the ports, and which hardware works which control. And what makes a control learn.
 namespace daw
 
-/// Opens the list with Learn MIDI where the last control drawn is clicked with the right button. All that can be learned by a
-/// click on it goes through here, except for the switches below.
-pub fn learns_what(mut v: ui.View<Msg>, what: Mapped) {
-    v.on_input { move ev => if right_click(ev, .Learn { what }) is .Some(m) { .Send(m) } else { .Pass } }
+/// Everything that hardware can work is drawn through here, `w` by `h` points large. A right click on it opens the list with Learn
+/// MIDI. In the map mode it is tinted and shows what works it, and a click chooses it instead of working it.
+pub fn maps(s: State, mut v: ui.View<Msg>, what: Mapped, w: f32, h: f32, draw: |mut ui.View<Msg>| -> ()) {
+    if !s.surface.mapping {
+        draw(mut v)
+        v.on_input { move ev => if right_click(ev, .Learn { what }) is .Some(m) { .Send(m) } else { .Pass } }
+        return
+    }
+    maps_only(s, mut v, what, w, h, draw)
+}
+
+/// The same for what has a list of its own for a right click, and so is learned in the map mode alone.
+pub fn maps_only(s: State, mut v: ui.View<Msg>, what: Mapped, w: f32, h: f32, draw: |mut ui.View<Msg>| -> ()) {
+    if !s.surface.mapping || !s.reaches_it(what) { draw(mut v); return }
+    // The width tells two apart that stand for the same.
+    v.stack("map ${what.key()} $w", fixed(w, h)) { mut v =>
+        draw(mut v)
+        draw_map_tag(s, what, w, h, mut v)
+    }
 }
 
 /// For a setting of a strip.
-pub fn learns(mut v: ui.View<Msg>, bus: u64, target: Target) { learns_what(mut v, .Control { bus, target }) }
+pub fn maps_to(s: State, mut v: ui.View<Msg>, bus: u64, target: Target, w: f32, h: f32, draw: |mut ui.View<Msg>| -> ()) { maps(s, mut v, .Control { bus, target }, w, h, draw) }
 
 /// For a button of the top bar.
-pub fn learns_command(mut v: ui.View<Msg>, act: Act) { learns_what(mut v, .Command { act }) }
+pub fn maps_command(s: State, mut v: ui.View<Msg>, act: Act, draw: |mut ui.View<Msg>| -> ()) { maps(s, mut v, .Command { act }, 28.0, 28.0, draw) }
 
-/// The same for the row that begins with a strip's mute, solo and record buttons, each `w` wide and `gap` apart.
-pub fn learns_switches(mut v: ui.View<Msg>, bus: u64, w: f32, gap: f32) {
-    v.on_input { move ev =>
-        let i = std.f32.floor(ev.x / (w + gap))
-        if bus == MASTER_BUS || ev.x < 0.0 || ev.x - i * (w + gap) > w { return .Pass }
-        let what = if i == 0.0 { Mapped.Mute { bus } } else if i == 1.0 { Mapped.Solo { bus } } else if i == 2.0 && bus < AUX_BUS { Mapped.Arm { bus } } else { return .Pass }
-        if right_click(ev, .Learn { what }) is .Some(m) { .Send(m) } else { .Pass }
+/// Tells the controls of a view apart that are drawn side by side.
+priv fn Mapped.key(what: Mapped) -> str {
+    match what {
+        .Control { bus, target } => "$bus ${target.kind} ${target.slot} ${target.param}", .Mute { bus } => "mute $bus", .Solo { bus } => "solo $bus", .Arm { bus } => "arm $bus"
+        .Device { bus, device } => "device $bus $device", .Select { bus } => "select $bus", .Tempo => "tempo", .Command { act } => COMMANDS[place_of(act)].id.clone()
+    }
+}
+
+/// What the map mode lays over a control. It takes the clicks.
+priv fn draw_map_tag(s: State, what: Mapped, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let own = s.maps_of(what)
+    let chosen = s.surface.chosen == .Some(what)
+    let waits = if s.surface.learning is .Some(l) { l.what == what } else { false }
+    let text = if waits { "..." } else if own.is_empty() { "" } else { "${source_short(s.settings.midi_maps[own[0]])}${if own.len() > 1 { "+" } else { "" }}" }
+    v.stack("over", fixed(w, h)) { mut v =>
+        // Through the tint, one can still see where the control stands. Behind words it covers the control's own.
+        let tint = if text != "" { 0.92 } else if chosen { 0.55 } else { 0.22 }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: rgb(MAPS).with_alpha(tint), radius: 3.0, border_w: if chosen { 2.0 } else { 1.0 }, border_color: rgb(if chosen { 0xffffff } else { MAPS }) })
+        if text != "" {
+            let size: f32 = if text.len().to_f32() * 5.6 + 4.0 <= w { 9.5 } else { 7.0 }
+            // On the narrowest there is only room for the number.
+            let short = if text.len().to_f32() * 4.6 > w && !waits { text.replace("CC ", "").replace("Key ", "").replace("Pitch bend", "PB") } else { text.clone() }
+            write_at(mut v, short, 0.0, std.f32.floor((h - size - 4.0) * 0.5), w, size, rgb(0xffffff), .Center)
+        }
+        clear_button(mut v, "choose", s.mapped_name(what, false), .Surface(.Choose { what }))
+        tip(mut v, if waits { "Waits for the hardware. Click to leave it as it is" } else if own.is_empty() { "Nothing works it yet. Click, then move something on the hardware" } else { std.text.join(["${source_text(s.settings.midi_maps[i])}, ${s.settings.midi_maps[i].device}" for i in own], "; ") })
+        v.on_input { move ev => if right_click(ev, .Learn { what }) is .Some(m) { .Send(m) } else { .Pass } }
+    }
+}
+
+/// The colour of all that has to do with mapping.
+pub const MAPS: u32 = 0x8b5cf6
+
+/// How many of the chosen control's mappings have room above the list.
+priv const MOST_ABOVE: u64 = 2
+
+/// The mappings, in the inspector's place while the map mode is on.
+pub fn draw_mappings(s: State, mut v: ui.View<Msg>) {
+    let w = s.inner()
+    let count = s.settings.midi_maps.len()
+    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true, pad: ui.Insets.xy(10.0, 10.0) })
+    v.col("mappings", ui.Box { w: .Fixed { pt: s.inspector_w() }, h: .Fill, gap: 8.0, style: st }) { mut v =>
+        v.row("title", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center }) { mut v =>
+            v.text_box("name", "MIDI Mapping", .Fill, .Fixed { pt: 18.0 }, v.style(ink(14.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+            small_chip(mut v, "done", "Done", true, MAPS, 48.0, 20.0, .Surface(.ToggleMapMode))
+            tip(mut v, "Leave the MIDI mapping (Escape)")
+        }
+        let said = if s.surface.chosen is .Some(what) { if s.surface.learning.is_some() { "${s.mapped_name(what, s.surface.follows && what.on_strip())} waits. Move something on the hardware." } else { "${s.mapped_name(what, false)}. Click it again to learn anew. Delete removes what works it." } } else { "Click a violet control, then move something on the hardware. Go on with the next." }
+        page_text(mut v, "how", said, MUTED, PAGE_W - w)
+        small_chip(mut v, "follow", "Learn for the Selected Track", s.surface.follows, GREEN, w, 22.0, .Surface(.FollowNew))
+        tip(mut v, "What is learned from now on works whichever track is selected, instead of always the same one")
+        caption(mut v, "count", if count == 0 { "NO MAPPINGS YET" } else if count == 1 { "1 MAPPING" } else { "$count MAPPINGS" })
+        // The chosen control's stand still above the others, however long the list is.
+        let own: Vec<u64> = if s.surface.chosen is .Some(what) { s.maps_of(what) } else { [] }
+        let first = own.len() <= MOST_ABOVE
+        if first && !own.is_empty() { v.col("own", ui.Box { gap: 4.0 }) { mut v => for i in own { draw_mapping(s, i, w - 8.0, mut v) } } }
+        v.scroll("list", ui.Box { h: .Fill, gap: 4.0 }) { mut v => for i in 0..count { if !first || !own.contains(i) { draw_mapping(s, i, w - 8.0, mut v) } } }
+        small_chip(mut v, "settings", "MIDI Settings...", false, LIT, w, 22.0, .Settings(.ShowTab { tab: .Midi }))
+        tip(mut v, "The ports, what knobs do that stand elsewhere than their controls, and the keys of a tape machine")
     }
 }
 
@@ -28,7 +95,7 @@ pub fn draw_midi_page(s: State, mut v: ui.View<Msg>) {
     draw_network_part(mut v)
     v.col("maps", page_part()) { mut v =>
         page_title(mut v, "Controls worked by hardware")
-        page_text(mut v, "how", "Right-click a fader, a knob, a mute, solo or record button, or the tempo or a button for playing in the top bar, choose Learn MIDI, and move something on the hardware. From then on it no longer plays notes or is recorded, but works that control. One knob or key may work several. Turn a knob without end both ways when it is learned, to tell how it counts.")
+        page_text(mut v, "how", "Press MIDI in the top bar, click a control, and move something on the hardware. Or right-click the control and choose Learn MIDI. From then on it no longer plays notes or is recorded, but works that control. One knob or key may work several. Turn a knob without end both ways when it is learned, to tell how it counts.")
         page_switch(mut v, "machine", "Transport keys (MMC)", "Play, stop, record and rewind of a device that sends MIDI Machine Control.", s.settings.midi_machine, .Surface(.ToggleMachine))
         page_row(mut v, "takeover", "A knob that stands elsewhere", takeover_about(s.settings.takeover), 190.0) { mut v =>
             for how in [Takeover.Jump, Takeover.PickUp, Takeover.Scale] {
@@ -61,56 +128,82 @@ pub fn State.map_mode_rows(s: State, ix: u64) -> Vec<MenuRow> {
 
 priv const MAP_ROW_H: f32 = 20.0
 
+/// Narrower than that, a mapping has its parts below each other, and only the one that is chosen has more than its first lines.
+priv const MAP_ROW_WIDE: f32 = 400.0
+
 /// A mapping by its place in the settings, `w` wide: what it works, the hardware, the range, and how that counts.
 pub fn draw_mapping(s: State, ix: u64, w: f32, mut v: ui.View<Msg>) {
     let m = s.settings.midi_maps[ix]
-    let off = if !s.midi_inputs.contains(m.device) { " (not connected)" } else if !port_of(s.settings.midi_ins, m.device).remote { " (Remote is off)" } else { "" }
+    let what = m.works(s.focus)
+    let wide = w >= MAP_ROW_WIDE
+    let chosen = !wide && what.is_some() && what == s.surface.chosen
+    let look = if wide { ui.Style { pad: ui.Insets.xy(6.0, 6.0) } } else { ui.Style { bg: .Some(rgb(CONTROL)), border_w: 1.0, border: .Some(rgb(if chosen { MAPS } else { EDGE })), radius: 4.0, pad: ui.Insets.xy(6.0, 5.0) } }
     let inner = w - 12.0
-    v.col_ix(ix, ui.Box { w: .Fixed { pt: w }, gap: 3.0, style: v.style(ui.Style { pad: ui.Insets.xy(6.0, 6.0) }) }) { mut v =>
-        let what = m.works(s.focus)
+    v.col_ix(ix, ui.Box { w: .Fixed { pt: w }, gap: if wide { 3.0 } else { 4.0 }, style: v.style(look) }) { mut v =>
+        if !wide { if what is .Some(x) { v.on_click(.Surface(.Choose { what: x })) } }
         v.row("head", ui.Box { h: .Fixed { pt: MAP_ROW_H }, gap: 6.0, align: .Center }) { mut v =>
             let name = if what is .Some(x) { s.mapped_name(x, m.selected) } else { "Nothing that this version has" }
-            v.text_box("name", name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(12.0, ui.FACE_MEDIUM, TEXT, .Left)))
-            if what is .Some(x) {
-                if x.on_strip() {
-                    small_chip(mut v, "follow", "Selected", m.selected, GREEN, 60.0, MAP_ROW_H, .Surface(.Follow { ix, selected: !m.selected }))
-                    tip(mut v, "Works the track that is selected instead of always the same one")
-                }
-                let waits = s.surface.learning == .Some(Learning { what: x, selected: m.selected })
-                small_chip(mut v, "learn", if waits { "Waiting" } else { "Learn" }, waits, CRIMSON, 56.0, MAP_ROW_H, .Surface(.Learn { what: x, selected: m.selected }))
-                tip(mut v, "Move something else on the hardware to work this instead")
-            }
-            small_chip(mut v, "forget", "Remove", false, LIT, 56.0, MAP_ROW_H, .Surface(.Forget { ix }))
+            v.text_box("name", name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(if wide { 12.0 } else { 11.0 }, ui.FACE_MEDIUM, TEXT, .Left)))
+            if wide && what is .Some(x) { draw_mapping_learn(s, m, ix, x, 60.0, 56.0, mut v) }
+            small_chip(mut v, "forget", if wide { "Remove" } else { "x" }, false, LIT, if wide { 56.0 } else { 18.0 }, if wide { MAP_ROW_H } else { 18.0 }, .Surface(.Forget { ix }))
+            if !wide { tip(mut v, "Remove this mapping") }
         }
-        v.text_box("source", "${source_text(m)}, ${m.device}$off", .Fill, .Fixed { pt: 14.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
-        if what is .Some(x) { draw_mapping_ways(s, m, ix, x, inner, mut v) }
+        let off = if !s.midi_inputs.contains(m.device) { "not connected" } else if !port_of(s.settings.midi_ins, m.device).remote { "Remote is off" } else { "" }
+        let source = v.style(ink(if wide { 11.0 } else { 10.0 }, ui.FACE_REGULAR, MUTED, .Left))
+        v.text_box("source", if wide { "${source_text(m)}, ${m.device}${if off == "" { "" } else { " ($off)" }}" } else { source_text(m) }, .Fill, .Fixed { pt: 14.0 }, source)
+        if !wide { v.text_box("device", if off == "" { m.device.clone() } else { "${m.device} ($off)" }, .Fill, .Fixed { pt: 13.0 }, v.style(ink(10.0, ui.FACE_REGULAR, if off == "" { FAINT } else { AMBER }, .Left))) }
+        let .Some(x) = what else { return }
+        // What only happens has nothing to be set.
+        let sets = x.moves() || s.is_lit(x).is_some() && !(x is .Select { .. })
+        if wide {
+            if sets { v.row("ways", ui.Box { h: .Fixed { pt: MAP_ROW_H }, gap: 6.0, align: .Center }) { mut v => draw_mapping_range(m, ix, x, inner - 150.0 - 6.0, 56.0, mut v); draw_mapping_counting(s, m, ix, x, 150.0, mut v) } }
+            return
+        }
+        if !chosen { return }
+        if sets {
+            if x.moves() || m.hold { v.row("range", ui.Box { h: .Fixed { pt: MAP_ROW_H }, gap: 4.0, align: .Center }) { mut v => draw_mapping_range(m, ix, x, inner + 4.0, 42.0, mut v) } }
+            v.row("ways", ui.Box { h: .Fixed { pt: MAP_ROW_H }, gap: 6.0, align: .Center }) { mut v => draw_mapping_counting(s, m, ix, x, inner, mut v) }
+        }
+        let half = (inner - 6.0) * 0.5
+        v.row("learn", ui.Box { h: .Fixed { pt: MAP_ROW_H }, gap: 6.0, align: .Center }) { mut v => draw_mapping_learn(s, m, ix, x, half, if x.on_strip() { half } else { inner }, mut v) }
     }
 }
 
-/// The range for what moves, and whether a button works by turns or while it is down.
-priv fn draw_mapping_ways(s: State, m: MidiMap, ix: u64, what: Mapped, w: f32, mut v: ui.View<Msg>) {
-    let button = m.kind == SURFACE_KEY || !what.moves()
-    // What only happens has nothing to be set.
-    if !what.moves() && what is .Command { act } && !act.stays() { return }
-    v.row("ways", ui.Box { h: .Fixed { pt: MAP_ROW_H }, gap: 6.0, align: .Center }) { mut v =>
-        if what.moves() {
-            let bar = std.f32.floor((w - 56.0 - 150.0 - 3.0 * 6.0) * 0.5)
-            value_bar(mut v, "min", "Lowest", "Min", mapped_text(what, m.min), Bar { ratio: m.min, home: 0.0, w: bar, h: MAP_ROW_H }) { x => Msg.Surface(.Range { ix, min: x, max: m.max }) }
-            tip(mut v, "Where the control is when the hardware is at the bottom. Above Max, it goes the other way round")
-            value_bar(mut v, "max", "Highest", "Max", mapped_text(what, m.max), Bar { ratio: m.max, home: 1.0, w: bar, h: MAP_ROW_H }) { x => Msg.Surface(.Range { ix, min: m.min, max: x }) }
-            tip(mut v, "Where the control is when the hardware is at the top")
-        }
-        if what.moves() || m.hold {
-            small_chip(mut v, "invert", "Invert", m.inverted(), AMBER, 56.0, MAP_ROW_H, .Surface(.Range { ix, min: m.max, max: m.min }))
-            tip(mut v, if what.moves() { "Swaps Min and Max, so that up is down" } else { "Off while it is down, and on while it is not" })
-        }
-        if button {
-            small_chip(mut v, "toggle", "Toggle", !m.hold, GREEN, 72.0, MAP_ROW_H, .Surface(.Hold { ix, hold: false }))
-            tip(mut v, if what.moves() { "Each press goes to Max or back to Min" } else { "Each press switches it on or off" })
-            small_chip(mut v, "hold", "While Held", m.hold, GREEN, 72.0, MAP_ROW_H, .Surface(.Hold { ix, hold: true }))
-            tip(mut v, if what.moves() { "At Max while it is down, and at Min when it comes up" } else { "On while it is down, and off when it comes up" })
-        } else if m.kind == SURFACE_CONTROL {
-            dropdown(s, mut v, "mode", "How it counts", m.mode.name(), false, 150.0, MAP_ROW_H, .MapMode { ix })
-        }
+/// Whether it works the selected strip, `follow` wide, and learning anew.
+priv fn draw_mapping_learn(s: State, m: MidiMap, ix: u64, what: Mapped, follow: f32, learn: f32, mut v: ui.View<Msg>) {
+    if what.on_strip() {
+        small_chip(mut v, "follow", "Selected", m.selected, GREEN, follow, MAP_ROW_H, .Surface(.Follow { ix, selected: !m.selected }))
+        tip(mut v, "Works the track that is selected instead of always the same one")
+    }
+    let waits = s.surface.learning == .Some(Learning { what, selected: m.selected })
+    small_chip(mut v, "learn", if waits { "Waiting" } else { "Learn" }, waits, CRIMSON, learn, MAP_ROW_H, .Surface(.Learn { what, selected: m.selected }))
+    tip(mut v, "Move something else on the hardware to work this instead")
+}
+
+/// The range for what moves, in `w` points with the gap behind it, `turn` of them for the button that turns it round.
+priv fn draw_mapping_range(m: MidiMap, ix: u64, what: Mapped, w: f32, turn: f32, mut v: ui.View<Msg>) {
+    if what.moves() {
+        let bar = std.f32.floor((w - turn - 12.0) * 0.5)
+        lined_bar(mut v, "min", "Lowest", "Min", mapped_text(what, m.min), Bar { ratio: m.min, home: 0.0, w: bar, h: MAP_ROW_H }) { x => Msg.Surface(.Range { ix, min: x, max: m.max }) }
+        tip(mut v, "Where the control is when the hardware is at the bottom. Above Max, it goes the other way round")
+        lined_bar(mut v, "max", "Highest", "Max", mapped_text(what, m.max), Bar { ratio: m.max, home: 1.0, w: bar, h: MAP_ROW_H }) { x => Msg.Surface(.Range { ix, min: m.min, max: x }) }
+        tip(mut v, "Where the control is when the hardware is at the top")
+    }
+    if what.moves() || m.hold {
+        small_chip(mut v, "invert", "Invert", m.inverted(), AMBER, turn, MAP_ROW_H, .Surface(.Range { ix, min: m.max, max: m.min }))
+        tip(mut v, if what.chooses() && m.kind == SURFACE_KEY && !m.hold { "Goes backwards" } else if what.moves() { "Swaps Min and Max, so that up is down" } else { "Off while it is down, and on while it is not" })
+    }
+}
+
+/// How a knob counts, or whether a button works by turns or while it is down.
+priv fn draw_mapping_counting(s: State, m: MidiMap, ix: u64, what: Mapped, w: f32, mut v: ui.View<Msg>) {
+    if m.kind == SURFACE_KEY || !what.moves() {
+        let half = std.f32.floor((w - 6.0) * 0.5)
+        small_chip(mut v, "toggle", if what.chooses() { "Next" } else { "Toggle" }, !m.hold, GREEN, half, MAP_ROW_H, .Surface(.Hold { ix, hold: false }))
+        tip(mut v, if what.chooses() { "Each press goes to the next one, and from Max back to Min" } else if what.moves() { "Each press goes to Max or back to Min" } else { "Each press switches it on or off" })
+        small_chip(mut v, "hold", "While Held", m.hold, GREEN, half, MAP_ROW_H, .Surface(.Hold { ix, hold: true }))
+        tip(mut v, if what.moves() { "At Max while it is down, and at Min when it comes up" } else { "On while it is down, and off when it comes up" })
+    } else if m.kind == SURFACE_CONTROL {
+        dropdown(s, mut v, "mode", "How it counts", m.mode.name(), false, w, MAP_ROW_H, .MapMode { ix })
     }
 }

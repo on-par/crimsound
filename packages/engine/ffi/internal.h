@@ -119,6 +119,7 @@ typedef struct Autos {
     uint32_t kinds;   // a bit per DAW_AUTO_* that some lane drives
     uint32_t slots;   // a bit per plugin slot that some lane drives
     uint32_t count;
+    bool sent; // some lane goes out as MIDI
     DawLane lanes[MAX_LANES];
     DawPoint points[];
 } Autos;
@@ -129,6 +130,10 @@ uint32_t autos_step(const Autos *a, uint64_t pos, bool rolling, uint32_t from, u
 static inline float lane_height(const Autos *a, const DawLane *lane, uint64_t at, bool before) {
     return daw_auto_at(a->points + lane->first, lane->count, at, before);
 }
+// Sends the lanes that go out as MIDI, for a chunk that is heard: each a step of its controller at a time, wherever the
+// playhead is, and where it stands whenever playing starts.
+void autos_send(const Clock *c, uint32_t n);
+void autos_tell(void); // any thread: once more from where they stand, as whoever listens may be new
 void autos_poll(void);
 void autos_free(void);
 
@@ -308,6 +313,8 @@ void midi_reset(void);         // to silence, while nothing renders
 void midi_begin_chunk(uint32_t from);
 // Sends the hardware's clock for a chunk that is heard, with start, stop and the place in the song.
 void midi_clock(const Clock *c, uint32_t n);
+// When what is `offset` frames into the chunk is heard, less how late in frames what plays it is.
+uint64_t midi_heard_at(uint32_t offset, uint32_t lateness);
 uint32_t midi_lateness(uint32_t track); // of the hardware it plays, in frames, or 0
 // In two steps: what the track's instrument is to be sent, one track after the other, since live players share a list, and
 // then its sound, which may be worked out beside that of other tracks. The first step takes tracks in the order of `midi_order`,
@@ -481,6 +488,8 @@ uint32_t midi_input_sources(void);
 // On the audio thread, or while nothing renders: what hardware is to hear, and when. The channel of `status` means nothing.
 // DAW_LIVE as the track sends what is for all that follow the clock. Never called for what is only rendered to a file.
 void midi_out_send(uint32_t track, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b);
+// The same for a controller that an automation lane is sent as, with its channel in `status`. `port` is the lane's.
+void midi_out_control(uint32_t port, uint64_t host_time, uint8_t status, uint8_t number, uint8_t value);
 // Ends whatever a track, or with DAW_LIVE every one of them, holds down there.
 void midi_out_rest(uint32_t track);
 // On the audio thread: reads the input for a chunk, then adds it to a track that wants it.

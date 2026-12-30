@@ -10,7 +10,12 @@ priv extern service ClockBench {
     fn at(seconds: f64) -> u64 = "daw_midi_follow_test"
     /// `half` is the first half of the room for the frames, which are pairs.
     fn render(mut half: [f32], host_time: u64) = "engine_render"
+    fn pretend_out(devices: u32) = "daw_midi_out_test"
+    fn told(mut out: [ToldAt]) -> u64 = "daw_midi_out_sent"
 }
+
+@repr(C) @derive(Copy)
+priv struct ToldAt { at: u64 = 0, place: u32 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
 
 priv const BLOCK: u64 = 512
 /// From rendering to hearing, in seconds.
@@ -127,6 +132,31 @@ test "the song starts with the clock and stays on its beats, at a tempo that is 
             assert !r.s.clock.on && (r.beat() - here).abs() < 0.01 && r.s.to_engine(12345) == 12345
             r.ends()
         }
+    }
+}
+
+test "automation that is sent goes out on the clock's beats" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        ClockBench.pretend_out(3)
+        r.s.midi_outputs = ["Device 0", "Device 1", "Device 2"]
+        r.s.session.tracks[0].autos = [AutoLane { target: Target { kind: VOLUME }, name: "Volume", send: .Some(LaneSend { to: "Device 2", number: 20 }), points: [AutoPoint { at: 0, value: 0.0 }, AutoPoint { at: 4 * PPQ, value: 0.0 }, AutoPoint { at: 4 * PPQ, value: 1.0 }] }]
+        sync_engine(r.s)
+        update(mut r.s, .Clock(.Toggle))
+        // The project's tempo is 120.
+        r.bpm = 90.0
+        r.pass(1.5)
+        let room = Vec.filled<ToldAt>(4096, ToldAt {})
+        let _ = ClockBench.told(mut room.items.slice_mut(0, 4096))
+        let _ = r.starts([CLOCK_START])
+        r.pass(4.0)
+        let n = ClockBench.told(mut room.items.slice_mut(0, 4096))
+        let up = [room[i].at for i in 0..n if room[i].place == 2 && room[i].status == 0xb0 && room[i].a == 20 && room[i].b == 127]
+        assert up.len() == 1
+        // To 5 ms, about as well as the clicks of the metronome.
+        assert up[0] > ClockBench.at(r.beats[4] - 0.005) && up[0] < ClockBench.at(r.beats[4] + 0.005)
+        ClockBench.pretend_out(0)
+        r.ends()
     }
 }
 

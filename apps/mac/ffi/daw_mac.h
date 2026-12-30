@@ -360,6 +360,10 @@ void daw_midi_set_out(uint32_t track, const uint8_t *to, size_t len, uint32_t ch
 // so that all they send is played. Destinations that no track plays, and those that get the clock with start and stop.
 void daw_midi_set_inputs(const uint8_t *not_played, size_t not_played_len, const uint8_t *not_learned, size_t not_learned_len);
 void daw_midi_set_outputs(const uint8_t *not_played, size_t not_played_len, const uint8_t *clock, size_t clock_len);
+// A number for a destination's name, from 1, which it keeps whether it is connected or not: that of `DawLane.port`. 0 if there
+// are too many. And a message to it at once, not from a track but from the app itself. 0 if it did not go.
+uint32_t daw_midi_port(const uint8_t *name, size_t len);
+uint32_t daw_midi_tell(uint32_t port, uint32_t status, uint32_t a, uint32_t b);
 // The sources whose clock may be followed, as names, one to a line, and how many ms later than each of them the song is to be.
 void daw_midi_set_clocks(const uint8_t *names, size_t len, const float *ms, size_t count);
 // Whether the clock (follow.c) works the transport: not at all, or its start, stop and place do. With DAW_FOLLOW_STARTS it is let

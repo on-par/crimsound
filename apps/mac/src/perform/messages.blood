@@ -1,0 +1,87 @@
+/// Messages about playing a set, and what they do. An experiment behind `Settings.multitrack`.
+namespace daw
+
+pub enum PerformMsg {
+    /// Shows the performance view, or the arrangement again.
+    Toggle
+    /// Asks for Ableton Live Sets, each of which becomes a song at the end of the set.
+    AddSets
+    /// Makes the first song of what is in the project already.
+    MakeSong
+    /// Goes to a song, or to the part of one that begins with this bar: when `When` says, or at once if it waits for that already.
+    GoSong { ix: u64 }
+    GoBar { bar: u64 }
+    NextSong
+    LastSong
+    NextPart
+    LastPart
+    JumpAt { when: When }
+    CancelJump
+    /// Has some bars repeat whenever playback comes there, or no longer.
+    LoopPart { from: u64, to: u64 }
+    LoopHere
+    /// Lets go of what repeats now: playback goes on at its end.
+    Release
+    /// Shows what changes the set beside its songs.
+    ToggleEditing
+    SetEnd { ix: u64, end: SongEnd, gap: u64, click: bool }
+    MoveSong { ix: u64, to: u64 }
+    DropSong { ix: u64 }
+    ResizeSong { ix: u64, begin: bool, longer: bool }
+    SplitSong
+    BeginName { ix: u64 }
+    FocusName
+    TypeName { text: str }
+    EndName { keep: bool }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn PerformMsg.aside(m: PerformMsg) -> bool { match m { .MakeSong | .SetEnd { .. } | .MoveSong { .. } | .DropSong { .. } | .ResizeSong { .. } | .SplitSong | .EndName { .. } => false, _ => true } }
+
+/// What undo calls the change.
+pub fn PerformMsg.step_name(m: PerformMsg, _s: State) -> Option<str> {
+    .Some(match m {
+        .MakeSong => "Make Song"
+        .SetEnd { .. } => "Song Transition"
+        .MoveSong { .. } => "Move Song"
+        .DropSong { .. } => "Remove Song"
+        .ResizeSong { .. } => "Song Length"
+        .SplitSong => "Split Song"
+        .EndName { .. } => "Rename Song"
+        _ => return .None
+    })
+}
+
+pub fn update_perform(mut s: State, move m: PerformMsg) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    match m {
+        .Toggle => show_performance(mut s, !s.perform.open)
+        .AddSets => { s.perform.choosing = true; Audio.app_choose_sets() }
+        .MakeSong => {
+            let next = s.session.clone()
+            if next.songs.is_empty() { next.songs.push(SetSong { name: if s.project.untitled { "Song 1" } else { place_name(s.project_name()) }, from: 0, to: std.num.max(next.bars_filled(), 1) }) }
+            put_session(mut s, next, "Make Song")
+        }
+        .GoSong { ix } => { let all = s.set_songs(); if ix < all.len() { go_to_bar(mut s, all[ix].from) } }
+        .GoBar { bar } => go_to_bar(mut s, bar)
+        .NextSong => if s.song_beside(true) is .Some(bar) { go_to_bar(mut s, bar) }
+        .LastSong => if s.song_beside(false) is .Some(bar) { go_to_bar(mut s, bar) }
+        .NextPart => if s.part_beside(true) is .Some(bar) { go_to_bar(mut s, bar) }
+        .LastPart => if s.part_beside(false) is .Some(bar) { go_to_bar(mut s, bar) }
+        .JumpAt { when } => { s.perform.when = when; if s.perform.next is .Some(j) { s.perform.next = .Some(Jump { to: j.to, at: s.leap_bar() }) } }
+        .CancelJump => s.perform.next = .None
+        .LoopPart { from, to } => arm_loop(mut s, from, to)
+        .LoopHere => if s.part_here() is .Some(p) { arm_loop(mut s, p.from, p.to) }
+        .Release => if s.repeating() is .Some(x) { s.perform.released = .Some(x) }
+        .ToggleEditing => s.perform.editing = !s.perform.editing
+        .SetEnd { ix, end, gap, click } => edit_set(mut s, "Song Transition", .End { ix, end, gap, click })
+        .MoveSong { ix, to } => edit_set(mut s, "Move Song", .Move { ix, to })
+        .DropSong { ix } => edit_set(mut s, "Remove Song", .Drop { ix })
+        .ResizeSong { ix, begin, longer } => edit_set(mut s, "Song Length", .Resize { ix, begin, longer })
+        .SplitSong => { let bar = s.session.nearest_bar(s.session.ticks_exact(s.engine.position)); edit_set(mut s, "Split Song", .Split { bar }) }
+        .BeginName { ix } => if ix < s.session.songs.len() { s.perform.typed = .Some((ix, s.session.songs[ix].name.clone())) }
+        .FocusName => {}
+        .TypeName { text } => if s.perform.typed is .Some(t) { s.perform.typed = .Some((t.0, text)) }
+        .EndName { keep } => if std.mem.take(mut s.perform.typed) is .Some((ix, text)) && keep { s.session.name_song(ix, text) }
+    }
+    drive_set(mut s)
+}

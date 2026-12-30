@@ -239,6 +239,11 @@ void daw_app_choose_song(void) {
     choose_files(@[UTTypeAudio], false, @"Split", @"Choose a song, such as an MP3, to split into its instruments");
 }
 
+void daw_app_choose_sets(void) {
+    UTType *set = [UTType typeWithFilenameExtension:@"als"];
+    choose_files(set ? @[set] : @[], true, @"Add", @"Choose Ableton Live Sets to add as songs, one after another. The files stay as they are");
+}
+
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap) {
     @autoreleasepool {
         accept_drops();

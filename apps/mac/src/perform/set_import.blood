@@ -1,0 +1,75 @@
+/// Adding Ableton Live Sets to the set, several in a row, each as a song of its own behind the last.
+namespace daw
+
+/// Takes the Live Sets among files that were chosen or dropped, to be added one after another. `first` is the first of them.
+pub fn take_sets(mut s: State, first: str) needs { Audio, std.sys.Stdio } {
+    s.perform.choosing = false
+    let place = Place {}
+    let bytes = Vec.filled<u8>(MAX_PATH, 0)
+    let path = first.clone()
+    let n: i64 = 1
+    while n > 0 {
+        if is_live_set(path) { s.perform.waiting.push(path.clone()); s.perform.asked += 1 }
+        n = Audio.app_next_file(mut place, mut bytes.items.slice_mut(0, MAX_PATH))
+        if n > 0 { path = std.text.from_utf8_slice(bytes.view_of()[0..n.to_u64()]) ?? "" }
+    }
+}
+
+/// Adds the next one that waits. What it says is on the screen for a moment first, as reading one takes a while.
+pub fn poll_sets(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if s.perform.waiting.is_empty() || s.engine.recording != 0 || s.export.running() || s.ask.is_some() { return }
+    let path = s.perform.waiting[0].clone()
+    if !s.perform.shown {
+        s.perform.shown = true
+        s.message = "Adding ${leaf(path)}, ${s.perform.asked - s.perform.waiting.len() + 1} of ${s.perform.asked}"
+        return
+    }
+    s.perform.shown = false
+    s.perform.waiting.drop_front(1)
+    add_live_song(mut s, path)
+    if !s.perform.waiting.is_empty() { return }
+    s.perform.asked = 0
+    let told = std.mem.take(mut s.perform.told)
+    if !told.is_empty() { notice(mut s, "Not everything came along", std.text.join(told, "\n\n")) }
+}
+
+/// The name of a file without what says its kind.
+priv fn bare_name(title: str) -> str {
+    let end = title.len()
+    for i in 1..title.len() { if title.byte(i) == 46 { end = i } }
+    title[0..end].clone()
+}
+
+/// Adds one Live Set as a song. If that cannot be done, the set stays as it is, and `told` says why.
+pub fn add_live_song(mut s: State, path: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let title = leaf(path)
+    if !s.project_there() { gone_notice(mut s); return }
+    let why = try {
+        let set = read_live_set(std.sys.Fs.read(path)?)?
+        commit(mut s)
+        // The first song says at which rate the set runs, as nothing else has audio yet.
+        if s.rate_fixed().is_none() { choose_rate(mut s, set.best_rate(s.settings.new_rate())) }
+        let scenes = set.lay_scenes()
+        let (files, missing) = gather_live(mut s, set, path, s.session.rate)
+        let got = session_from_live(set, files, s.session.rate, scenes)
+        let next = s.session.clone()
+        let added = next.add_song(got.session, bare_name(title))?
+        let first = s.session.songs.is_empty()
+        put_session(mut s, next, "Add ${bare_name(title)}")
+        if s.selected_track >= s.session.tracks.len() || first { select_track(mut s, 0) }
+        commit(mut s)
+        let left = [x.clone() for x in got.left]
+        for x in added.left { left.push(x.clone()) }
+        if missing != "" { left.push(missing) }
+        if !left.is_empty() { s.perform.told.push("${bare_name(title)}: ${std.text.join(left, ". ")}.") }
+        s.message = "Added ${bare_name(title)} to the set"
+        log("info", "perform.add", "status=0 song=${added.ix} files=${files.len()}")
+        return
+    } catch {
+        std.sys.IoError { kind, .. } => "It could not be read ($kind)"
+        BadLive { why } => why.clone()
+        BadEdit { why } => why.clone()
+    }
+    log("warn", "perform.add", "status=2 $title: $why")
+    s.perform.told.push("$title was not added: $why${if why.ends_with(".") { "" } else { "." }}")
+}

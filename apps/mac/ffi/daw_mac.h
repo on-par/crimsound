@@ -106,6 +106,7 @@ int32_t daw_app_tried(void); // to be asked often: DAW_PLUGIN_LOADING while it i
 void daw_app_choose_audio(void);
 // The same for one song that is to be split into stems.
 void daw_app_choose_song(void);
+void daw_app_choose_sets(void); // any number of Ableton Live Sets
 // The path of the next file that was dropped or chosen, and its length, which is 0 if there is none.
 int64_t daw_app_next_file(DawPlace *place, uint8_t *out, size_t cap);
 // Lets the mouse button that is held drag a file of this name and content out of the window. 0, or why it cannot.

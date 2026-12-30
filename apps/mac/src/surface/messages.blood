@@ -8,6 +8,14 @@ pub enum SurfaceMsg {
     /// Takes away a mapping, by its place in the settings, or has it follow the selection or its own strip.
     Forget { ix: u64 }
     Follow { ix: u64, selected: bool }
+    /// The part of the control's way that the hardware goes over, each end from 0 to 1.
+    Range { ix: u64, min: f32, max: f32 }
+    /// How the hardware counts, for all that it works.
+    Mode { ix: u64, mode: MapMode }
+    /// Whether a button or a key switches for as long as it is down, or by turns.
+    Hold { ix: u64, hold: bool }
+    /// What knobs do that stand elsewhere than their controls.
+    TakeOver { how: Takeover }
     /// Whether MMC works the transport.
     ToggleMachine
 }
@@ -15,14 +23,20 @@ pub enum SurfaceMsg {
 /// True for messages that change nothing undo covers, or see to it themselves.
 pub fn SurfaceMsg.aside(_m: SurfaceMsg) -> bool { true }
 
+/// Which connected ports nothing can be learned from, for whoever waits in vain.
+priv fn State.deaf_text(s: State) -> str {
+    let off = [name.clone() for name in s.midi_inputs if !port_of(s.settings.midi_ins, name).remote]
+    if off.is_empty() { "" } else { " Not on ${std.text.join(off, ", ")}, where Remote is off in Settings > MIDI." }
+}
+
 pub fn update_surface(mut s: State, move m: SurfaceMsg) needs { Audio } {
     match m {
         .Learn { what, selected } => {
             // The same once more is a change of mind.
             if s.surface.learning == .Some(Learning { what, selected }) { stop_learning(mut s); return }
             s.surface.learning = .Some(Learning { what, selected })
-            Audio.surface_learn(if what is .Control { .. } { LEARN_MOVES } else { LEARN_ANY })
-            s.message = "${if what is .Control { .. } { "Move a knob or a fader" } else { "Press a button or a key" }} on the hardware to work ${s.mapped_name(what, selected)}. Escape leaves it"
+            Audio.surface_learn(LEARN_ANY)
+            s.message = "${if what.moves() { "Move a knob or a fader" } else { "Press a button or a key" }} on the hardware to work ${s.mapped_name(what, selected)}.${s.deaf_text()} Escape leaves it"
         }
         .StopLearning => { stop_learning(mut s); s.message = "Nothing was learned" }
         .Forget { ix } => if ix < s.settings.midi_maps.len() {
@@ -31,6 +45,18 @@ pub fn update_surface(mut s: State, move m: SurfaceMsg) needs { Audio } {
             maps_changed(mut s)
         }
         .Follow { ix, selected } => if ix < s.settings.midi_maps.len() { s.settings.midi_maps[ix].selected = selected; maps_changed(mut s) }
+        .Range { ix, min, max } => if ix < s.settings.midi_maps.len() {
+            s.settings.midi_maps[ix].min = std.f32.clamp(min, 0.0, 1.0)
+            s.settings.midi_maps[ix].max = std.f32.clamp(max, 0.0, 1.0)
+            // The knob stands elsewhere in it now, and has to find the control again.
+            if ix < s.surface.pickups.len() { s.surface.pickups[ix].held = .None }
+        }
+        .Mode { ix, mode } => if ix < s.settings.midi_maps.len() {
+            let source = s.settings.midi_maps[ix].clone()
+            if mode != .Fine || source.number < LOWER_BITS { set_mode(mut s, source, mode) }
+        }
+        .Hold { ix, hold } => if ix < s.settings.midi_maps.len() { s.settings.midi_maps[ix].hold = hold }
+        .TakeOver { how } => s.settings.takeover = how
         .ToggleMachine => s.settings.midi_machine = !s.settings.midi_machine
     }
 }

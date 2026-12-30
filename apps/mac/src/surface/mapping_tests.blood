@@ -1,0 +1,162 @@
+/// What a mapping makes of the numbers of the hardware, and what is guessed of how it counts.
+namespace daw
+
+priv const WHOLE: MidiMap = MidiMap { device: "", does: "" }
+
+/// Whether a knob that was never moved before takes the control along at once.
+priv fn takes_first(m: MidiMap, how: Takeover, x: f32, now: f32) -> bool {
+    let p = Pickup {}
+    p.take(m, how, 0, x, now)
+}
+
+/// What is known of a controller after these values.
+priv fn guessed(values: Vec<u32>, number: u32 = 100) -> Option<MapMode> {
+    let g = Guess.of(MidiMap { device: "", does: "", number }, true)
+    for v in values { g.hear(number, v); if g.verdict().is_some() { break } }
+    g.verdict()
+}
+
+test "a control waits until the hardware passes it, then follows, and waits again once something else has moved it" {
+    let m = WHOLE.clone()
+    let p = Pickup {}
+    assert !p.take(m, .PickUp, 0, 0.1, 0.5) && !p.take(m, .PickUp, 0, 0.4, 0.5)
+    // Past it in one go, as a fast hand does.
+    assert p.take(m, .PickUp, 0, 0.7, 0.5) && p.at == 0.7
+    p.held = .Some(0.7)
+    assert p.take(m, .PickUp, 0, 0.9, 0.7)
+    p.held = .Some(0.9)
+    // The mouse has moved it since.
+    assert !p.take(m, .PickUp, 0, 0.85, 0.2) && !p.take(m, .PickUp, 0, 0.5, 0.2) && p.take(m, .PickUp, 0, 0.19, 0.2)
+    // On another strip it stands elsewhere, but where the hardware is does not change.
+    p.held = .Some(0.19)
+    assert !p.take(m, .PickUp, 1, 0.25, 0.8) && p.take(m, .PickUp, 1, 0.81, 0.8)
+    // The first that is ever heard of it may be right there.
+    let q = Pickup {}
+    assert q.take(m, .PickUp, 0, 0.505, 0.5)
+    // In a range it is met where the hardware stands for it, and a control outside of it at the end.
+    let part = MidiMap { min: 0.8, max: 0.4, ..WHOLE.clone() }
+    let r = Pickup {}
+    assert !r.take(part, .PickUp, 0, 0.5, 0.7) && r.take(part, .PickUp, 0, 0.25, 0.7) && (part.height(r.at) - 0.7).abs() < 0.0001
+    assert !takes_first(part, .PickUp, 0.9, 0.1) && takes_first(part, .PickUp, 1.0, 0.1)
+}
+
+test "scaling moves the control along, never past an end, and has both in one place at the end" {
+    let m = WHOLE.clone()
+    let p = Pickup {}
+    // Where the knob came from is not known.
+    assert !p.take(m, .Scale, 0, 0.5, 0.8)
+    assert p.take(m, .Scale, 0, 0.75, 0.8) && (p.at - 0.9).abs() < 0.0001
+    // A control that rounds does not lose what is between.
+    p.held = .Some(0.9)
+    assert p.take(m, .Scale, 0, 1.0, 0.9) && (p.at - 1.0).abs() < 0.0001
+    p.held = .Some(1.0)
+    assert p.take(m, .Scale, 0, 0.4, 1.0) && (p.at - 0.4).abs() < 0.0001
+    // Down from elsewhere it goes by the same part of the way.
+    let q = Pickup {}
+    assert !q.take(m, .Scale, 0, 0.5, 0.2) && q.take(m, .Scale, 0, 0.25, 0.2) && (q.at - 0.1).abs() < 0.0001
+    assert q.take(m, .Scale, 0, 0.0, 0.2) && q.at == 0.0
+    assert takes_first(m, .Jump, 0.9, 0.1)
+}
+
+test "a button works when it goes down, and says when it comes up" {
+    let p = Pickup {}
+    assert p.press(SURFACE_CONTROL, 1.0) == .Some(true) && p.press(SURFACE_CONTROL, 0.8).is_none() && p.press(SURFACE_CONTROL, 0.0) == .Some(false) && p.press(SURFACE_CONTROL, 1.0) == .Some(true)
+    assert p.press(SURFACE_KEY, 0.2) == .Some(true) && p.press(SURFACE_KEY, 0.2) == .Some(true) && p.press(SURFACE_KEY, 0.0) == .Some(false)
+}
+
+test "a place of the hardware and back is the same place, inverted too" {
+    for (min, max) in [(0.0f32, 1.0f32), (1.0f32, 0.0f32), (0.25f32, 0.5f32), (0.9f32, 0.1f32)] {
+        let m = MidiMap { min, max, ..WHOLE.clone() }
+        for i in 0..11u32 { let x = i.to_f32() / 10.0; assert (m.place(m.height(x)) - x).abs() < 0.0001 }
+        assert m.height(0.0) == min && (m.height(1.0) - max).abs() < 0.0001 && m.inverted() == (min > max)
+    }
+    // A range of one place has nowhere to be found, and is never waited for.
+    let flat = MidiMap { min: 0.5, max: 0.5, ..WHOLE.clone() }
+    assert flat.place(0.9) == 0.0 && flat.height(0.7) == 0.5 && takes_first(flat, .PickUp, 0.9, 0.1)
+}
+
+test "steps are read as each of the four ways writes them" {
+    let ways: [(MapMode, u32, u32); 4] = [(.TwosComplement, 1, 127), (.SignedBit, 1, 65), (.SignedBit2, 65, 1), (.BinOffset, 65, 63)]
+    for (mode, up, down) in ways { assert mode.steps(up) == .Some(1) && mode.steps(down) == .Some(-1) }
+    assert MapMode.TwosComplement.steps(64) == .Some(64) && MapMode.TwosComplement.steps(65) == .Some(-63) && MapMode.SignedBit.steps(127) == .Some(-63) && MapMode.SignedBit2.steps(127) == .Some(63) && MapMode.BinOffset.steps(0) == .Some(-64)
+    assert MapMode.Absolute.steps(1).is_none() && MapMode.Fine.steps(1).is_none()
+    for v in 0..128u32 { assert seven_bits(v.to_f32() / 127.0) == v }
+    // Turned on past the end it stays there, and comes back with the first step.
+    let p = Pickup {}
+    p.turn(WHOLE.clone(), 0, 63, 0.9)
+    assert p.at == 1.0
+    p.held = .Some(1.0)
+    p.turn(WHOLE.clone(), 0, -1, 1.0)
+    assert (p.at - 126.0 / 127.0).abs() < 0.0001
+}
+
+test "steps are told from places only once both directions were heard" {
+    assert guessed([1, 1, 1, 2, 1, 1, 1]).is_none() && guessed([127, 127, 127, 127]).is_none() && guessed([65, 65, 65, 65]).is_none()
+    assert guessed([1, 1, 1, 127, 127, 127]) == .Some(.TwosComplement) && guessed([127, 127, 126, 127, 127, 1, 1, 2, 1, 1]) == .Some(.TwosComplement)
+    assert guessed([1, 1, 1, 65, 65, 65]) == .Some(.SignedBit) && guessed([65, 65, 65, 63, 63, 63]) == .Some(.BinOffset)
+}
+
+test "an ordinary knob is never taken for one without end" {
+    let up: Vec<u32> = [v for v in 0..128u32]
+    let down: Vec<u32> = [127 - v for v in 0..128u32]
+    assert guessed(up) == .Some(.Absolute) && guessed(down) == .Some(.Absolute)
+    // From wherever it stands, slowly, trembling, fast, and one that says each place several times.
+    for from in 1..120u32 {
+        assert guessed([from + i for i in 0..8u32]) == .Some(.Absolute)
+        assert guessed([from + i % 2 for i in 0..8u32]) == .Some(.Absolute)
+        for each in 2..6u32 {
+            let up = guessed([std.num.min(from + i / each, 127) for i in 0..128 * each])
+            let back = guessed([(128 - from).saturating_sub(i / each) for i in 0..128 * each])
+            assert up == .Some(.Absolute) || (up.is_none() && from > 117)
+            assert back == .Some(.Absolute)
+        }
+    }
+    // A button, and a knob that goes on saying that it is at its end.
+    assert guessed([127, 0]) == .Some(.Absolute) && guessed([127, 127, 127, 127, 126, 125, 124, 120, 115]) == .Some(.Absolute)
+}
+
+test "the lower bits are known by speaking after each message, and by nothing less" {
+    let g = Guess.of(MidiMap { device: "", does: "", number: 7 }, true)
+    for i in 0..3u32 { assert g.verdict().is_none(); g.hear(7, 64); g.hear(39, i) }
+    assert g.verdict() == .Some(.Fine)
+    // Two knobs moved at the same time do not keep in step.
+    let h = Guess.of(MidiMap { device: "", does: "", number: 7 }, true)
+    for (number, v) in [(7u32, 30u32), (39u32, 80u32), (7u32, 31u32), (7u32, 32u32)] { h.hear(number, v) }
+    assert h.verdict() == .Some(.Absolute)
+    assert guessed([20], 40) == .Some(.Absolute) && guessed([20], 7).is_none()
+    let e = SurfaceEvent { number: 39 }
+    assert g.hears("", e) && !h.hears("", e) && !Guess.of(MidiMap { device: "", does: "", number: 7 }, false).hears("", e)
+}
+
+test "a mapping's row has what that kind of mapping can be set to, within its width, and a hundred of them fit" {
+    let s = State.new()
+    s.show_settings = true
+    s.settings_tab = .Midi
+    s.window_h = 700.0
+    s.settings.midi_maps = [
+        MidiMap { device: "nano", number: 7, does: "control" }
+        MidiMap { device: "nano", kind: SURFACE_KEY, number: 40, does: "tempo" }
+        MidiMap { device: "nano", number: 8, does: "mute", hold: true }
+        MidiMap { device: "nano", number: 9, does: "command", act: "rewind" }
+        MidiMap { device: "nano", kind: SURFACE_BEND, does: "control" }
+    ]
+    let list = ui.key("settings").child("center").child("middle").child("panel").child("page").child("MIDI").child("maps").child("list")
+    for many in [false, true] {
+        if many { for i in 0..95u32 { s.settings.midi_maps.push(MidiMap { device: "nano", number: i, does: "control" }) } }
+        let w = ui.Scene.open<Msg>(4096, 1200.0, 700.0)
+        let shell = ui.FakeShell {}
+        let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_settings_panel)
+        let last = s.settings.midi_maps.len() - 1
+        assert w.node_count() < 2048 && w.rect_of(list.index(last)).is_some()
+        if many { continue }
+        let has: [(u64, str, str); 5] = [(0, "mode", "toggle"), (1, "hold", "mode"), (2, "invert", "min"), (3, "none", "toggle"), (4, "max", "mode")]
+        for (i, there, not) in has {
+            let .Some(row) = w.rect_of(list.index(i)) else { assert false; return }
+            let ways = list.index(i).child("ways")
+            assert w.rect_of(ways.child(there)).is_some() == (there != "none") && w.rect_of(ways.child(not)).is_none()
+            for part in ["mode", "hold", "invert", "max"] {
+                if w.rect_of(ways.child(part)) is .Some(r) { assert r.x >= row.x && r.x + r.w <= row.x + row.w && r.w > 50.0 }
+            }
+        }
+    }
+}

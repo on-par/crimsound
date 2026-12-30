@@ -111,6 +111,12 @@ pub fn harmony_told(s: Session) -> str {
     out
 }
 
+/// The key in which a track's notes are spelled. A kit's are the names of its drums, whatever the key.
+pub fn key_told(s: Session, track: u64) -> Option<SongKey> {
+    let t = s.tracks[track]
+    if t.synth.kit != 0 && t.insert_in(INSTRUMENT_SLOT).is_none() { .None } else { s.key }
+}
+
 /// What a MIDI track sounds between two ticks, in order. Muted notes are left out.
 pub fn sounds_in(s: Session, track: u64, from: u64, to: u64) -> Vec<Sound> {
     let out: Vec<Sound> = []
@@ -144,10 +150,11 @@ pub fn describe_notes(s: Session, track: u64, from: u64, to: u64, only: Closer =
     let notes = [x for x in all if x.start >= std.num.max(base, only.first)]
     out.push("Notes, as pitch beat length velocity, with beats, which are quarter notes, from 0 at bar $from: ")
     if notes.is_empty() { out.push("none begins there") }
+    let key = key_told(s, track)
     for i in 0..std.num.min(notes.len(), MOST_NOTES_TOLD) {
         let x = notes[i]
         if i > 0 { out.push("; ") }
-        out.push("${pitch_name(x.pitch)} ${fmt_beats(x.start - base)} ${fmt_beats(x.end - x.start)} ${x.velocity}")
+        out.push(note_told(x, base, key))
     }
     out.push("\n")
     if notes.len() > MOST_NOTES_TOLD { out.push("${notes.len() - MOST_NOTES_TOLD} more notes are not shown. Ask for fewer bars.\n") }
@@ -178,19 +185,19 @@ priv fn chords_in(s: Session, sounds: Vec<Sound>, from: u64, to: u64) -> str {
             if sounds[i].start >= end { break }
             if sounds[i].end > start { here.push(sounds[i]) }
         }
-        out.push(bar_chords(here, place))
+        out.push(bar_chords(here, place, s.key))
     }
     std.text.join(out, " | ")
 }
 
-priv fn bar_chords(sounds: Vec<Sound>, bar: BarPlace) -> str {
+priv fn bar_chords(sounds: Vec<Sound>, bar: BarPlace, key: Option<SongKey>) -> str {
     if sounds.is_empty() { return "NC" }
     let (start, beats) = (bar.start, bar.signature.beats.to_u64())
     for parts in [1u64, 2, 4, beats] {
         if beats % parts != 0 { continue }
         let each = bar.signature.bar_ticks() / parts
         let names: Vec<str> = []
-        for i in 0..parts { names.push(chord_between(sounds, start + i * each, start + (i + 1) * each)) }
+        for i in 0..parts { names.push(chord_between(sounds, start + i * each, start + (i + 1) * each, key)) }
         if !names.contains("?") {
             let same = true
             for n in names { same = same && n == names[0] }
@@ -201,7 +208,7 @@ priv fn bar_chords(sounds: Vec<Sound>, bar: BarPlace) -> str {
 }
 
 /// The chord of what sounds between two ticks, "NC" for silence, or "?".
-priv fn chord_between(sounds: Vec<Sound>, from: u64, to: u64) -> str {
+priv fn chord_between(sounds: Vec<Sound>, from: u64, to: u64, key: Option<SongKey>) -> str {
     let keys: Vec<u32> = []
     for x in sounds {
         let len = std.num.min(x.end, to).saturating_sub(std.num.max(x.start, from))
@@ -209,15 +216,15 @@ priv fn chord_between(sounds: Vec<Sound>, from: u64, to: u64) -> str {
         if len * 16 >= to - from && !keys.contains(x.pitch) { keys.push(x.pitch) }
     }
     if keys.is_empty() { return "NC" }
-    chord_named(keys) ?? "?"
+    chord_named(keys, key) ?? "?"
 }
 
 /// The endings a chord is told with, those that say most plainly what it is first.
 priv const ENDINGS: str = " m 7 maj7 m7 5 dim aug m7b5 dim7 sus4 sus2 6 m6 9 maj9 m9 7sus4 add9 madd9 mMaj7 7#5 7b5 69 7b9 7#9 11 m11 13 maj13 m13 9sus4 maj7#11 7#11 7b13"
 
 /// The symbol of the chord that keys make, as `harmony_of` reads it. The lowest key is the bass. Nothing if they make
-/// none that has a name here.
-pub fn chord_named(keys: Vec<u32>) -> Option<str> {
+/// none that has a name here. `key` says how it is spelled.
+pub fn chord_named(keys: Vec<u32>, key: Option<SongKey> = .None) -> Option<str> {
     if keys.is_empty() { return .None }
     let classes: Vec<i32> = []
     let low = keys[0]
@@ -238,15 +245,15 @@ pub fn chord_named(keys: Vec<u32>) -> Option<str> {
                 let tones = tones_of(ending) ?? continue
                 if whole != same_classes(tones, root, classes, false) { continue }
                 if !whole && (classes.len() < 3 || !same_classes(tones, root, classes, true)) { continue }
-                let name = class_name(root)
-                return .Some(if root == bass { "$name$ending" } else { "$name$ending/${class_name(bass)}" })
+                let name = class_name(root, key)
+                return .Some(if root == bass { "$name$ending" } else { "$name$ending/${class_name(bass, key)}" })
             }
         }
     }
     .None
 }
 
-priv fn class_name(class: i32) -> str { let name = pitch_name(class.to_u32() + 12); name[0..name.len() - 1].clone() }
+priv fn class_name(class: i32, key: Option<SongKey> = .None) -> str { pitch_spelled(class.to_u32() + 12, key).0 }
 
 /// Whether a chord on `root` has just these pitch classes, or with `loose` all but its fifth.
 priv fn same_classes(tones: Vec<i32>, root: i32, classes: Vec<i32>, loose: bool) -> bool {

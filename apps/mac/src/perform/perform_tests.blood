@@ -1,0 +1,218 @@
+/// Playing a set: which bars repeat, where jumps happen, and adding Live Sets one after another.
+namespace daw
+
+priv extern service SetBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// Three songs of 8, 6 and 4 bars at 120, 90 and 150, the first with sections, and a view that is open. It plays, as far as
+/// this knows, but nothing renders, so the playhead is where a test puts it.
+priv fn on_stage() -> State needs { Audio, SetBench, std.sys.Fs, std.sys.Stdio } {
+    assert SetBench.prepare(engine_sizes()) == 0
+    let s = State.new()
+    for (bpm, bars, name) in [(120.0f32, 8u64, "One"), (90.0f32, 6u64, "Two"), (150.0f32, 4u64, "Three")] {
+        let x = Session { tracks: [], auxes: default_auxes(), master: Track { name: "Master" }, bpm }
+        let t = x.add_named_track(.Midi, "Keys") ?? 0
+        x.midi_clips.push(MidiClip { track: t, start: 0, len: bars * BAR_TICKS, name: name.clone() })
+        if name == "One" { let _ = x.set_section(0, 2, "Intro"); let _ = x.set_section(2, 6, "Chorus") }
+        assert try { let _ = s.session.add_song(x, name)?; true } catch { BadEdit { .. } => false }
+    }
+    s.settings.multitrack = true
+    forget_history(mut s)
+    show_performance(mut s, true)
+    s.engine.playing = 1
+    s
+}
+
+priv fn stands(mut s: State, bar: u64) needs { Audio } {
+    s.engine.position = s.bar_start(bar) + 100
+    s.engine.playing = 1
+    drive_set(mut s)
+}
+
+test "it is an experiment, and off" {
+    provide { std.sys.Host, Audio } {
+        let s = State.new()
+        assert !s.settings.multitrack && !s.applies(.Perform) && !menu_spec(s).contains("Performance")
+        show_performance(mut s, true)
+        assert !s.perform.open
+        s.settings.multitrack = true
+        assert s.applies(.Perform) && menu_spec(s).contains("Performance") && !s.applies(.NextSong)
+    }
+}
+
+test "a song shows its sections, the bars between them, and the way to the next" {
+    provide { std.sys.Host, Audio, SetBench } {
+        let s = on_stage()
+        edit_set(mut s, "Song Transition", .End { ix: 0, end: .Hold, gap: 1, click: true })
+        assert [(p.from, p.to, p.name.clone()) for p in s.parts_of_song(s.session.songs[0])] == [(0, 2, "Intro"), (2, 6, "Chorus"), (6, 8, ""), (8, 9, "Click")]
+        assert [x.from for x in s.session.songs] == [0, 9, 15]
+    }
+}
+
+test "several sections can repeat, and letting go counts until playback has left" {
+    provide { std.sys.Host, Audio, SetBench } {
+        let s = on_stage()
+        edit_set(mut s, "Song Transition", .End { ix: 0, end: .Hold, gap: 2, click: true })
+        arm_loop(mut s, 2, 6)
+        arm_loop(mut s, 0, 2)
+        stands(mut s, 1)
+        assert s.repeating() == .Some((0, 2)) && s.loop_to_play() == (1, 0, s.bar_start(2))
+        update_perform(mut s, .Release)
+        // On into the next one, which is told to the engine before playback is there.
+        assert s.repeating().is_none() && s.loop_ahead() == .Some((2, 6))
+        stands(mut s, 3)
+        assert s.repeating() == .Some((2, 6)) && s.perform.released.is_none()
+        update_perform(mut s, .Release)
+        stands(mut s, 7)
+        // The click at the end of the song, and out of it into the next, which has nothing that repeats.
+        assert s.repeating().is_none() && s.loop_ahead() == .Some((8, 10))
+        stands(mut s, 9)
+        assert s.repeating() == .Some((8, 10))
+        update_perform(mut s, .Release)
+        assert s.loop_to_play().0 == 0
+        stands(mut s, 10)
+        // Back in a section it repeats again, until it is switched off.
+        stands(mut s, 2)
+        assert s.repeating() == .Some((2, 6))
+        arm_loop(mut s, 2, 6)
+        assert s.repeating().is_none()
+        // The arrangement has its own loop.
+        show_performance(mut s, false)
+        assert s.loop_to_play().0 == 0
+    }
+}
+
+test "a jump waits for the end of the bar, the section or the song" {
+    provide { std.sys.Host, Audio, SetBench } {
+        let s = on_stage()
+        stands(mut s, 3)
+        update_perform(mut s, .GoSong { ix: 2 })
+        assert s.perform.next == .Some(Jump { to: 14, at: 6 }) && s.perform.leap_sent == .Some((LEAP_GO, s.bar_start(6), s.bar_start(14)))
+        update_perform(mut s, .JumpAt { when: .Bar })
+        assert s.perform.next == .Some(Jump { to: 14, at: 4 })
+        update_perform(mut s, .JumpAt { when: .Song })
+        assert s.perform.next == .Some(Jump { to: 14, at: 8 })
+        // Out of what repeats it goes at its end, as playback comes no further.
+        arm_loop(mut s, 2, 5)
+        update_perform(mut s, .GoSong { ix: 1 })
+        assert s.perform.next == .Some(Jump { to: 8, at: 5 })
+        update_perform(mut s, .CancelJump)
+        assert s.perform.next.is_none() && s.perform.leap_sent == .Some((LEAP_NONE, 0, 0))
+        // Too near to the bar line, it is the next one.
+        update_perform(mut s, .JumpAt { when: .Bar })
+        s.engine.position = s.bar_start(4) - 10
+        assert s.leap_bar() == 5
+        // At once, and so does asking twice.
+        update_perform(mut s, .GoSong { ix: 1 })
+        assert s.perform.next.is_some()
+        update_perform(mut s, .GoSong { ix: 1 })
+        assert s.perform.next.is_none()
+    }
+}
+
+test "the next song and the one before are counted from what waits" {
+    provide { std.sys.Host, Audio, SetBench } {
+        let s = on_stage()
+        stands(mut s, 3)
+        update_perform(mut s, .NextSong)
+        update_perform(mut s, .NextSong)
+        assert (s.perform.next ?? Jump { to: 0, at: 0 }).to == 14 && s.song_beside(true).is_none()
+        update_perform(mut s, .CancelJump)
+        assert s.song_beside(false) == .Some(0) && s.part_beside(true) == .Some(6)
+        stands(mut s, 11)
+        assert s.song_beside(false) == .Some(8)
+        stands(mut s, 8)
+        assert s.song_beside(false) == .Some(0)
+    }
+}
+
+test "playback stops after a song that says so, and after the last" {
+    provide { std.sys.Host, Audio, SetBench } {
+        let s = on_stage()
+        stands(mut s, 3)
+        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0))
+        edit_set(mut s, "Song Transition", .End { ix: 0, end: .Stop, gap: 0, click: true })
+        stands(mut s, 3)
+        assert s.perform.leap_sent == .Some((LEAP_STOP, s.bar_start(8), s.bar_start(8)))
+        // What repeats at its end does so first.
+        arm_loop(mut s, 6, 8)
+        stands(mut s, 3)
+        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0))
+        stands(mut s, 15)
+        assert s.perform.leap_sent == .Some((LEAP_STOP, s.bar_start(18), s.bar_start(18)))
+        edit_set(mut s, "Song Transition", .End { ix: 2, end: .Hold, gap: 1, click: true })
+        stands(mut s, 15)
+        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0)) && s.loop_ahead() == .Some((18, 19))
+    }
+}
+
+test "a song keeps the playhead when it moves, and loops that counted other bars go" {
+    provide { std.sys.Host, Audio, SetBench } {
+        let s = on_stage()
+        arm_loop(mut s, 2, 6)
+        s.engine.playing = 0
+        s.engine.position = s.bar_start(9)
+        update(mut s, .Perform(.MoveSong { ix: 1, to: 0 }))
+        assert [x.name.clone() for x in s.session.songs] == ["Two", "One", "Three"] && s.perform.loops.is_empty()
+        assert s.history.undo_names[s.history.undo_names.len() - 1] == "Move Song"
+        update(mut s, .Undo)
+        assert [x.name.clone() for x in s.session.songs] == ["One", "Two", "Three"] && s.perform.open
+        update(mut s, .Perform(.BeginName { ix: 1 }))
+        update(mut s, .Perform(.TypeName { text: " Second " }))
+        update(mut s, .Perform(.EndName { keep: true }))
+        assert s.session.songs[1].name == "Second"
+    }
+}
+
+test "what one does not see on the stage cannot be changed by a key" {
+    provide { std.sys.Host, Audio, SetBench } {
+        let s = on_stage()
+        s.arrange.selected = .Some(.Midi { ix: 0 })
+        assert !s.applies(.NudgeRight) && !s.applies(.Delete) && !s.applies(.Record) && s.applies(.Play) && s.applies(.NextSong)
+        show_performance(mut s, false)
+        assert s.applies(.NudgeRight) && s.applies(.Delete) && !s.applies(.NextSong)
+    }
+}
+
+test "every part is wide enough to be hit, and all fit" {
+    let w = part_widths([1.0, 1000.0, 1.0, 500.0], 300.0)
+    let sum: f32 = 0.0
+    for x in w { sum += x; assert x >= 17.9 }
+    assert (sum - 300.0).abs() < 0.1 && w[1] > w[3]
+    assert part_widths([], 300.0).is_empty()
+}
+
+test "Live Sets are added one after another, each a song with its sections" {
+    provide { std.sys.Host, Audio, SetBench } {
+        assert SetBench.prepare(engine_sizes()) == 0
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let live = "${tmp.path()}/x Project"
+        std.sys.Fs.make_dir_all("$live/Ableton Project Info")?
+        std.sys.Fs.make_dir_all("$live/Samples")?
+        std.sys.Fs.write_atomic("$live/Samples/here.wav", silent_wav(44100, 132300).view_of())?
+        for (name, bpm) in [("First", "125"), ("Second", "80")] {
+            let marks = "<Locators><Locators><Locator Id=\"0\"><Time Value=\"0\" /><Name Value=\"Intro\" /></Locator><Locator Id=\"1\"><Time Value=\"4\" /><Name Value=\"Verse 1\" /></Locator></Locators></Locators>"
+            let text = "<Ableton Creator=\"Ableton Live 12.0\"><LiveSet><Tracks>${live_track(1, live_clip("here.wav"))}</Tracks><MainTrack><DeviceChain><Mixer><Tempo><Manual Value=\"$bpm\" /></Tempo></Mixer></DeviceChain></MainTrack>$marks</LiveSet></Ableton>"
+            std.sys.Fs.write("$live/$name.als", std.compress.gzip.compress(std.bytes.of_str(text)))?
+        }
+        let s = State.new()
+        s.support = "${tmp.path()}/support"
+        s.settings.multitrack = true
+        forget_history(mut s)
+        s.project.dir = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(s.project.dir)?
+        add_live_song(mut s, "$live/First.als")
+        add_live_song(mut s, "$live/Second.als")
+        add_live_song(mut s, "$live/Missing.als")
+        assert [(x.name.clone(), x.from, x.to) for x in s.session.songs] == [("First", 0, 2), ("Second", 2, 4)]
+        assert [(x.name.clone(), x.from, x.to) for x in s.session.sections] == [("Intro", 0, 1), ("Verse 1", 1, 2), ("Intro", 2, 3), ("Verse 1", 3, 4)]
+        assert s.session.rate == 44100 && s.session.bpm == 125.0 && s.session.tempo_at(s.session.bar_tick(2)) == 80.0
+        assert s.session.tracks.len() == 1 && s.session.clips.len() == 2 && s.loaded.len() == s.session.sources.len()
+        assert s.perform.told.len() == 1 && s.perform.told[0].contains("Missing.als was not added")
+        // Each is a step of its own.
+        update(mut s, .Undo)
+        assert s.session.songs.len() == 1
+    }
+}

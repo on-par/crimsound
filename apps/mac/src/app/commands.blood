@@ -13,6 +13,7 @@ pub enum Act {
     AddAudio, AddMidi, DuplicateTrack, RenameTrack, DeleteTrack, Group, Ungroup, Fold, TrackUp, TrackDown, Mix, Before, Guide, GuideWord, AddEffect, Mute, Solo, Arm, Automation, Takes
     Play, Stop, Record, Rewind, Cycle, Punch, PreRoll, PostRoll, Click, CountIn, FollowClock, Compare, AddTempo, GlideTempo, RemoveTempo, AddSignature, RemoveSignature, AddMarker, NextMarker, LastMarker, Typing, Panic, MidiMap, Compose, Talk
     InsertBars, DuplicateBars, DeleteBars, NameBars
+    Perform, AddSets, NextSong, LastSong, NextPart, LastPart, LoopPart, Release
     Inspector, Browser, Rack, Mixer, Roll, TempoLane, ZoomIn, ZoomOut, ZoomFit, Taller, Lower, RollFit, Diagnostics, ResetPanes
     Pointer, Scissors, Fade, Pencil
     NudgeLeft, NudgeRight, NudgeUp, NudgeDown, BarLeft, BarRight, OctaveUp, OctaveDown
@@ -22,7 +23,7 @@ pub enum Act {
 /// panel, under the piano roll or the tools. A `rule` in the menu goes before the command.
 pub struct Command { act: Act, id: str, title: str, menu: str, key: str = "", rule: bool = false }
 
-pub const COMMANDS: [Command; 118] = [
+pub const COMMANDS: [Command; 126] = [
     Command { act: .About, id: "about", title: "About CrimSound", menu: "App" }
     Command { act: .Settings, id: "settings", title: "Settings...", menu: "App", key: "cmd+,", rule: true }
     Command { act: .New, id: "new", title: "New", menu: "File", key: "cmd+n" }
@@ -32,6 +33,7 @@ pub const COMMANDS: [Command; 118] = [
     Command { act: .SaveAs, id: "save-as", title: "Save As...", menu: "File", key: "cmd+shift+s" }
     Command { act: .SaveTemplate, id: "save-template", title: "Save Project as Template...", menu: "File" }
     Command { act: .Revert, id: "revert", title: "Revert to Saved", menu: "File" }
+    Command { act: .AddSets, id: "add-live-sets", title: "Add Ableton Live Sets as Songs...", menu: "File", rule: true }
     Command { act: .Import, id: "import", title: "Import...", menu: "File", key: "cmd+shift+i", rule: true }
     Command { act: .ImportLive, id: "import-live", title: "Import Ableton Live Set...", menu: "File" }
     Command { act: .Vocal, id: "vocal", title: "Sing or Convert Vocals...", menu: "File" }
@@ -63,6 +65,12 @@ pub const COMMANDS: [Command; 118] = [
     Command { act: .Quantize, id: "quantize", title: "Quantize", menu: "Edit", key: "cmd+u", rule: true }
     Command { act: .MuteNotes, id: "mute-notes", title: "Mute Notes", menu: "Edit", key: "ctrl+m" }
     Command { act: .NameBars, id: "name-bars", title: "Name Bars as Section", menu: "Edit", rule: true }
+    Command { act: .NextSong, id: "next-song", title: "Next Song", menu: "Transport", rule: true }
+    Command { act: .LastSong, id: "last-song", title: "Previous Song", menu: "Transport" }
+    Command { act: .NextPart, id: "next-part", title: "Next Section", menu: "Transport" }
+    Command { act: .LastPart, id: "last-part", title: "Previous Section", menu: "Transport" }
+    Command { act: .LoopPart, id: "loop-part", title: "Repeat This Section", menu: "Transport", key: "cmd+shift+l" }
+    Command { act: .Release, id: "release-loop", title: "Let Go of the Loop", menu: "Transport", key: "cmd+shift+r" }
     Command { act: .InsertBars, id: "insert-bars", title: "Insert Empty Bars", menu: "Edit" }
     Command { act: .DuplicateBars, id: "duplicate-bars", title: "Duplicate Bars", menu: "Edit", key: "cmd+shift+d" }
     Command { act: .DeleteBars, id: "delete-bars", title: "Delete Bars", menu: "Edit" }
@@ -115,6 +123,7 @@ pub const COMMANDS: [Command; 118] = [
     Command { act: .MidiMap, id: "midi-map", title: "MIDI Mapping", menu: "Transport", key: "cmd+shift+m" }
     Command { act: .Compose, id: "compose", title: "Compose by Words", menu: "Transport", key: "cmd+j", rule: true }
     Command { act: .Talk, id: "talk", title: "Talk to Compose, While Held", menu: "Transport", key: "v" }
+    Command { act: .Perform, id: "perform", title: "Performance", menu: "View", key: "cmd+shift+p" }
     Command { act: .Inspector, id: "inspector", title: "Inspector", menu: "View", key: "i" }
     Command { act: .Browser, id: "browser", title: "Browser", menu: "View", key: "l" }
     Command { act: .Rack, id: "rack", title: "FX Rack", menu: "View", key: "e" }
@@ -288,9 +297,17 @@ priv fn State.edits_notes(s: State) -> bool { s.roll.open && s.roll_clip().is_so
 /// The same for a menu that is open itself.
 pub fn State.applies(s: State, act: Act) -> bool {
     let recording = s.engine.recording != 0
+    if s.perform.open && !act.on_stage() { return false }
     match act {
         .New | .Open | .Demo | .SaveAs | .Save | .SaveTemplate | .TrackTemplate | .SaveStrip | .Import | .Vocal | .Stems | .Export => !recording
         .ImportLive => !recording && s.settings.ableton
+        .Perform | .AddSets => !recording && s.settings.multitrack
+        .NextSong => s.perform.open && s.song_beside(true).is_some()
+        .LastSong => s.perform.open && s.song_beside(false).is_some()
+        .NextPart => s.perform.open && s.part_beside(true).is_some()
+        .LastPart => s.perform.open && s.part_beside(false).is_some()
+        .LoopPart => s.perform.open && s.part_here().is_some()
+        .Release => s.perform.open && s.repeating().is_some()
         .ExportMidi => !recording && !s.session.midi_clips.is_empty()
         .ExportScore => !recording && s.settings.notation && !s.session.midi_clips.is_empty()
         .Revert => !recording && !s.project.untitled && s.project.seen != 0
@@ -349,6 +366,8 @@ pub fn State.ticked(s: State, act: Act) -> bool {
         .Markers => s.arrange.markers.shown
         .Mute => shown.mute, .Solo => shown.solo, .Arm => t.arm, .Automation => shown.show_auto, .Fold => s.session.hides(s.selected_track), .Takes => t.show_takes, .Before => s.hears_before()
         .Freeze => t.frozen != ""
+        .Perform => s.perform.open
+        .LoopPart => if s.perform.open && s.part_here() is .Some(p) { s.loops_part(p.from, p.to) } else { false }
         .Cycle => s.session.loop_on, .Punch => s.session.punch_on, .PreRoll => s.session.preroll > 0, .PostRoll => s.session.postroll > 0, .Click => s.session.metronome, .CountIn => s.session.count_in, .FollowClock => s.clock.on, .Compare => s.compare.on, .Typing => s.typing, .MidiMap => s.surface.mapping
         .Inspector => s.show_inspector && !s.browser.open, .Browser => s.browser.open, .Rack => s.show_rack, .Mixer => s.show_mixer && !s.roll.open, .Roll => s.roll.open, .TempoLane => s.arrange.tempo.open, .Diagnostics => s.show_hud
         .GlideTempo => if s.session.tempo_mark(s.ticks_at(s.engine.position)) is .Some(i) { s.session.tempos[i].ramp } else { false }
@@ -371,6 +390,7 @@ pub fn State.message_for(s: State, act: Act) -> Msg {
         .RenameClip => .Arrange(.BeginClipName), .MuteClip => .Arrange(.MuteClips), .Reverse => .Arrange(.Reverse), .Normalize => .Arrange(.Normalize { db: -1.0, loudness: false }), .StripSilence => .Arrange(.ShowSilence { open: !s.arrange.silence.open }), .Consolidate => .Arrange(.Consolidate)
         .SelectAll => .SelectAllNotes, .Quantize => if s.edits_notes() { .Roll(.Quantize) } else { .Arrange(.QuantizeAudio { grid: 0 }) }, .MuteNotes => .Roll(.MuteNotes)
         .AddAudio => .Tracks(.AddTrack { kind: .Audio }), .AddMidi => .Tracks(.AddTrack { kind: .Midi }), .DuplicateTrack => .Tracks(.DuplicateTrack), .RenameTrack => .Tracks(.BeginRename), .DeleteTrack => .Tracks(.DeleteTrack)
+        .Perform => .Perform(.Toggle), .AddSets => .Perform(.AddSets), .NextSong => .Perform(.NextSong), .LastSong => .Perform(.LastSong), .NextPart => .Perform(.NextPart), .LastPart => .Perform(.LastPart), .LoopPart => .Perform(.LoopHere), .Release => .Perform(.Release)
         .AddEffect => .Chain(.PickDevice { bus: s.focus, at: .None })
         .Freeze => .Freeze(.Toggle { track }), .BounceInPlace => .Freeze(.OpenBounce { track: .None })
         .TrackTemplate => .Templates(.AskName { kind: .Track, bus: s.strip_shown() }), .SaveStrip => .Templates(.AskName { kind: .Strip, bus: s.focus })
@@ -426,6 +446,16 @@ pub fn shortcuts(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Browser(.EndSearch))
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Browser(.EndSearch))
         return
+    }
+    if s.perform.typed.is_some() {
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Perform(.EndName { keep: true }))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Perform(.EndName { keep: false }))
+        return
+    }
+    if s.perform.open && !s.surface.mapping {
+        // Those that change the arrangement elsewhere.
+        for (key, act) in [(ui.KeyIn.Right, Act.NextPart), (ui.KeyIn.Left, Act.LastPart), (ui.KeyIn.Down, Act.NextSong), (ui.KeyIn.Up, Act.LastSong)] { v.key(key, ui.Mods {}, .Do { act }) }
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Perform(.CancelJump))
     }
     if s.surface.mapping { v.key(ui.KeyIn.Escape, ui.Mods {}, .Surface(.ToggleMapMode)) }
     if s.typing {
@@ -513,7 +543,7 @@ pub fn menu_spec(s: State) -> str {
         let first = true
         for i in 0..COMMANDS.len() {
             let c = COMMANDS[i]
-            if c.menu != menu { continue }
+            if c.menu != menu || (c.act.of_set() && !s.settings.multitrack) { continue }
             if c.rule && !first { out.push("-\n") }
             first = false
             let edit = edit_number(c.act)

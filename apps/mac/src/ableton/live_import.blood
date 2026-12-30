@@ -39,6 +39,35 @@ priv fn take_live_set(mut s: State, move set: LiveSet, path: str, title: str) ne
     let bare = Session.new()
     bare.rate = rate
     let begun = try { let _ = load(mut s, write_project(project_of(bare)), place.clone())?; true } catch { _ => false }
+    let (files, missing) = gather_live(mut s, set, path, rate)
+    let got = session_from_live(set, files, rate, scenes)
+    let silent: u64 = 0
+    let done = begun && try { silent = load(mut s, write_project(project_of(got.session)), place)?; true } catch { _ => false }
+    if !done {
+        log("error", "import.live", "status=3 ${set.creator}: $title does not fit into a project")
+        start_empty(mut s, fresh_place(mut s))
+        settle_in(mut s, 0, "New project")
+        open_talk(mut s)
+        notice(mut s, "$title was not opened", "Something in it is beyond what a project can hold.")
+        return
+    }
+    settle_in(mut s, silent, "Imported $title")
+    open_talk(mut s)
+    // No step has this number, so that nothing counts as saved.
+    s.history.saved_id = std.u64.MAX
+    log("info", "import.live", "status=0 files=${heard.len()} missing=${missing != ""} ${set.creator}: $title")
+    let told = [x.clone() for x in got.left]
+    if missing != "" { told.push(missing) }
+    if told.is_empty() { return }
+    let message = s.message.clone()
+    notice(mut s, "$title is here, but not all of it", "${std.text.join(told, ". ")}.")
+    s.message = message
+}
+
+/// Copies the audio that a set plays into the project, and says where it is there, by its place in the set. What is missing gets
+/// a name and a length all the same, and is told in the text, which is empty otherwise.
+pub fn gather_live(mut s: State, set: LiveSet, path: str, rate: u32) -> (Vec<TakenFile>, str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let heard = set.files_heard()
     let files = Vec<TakenFile>.new()
     for _i in 0..set.files.len() { files.push(TakenFile { file: "", frames: 0 }) }
     let folder = LiveFolder { set: folder_of(path), project: live_project(folder_of(path)) }
@@ -56,32 +85,10 @@ priv fn take_live_set(mut s: State, move set: LiveSet, path: str, title: str) ne
         let _ = add_source(mut s, file.clone(), EngineClip { frames })
         files[f] = TakenFile { file, frames: std.num.min(frames, MAX_FRAMES) }
     }
-    let got = session_from_live(set, files, rate, scenes)
-    let silent: u64 = 0
-    let done = begun && try { silent = load(mut s, write_project(project_of(got.session)), place)?; true } catch { _ => false }
-    if !done {
-        log("error", "import.live", "status=3 ${set.creator}: $title does not fit into a project")
-        start_empty(mut s, fresh_place(mut s))
-        settle_in(mut s, 0, "New project")
-        open_talk(mut s)
-        notice(mut s, "$title was not opened", "Something in it is beyond what a project can hold.")
-        return
-    }
-    settle_in(mut s, silent, "Imported $title")
-    open_talk(mut s)
-    // No step has this number, so that nothing counts as saved.
-    s.history.saved_id = std.u64.MAX
-    log("info", "import.live", "status=0 files=${heard.len()} missing=${missing.len()} ${set.creator}: $title")
-    let told = [x.clone() for x in got.left]
-    if !missing.is_empty() {
-        let names = [missing[i].clone() for i in 0..std.num.min(missing.len(), MISSING_TOLD)]
-        let more = if missing.len() > MISSING_TOLD { " and ${missing.len() - MISSING_TOLD} more" } else { "" }
-        told.push("${missing.len()} of ${heard.len()} audio files were not found or could not be read, and their clips are silent: ${std.text.join(names, ", ")}$more. In Live, choose File > Collect All and Save, and import the set again")
-    }
-    if told.is_empty() { return }
-    let message = s.message.clone()
-    notice(mut s, "$title is here, but not all of it", "${std.text.join(told, ". ")}.")
-    s.message = message
+    if missing.is_empty() { return (files, "") }
+    let names = [missing[i].clone() for i in 0..std.num.min(missing.len(), MISSING_TOLD)]
+    let more = if missing.len() > MISSING_TOLD { " and ${missing.len() - MISSING_TOLD} more" } else { "" }
+    (files, "${missing.len()} of ${heard.len()} audio files were not found or could not be read, and their clips are silent: ${std.text.join(names, ", ")}$more. In Live, choose File > Collect All and Save, and import the set again")
 }
 
 /// Where a set is, and the Live project's folder that it belongs to, or nothing if there is none.

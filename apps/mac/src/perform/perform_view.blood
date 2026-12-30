@@ -1,0 +1,356 @@
+/// The performance view: the songs of the set at the left, and beside them the song that plays, large, with its sections, what
+/// repeats, and the tracks as small tiles.
+namespace daw
+
+priv const SET_W: f32 = 320.0
+priv const SONG_H: f32 = 46.0
+priv const LOOP_ROW_H: f32 = 30.0
+priv const OVERVIEW_H: f32 = 30.0
+priv const SMALL_W: f32 = 216.0
+priv const SMALL_H: f32 = 30.0
+/// Every part of a song can be clicked, however short it is.
+priv const LEAST_PART_W: f32 = 18.0
+/// What waits to happen.
+priv const WAITS: u32 = AMBER
+
+pub fn song_field_id(ix: u64) -> ui.Id { ui.key("root").child("panels").child("body").child("set").child("songs").child("song $ix").child("name") }
+
+/// Minutes and seconds.
+priv fn minutes_text(seconds: f64) -> str {
+    let all = std.f64.max(seconds, 0.0).to_u64()
+    let rest = all % 60
+    "${all / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+priv fn State.seconds_of(s: State, from: u64, to: u64) -> f64 { (s.bar_start(to) - s.bar_start(from)).to_f64() / s.session.hz() }
+
+priv fn count_bars(n: u64) -> str { if n == 1 { "1 bar" } else { "$n bars" } }
+
+/// What happens after a song, in a few words.
+priv fn end_text(x: SetSong, last: bool) -> str {
+    match x.end {
+        .Hold => "${if x.click { "Clicks" } else { "Waits" }} for ${count_bars(x.gap)}, over and over, until you let go"
+        .Stop => "Stops"
+        .Go => if last { "End of the set" } else if x.gap == 0 { "Straight on" } else { "${count_bars(x.gap)} ${if x.click { "of click" } else { "of silence" }}, then on" }
+    }
+}
+
+/// The sections are taller in a tall window.
+priv fn State.parts_h(s: State) -> f32 { std.f32.floor(std.f32.clamp(s.window_h * 0.2, 132.0, 260.0)) }
+
+pub fn draw_performance(s: State, mut v: ui.View<Msg>) {
+    let songs = s.set_songs()
+    if s.surface.mapping { draw_mappings(s, mut v) } else { draw_set(s, songs, mut v) }
+    let w = s.window_w - (if s.surface.mapping { s.inspector_w() } else { SET_W }) - 1.0 - 32.0
+    v.col("stage", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { bg: .Some(rgb(BG)), clip_children: true, pad: ui.Insets.xy(16.0, 14.0) }) }) { mut v =>
+        let .Some(ix) = s.song_here() else { draw_no_songs(s, mut v); return }
+        draw_now(s, songs, ix, w, mut v)
+        draw_parts(s, songs[ix], w, mut v)
+        draw_moves(s, mut v)
+        draw_overview(s, songs, w, mut v)
+        draw_small_tracks(s, w, mut v)
+    }
+}
+
+priv fn draw_no_songs(s: State, mut v: ui.View<Msg>) {
+    v.text_box("title", "Add your songs", .Fill, .Fixed { pt: 40.0 }, v.style(ink(28.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+    v.text_box("how", "Choose any number of Ableton Live Sets. Each becomes a song, one after another, with its tempo and its sections. You can change their order and what happens between them.", .Fixed { pt: 520.0 }, .Fixed { pt: 60.0 }, v.style(ink(13.0, ui.FACE_REGULAR, MUTED, .Left)))
+    small_chip(mut v, "add", "Add Live Sets...", true, LIT, 160.0, 30.0, .Do { act: .AddSets })
+    tip(mut v, s.with_key("Add Ableton Live Sets as songs", .AddSets))
+}
+
+// The songs
+
+priv fn draw_set(s: State, songs: Vec<SetSong>, mut v: ui.View<Msg>) {
+    let own = !s.session.songs.is_empty()
+    let w = SET_W - 24.0
+    v.col("set", ui.Box { w: .Fixed { pt: SET_W }, h: .Fill, gap: 8.0, style: v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true, pad: ui.Insets.xy(12.0, 12.0) }) }) { mut v =>
+        v.row("title", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("name", if songs.is_empty() { "Set" } else { "Set, ${minutes_text(s.seconds_of(songs[0].from, songs[songs.len() - 1].to))}" }, .Fill, .Fixed { pt: 20.0 }, v.style(ink(15.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+            if own { small_chip(mut v, "edit", if s.perform.editing { "Done" } else { "Edit" }, s.perform.editing, LIT, 52.0, 24.0, .Perform(.ToggleEditing)); tip(mut v, "Change the order of the songs and what happens between them") }
+            small_chip(mut v, "add", "Add...", false, LIT, 56.0, 24.0, .Do { act: .AddSets })
+            tip(mut v, s.with_key("Add Ableton Live Sets as songs", .AddSets))
+        }
+        v.scroll("songs", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+            for i in 0..songs.len() {
+                draw_set_song(s, songs, i, w - 8.0, mut v)
+                if own && s.perform.editing { draw_song_tools(s, songs, i, w - 8.0, mut v) }
+                else { v.text_box("end $i", end_text(songs[i], i + 1 == songs.len()), .Fixed { pt: w - 8.0 }, .Fixed { pt: 17.0 }, v.style(ui.Style { pad: ui.Insets { left: 34.0, top: 1.0 }, ..ink(10.5, ui.FACE_REGULAR, if songs[i].end == .Go { FAINT } else { AMBER }, .Left) })) }
+            }
+            if !own && !songs.is_empty() {
+                small_chip(mut v, "make", "Make This the First Song", false, LIT, w - 8.0, 24.0, .Perform(.MakeSong))
+                tip(mut v, "Make a song of what is in the project, to say what happens at its end and to split it into several")
+            }
+        }
+        if !s.perform.waiting.is_empty() { v.text_box("work", s.message, .Fill, .Fixed { pt: 16.0 }, v.style(ink(11.0, ui.FACE_REGULAR, AMBER, .Left))) }
+    }
+}
+
+priv fn draw_set_song(s: State, songs: Vec<SetSong>, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let x = songs[i]
+    let here = s.song_here() == .Some(i)
+    let goes = if s.perform.next is .Some(j) { !here && j.to >= x.from && j.to < x.to } else { false }
+    v.stack("song $i", fixed(w, SONG_H)) { mut v =>
+        if s.perform.typed is .Some((ix, text)) && ix == i {
+            let look = v.style(ui.Style { bg: .Some(rgb(WELL)), border_w: 1.0, border: .Some(rgb(CRIMSON)), radius: 5.0, pad: ui.Insets.xy(10.0, 12.0), ..ink(14.0, ui.FACE_SEMIBOLD, TEXT, .Left) })
+            v.field("name", "Song", text, ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: SONG_H }, style: look }) { move text => Msg.Perform(.TypeName { text }) }
+            return
+        }
+        fill(mut v, 0.0, 0.0, w, SONG_H, rgb(if here { PRESSED } else { CONTROL }), 5.0)
+        if here {
+            let (from, to) = (s.bar_start(x.from), s.bar_start(x.to))
+            let part = std.f64.clamp((s.playhead.to_f64() - from.to_f64()) / std.f64.max((to - from).to_f64(), 1.0), 0.0, 1.0).to_f32()
+            fill(mut v, 0.0, SONG_H - 3.0, w * part, 3.0, rgb(if s.engine.playing != 0 { GREEN } else { LIT }), 1.5)
+        }
+        if goes { fill(mut v, 0.0, 0.0, 4.0, SONG_H, rgb(WAITS), 2.0) }
+        write_figure(mut v, "${i + 1}", 6.0, 14.0, 22.0, 13.0, rgb(if here { TEXT } else { FAINT }), .Center)
+        write_at(mut v, x.name, 34.0, 6.0, w - 90.0, 14.0, rgb(if here { 0xffffff } else { TEXT }))
+        let sign = s.session.signature_at(x.from)
+        write_at(mut v, "${std.f32.round(s.session.tempo_at(s.session.bar_tick(x.from))).to_u64()} BPM, ${sign.format()}${if goes { ", next" } else { "" }}", 34.0, 26.0, w - 90.0, 10.5, rgb(if goes { WAITS } else { MUTED }))
+        write_figure(mut v, minutes_text(s.seconds_of(x.from, x.to)), w - 54.0, 15.0, 46.0, 11.0, rgb(MUTED), .Right)
+        clear_button(mut v, "go", x.name, .Perform(.GoSong { ix: i }))
+        tip(mut v, "Go to ${x.name}. While it plays, a second click goes there at once")
+    }
+}
+
+priv fn draw_song_tools(s: State, songs: Vec<SetSong>, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let x = songs[i]
+    let last = i + 1 == songs.len()
+    v.col("tools $i", ui.Box { w: .Fixed { pt: w }, gap: 4.0, style: v.style(ui.Style { pad: ui.Insets { left: 6.0, bottom: 8.0, top: 2.0 } }) }) { mut v =>
+        v.row("order", ui.Box { h: .Fixed { pt: 20.0 }, gap: 3.0 }) { mut v =>
+            if i > 0 { small_chip(mut v, "up", "Up", false, LIT, 36.0, 20.0, .Perform(.MoveSong { ix: i, to: i - 1 })); tip(mut v, "Play ${x.name} earlier in the set") }
+            if !last { small_chip(mut v, "down", "Down", false, LIT, 44.0, 20.0, .Perform(.MoveSong { ix: i, to: i + 1 })); tip(mut v, "Play ${x.name} later in the set") }
+            small_chip(mut v, "rename", "Rename", false, LIT, 56.0, 20.0, .Perform(.BeginName { ix: i }))
+            tip(mut v, "Give ${x.name} another name")
+            small_chip(mut v, "remove", "Remove", false, LIT, 56.0, 20.0, .Perform(.DropSong { ix: i }))
+            tip(mut v, "Take ${x.name} out of the set, with all that is in its bars. Undo brings it back")
+        }
+        v.row("then", ui.Box { h: .Fixed { pt: 20.0 }, gap: 3.0 }) { mut v =>
+            small_chip(mut v, "on", "Go On", x.end == .Go, LIT, 48.0, 20.0, .Perform(.SetEnd { ix: i, end: .Go, gap: if x.end == .Go { x.gap } else { 0 }, click: x.click }))
+            tip(mut v, "The next song follows by itself")
+            small_chip(mut v, "hold", "Loop Click", x.end == .Hold, AMBER, 68.0, 20.0, .Perform(.SetEnd { ix: i, end: .Hold, gap: std.num.max(x.gap, 1), click: true }))
+            tip(mut v, "A click in the tempo of ${x.name} repeats until you let go, and then the next song begins")
+            small_chip(mut v, "stop", "Stop", x.end == .Stop, CRIMSON, 42.0, 20.0, .Perform(.SetEnd { ix: i, end: .Stop, gap: 0, click: x.click }))
+            tip(mut v, "Playback stops and waits at the beginning of the next song")
+        }
+        if x.end != .Stop {
+            v.row("gap", ui.Box { h: .Fixed { pt: 20.0 }, gap: 3.0, align: .Center }) { mut v =>
+                let least: u64 = if x.end == .Hold { 1 } else { 0 }
+                step_chip(mut v, "less", "-", if x.gap > least { .Some(.Perform(.SetEnd { ix: i, end: x.end, gap: x.gap - 1, click: x.click })) } else { .None }, "A bar less between the songs")
+                v.text_box("bars", "${count_bars(x.gap)} between", .Fixed { pt: 92.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_MEDIUM, MUTED, .Center)))
+                step_chip(mut v, "more", "+", if x.gap < MAX_GAP { .Some(.Perform(.SetEnd { ix: i, end: x.end, gap: x.gap + 1, click: x.click })) } else { .None }, "A bar more between the songs")
+                if x.gap > 0 { small_chip(mut v, "click", "Click", x.click, AMBER, 44.0, 20.0, .Perform(.SetEnd { ix: i, end: x.end, gap: x.gap, click: !x.click })); tip(mut v, "Click on every beat between the songs, on the track Set Click") }
+            }
+        }
+        v.row("length", ui.Box { h: .Fixed { pt: 20.0 }, gap: 3.0, align: .Center }) { mut v =>
+            v.text_box("begins", "Start", .Fixed { pt: 30.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_MEDIUM, MUTED, .Left)))
+            step_chip(mut v, "begin less", "-", if x.music_to() - x.from > 1 { .Some(.Perform(.ResizeSong { ix: i, begin: true, longer: false })) } else { .None }, "Cut the first bar of ${x.name} off")
+            step_chip(mut v, "begin more", "+", .Some(.Perform(.ResizeSong { ix: i, begin: true, longer: true })), "Put an empty bar before ${x.name}")
+            v.text_box("ends", "End", .Fixed { pt: 30.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_MEDIUM, MUTED, .Right)))
+            step_chip(mut v, "end less", "-", if x.music_to() - x.from > 1 { .Some(.Perform(.ResizeSong { ix: i, begin: false, longer: false })) } else { .None }, "Cut the last bar of ${x.name} off")
+            step_chip(mut v, "end more", "+", .Some(.Perform(.ResizeSong { ix: i, begin: false, longer: true })), "Put an empty bar behind ${x.name}")
+            if s.song_here() == .Some(i) { small_chip(mut v, "split", "Split Here", false, LIT, 66.0, 20.0, .Perform(.SplitSong)); tip(mut v, "Make two songs of ${x.name} at the bar line nearest to the playhead") }
+        }
+    }
+}
+
+priv fn step_chip(mut v: ui.View<Msg>, key: str, label: str, does: Option<Msg>, about: str) {
+    let .Some(m) = does else { v.text_box(key, label, .Fixed { pt: 22.0 }, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_SEMIBOLD, EDGE, .Center))); return }
+    small_chip(mut v, key, label, false, LIT, 22.0, 20.0, m.clone())
+    tip(mut v, about)
+}
+
+// The song that plays
+
+/// "in 3 bars", counted as a musician does: the last one is 1.
+priv fn State.bars_left(s: State, to: u64) -> u64 { to - std.num.min(s.bar_playing(), to) }
+
+priv fn draw_now(s: State, songs: Vec<SetSong>, ix: u64, w: f32, mut v: ui.View<Msg>) {
+    let x = songs[ix]
+    let half = w * 0.62
+    v.stack("now", fixed(w, 86.0)) { mut v =>
+        write_at(mut v, x.name, 0.0, 0.0, half, 30.0, rgb(TEXT))
+        let part = s.part_here()
+        let named = if part is .Some(p) { if p.name != "" { p.name.clone() } else { "" } } else { "" }
+        let repeats = s.repeating()
+        if part is .Some(p) {
+            write_at(mut v, named, 0.0, 44.0, half, 26.0, ui.Color.over_srgb(rgb(p.color), rgb(0xffffff), 0.45))
+        }
+        let left = if repeats is .Some(r) { "Repeats, ${count_bars(s.bars_left(r.1))} to go round" } else if part is .Some(p) { "${count_bars(s.bars_left(p.to))} left" } else { "" }
+        write_figure(mut v, left, half, 48.0, w - half, 20.0, rgb(if repeats.is_some() { AMBER } else { TEXT }), .Right)
+        // What comes, with what was asked for before anything else.
+        let next = if s.perform.next is .Some(j) {
+            "Goes to ${s.place_named(j.to)} in ${count_bars(s.bars_left(j.at))}"
+        } else if s.part_beside(true) is .Some(bar) && s.perform.next.is_none() { "Next: ${s.place_named(bar)}" } else { "End of the set" }
+        write_at(mut v, next, half, 10.0, w - half, 15.0, rgb(if s.perform.next.is_some() { WAITS } else { MUTED }), .Right)
+    }
+}
+
+/// What a bar is the beginning of: a song, or a section of one.
+priv fn State.place_named(s: State, bar: u64) -> str {
+    for x in s.set_songs() {
+        if x.from == bar { return x.name.clone() }
+        for p in s.parts_of_song(x) { if p.from == bar && p.name != "" { return p.name.clone() } }
+    }
+    "bar ${bar + 1}"
+}
+
+/// How wide each part is drawn: by its length, but wide enough to be hit.
+pub fn part_widths(lengths: Vec<f64>, w: f32) -> Vec<f32> {
+    let all: f64 = 0.0
+    for x in lengths { all += x }
+    let least = std.f32.min(LEAST_PART_W, w / std.num.max(lengths.len(), 1).to_f32())
+    let out = [std.f32.max((x / std.f64.max(all, 1.0)).to_f32() * w, least) for x in lengths]
+    let sum: f32 = 0.0
+    let free: f32 = 0.0
+    for x in out { sum += x; free += x - least }
+    // What the short ones took comes from the others.
+    if sum > w && free > 0.0 { for x in mut out { x -= (x - least) / free * (sum - w) } }
+    out
+}
+
+priv fn draw_parts(s: State, x: SetSong, w: f32, mut v: ui.View<Msg>) {
+    let parts = s.parts_of_song(x)
+    let widths = part_widths([(s.bar_start(p.to) - s.bar_start(p.from)).to_f64() for p in parts], w)
+    v.row("parts", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: s.parts_h() } }) { mut v =>
+        for i in 0..parts.len() { draw_part(s, parts[i], widths[i], mut v) }
+    }
+}
+
+priv fn draw_part(s: State, p: Part, w: f32, mut v: ui.View<Msg>) {
+    let (from, to) = (s.bar_start(p.from), s.bar_start(p.to))
+    let here = s.playhead >= from && s.playhead < to
+    let holds = p.gap && s.session.songs.any(|x| x.end == .Hold && x.music_to() == p.from)
+    let loops = holds || s.loops_part(p.from, p.to)
+    let goes = if s.perform.next is .Some(j) { j.to == p.from } else { false }
+    let wide = std.f32.max(w - 2.0, 1.0)
+    v.stack("part ${p.from}", fixed(w, s.parts_h())) { mut v =>
+        let h = s.parts_h() - LOOP_ROW_H - 4.0
+        let color = rgb(p.color)
+        fill(mut v, 0.0, 0.0, wide, h, if here { color } else { ui.Color.over_srgb(rgb(BG), color, 0.55) }, 5.0)
+        if goes { fill(mut v, 0.0, 0.0, wide, 5.0, rgb(WAITS), 2.0) }
+        if wide > 26.0 {
+            write_at(mut v, p.name, 8.0, 12.0, wide - 12.0, 16.0, rgb(if here { 0xffffff } else { TEXT }))
+            if wide > 54.0 { write_figure(mut v, "${p.to - p.from}", 8.0, h - 24.0, wide - 12.0, 12.0, rgb(0xffffff).with_alpha(0.7)) }
+        }
+        // A line for every bar, while there is room for them.
+        let each = wide / (p.to - p.from).to_f32()
+        if each >= 7.0 { for b in 1..p.to - p.from { fill(mut v, ((s.bar_start(p.from + b) - from).to_f64() / (to - from).to_f64()).to_f32() * wide, h - 8.0, 1.0, 8.0, rgb(0xffffff).with_alpha(0.25)) } }
+        if here { fill(mut v, std.f32.min(((s.playhead - from).to_f64() / (to - from).to_f64()).to_f32() * wide, wide - 3.0), 0.0, 3.0, h, rgb(0xffffff), 1.5) }
+        v.col("body", fixed(wide, h)) { mut v =>
+            clear_button(mut v, "go", "Go to ${if p.name == "" { "bar ${p.from + 1}" } else { p.name.clone() }}", .Perform(.GoBar { bar: p.from }))
+            tip(mut v, "While it plays, a second click goes there at once")
+        }
+        v.col("loop_place", ui.Box { style: v.style(ui.Style { pad: ui.Insets { top: h + 4.0 } }) }) { mut v =>
+            v.stack("loop", fixed(wide, LOOP_ROW_H)) { mut v =>
+                let freed = s.perform.released == .Some((p.from, p.to))
+                fill(mut v, 0.0, 0.0, wide, LOOP_ROW_H, rgb(if loops && !freed { AMBER } else { CONTROL }), 5.0)
+                if wide > 42.0 { write_at(mut v, if freed { "Let go" } else if loops { "Loops" } else { "Loop" }, 0.0, 7.0, wide, 11.0, rgb(if loops && !freed { LINE } else { MUTED }), .Center) }
+                if holds { clear_button(mut v, "hit", "Let go of the click", .Do { act: .Release }); tip(mut v, "It repeats until you let go") }
+                else { clear_button(mut v, "hit", "Loop ${p.name}", .Perform(.LoopPart { from: p.from, to: p.to })); tip(mut v, "Repeat this whenever playback comes here, until you let go. Any number of sections can have a loop") }
+            }
+        }
+    }
+}
+
+// What a hand or a foot does while it plays
+
+/// A large button for a command. `on` lights it up in `lit`.
+@derive(Copy)
+priv struct Pedal { act: Act, on: bool = false, lit: u32 = LIT, w: f32 }
+
+priv const PEDAL_H: f32 = 44.0
+
+priv fn stage_button(s: State, mut v: ui.View<Msg>, b: Pedal, label: str, about: str) { maps(s, mut v, .Command { act: b.act }, b.w, PEDAL_H) { mut v => stage_face(s, mut v, b, label, about) } }
+
+priv fn stage_face(s: State, mut v: ui.View<Msg>, b: Pedal, label: str, about: str) {
+    v.stack(COMMANDS[place_of(b.act)].id, fixed(b.w, PEDAL_H)) { mut v =>
+        fill(mut v, 0.0, 0.0, b.w, PEDAL_H, rgb(if b.on { b.lit } else { CONTROL }), 6.0)
+        write_at(mut v, label, 0.0, 12.0, b.w, 14.0, rgb(if b.on { LINE } else if s.can(b.act) { TEXT } else { FAINT }), .Center)
+        clear_button(mut v, "hit", label, .Do { act: b.act })
+        tip(mut v, s.with_key(about, b.act))
+    }
+}
+
+priv fn draw_moves(s: State, mut v: ui.View<Msg>) {
+    let plays = s.engine.playing != 0
+    let repeats = s.repeating().is_some()
+    v.row("moves", ui.Box { h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center }) { mut v =>
+        stage_button(s, mut v, Pedal { act: .LastSong, on: false, lit: LIT, w: 78.0 }, "< Song", "The song before, or back to the beginning of this one")
+        stage_button(s, mut v, Pedal { act: .Play, on: plays, lit: GREEN, w: 96.0 }, if plays { "Stop" } else { "Play" }, "Play or stop")
+        stage_button(s, mut v, Pedal { act: .NextSong, on: false, lit: LIT, w: 78.0 }, "Song >", "The next song")
+        stage_button(s, mut v, Pedal { act: .LoopPart, on: s.ticked(.LoopPart), lit: AMBER, w: 124.0 }, "Loop Section", "Repeat the section that plays, or no longer")
+        stage_button(s, mut v, Pedal { act: .Release, on: repeats, lit: AMBER, w: 96.0 }, "Let Go", "Let go of what repeats: playback goes on at its end")
+        v.col("when", ui.Box { w: .Fixed { pt: 232.0 }, gap: 4.0 }) { mut v =>
+            v.text_box("label", if s.perform.next.is_some() { "A jump waits. Escape takes it back" } else { "Jumps happen" }, .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.5, ui.FACE_MEDIUM, if s.perform.next.is_some() { WAITS } else { MUTED }, .Left)))
+            v.row("choices", ui.Box { h: .Fixed { pt: 24.0 }, gap: 3.0 }) { mut v =>
+                for (when, name, about) in [(When.Now, "Now", "At once"), (When.Bar, "Bar", "At the end of the bar"), (When.Part, "Section", "At the end of the section"), (When.Song, "Song", "At the end of the song")] {
+                    small_chip(mut v, name, name, s.perform.when == when, LIT, 54.0, 24.0, .Perform(.JumpAt { when }))
+                    tip(mut v, about)
+                }
+            }
+        }
+    }
+}
+
+/// All songs in one line, to see how far the set is.
+priv fn draw_overview(s: State, songs: Vec<SetSong>, w: f32, mut v: ui.View<Msg>) {
+    let widths = part_widths([(s.bar_start(x.to) - s.bar_start(x.from)).to_f64() for x in songs], w)
+    v.row("overview", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: OVERVIEW_H } }) { mut v =>
+        for i in 0..songs.len() {
+            let (from, to) = (s.bar_start(songs[i].from), s.bar_start(songs[i].to))
+            let here = s.song_here() == .Some(i)
+            let wide = std.f32.max(widths[i] - 2.0, 1.0)
+            v.stack("song $i", fixed(widths[i], OVERVIEW_H)) { mut v =>
+                fill(mut v, 0.0, 0.0, wide, OVERVIEW_H, rgb(if here { PRESSED } else { PANEL }), 4.0)
+                if wide > 30.0 { write_at(mut v, songs[i].name, 7.0, 7.0, wide - 10.0, 11.0, rgb(if here { TEXT } else { MUTED })) }
+                if here && s.playhead >= from { fill(mut v, std.f32.min(((s.playhead - from).to_f64() / std.f64.max((to - from).to_f64(), 1.0)).to_f32() * wide, wide - 2.0), 0.0, 2.0, OVERVIEW_H, rgb(CRIMSON)) }
+                clear_button(mut v, "go", songs[i].name, .Perform(.GoSong { ix: i }))
+                tip(mut v, "Go to ${songs[i].name}")
+            }
+        }
+    }
+}
+
+/// Whether a track plays anything in a song.
+pub fn State.plays_in(s: State, track: u64, x: SetSong) -> bool {
+    let (from, to) = (s.bar_start(x.from), s.bar_start(x.to))
+    for c in s.session.clips { if c.track == track && !c.mute && c.start < to && c.end() > from { return true } }
+    let (a, b) = (s.session.bar_tick(x.from), s.session.bar_tick(x.to))
+    for c in s.session.midi_clips { if c.track == track && !c.mute && c.start < b && c.end() > a { return true } }
+    false
+}
+
+/// Every track as a small tile. Those that rest in this song are faint.
+priv fn draw_small_tracks(s: State, w: f32, mut v: ui.View<Msg>) {
+    let songs = s.set_songs()
+    let ix = s.song_here() ?? 0
+    let across = std.num.max((w / (SMALL_W + 6.0)).to_u64(), 1)
+    let count = s.session.tracks.len()
+    v.scroll("tracks", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        for row in 0..(count + across - 1) / across {
+            v.row_ix(row, ui.Box { h: .Fixed { pt: SMALL_H }, gap: 6.0 }) { mut v =>
+                for k in row * across..std.num.min((row + 1) * across, count) { draw_small_track(s, k, ix < songs.len() && s.plays_in(k, songs[ix]), mut v) }
+            }
+        }
+    }
+}
+
+priv fn draw_small_track(s: State, k: u64, plays: bool, mut v: ui.View<Msg>) {
+    let t = s.session.tracks[k]
+    let m = s.meters[k].levels
+    v.stack("tile $k", fixed(SMALL_W, SMALL_H)) { mut v =>
+        fill(mut v, 0.0, 0.0, SMALL_W, SMALL_H, rgb(PANEL), 4.0)
+        fill(mut v, 0.0, 0.0, 4.0, SMALL_H, rgb(s.color_of(k)), 2.0)
+        let level = std.f32.clamp(std.f32.max(scale_of(m.peak_l), scale_of(m.peak_r)), 0.0, 1.0)
+        fill(mut v, 10.0, SMALL_H - 6.0, 140.0, 3.0, rgb(WELL), 1.5)
+        fill(mut v, 10.0, SMALL_H - 6.0, 140.0 * level, 3.0, rgb(if level > 0.9375 { CRIMSON } else if t.mute { FAINT } else { GREEN }), 1.5)
+        write_at(mut v, t.name, 10.0, 5.0, 140.0, 12.0, rgb(if t.mute || !plays { FAINT } else { TEXT }))
+        v.col("buttons", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: SMALL_W - 58.0, top: 4.0 } }) }) { mut v =>
+            v.row("pair", ui.Box { h: .Fixed { pt: 22.0 }, gap: 4.0 }) { mut v =>
+                maps(s, mut v, .Mute { bus: k }, 25.0, 22.0) { mut v => small_chip(mut v, "mute", "M", t.mute, BLUE, 25.0, 22.0, .Mixer(.Mute { bus: k })); tip(mut v, TIP_MUTE) }
+                maps(s, mut v, .Solo { bus: k }, 25.0, 22.0) { mut v => small_chip(mut v, "solo", "S", t.solo, AMBER, 25.0, 22.0, .Mixer(.Solo { bus: k })); tip(mut v, TIP_SOLO) }
+            }
+        }
+    }
+}

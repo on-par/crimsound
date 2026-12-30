@@ -303,6 +303,31 @@ bool bounce_running(void);
 void bounce_silence(bool offline); // puts all that sounds back to silence, while nothing renders. Plugins are told what they render for next
 
 // midi.c
+// Some of the tracks, a bit each.
+typedef struct { uint64_t w[(DAW_MAX_TRACKS + 63) / 64]; } TrackSet;
+#define TRACK_WORDS (sizeof(TrackSet) / sizeof(uint64_t))
+static inline bool track_in(const TrackSet *s, uint32_t t) { return s->w[t / 64] >> (t % 64) & 1; }
+static inline void track_add(TrackSet *s, uint32_t t) { s->w[t / 64] |= 1ull << (t % 64); }
+static inline void track_drop(TrackSet *s, uint32_t t) { s->w[t / 64] &= ~(1ull << (t % 64)); }
+// The first from `t` on, or DAW_MAX_TRACKS.
+static inline uint32_t track_next(const TrackSet *s, uint32_t t) {
+    for (uint32_t i = t / 64; i < TRACK_WORDS; i++) {
+        uint64_t left = s->w[i] & (i == t / 64 ? ~0ull << (t % 64) : ~0ull);
+        if (left) return i * 64 + (uint32_t)__builtin_ctzll(left);
+    }
+    return DAW_MAX_TRACKS;
+}
+static inline bool track_any(const TrackSet *s) { return track_next(s, 0) < DAW_MAX_TRACKS; }
+static inline bool track_meets(const TrackSet *a, const TrackSet *b) {
+    uint64_t both = 0;
+    for (uint32_t i = 0; i < TRACK_WORDS; i++) both |= a->w[i] & b->w[i];
+    return both != 0;
+}
+static inline bool track_within(const TrackSet *a, const TrackSet *b) {
+    uint64_t beyond = 0;
+    for (uint32_t i = 0; i < TRACK_WORDS; i++) beyond |= a->w[i] & ~b->w[i];
+    return beyond == 0;
+}
 int32_t midi_init(const DawSizes *sizes);
 void midi_poll(void); // frees note lists the renderer has let go of, and logs faults
 void midi_free(void); // once nothing renders any more
@@ -340,7 +365,7 @@ void midi_device_gone(uint32_t source);
 // go of what it has been hearing.
 void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool release);
 // Main thread: the tracks that get what this one plays, also by way of others, a bit each.
-uint64_t midi_heard_by(uint32_t track);
+TrackSet midi_heard_by(uint32_t track);
 
 // engine.c
 #define CHUNK 512

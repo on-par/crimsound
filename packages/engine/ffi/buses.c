@@ -554,6 +554,31 @@ static void hold_mix(Mix *m, uint32_t stage, uint32_t half, uint32_t frames) {
     for (uint32_t a = 0; a < DAW_MAX_AUX; a++) line_run(&feed_lines[stage][half][a], frames, m->aux_l[a], m->aux_r[a], m->n);
 }
 
+// How many tracks there are. Those behind them are not worked out, once what they left ringing has had time to end.
+#define RINGING frames_at(480000)
+static _Atomic uint32_t track_count;
+static uint32_t worked, stood; // audio thread only: how many are worked out, and how long it has stood still
+
+// A track gets its rack's state when there is one for the first time, and keeps it, or 256 would take half a gigabyte.
+void daw_audio_set_tracks(uint32_t count) {
+    if (count > DAW_MAX_TRACKS) count = DAW_MAX_TRACKS;
+    if (count == atomic_load(&track_count) || !strip_bytes) return;
+    for (uint32_t t = 0; t < count; t++) {
+        if (buses[t].state || (buses[t].state = alloc_touched(strip_bytes))) continue;
+        daw_log("error", "buses.tracks", DAW_ERR_NO_MEMORY, "no room for more tracks: those from here on are silent");
+        count = t;
+    }
+    atomic_store(&track_count, count);
+}
+
+// Audio thread: how many are worked out in this chunk.
+static void count_tracks(const Clock *c, uint32_t n) {
+    const uint32_t count = atomic_load_explicit(&track_count, memory_order_acquire); // with their state
+    if (count >= worked || c->rolling) stood = 0;
+    if (count > worked) worked = count;
+    if (count < worked && !c->rolling && !c->offline && (stood += n) >= RINGING) worked = count;
+}
+
 void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, float *mix_r, uint32_t n) {
     static Mix m; // only one thread renders at a time
     memset(m.aux_l, 0, sizeof m.aux_l);
@@ -563,8 +588,10 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     while (outs.used) outs.on[outs.channels[--outs.used]] = false;
     memset(mix_l, 0, n * sizeof *mix_l);
     memset(mix_r, 0, n * sizeof *mix_r);
+    count_tracks(c, n);
     if (atomic_exchange_explicit(&hush, false, memory_order_relaxed))
-        for (int i = 0; i < DAW_BUSES; i++) memset(buses[i].state, 0, strip_bytes);
+        for (uint32_t i = 0; i < DAW_BUSES; i++)
+            if (i >= DAW_MAX_TRACKS || i < worked) memset(buses[i].state, 0, strip_bytes);
     plugins_begin_chunk();
     const Plan *plan = plan_now();
     m.pool = pool_now(c->offline);
@@ -578,6 +605,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     const uint32_t *in_turn = midi_order();
     for (uint32_t k = 0; k < DAW_MAX_TRACKS; k++) {
         const uint32_t t = in_turn[k];
+        if (t >= worked) continue;
         const PluginTime now = time_behind(c, 0, autos_of(t));
         const bool mute = GET(buses[t].mute);
         midi_collect(t, &now, mute && !(plan->taps[t] & TAP_PRE) && !(taps && taps->early_l[t]), mute, n);
@@ -593,8 +621,11 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
                 line_run(&hold_lines[i][g], s->at_tracks - plan->stages[i - 1].at_tracks, m.group_l[g], m.group_r[g], n);
             }
         }
-        work_strips(&m, next, s->tracks, work_track);
-        for (uint32_t k = 0; k < s->tracks; k++) mix_track(&m, *next++);
+        uint32_t there[DAW_MAX_TRACKS], count = 0;
+        for (uint32_t k = 0; k < s->tracks; k++, next++)
+            if (*next < worked) there[count++] = *next;
+        work_strips(&m, there, count, work_track);
+        for (uint32_t k = 0; k < count; k++) mix_track(&m, there[k]);
         hold_mix(&m, i, 1, s->gather);
         work_strips(&m, next, s->groups, work_group);
         for (uint32_t k = 0; k < s->groups; k++) mix_group(&m, *next++);
@@ -646,6 +677,7 @@ int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes) {
     nobodys = alloc_touched(state_bytes); // without it that happens a little later, no more
     for (int i = 0; i < DAW_BUSES; i++) {
         atomic_store(&buses[i].gain, 1.0f);
+        if (i < DAW_MAX_TRACKS) continue; // see daw_audio_set_tracks
         buses[i].state = alloc_touched(state_bytes);
         if (!buses[i].state) {
             daw_log("error", "buses.init", DAW_ERR_NO_MEMORY, "no room for rack state");
@@ -659,6 +691,8 @@ int32_t buses_init(uint64_t state_bytes, uint64_t params_bytes) {
 void buses_free(void) {
     free(nobodys);
     nobodys = NULL;
+    atomic_store(&track_count, 0);
+    worked = 0;
     for (int i = 0; i < DAW_BUSES; i++) {
         free(buses[i].state);
         buses[i].state = NULL;
@@ -679,7 +713,7 @@ void buses_respace(void) {
 void buses_reset(void) {
     for (int i = 0; i < DAW_BUSES; i++) {
         Bus *b = &buses[i];
-        memset(b->state, 0, strip_bytes);
+        if (b->state) memset(b->state, 0, strip_bytes);
         b->cur_open = b->cur_l = b->cur_r = b->cur_direct = 0;
         memset(b->cur_group, 0, sizeof b->cur_group);
         b->cur_key_l = b->cur_key_r = b->cur_send = b->cur_out = 0;

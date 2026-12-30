@@ -83,11 +83,10 @@ typedef struct OwnSound {
 typedef struct Routes {
     struct Routes *next_retired;
     uint64_t retired_at;
-    uint64_t hears[DAW_MAX_TRACKS]; // a bit per track
+    TrackSet hears[DAW_MAX_TRACKS];
     uint32_t into[DAW_MAX_TRACKS];  // the track whose instrument it plays instead of its own, or DAW_LIVE
     uint32_t order[DAW_MAX_TRACKS]; // every track after those it hears
 } Routes;
-_Static_assert(DAW_MAX_TRACKS == 64, "a bit per track");
 
 typedef struct {
     _Atomic uint32_t instrument;
@@ -113,7 +112,7 @@ typedef struct {
     uint32_t fold; // masks channels: the synth has one, and would mix up equal pitches on two
     uint16_t used; // channels it has been sent anything on
     bool passes;       // in this chunk, what it plays to those that hear it
-    uint64_t hearing;  // the tracks it heard in its latest chunk
+    TrackSet hearing;  // the tracks it heard in its latest chunk
     // The clips' side.
     bool playing;
     uint64_t next, serial;             // where the next chunk should begin, and the list it had
@@ -141,13 +140,14 @@ typedef struct {
 enum { FROM_TYPING = DAW_MIDI_DEVICES, FROM_UI, SOURCES };
 // What it hears of track n is one more player, but not live: it comes with the chunk it is played in.
 #define FROM_TRACK DAW_FROM_TRACK
-_Static_assert(FROM_TRACK == SOURCES && FROM_TRACK + DAW_MAX_TRACKS <= 256, "after the live ones, and a byte");
+_Static_assert(FROM_TRACK == SOURCES && FROM_TRACK + DAW_MAX_TRACKS <= 65536, "after the live ones, and two bytes");
 #define SOURCE_GONE 0xff // a status: everything the source holds is let go
 
 typedef struct {
     uint64_t host_time;
     uint32_t track; // DAW_LIVE for whichever track live input goes to
-    uint8_t source, status, a, b;
+    uint16_t source;
+    uint8_t status, a, b;
 } LiveEvent;
 
 // One writer, one reader.
@@ -193,7 +193,7 @@ static uint32_t early_count;
 
 // Audio thread only. The clock counts every frame rendered, rolling or not. Live events wait in the
 // order they are due.
-static struct { uint64_t at; uint32_t track; uint8_t source, status, a, b; } waiting[RING];
+static struct { uint64_t at; uint32_t track; uint16_t source; uint8_t status, a, b; } waiting[RING];
 static uint32_t waiting_count, seen_live = DAW_LIVE;
 static struct { uint64_t at; uint32_t rank; } latest[SOURCES];
 static uint64_t block_time_out; // when the block's first frame leaves the engine
@@ -206,7 +206,7 @@ static int64_t lead; // how far ahead of us the device's time stamps are, in ns
 static bool lead_known, was_taking;
 
 // Audio thread only: what live players hold, keys and momentary controllers off their rest.
-static struct { uint32_t track; uint16_t value; uint8_t source, channel, key; bool control; } held[MAX_OPEN];
+static struct { uint32_t track; uint16_t value, source; uint8_t channel, key; bool control; } held[MAX_OPEN];
 static uint32_t held_count;
 
 #define GET(x) atomic_load_explicit(&(x), memory_order_relaxed)
@@ -248,11 +248,11 @@ static bool ring_push(Ring *ring, LiveEvent e) {
 }
 
 void midi_device_event(uint32_t source, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b) {
-    ring_push(&from_devices, (LiveEvent){host_time, DAW_LIVE, (uint8_t)source, status, a, b});
+    ring_push(&from_devices, (LiveEvent){host_time, DAW_LIVE, (uint16_t)source, status, a, b});
 }
 
 void midi_device_gone(uint32_t source) {
-    ring_push(&from_ui, (LiveEvent){AudioGetCurrentHostTime(), DAW_LIVE, (uint8_t)source, SOURCE_GONE, 0, 0});
+    ring_push(&from_ui, (LiveEvent){AudioGetCurrentHostTime(), DAW_LIVE, (uint16_t)source, SOURCE_GONE, 0, 0});
 }
 
 void midi_accept(uint32_t track, uint64_t sources, uint32_t channel, bool release) {
@@ -281,13 +281,13 @@ static int64_t ns_between(uint64_t from, uint64_t to) {
 }
 
 // `frame` counts on from the take's first through every pass of the loop.
-static void take_push(uint64_t frame, uint8_t status, uint8_t a, uint8_t b, uint8_t source) {
+static void take_push(uint64_t frame, uint8_t status, uint8_t a, uint8_t b, uint16_t source) {
     uint32_t head = GET(take_head);
     if (head - atomic_load_explicit(&take_tail, memory_order_acquire) == TAKE_RING) {
         atomic_fetch_add(&lost_take, 1);
         return;
     }
-    take_events[head % TAKE_RING] = (DawTakeEvent){frame, status, a, b, source};
+    take_events[head % TAKE_RING] = (DawTakeEvent){frame, status, a, b, 0, source};
     atomic_store_explicit(&take_head, head + 1, memory_order_release);
 }
 
@@ -498,7 +498,7 @@ static void forget(MidiTrack *t, uint32_t track) {
     memset(t->set, 0xff, sizeof t->set);
     if (t->fx) memset(t->fx, 0, fx_bytes);
     t->first_end = NONE;
-    t->hearing = 0;
+    t->hearing = (TrackSet){0};
     t->playing = t->sweep = t->chasing = t->starting = t->hush = false;
 }
 
@@ -755,13 +755,13 @@ static void end_notes(MidiTrack *t, Batch *out, uint32_t offset, uint64_t frame)
 
 // The live players' side
 
-static uint32_t find_held(uint32_t track, uint8_t source, uint32_t c, uint32_t key, bool control) {
+static uint32_t find_held(uint32_t track, uint16_t source, uint32_t c, uint32_t key, bool control) {
     uint32_t i = 0;
     while (i < held_count && !(held[i].track == track && held[i].source == source && held[i].channel == c && held[i].key == key && held[i].control == control)) i++;
     return i;
 }
 
-static uint32_t add_held(uint32_t track, uint8_t source, uint32_t c, uint32_t key, bool control) {
+static uint32_t add_held(uint32_t track, uint16_t source, uint32_t c, uint32_t key, bool control) {
     if (held_count == MAX_OPEN) return MAX_OPEN;
     held[held_count].track = track;
     held[held_count].source = source;
@@ -772,7 +772,7 @@ static uint32_t add_held(uint32_t track, uint8_t source, uint32_t c, uint32_t ke
 }
 
 // Needs room for three.
-static void play_live(MidiTrack *t, uint32_t track, Batch *out, uint32_t offset, uint8_t source, uint8_t status, uint8_t a, uint8_t b) {
+static void play_live(MidiTrack *t, uint32_t track, Batch *out, uint32_t offset, uint16_t source, uint8_t status, uint8_t a, uint8_t b) {
     uint32_t c = status & t->fold, kind = status & 0xf0;
     if (status == SOURCE_GONE || (kind == 0xb0 && a >= CC_MODES)) {
         // 120 and 123 end the player's notes, 121 resets their controllers.
@@ -835,17 +835,16 @@ static void play_live(MidiTrack *t, uint32_t track, Batch *out, uint32_t offset,
 // What a track hears of others in this chunk, all of which have been collected before it. It is there only now: what finds
 // no room cannot wait for the next chunk.
 typedef struct {
-    uint64_t from;               // which tracks still have some, a bit each
+    TrackSet from;               // which tracks still have some
     uint32_t at[DAW_MAX_TRACKS]; // the first of each not played yet
 } Passed;
 
-static uint8_t passed_by(uint32_t from) { return (uint8_t)(FROM_TRACK + from); }
+static uint16_t passed_by(uint32_t from) { return (uint16_t)(FROM_TRACK + from); }
 
 // The track whose event is the next, or DAW_MAX_TRACKS.
 static uint32_t next_passed(const Passed *p) {
     uint32_t best = DAW_MAX_TRACKS;
-    for (uint64_t left = p->from; left; left &= left - 1) {
-        uint32_t b = (uint32_t)__builtin_ctzll(left);
+    for (uint32_t b = track_next(&p->from, 0); b < DAW_MAX_TRACKS; b = track_next(&p->from, b + 1)) {
         if (best == DAW_MAX_TRACKS || batches[b].events[p->at[b]].offset < batches[best].events[p->at[best]].offset) best = b;
     }
     return best;
@@ -862,7 +861,8 @@ static void release_passed(uint32_t track, uint32_t from) {
 }
 
 static void play_passed(MidiTrack *t, uint32_t track, Batch *out, uint32_t from, const DawMidi *e) {
-    uint8_t source = passed_by(from), kind = e->status & 0xf0;
+    uint16_t source = passed_by(from);
+    uint8_t kind = e->status & 0xf0;
     uint16_t value;
     uint32_t control = control_of(e->status, e->a, e->b, &value);
     // A track puts all to rest when it stops, also what it never moved, which others here may have.
@@ -891,19 +891,21 @@ static void catch_up(MidiTrack *t, uint32_t track, Batch *out, uint32_t from) {
 }
 
 // Finds out which tracks this one hears in this chunk. Keys and pedals of one that it no longer hears are let go.
-static void hear_tracks(MidiTrack *t, uint32_t track, Passed *p, uint64_t *fresh) {
+static void hear_tracks(MidiTrack *t, uint32_t track, Passed *p, TrackSet *fresh) {
     const Routes *r = atomic_load_explicit(&routes, memory_order_acquire);
-    uint64_t hears = 0;
-    p->from = 0;
-    for (uint64_t left = r ? r->hears[track] : 0; left; left &= left - 1) {
-        uint32_t b = (uint32_t)__builtin_ctzll(left);
+    TrackSet hears = {0};
+    p->from = *fresh = hears;
+    if (!r && !track_any(&t->hearing)) return;
+    for (uint32_t b = r ? track_next(&r->hears[track], 0) : DAW_MAX_TRACKS; b < DAW_MAX_TRACKS; b = track_next(&r->hears[track], b + 1)) {
         if (!tracks[b].passes) continue;
-        hears |= 1ull << b;
+        track_add(&hears, b);
         p->at[b] = 0;
-        if (batches[b].count) p->from |= 1ull << b;
+        if (batches[b].count) track_add(&p->from, b);
     }
-    for (uint64_t gone = t->hearing & ~hears; gone; gone &= gone - 1) release_passed(track, (uint32_t)__builtin_ctzll(gone));
-    *fresh = hears & ~t->hearing;
+    for (uint32_t b = track_next(&t->hearing, 0); b < DAW_MAX_TRACKS; b = track_next(&t->hearing, b + 1))
+        if (!track_in(&hears, b)) release_passed(track, b);
+    for (uint32_t b = track_next(&hears, 0); b < DAW_MAX_TRACKS; b = track_next(&hears, b + 1))
+        if (!track_in(&t->hearing, b)) track_add(fresh, b);
     t->hearing = hears;
 }
 
@@ -935,11 +937,11 @@ static bool play(MidiTrack *t, uint32_t track, const Notes *list, Passed *passed
         }
         uint64_t clips = end < control ? end : control, others = note < live ? note : live;
         uint64_t next = clips < others ? clips : others;
-        uint32_t from = passed->from ? next_passed(passed) : DAW_MAX_TRACKS;
+        uint32_t from = track_any(&passed->from) ? next_passed(passed) : DAW_MAX_TRACKS;
         if (from < DAW_MAX_TRACKS && batches[from].events[passed->at[from]].offset < next) {
             if (!room(out, 3)) return false;
             play_passed(t, track, out, from, &batches[from].events[passed->at[from]]);
-            if (++passed->at[from] == batches[from].count) passed->from &= ~(1ull << from);
+            if (++passed->at[from] == batches[from].count) track_drop(&passed->from, from);
             continue;
         }
         if (next >= n) return true;
@@ -1128,7 +1130,7 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, bool shut, 
     }
 
     Passed passed;
-    uint64_t fresh;
+    TrackSet fresh;
     hear_tracks(t, track, &passed, &fresh);
     bool all = sweep(t, out) && flush_rests(t, track, out, 0);
     if (all && t->chasing) {
@@ -1141,10 +1143,10 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, bool shut, 
         }
     }
     if (all && t->starting) t->starting = !(all = start_middle(t, list, out, now->pos));
-    for (; all && fresh; fresh &= fresh - 1) catch_up(t, track, out, (uint32_t)__builtin_ctzll(fresh));
+    for (uint32_t b = all ? track_next(&fresh, 0) : DAW_MAX_TRACKS; b < DAW_MAX_TRACKS; b = track_next(&fresh, b + 1)) catch_up(t, track, out, b);
     if (all) all = play(t, track, list, &passed, out, now->pos, n);
     // The ends of notes may be among what is lost now, so all of them end.
-    for (uint64_t lost = all ? 0 : passed.from; lost; lost &= lost - 1) release_passed(track, (uint32_t)__builtin_ctzll(lost));
+    for (uint32_t b = all ? DAW_MAX_TRACKS : track_next(&passed.from, 0); b < DAW_MAX_TRACKS; b = track_next(&passed.from, b + 1)) release_passed(track, b);
     if (!all) atomic_fetch_add_explicit(&t->deferred, 1, memory_order_relaxed);
     t->note_from = list && t->note_at < list->count && list->notes[t->note_at].start < t->next ? list->notes[t->note_at].start : t->next;
     t->control_from = list && t->control_at < list->control_count && list->controls[t->control_at].frame < t->next ? list->controls[t->control_at].frame : t->next;
@@ -1322,17 +1324,19 @@ int32_t daw_midi_set_instrument(uint32_t track, uint32_t instrument) {
 
 // Every track after those it hears. The app offers no circle. In one that is here all the same, one track hears less.
 static void put_in_order(Routes *r) {
-    uint64_t done = 0;
+    TrackSet done = {0};
     for (uint32_t at = 0; at < DAW_MAX_TRACKS;) {
         uint32_t was = at;
         for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
-            if (done >> t & 1 || r->hears[t] & ~done) continue;
+            if (track_in(&done, t) || !track_within(&r->hears[t], &done)) continue;
             r->order[at++] = t;
-            done |= 1ull << t;
+            track_add(&done, t);
         }
         if (at > was) continue;
-        uint32_t t = (uint32_t)__builtin_ctzll(~done);
-        r->hears[t] &= done;
+        uint32_t t = 0;
+        while (track_in(&done, t)) t++;
+        for (uint32_t b = track_next(&r->hears[t], 0); b < DAW_MAX_TRACKS; b = track_next(&r->hears[t], b + 1))
+            if (!track_in(&done, b)) track_drop(&r->hears[t], b);
         daw_log("warn", "midi.routes", (int32_t)t, "tracks hear each other in a circle: this one no longer does");
     }
 }
@@ -1347,9 +1351,9 @@ int32_t daw_midi_set_routes(const DawMidiRoute *all, size_t count) {
     bool any = false;
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) {
         DawMidiRoute r = t < count ? all[t] : (DawMidiRoute){DAW_LIVE, DAW_LIVE, 0};
-        if (r.hears < DAW_MAX_TRACKS && r.hears != t) fresh->hears[t] |= 1ull << r.hears, any = true;
+        if (r.hears < DAW_MAX_TRACKS && r.hears != t) track_add(&fresh->hears[t], r.hears), any = true;
         fresh->into[t] = r.into != t ? r.into : DAW_LIVE;
-        if (fresh->into[t] < DAW_MAX_TRACKS) fresh->hears[r.into] |= 1ull << t, any = true;
+        if (fresh->into[t] < DAW_MAX_TRACKS) track_add(&fresh->hears[r.into], t), any = true;
         if (atomic_exchange(&tracks[t].deaf, r.deaf != 0) != (r.deaf != 0) && r.deaf) atomic_store(&tracks[t].drop_live, true);
     }
     put_in_order(fresh);
@@ -1367,12 +1371,14 @@ int32_t daw_midi_set_routes(const DawMidiRoute *all, size_t count) {
     return 0;
 }
 
-uint64_t midi_heard_by(uint32_t track) {
+TrackSet midi_heard_by(uint32_t track) {
     const Routes *r = atomic_load(&routes);
-    uint64_t all = 1ull << track;
+    TrackSet all = {0};
+    track_add(&all, track);
     for (uint32_t i = 0; r && i < DAW_MAX_TRACKS; i++)
-        if (r->hears[r->order[i]] & all) all |= 1ull << r->order[i];
-    return all & ~(1ull << track);
+        if (track_meets(&r->hears[r->order[i]], &all)) track_add(&all, r->order[i]);
+    track_drop(&all, track);
+    return all;
 }
 
 void daw_midi_set_lateness(uint32_t track, uint32_t frames) {

@@ -1,0 +1,265 @@
+/// Playing a set of songs: going from one to another, sections that repeat until somebody lets go of them, and changing the
+/// set. Where its songs are, and what lies between them, is in `packages/session/setlist.blood`. While the performance view
+/// is open the engine gets its loop and its leaps from here, not from the loop on the ruler.
+namespace daw
+
+/// When playback goes where it was sent: at once, or at the end of the bar, of the section or of the song.
+@derive(Copy, Eq)
+pub enum When { Now, Bar, Part, Song }
+
+/// A bar that playback goes to when it comes to the beginning of bar `at`.
+@derive(Copy, Eq)
+pub struct Jump { to: u64, at: u64 }
+
+/// `loops` are the bars that repeat whenever playback comes there, and `released` those that somebody has let go of, for as
+/// long as the playhead is in them. `typed` is the name of a song that is being typed. `waiting` has the Live Sets still to be
+/// added, `asked` how many there were, and `told` what did not come along.
+pub struct Perform {
+    open: bool = false
+    editing: bool = false
+    when: When = .Part
+    next: Option<Jump> = .None
+    loops: Vec<(u64, u64)> = []
+    released: Option<(u64, u64)> = .None
+    typed: Option<(u64, str)> = .None
+    choosing: bool = false
+    waiting: Vec<str> = []
+    asked: u64 = 0
+    shown: bool = false
+    told: Vec<str> = []
+    /// What the engine was told last, so that it is told only what is new.
+    loop_sent: Option<(u32, u64, u64)> = .None
+    leap_sent: Option<(u32, u64, u64)> = .None
+}
+
+/// A section of a song, bars between those without a name, or the way to the next song.
+pub struct Part { from: u64, to: u64, name: str, color: u32, named: bool, gap: bool = false }
+
+/// The songs of the set. A project that has none is one song.
+pub fn State.set_songs(s: State) -> Vec<SetSong> {
+    if !s.session.songs.is_empty() { return s.session.songs.clone() }
+    let to = s.session.bars_filled()
+    if s.session.clips.is_empty() && s.session.midi_clips.is_empty() { [] } else { [SetSong { name: s.project_name(), from: 0, to: std.num.max(to, 1) }] }
+}
+
+pub fn State.bar_playing(s: State) -> u64 { s.session.bar_of(s.ticks_at(s.engine.position)) }
+
+/// The song that the playhead is in, or the last one before it.
+pub fn State.song_here(s: State) -> Option<u64> {
+    let (all, bar) = (s.set_songs(), s.bar_playing())
+    let found: Option<u64> = .None
+    for i in 0..all.len() { if all[i].from <= bar { found = .Some(i) } }
+    if found.is_none() && !all.is_empty() { .Some(0) } else { found }
+}
+
+/// A song from its first bar to its last, cut into its parts.
+pub fn State.parts_of_song(s: State, x: SetSong) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let at = x.from
+    for y in s.session.sections {
+        let (from, to) = (std.num.max(y.from, x.from), std.num.min(y.to, x.music_to()))
+        if to <= from { continue }
+        if from > at { out.push(Part { from: at, to: from, name: "", color: 0x3a404a, named: false }) }
+        out.push(Part { from, to, name: y.name.clone(), color: y.shown_color(), named: true })
+        at = to
+    }
+    if at < x.music_to() { out.push(Part { from: at, to: x.music_to(), name: "", color: 0x3a404a, named: false }) }
+    if x.gap > 0 { out.push(Part { from: x.music_to(), to: x.to, name: if x.click { "Click" } else { "Pause" }, color: 0x5c4a1e, named: true, gap: true }) }
+    out
+}
+
+pub fn State.part_here(s: State) -> Option<Part> {
+    let (all, bar) = (s.set_songs(), s.bar_playing())
+    let ix = s.song_here() ?? return .None
+    for p in s.parts_of_song(all[ix]) { if bar >= p.from && bar < p.to { return .Some(p.clone()) } }
+    .None
+}
+
+/// Where the next song begins or the one before. Going back within a song first leads to its beginning. What already waits
+/// counts as where one is, so that pressing twice goes two songs on.
+pub fn State.song_beside(s: State, ahead: bool) -> Option<u64> {
+    let all = s.set_songs()
+    let bar = if s.perform.next is .Some(j) { j.to } else { s.bar_playing() }
+    let found: Option<u64> = .None
+    // Just after a beginning, back means the one before that.
+    let near = if s.perform.next.is_some() { bar } else { bar.saturating_sub(1) }
+    for x in all { if ahead { if x.from > bar && found.is_none() { found = .Some(x.from) } } else if x.from < near || (x.from == 0 && found.is_none()) { found = .Some(x.from) } }
+    found
+}
+
+/// The same for the parts of all songs.
+pub fn State.part_beside(s: State, ahead: bool) -> Option<u64> {
+    let bar = if s.perform.next is .Some(j) { j.to } else { s.bar_playing() }
+    let near = if s.perform.next.is_some() || s.engine.playing == 0 { bar } else { bar.saturating_sub(1) }
+    let found: Option<u64> = .None
+    for x in s.set_songs() { for p in s.parts_of_song(x) { if ahead { if p.from > bar && found.is_none() { found = .Some(p.from) } } else if p.from < near || (p.from == 0 && found.is_none()) { found = .Some(p.from) } } }
+    found
+}
+
+// What repeats
+
+/// The bars that would repeat: those chosen, and the way to the next song where that waits.
+priv fn State.loops_there(s: State) -> Vec<(u64, u64)> {
+    let all = s.perform.loops.clone()
+    for x in s.session.songs { if x.end == .Hold { all.push((x.music_to(), x.to)) } }
+    all
+}
+
+/// The loop that playback comes to the end of next, whether it is in it yet or not. The shorter one if two end together.
+pub fn State.loop_ahead(s: State) -> Option<(u64, u64)> {
+    let pos = s.engine.position
+    let best: Option<(u64, u64)> = .None
+    for x in s.loops_there() {
+        if s.perform.released == .Some(x) || s.bar_start(x.1) <= pos { continue }
+        if best is .Some(b) { if x.1 > b.1 || (x.1 == b.1 && x.0 <= b.0) { continue } }
+        best = .Some(x)
+    }
+    best
+}
+
+/// The bars that the playhead goes round in now.
+pub fn State.repeating(s: State) -> Option<(u64, u64)> { if s.loop_ahead() is .Some(x) && s.engine.position >= s.bar_start(x.0) { .Some(x) } else { .None } }
+
+pub fn State.loops_part(s: State, from: u64, to: u64) -> bool { s.perform.loops.contains((from, to)) }
+
+pub fn arm_loop(mut s: State, from: u64, to: u64) {
+    if to <= from { return }
+    if s.loops_part(from, to) { s.perform.loops = [x for x in s.perform.loops if x != (from, to)] } else { s.perform.loops.push((from, to)) }
+    if s.perform.released == .Some((from, to)) { s.perform.released = .None }
+}
+
+/// The loop for the engine: whether there is one, and its frames.
+pub fn State.loop_to_play(s: State) -> (u32, u64, u64) {
+    let (on, from, to) = if s.perform.open { let x = s.loop_ahead(); (x.is_some(), (x ?? (0, 0)).0, (x ?? (0, 0)).1) } else { (s.session.loop_on, s.session.loop_from, s.session.loop_to) }
+    (flag(on), s.to_engine(s.bar_start(from)), s.to_engine(s.bar_start(to)))
+}
+
+// Going elsewhere
+
+/// How soon after now a leap can still be planned: what the engine renders ahead of what is heard, and the time until the next look.
+priv fn State.leap_margin(s: State) -> u64 { (s.engine.latency + 2 * s.engine.block).to_u64() + (s.session.hz() * 0.06).to_u64() }
+
+/// The bar at whose beginning a jump that is asked for now happens. Never one behind the end of what repeats, as playback
+/// does not get there.
+pub fn State.leap_bar(s: State) -> u64 {
+    let bar = s.bar_playing()
+    let at = bar + 1
+    if s.perform.when == .Part { if s.part_here() is .Some(p) { at = p.to } }
+    if s.perform.when == .Song { if s.song_here() is .Some(i) { let x = s.set_songs()[i].clone(); if bar < x.to { at = if bar < x.music_to() { x.music_to() } else { x.to } } } }
+    if s.repeating() is .Some(x) { at = std.num.min(at, x.1) }
+    // Too late for this bar line.
+    if s.bar_start(at) < s.engine.position + s.leap_margin() { at += 1 }
+    at
+}
+
+/// Sends playback to a bar. While it stands still, that is where the playhead goes.
+pub fn go_to_bar(mut s: State, bar: u64) needs { Audio } {
+    if s.engine.recording != 0 { return }
+    let waits = if s.perform.next is .Some(j) { j.to == bar } else { false }
+    if s.engine.playing == 0 || s.perform.when == .Now || waits || s.clock.on {
+        s.perform.next = .None
+        s.perform.released = .None
+        seek(mut s, s.bar_start(bar))
+        return
+    }
+    s.perform.next = .Some(Jump { to: bar, at: s.leap_bar() })
+}
+
+/// The leap for the engine: to where playback was sent, or to rest at the end of a song that stops or of the last one.
+priv fn State.leap_to_play(s: State) -> (u32, u64, u64) {
+    let none = (LEAP_NONE, 0u64, 0u64)
+    if !s.perform.open || s.engine.playing == 0 || s.engine.recording != 0 || s.clock.on { return none }
+    if s.perform.next is .Some(j) { return (LEAP_GO, s.bar_start(j.at), s.bar_start(j.to)) }
+    let ix = s.song_here() ?? return none
+    let all = s.set_songs()
+    let x = all[ix]
+    if !(x.end == .Stop || (ix + 1 == all.len() && x.end != .Hold)) { return none }
+    // What repeats at the end does so first.
+    if s.loop_ahead() is .Some(l) { if l.1 <= x.to { return none } }
+    let at = s.bar_start(x.to)
+    if at <= s.engine.position { return none }
+    (LEAP_STOP, at, at)
+}
+
+/// Looks where playback is, and tells the engine where it goes next. With every message.
+pub fn drive_set(mut s: State) needs { Audio } {
+    if !s.perform.open { return }
+    if s.perform.leap_sent is .Some(x) && x.0 != LEAP_NONE && Audio.leap_waits() == 0 {
+        // It has happened.
+        if x.0 == LEAP_GO { s.perform.next = .None; s.perform.released = .None; s.arrange.follows = true }
+        else { Audio.stop(); s.engine.playing = 0; s.message = "The set waits here. Play goes on" }
+        s.perform.leap_sent = .None
+        // Where that leads is seen with the next look.
+        return
+    }
+    if s.engine.playing == 0 { s.perform.next = .None }
+    if s.perform.next is .Some(j) { if s.engine.position > s.bar_start(j.at) + s.leap_margin() { s.perform.next = .Some(Jump { to: j.to, at: s.leap_bar() }) } }
+    if s.perform.released is .Some(x) { if s.engine.position < s.bar_start(x.0) || s.engine.position >= s.bar_start(x.1) { s.perform.released = .None } }
+    let l = s.loop_to_play()
+    if s.perform.loop_sent != .Some(l) && s.engine.recording == 0 { Audio.set_loop(l.0, l.1, l.2); s.perform.loop_sent = .Some(l) }
+    let x = s.leap_to_play()
+    if s.perform.leap_sent != .Some(x) { Audio.set_leap(x.0, x.1, x.2); s.perform.leap_sent = .Some(x) }
+}
+
+/// Opens the performance view, or closes it and lets the arrangement's own loop count again.
+pub fn show_performance(mut s: State, on: bool) needs { Audio } {
+    if on == s.perform.open || (on && !s.settings.multitrack) { return }
+    if s.engine.recording != 0 { s.message = "Stop recording first"; return }
+    s.perform.open = on
+    s.perform.next = .None
+    s.perform.released = .None
+    s.perform.typed = .None
+    s.perform.loop_sent = .None
+    s.perform.leap_sent = .None
+    if on {
+        s.project.start = false
+        s.drag = .Nothing
+        s.typing = false
+        drive_set(mut s)
+    } else {
+        Audio.set_leap(LEAP_NONE, 0, 0)
+        sync_loop(s)
+    }
+}
+
+/// What the performance view leaves of the commands. The keys of the others change what one does not see there.
+pub fn Act.on_stage(act: Act) -> bool { act is .About | .Settings | .New | .Open | .Save | .SaveAs | .Undo | .Redo | .History | .Play | .Stop | .Rewind | .Click | .FollowClock | .Panic | .MidiMap | .Diagnostics || act.of_set() }
+
+/// The commands that are only there with the experiment.
+pub fn Act.of_set(act: Act) -> bool { act is .Perform | .AddSets | .NextSong | .LastSong | .NextPart | .LastPart | .LoopPart | .Release }
+
+// Changing the set
+
+pub enum SetEdit { End { ix: u64, end: SongEnd, gap: u64, click: bool }, Move { ix: u64, to: u64 }, Drop { ix: u64 }, Resize { ix: u64, begin: bool, longer: bool }, Split { bar: u64 } }
+
+priv fn changed_set(mut x: Session, edit: SetEdit) fails { BadEdit } {
+    match edit {
+        .End { ix, end, gap, click } => x.set_song_end(ix, end, gap, click)?
+        .Move { ix, to } => x.move_song(ix, to)?
+        .Drop { ix } => x.drop_song(ix)?
+        .Resize { ix, begin, longer } => x.resize_song(ix, begin, longer)?
+        .Split { bar } => x.split_song(bar)?
+    }
+}
+
+/// Puts what a change made of the set in its place, or says why it cannot be done. The loops that were chosen count bars, so
+/// they go if those have moved.
+pub fn edit_set(mut s: State, name: str, edit: SetEdit) needs { Audio, std.sys.Stdio } {
+    if s.engine.recording != 0 { s.message = "Stop recording before changing the set"; return }
+    let next = s.session.clone()
+    let why = try { changed_set(mut next, edit)?; "" } catch { BadEdit { why } => why.clone() }
+    if why != "" { s.message = why; return }
+    let (was, bar) = (s.session.songs.clone(), s.bar_playing())
+    let (rest, playing) = (s.ticks_at(s.engine.position) - s.session.bar_tick(bar), s.engine.playing != 0)
+    let there = s.session.song_at(bar)
+    put_session(mut s, next, name)
+    if [(x.from, x.to) for x in was] != [(x.from, x.to) for x in s.session.songs] {
+        s.perform.loops.clear()
+        s.perform.next = .None
+        s.perform.released = .None
+        // The playhead stays in its song.
+        if !playing && there is .Some(ix) {
+            for x in s.session.songs { if x.name == was[ix].name && x.to - x.from == was[ix].to - was[ix].from { seek(mut s, s.frames_of(s.session.bar_tick(x.from + bar - was[ix].from) + rest)); break } }
+        }
+    }
+}

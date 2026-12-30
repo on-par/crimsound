@@ -137,13 +137,20 @@ priv fn Session.check_room(s: Session, tracks: Vec<u64>, by: u64) fails { BadEdi
 }
 
 /// Puts a change of tempo on a glide where it is cut, so that the two parts go on as before without each other.
-priv fn Session.cut_tempo(mut s: Session, tick: u64) fails { BadEdit } {
+pub fn Session.cut_tempo(mut s: Session, tick: u64) fails { BadEdit } {
     if tick == 0 || s.tempos_at(tick) || s.steady(tick, tick) { return }
     if !s.set_tempo(tick, s.tempo_at(tick)) { fail bad("There would be too many changes of tempo.") }
 }
 
+/// Changes the tempo from a tick on, with all audio where it lies in the music.
+pub fn Session.set_tempo_under(mut s: Session, tick: u64, bpm: f32) fails { BadEdit } {
+    let laid = s.laid()
+    if !s.set_tempo(tick, bpm) { fail bad("There would be too many changes of tempo.") }
+    s.lay(laid, Vec.filled<bool>(s.clips.len(), false))
+}
+
 /// The tempo that a glide has reached which ends at a tick, or nothing if none does.
-priv fn Session.glides_to(s: Session, tick: u64) -> Option<f32> {
+pub fn Session.glides_to(s: Session, tick: u64) -> Option<f32> {
     for m in s.tempos { if m.at == tick && m.ramp { return .Some(m.bpm) } }
     .None
 }
@@ -157,7 +164,7 @@ priv fn push_tempo(mut marks: Vec<TempoMark>, at: u64, bpm: f32, reached: Option
 }
 
 /// The tempo changes in order, without those that change nothing.
-priv fn Session.settle_tempos(mut s: Session, marks: Vec<TempoMark>) fails { BadEdit } {
+pub fn Session.settle_tempos(mut s: Session, marks: Vec<TempoMark>) fails { BadEdit } {
     let own = marks.clone()
     own.sort_by { a, b => a.at.cmp(b.at) }
     let out: Vec<TempoMark> = []
@@ -175,7 +182,7 @@ priv fn Session.settle_tempos(mut s: Session, marks: Vec<TempoMark>) fails { Bad
 }
 
 /// The signatures from bar `from` to bar `to`, as marks from 0 on, the first of which says what counts at the beginning.
-priv fn Session.signature_run(s: Session, from: u64, to: u64) -> Vec<SignatureMark> {
+pub fn Session.signature_run(s: Session, from: u64, to: u64) -> Vec<SignatureMark> {
     let first = s.signature_at(from)
     let out = [SignatureMark { bar: 0, beats: first.beats, unit: first.unit }]
     for m in s.signatures { if m.bar > from && m.bar < to { out.push(SignatureMark { bar: m.bar - from, ..m }) } }
@@ -183,7 +190,7 @@ priv fn Session.signature_run(s: Session, from: u64, to: u64) -> Vec<SignatureMa
 }
 
 /// Takes these marks, in order, for the signatures, without those that change nothing.
-priv fn Session.settle_signatures(mut s: Session, marks: Vec<SignatureMark>) fails { BadEdit } {
+pub fn Session.settle_signatures(mut s: Session, marks: Vec<SignatureMark>) fails { BadEdit } {
     let out: Vec<SignatureMark> = []
     let now = s.signature
     for m in marks {
@@ -320,10 +327,12 @@ pub fn copy_bars(mut s: Session, from: u64, to: u64, at: u64, insert: bool, leav
         let there = next.places_in(at, at + count, goal, next.bar_tick(at + count))
         if fits { next.empty_between(scope.tracks, goal, goal + len) } else {
             let held = next.song.clone()
+            let songs = next.songs.clone()
             delete_bars(mut next, at, at + count, these)?
             next.room_for(at, count, these, run)?
             // The bars are others now, and still there.
             next.song = held
+            next.songs = songs
             next.put_places(there, at, goal, len, true)?
         }
     }
@@ -367,6 +376,7 @@ pub fn copy_bars(mut s: Session, from: u64, to: u64, at: u64, insert: bool, leav
     }
     next.lay(laid, Vec.filled<bool>(next.clips.len(), false))
     if leave && insert { let shift = if at <= from { count } else { 0 }; delete_bars(mut next, from + shift, to + shift, these)? }
+    if leave && insert && scope.all { next.songs = songs_taken(s.songs, from, to, at) }
     if leave && scope.all { next.outline_taken(s, from, to, if insert && at > from { at - count } else { at }) }
     s = next
 }

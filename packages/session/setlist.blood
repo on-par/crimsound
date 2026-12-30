@@ -1,0 +1,402 @@
+/// A set: several songs behind each other in one project, each in whole bars with its own tempos, time signatures and
+/// sections. The last bars of a song may be the way to the next, empty but for a click. The edits of whole bars in
+/// `bars.blood` take the songs along.
+namespace daw
+
+/// What happens at the end of a song: the next one follows, or the bars between the two repeat until somebody lets go of
+/// them, or playback stops at the beginning of the next.
+@derive(Copy, Eq, std.Json)
+pub enum SongEnd { Go, Hold, Stop }
+
+/// The bars from `from` to before `to`, counted from 0. The last `gap` of them lie between its music and the next song, with
+/// a `click` on their beats or silent.
+@derive(Eq, std.Json)
+pub struct SetSong { name: str, from: u64, to: u64, gap: u64 = 0, end: SongEnd = .Go, click: bool = true }
+
+pub const MAX_SONGS: u64 = 64
+/// The most bars between two songs.
+pub const MAX_GAP: u64 = 16
+/// The track that clicks between songs.
+pub const SET_CLICK: str = "Set Click"
+
+/// Where its music ends.
+pub fn SetSong.music_to(x: SetSong) -> u64 { x.to - x.gap }
+
+/// In order, none over another, with names, and with something to repeat where that is asked for.
+pub fn songs_valid(all: Vec<SetSong>) -> bool {
+    if all.len() > MAX_SONGS { return false }
+    for i in 0..all.len() {
+        let x = all[i]
+        if x.to <= x.from || x.to > MAX_BARS || x.gap >= x.to - x.from || x.gap > MAX_GAP || !name_fits(x.name) || (x.end == .Hold && x.gap == 0) || (i > 0 && x.from < all[i - 1].to) { return false }
+    }
+    true
+}
+
+/// The song that a bar is in, by its place in the set.
+pub fn Session.song_at(s: Session, bar: u64) -> Option<u64> {
+    for i in 0..s.songs.len() { if bar >= s.songs[i].from && bar < s.songs[i].to { return .Some(i) } }
+    .None
+}
+
+/// The first bar behind all clips.
+pub fn Session.bars_filled(s: Session) -> u64 {
+    let end: f64 = 0.0
+    for i in 0..s.clips.len() { end = std.f64.max(end, s.span_of(.Audio { ix: i }).1) }
+    for c in s.midi_clips { end = std.f64.max(end, c.end().to_f64()) }
+    // A frame is much more than this, and no reason for another bar.
+    s.bar_after(std.f64.ceil(std.f64.max(end - 1.0, 0.0)).to_u64())
+}
+
+// What the edits of whole bars do to them
+
+/// A song whose three edges have moved, or nothing if no music is left of it.
+priv fn SetSong.at_edges(x: SetSong, from: u64, music: u64, to: u64) -> Option<SetSong> {
+    if music <= from { return .None }
+    let gap = std.num.min(to - music, MAX_GAP)
+    .Some(SetSong { from, to: music + gap, gap, end: if x.end == .Hold && gap == 0 { SongEnd.Go } else { x.end }, ..x.clone() })
+}
+
+priv fn SetSong.roomed(x: SetSong, at: u64, count: u64) -> Option<SetSong> { x.at_edges(bar_roomed(x.from, at, count), if x.music_to() > at { x.music_to() + count } else { x.music_to() }, if x.to > at { x.to + count } else { x.to }) }
+
+priv fn SetSong.closed(x: SetSong, from: u64, to: u64) -> Option<SetSong> { x.at_edges(bar_closed(x.from, from, to), bar_closed(x.music_to(), from, to), bar_closed(x.to, from, to)) }
+
+pub fn songs_roomed(all: Vec<SetSong>, at: u64, count: u64) -> Vec<SetSong> {
+    let out: Vec<SetSong> = []
+    for x in all { if x.roomed(at, count) is .Some(y) { out.push(y) } }
+    out
+}
+
+pub fn songs_closed(all: Vec<SetSong>, from: u64, to: u64) -> Vec<SetSong> {
+    let out: Vec<SetSong> = []
+    for x in all { if x.closed(from, to) is .Some(y) { out.push(y) } }
+    out
+}
+
+/// After the bars from `from` to `to` went to before bar `at`. A song that lay in them whole went along, unless it is within
+/// another one now.
+pub fn songs_taken(was: Vec<SetSong>, from: u64, to: u64, at: u64) -> Vec<SetSong> {
+    let count = to - from
+    let shift = if at <= from { count } else { 0 }
+    let goal = if at > from { at - count } else { at }
+    let out: Vec<SetSong> = []
+    for x in was {
+        if x.from >= from && x.to <= to { continue }
+        if x.roomed(at, count) is .Some(y) { if y.closed(from + shift, to + shift) is .Some(z) { out.push(z) } }
+    }
+    let stayed = out.len()
+    for x in was {
+        if x.from < from || x.to > to { continue }
+        let y = SetSong { from: goal + x.from - from, to: goal + x.to - from, ..x.clone() }
+        let inside = false
+        for i in 0..stayed { inside = inside || (y.from < out[i].to && y.to > out[i].from) }
+        if !inside { out.push(y) }
+    }
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    out
+}
+
+// The sections of an imported song
+
+/// Whether a name only says that something ends.
+priv fn ends_only(name: str) -> bool { match std.text.lower(name).trim() { "end" | "stop" | "song end" | "end of song" | "fine" => true, _ => false } }
+
+/// Makes sections of a song's markers, as programs do that have no sections: each goes on until the next marker, the last
+/// until bar `end`. The markers go, but for those that say no section. Nothing happens if there are sections already.
+pub fn Session.section_by_markers(mut s: Session, end: u64) {
+    if !s.sections.is_empty() { return }
+    let bars = [s.nearest_bar(m.at.to_f64()) for m in s.markers]
+    let kept: Vec<Marker> = []
+    for i in 0..s.markers.len() {
+        let m = s.markers[i].clone()
+        let to = end
+        for k in i + 1..bars.len() { if bars[k] > bars[i] { to = std.num.min(to, bars[k]); break } }
+        if bars[i] >= to { kept.push(m); continue }
+        if ends_only(m.name) { continue }
+        // Of two in one bar the first says what it is called.
+        if s.section_at(bars[i]).is_some() || !s.set_section(bars[i], to, m.name) { kept.push(m) }
+    }
+    s.markers = kept
+}
+
+/// The bars that a track's clips lie in, if they are named after sections, and as long as those: some programs have no other
+/// way to show them. A voice that says what comes has names like that too, but is short, and early.
+priv fn Session.clip_sections(s: Session, track: u64, end: u64) -> Vec<Section> {
+    let all: Vec<(f64, f64, str)> = []
+    for c in s.clips { if c.track == track { let (a, b) = (s.ticks_exact(c.start), s.ticks_exact(c.end())); all.push((a, b, c.name.clone())) } }
+    for c in s.midi_clips { if c.track == track { all.push((c.start.to_f64(), c.end().to_f64(), c.name.clone())) } }
+    all.sort_by { a, b => a.0.to_u64().cmp(b.0.to_u64()) }
+    let out: Vec<Section> = []
+    let long: u64 = 0
+    for i in 0..all.len() {
+        let (a, b, name) = all[i].clone()
+        let next = if i + 1 < all.len() { all[i + 1].0 } else { b }
+        if guide_phrase(name).is_none() { continue }
+        if b - a >= (next - a) * 0.5 { long += 1 }
+        let (from, to) = (s.nearest_bar(a), std.num.min(s.nearest_bar(next), end))
+        if to > from && (out.is_empty() || out[out.len() - 1].to <= from) { out.push(Section { from, to, name: place_name(name) }) }
+    }
+    // Two at least, and little else on the track.
+    if out.len() < 2 || out.len() * 2 < all.len() || long * 2 < all.len() { return [] }
+    out
+}
+
+/// Makes sections of the clips on a track that has them, if the song has no others.
+pub fn Session.section_by_clips(mut s: Session, end: u64) {
+    if !s.sections.is_empty() { return }
+    for t in 0..s.tracks.len() {
+        let found = s.clip_sections(t, end)
+        if found.is_empty() { continue }
+        for x in found { let _ = s.set_section(x.from, x.to, x.name) }
+        return
+    }
+}
+
+// Building a set
+
+/// What came of a song that was added: its place, and what is not as it was.
+pub struct SongAdded { ix: u64, left: Vec<str> = [] }
+
+/// How loud a strip lets something through, together with what comes behind it.
+priv fn db_through(a: f32, b: f32) -> f32 { if a <= DB_FLOOR || b <= DB_FLOOR { DB_FLOOR } else { std.f32.clamp(a + b, DB_FLOOR, DB_TOP) } }
+
+/// Whether a track is called `name`, or that with a number, as one is whose name was taken.
+priv fn called(own: str, name: str) -> bool {
+    let (a, b) = (plain_name(own), plain_name(name))
+    if a == b { return true }
+    for n in 2..10u64 { if a == "$b $n" { return true } }
+    false
+}
+
+/// The track of the set that plays a track of a new song: one of the same name, side and kind that the song does not use yet.
+priv fn Session.track_like(s: Session, t: Track, used: Vec<u64>) -> Option<u64> {
+    for i in 0..s.tracks.len() {
+        let x = s.tracks[i]
+        if used.contains(i) || x.kind != t.kind || x.uid == s.set_click || x.frozen != "" || !called(x.name, t.name) || (x.pan - t.pan).abs() > 0.02 { continue }
+        // The level of notes is in how hard they are played, so only a fader can make up for another one.
+        if t.is_midi() && (x.synth != t.synth || (x.db - t.db).abs() > 0.1) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Any track of the same kind that the song does not use yet, for when there is no room for another.
+priv fn Session.track_spare(s: Session, t: Track, used: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..s.tracks.len() {
+        let x = s.tracks[i]
+        if used.contains(i) || x.kind != t.kind || x.uid == s.set_click || x.frozen != "" { continue }
+        if best is .Some(b) { if (x.pan - t.pan).abs() >= (s.tracks[b].pan - t.pan).abs() { continue } }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Puts a song behind those there are, with its tempos, time signatures, sections and markers. It has to have the set's sample
+/// rate. Its tracks play on those of the same name, and get new ones otherwise. Songs that share a track keep their levels:
+/// what their faders differ by goes into the clips, and so do mutes. Groups are not taken over, only what they do to the
+/// levels, nor is automation, nor are effects of a track that is there already.
+pub fn Session.add_song(mut s: Session, song: Session, name: str) -> SongAdded fails { BadEdit } {
+    if song.rate != s.rate { fail bad("The song has another sample rate than the set.") }
+    if s.songs.len() >= MAX_SONGS { fail bad("$MAX_SONGS songs is the limit.") }
+    let next = s.clone()
+    let left: Vec<str> = []
+    if next.songs.is_empty() {
+        if next.clips.is_empty() && next.midi_clips.is_empty() { if next.untouched() { next.tracks.clear() } }
+        else { next.songs.push(SetSong { name: "Song 1", from: 0, to: std.num.max(next.bars_filled(), 1) }) }
+    }
+    let at = if next.songs.is_empty() { 0 } else { next.songs[next.songs.len() - 1].to }
+    let from = song.clone()
+    let bars = std.num.max(from.bars_filled(), 1)
+    if at + bars > MAX_BARS / 2 { fail bad("That is beyond the end of what a project can hold.") }
+    from.section_by_markers(bars)
+    from.section_by_clips(bars)
+    let (start, len) = (next.bar_tick(at), from.bar_tick(bars))
+    // The tempo, which goes on after neither of the two.
+    from.cut_tempo(len)?
+    if start > 0 { next.cut_tempo(start)? }
+    let marks = [m for m in next.tempos if m.at < start]
+    if start == 0 { marks.push(TempoMark { at: 0, bpm: from.bpm }) } else { push_tempo(mut marks, start, from.bpm, next.glides_to(start)) }
+    for m in from.tempos { if m.at < len || (m.at == len && m.ramp) { marks.push(TempoMark { at: m.at + start, ..m }) } }
+    next.settle_tempos(marks)?
+    let run = [m for m in next.signatures if m.bar < at]
+    for m in from.signature_run(0, bars) { run.push(SignatureMark { bar: m.bar + at, ..m }) }
+    next.settle_signatures(run)?
+    // Its names.
+    next.sections = [x.clone() for x in next.sections if x.to <= at]
+    for x in from.sections { if x.from < bars { next.sections.push(Section { from: x.from + at, to: std.num.min(x.to, bars) + at, ..x.clone() }) } }
+    next.markers = [m.clone() for m in next.markers if m.at < start]
+    for m in from.markers { if m.at < len { next.markers.push(Marker { at: m.at + start, name: m.name.clone() }) } }
+    if !sections_valid(next.sections) || !markers_valid(next.markers) { fail bad("There would be too many sections or markers.") }
+    // Its tracks.
+    let used: Vec<u64> = []
+    let gains: Vec<f32> = []
+    let silent: Vec<bool> = []
+    let shared: u64 = 0
+    let returns: Vec<Option<u64>> = []
+    for a in 0..from.auxes.len() {
+        let place: Option<u64> = .None
+        for k in 0..next.auxes.len() { if place.is_none() && plain_name(next.auxes[k].name) == plain_name(from.auxes[a].name) { place = .Some(k) } }
+        if place.is_none() && from.sends_to(a) {
+            place = next.add_return(from.auxes[a].name, from.auxes[a].fx)
+            if place is .Some(k) { next.auxes[k].db = from.auxes[a].db; next.auxes[k].pan = from.auxes[a].pan; next.auxes[k].mute = from.auxes[a].mute }
+        }
+        returns.push(place)
+    }
+    for i in 0..from.tracks.len() {
+        let t = from.tracks[i].clone()
+        t.db = db_through(t.db, from.master.db)
+        let mute = t.mute
+        if from.through(i) is .Some(g) { t.db = db_through(t.db, from.groups[g].db); mute = mute || from.groups[g].mute }
+        let plays = from.clips.any(|c| c.track == i) || from.midi_clips.any(|c| c.track == i)
+        if !plays { used.push(std.u64.MAX); gains.push(0.0); silent.push(false); continue }
+        let place = next.track_like(t, used)
+        if place.is_none() && next.tracks.len() < MAX_TRACKS {
+            let taken = [x.name.clone() for x in next.tracks]
+            let uid = next.next_uid
+            next.next_uid += 1
+            // One that is all the way down in this song may be heard in the next.
+            next.tracks.push(Track { name: free_name(taken, t.name), uid, db: if t.db <= DB_FLOOR { 0.0 } else { t.db }, mute: false, solo: false, group: .None, direct: false, hears: 0, out: MidiOut { track: 0, ..t.out.clone() }, comp_key: SideKey {}, gate_key: SideKey {}, autos: [], sends: sends_here(t, returns, next.auxes.len()), ..awake(t) })
+            place = .Some(next.tracks.len() - 1)
+        }
+        if place.is_none() { place = next.track_spare(t, used); if place.is_some() { shared += 1 } }
+        let .Some(p) = place else { fail bad("There is no room for its tracks: a project has at most $MAX_TRACKS.") }
+        used.push(p)
+        gains.push(if t.db <= DB_FLOOR { 0.0 } else { t.db - next.tracks[p].db })
+        silent.push(mute || t.db <= DB_FLOOR)
+    }
+    if shared > 0 { left.push("$shared of its tracks play on tracks with other names, as $MAX_TRACKS tracks is the limit") }
+    // And what plays on them. A song begins on the frame that its first bar does.
+    let base = next.frames_exact(start.to_f64())
+    let sources = [next.source_named(x.file) for x in from.sources]
+    for k in 0..sources.len() { if sources[k].is_none() { sources[k] = .Some(next.sources.len()); next.sources.push(Source { file: from.sources[k].file.clone(), frames: from.sources[k].frames }) } }
+    let link = next.fresh_link()
+    for c in from.clips {
+        let p = used[c.track]
+        let own = c.clone()
+        own.track = p
+        own.start = std.f64.round(base + c.start.to_f64()).to_u64()
+        own.gain_db = std.f32.clamp(c.gain_db + gains[c.track], CLIP_DB_MIN, CLIP_DB_MAX)
+        own.mute = c.mute || silent[c.track]
+        if own.link > 0 { own.link += link }
+        for t in mut own.takes { t.source = sources[t.source] ?? 0 }
+        next.clips.push(own)
+    }
+    for c in from.midi_clips { next.midi_clips.push(MidiClip { track: used[c.track], start: c.start + start, mute: c.mute || silent[c.track], ..c.clone() }) }
+    if next.tracks.is_empty() { next.tracks.push(new_track(.Audio, 1, next.auxes.len())) }
+    tidy_groups(mut next)
+    number_tracks(mut next)
+    let title = place_name(name)
+    next.songs.push(SetSong { name: if title == "" { "Song ${next.songs.len() + 1}" } else { title }, from: at, to: at + bars })
+    s = next
+    SongAdded { ix: s.songs.len() - 1, left }
+}
+
+/// Takes a song to another place in the set, with all that is in its bars.
+pub fn Session.move_song(mut s: Session, ix: u64, to: u64) fails { BadEdit } {
+    if ix >= s.songs.len() || to >= s.songs.len() { fail bad("There is no such song.") }
+    if ix == to { return }
+    let x = s.songs[ix].clone()
+    let next = s.clone()
+    copy_bars(mut next, x.from, x.to, if to > ix { s.songs[to].to } else { s.songs[to].from }, true, true, [])?
+    s = next
+}
+
+/// Takes a song out of the set, and its bars out of the project.
+pub fn Session.drop_song(mut s: Session, ix: u64) fails { BadEdit } {
+    if ix >= s.songs.len() { fail bad("There is no such song.") }
+    let next = s.clone()
+    delete_bars(mut next, s.songs[ix].from, s.songs[ix].to, [])?
+    s = next
+}
+
+pub fn Session.name_song(mut s: Session, ix: u64, name: str) { if ix < s.songs.len() && place_name(name) != "" { s.songs[ix].name = place_name(name) } }
+
+/// Makes two songs of one: the second begins with bar `bar`, and has the name of the section there.
+pub fn Session.split_song(mut s: Session, bar: u64) fails { BadEdit } {
+    let ix = s.song_at(bar) ?? fail bad("There is no song at the playhead.")
+    let x = s.songs[ix].clone()
+    if bar <= x.from || bar >= x.music_to() { fail bad("A song is split within its music: put the playhead where the second one begins.") }
+    if s.songs.len() >= MAX_SONGS { fail bad("$MAX_SONGS songs is the limit.") }
+    let name = "${x.name} 2"
+    if s.section_at(bar) is .Some(k) { if s.sections[k].from == bar && guide_phrase(s.sections[k].name).is_none() { name = s.sections[k].name.clone() } }
+    s.songs[ix] = SetSong { to: bar, gap: 0, end: .Go, ..x.clone() }
+    let out = [y.clone() for y in s.songs]
+    out.push(SetSong { name: place_name(name), from: bar, ..x })
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    s.songs = out
+}
+
+// From one song to the next
+
+/// Says what happens at the end of a song, and makes `gap` bars for it before the next, in the tempo and the time signature
+/// that the song ends in. Nothing lies between a song that stops and the next.
+pub fn Session.set_song_end(mut s: Session, ix: u64, end: SongEnd, gap: u64, click: bool) fails { BadEdit } {
+    if ix >= s.songs.len() { fail bad("There is no such song.") }
+    let want = match end { .Stop => 0, .Hold => std.num.clamp(gap, 1, MAX_GAP), .Go => std.num.min(gap, MAX_GAP) }
+    let next = s.clone()
+    let x = s.songs[ix].clone()
+    if want < x.gap { delete_bars(mut next, x.to - (x.gap - want), x.to, [])? }
+    if want > x.gap { insert_bars(mut next, x.to, want - x.gap, [])? }
+    // Room made behind the last bar is in no section, and a song that begins there has moved on.
+    next.songs[ix] = SetSong { to: x.music_to() + want, gap: want, end, click, ..x }
+    next.lay_clicks()?
+    s = next
+}
+
+/// Makes a song a bar longer or shorter, at its beginning or at the end of its music.
+pub fn Session.resize_song(mut s: Session, ix: u64, begin: bool, longer: bool) fails { BadEdit } {
+    if ix >= s.songs.len() { fail bad("There is no such song.") }
+    let x = s.songs[ix].clone()
+    let next = s.clone()
+    if !longer {
+        if x.music_to() - x.from < 2 { fail bad("A song has at least one bar.") }
+        let bar = if begin { x.from } else { x.music_to() - 1 }
+        delete_bars(mut next, bar, bar + 1, [])?
+    } else {
+        insert_bars(mut next, if begin { x.from } else { x.music_to() }, 1, [])?
+        if begin {
+            // A bar before a song is in the tempo and the signature of the one before.
+            let (at, tick) = (x.from, next.bar_tick(x.from))
+            let sign = s.signature_at(at)
+            if at > 0 && next.signature_at(at) != sign { fail bad("A bar cannot go between two songs of different time signatures.") }
+            if at > 0 { next.set_tempo_under(tick, s.tempo_at(tick))? }
+        }
+        next.songs[ix] = SetSong { to: x.to + 1, ..x }
+    }
+    next.lay_clicks()?
+    s = next
+}
+
+/// Writes the clicks between songs anew, on a track that is only for them.
+pub fn Session.lay_clicks(mut s: Session) fails { BadEdit } {
+    let track: Option<u64> = .None
+    for i in 0..s.tracks.len() { if s.set_click != 0 && s.tracks[i].uid == s.set_click && s.tracks[i].is_midi() { track = .Some(i) } }
+    let wanted = s.songs.any(|x| x.gap > 0 && x.click)
+    if track is .Some(t) { s.midi_clips = [c.clone() for c in s.midi_clips if c.track != t] }
+    if !wanted { return }
+    if track.is_none() {
+        // It is heard where the songs' own click is, which is often on one side.
+        let pan: f32 = 0.0
+        for t in s.tracks { if pan == 0.0 && plain_name(t.name).contains("click") { pan = t.pan } }
+        let t = s.add_named_track(.Midi, SET_CLICK) ?? fail bad("There is no room for a track that clicks: $MAX_TRACKS is the limit.")
+        s.tracks[t].synth = preset(FIRST_KIT)
+        s.tracks[t].pan = pan
+        s.set_click = s.tracks[t].uid
+        track = .Some(t)
+    }
+    for x in s.songs {
+        if x.gap == 0 || !x.click { continue }
+        let from = s.bar_tick(x.music_to())
+        let c = MidiClip { track: track ?? 0, start: from, len: s.bar_tick(x.to) - from, name: "Click" }
+        for bar in x.music_to()..x.to {
+            let sign = s.signature_at(bar)
+            for k in 0..sign.beats.to_u64() {
+                let at = s.bar_tick(bar) - from + k * sign.beat_ticks()
+                c.notes.push(Note { start: at, len: MIN_TICKS, pitch: 76, velocity: if k == 0 { 127 } else { 84 } })
+                if k == 0 { c.notes.push(Note { start: at, len: MIN_TICKS, pitch: RIM, velocity: 110 }) }
+            }
+        }
+        c.tidy()
+        s.midi_clips.push(c)
+    }
+}

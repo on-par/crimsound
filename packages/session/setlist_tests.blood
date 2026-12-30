@@ -1,0 +1,172 @@
+/// Building a set of songs, changing their order, and what happens between them.
+namespace daw
+
+/// A song of `bars` bars with an audio track per name, each with a clip as long as the song.
+priv fn song_for_set(bpm: f32, bars: u64, names: Vec<str>) -> Session {
+    let s = Session { tracks: [], auxes: default_auxes(), master: Track { name: "Master" }, bpm }
+    let len = s.frames_of(bars * BAR_TICKS)
+    for n in names {
+        let t = s.add_named_track(.Audio, n) ?? 0
+        s.sources.push(Source { file: "$n ${bpm.to_u64()}.wav", frames: len })
+        s.clips.push(Clip { track: t, start: 0, frames: len, takes: [Take { source: t, frames: len }], comp: [Seg { from: 0, take: 0 }] })
+    }
+    s
+}
+
+priv fn set_of_three() -> Session fails { BadEdit } {
+    let s = Session.new()
+    let a = song_for_set(120.0, 4, ["Drums", "Click"])
+    a.tracks[1].pan = -1.0
+    s.add_song(a, "One")?
+    let b = song_for_set(90.0, 6, ["Drums", "Keys"])
+    let _ = b.set_section(0, 2, "Intro")
+    let _ = b.set_section(2, 6, "Chorus")
+    s.add_song(b, "Two")?
+    let c = song_for_set(150.0, 5, ["Keys"])
+    c.signature = Signature { beats: 3, unit: 4 }
+    // Its audio is twenty beats long, which are seven bars of three.
+    s.add_song(c, "Three")?
+    s
+}
+
+priv fn set_order(s: Session) -> str { std.text.join(["${x.name} ${x.from}-${x.to}" for x in s.songs], ", ") }
+
+/// The tempo and the bar that a clip of this source begins with.
+priv fn begins(s: Session, file: str) -> (u64, u64) {
+    for c in s.clips { if s.sources[c.takes[0].source].file == file { return (s.bar_of(std.f64.round(s.ticks_exact(c.start)).to_u64()), s.tempo_at(std.f64.round(s.ticks_exact(c.start)).to_u64()).to_u64()) } }
+    (999, 0)
+}
+
+test "songs follow each other on the tracks they share" {
+    let s = set_of_three()?
+    assert set_order(s) == "One 0-4, Two 4-10, Three 10-17"
+    assert [t.name.clone() for t in s.tracks] == ["Drums", "Click", "Keys"]
+    assert begins(s, "Drums 120.wav") == (0, 120) && begins(s, "Drums 90.wav") == (4, 90) && begins(s, "Keys 150.wav") == (10, 150)
+    assert s.signature_at(9) == Signature {} && s.signature_at(10) == Signature { beats: 3, unit: 4 }
+    assert [x.from for x in s.sections] == [4, 6] && songs_valid(s.songs)
+    assert s.song_at(3) == .Some(0) && s.song_at(4) == .Some(1) && s.song_at(17) == .None
+}
+
+test "a level and a mute that differ go into the clips" {
+    let s = Session.new()
+    let a = song_for_set(120.0, 2, ["Bass"])
+    a.tracks[0].db = -6.0
+    s.add_song(a, "One")?
+    let b = song_for_set(100.0, 2, ["Bass"])
+    b.tracks[0].db = -2.0
+    b.tracks[0].mute = true
+    s.add_song(b, "Two")?
+    assert s.tracks.len() == 1 && s.tracks[0].db == -6.0 && !s.tracks[0].mute
+    assert s.clips[0].gain_db == 0.0 && !s.clips[0].mute && s.clips[1].gain_db == 4.0 && s.clips[1].mute
+}
+
+test "what is in the project already is the first song" {
+    let s = song_for_set(120.0, 3, ["Guitar"])
+    s.add_song(song_for_set(100.0, 2, ["Guitar"]), "Next")?
+    assert set_order(s) == "Song 1 0-3, Next 3-5"
+}
+
+test "a song of another sample rate is refused and changes nothing" {
+    let s = set_of_three()?
+    let other = song_for_set(120.0, 2, ["Drums"])
+    other.rate = 44100
+    let refused = false
+    s.add_song(other, "Four") catch { BadEdit { why } => { refused = why.contains("sample rate"); SongAdded { ix: 0 } } }
+    assert refused && s.songs.len() == 3
+}
+
+test "songs change places with their tempo, signature and sections" {
+    let s = set_of_three()?
+    s.move_song(0, 2)?
+    assert set_order(s) == "Two 0-6, Three 6-13, One 13-17"
+    assert begins(s, "Drums 90.wav") == (0, 90) && begins(s, "Keys 150.wav") == (6, 150) && begins(s, "Drums 120.wav") == (13, 120)
+    assert s.signature_at(0) == Signature {} && s.signature_at(6).beats == 3 && s.signature_at(13) == Signature {}
+    assert [x.from for x in s.sections] == [0, 2]
+    s.move_song(2, 0)?
+    assert set_order(s) == "One 0-4, Two 4-10, Three 10-17"
+    assert begins(s, "Drums 120.wav") == (0, 120) && begins(s, "Drums 90.wav") == (4, 90) && begins(s, "Keys 150.wav") == (10, 150)
+    s.move_song(2, 1)?
+    assert set_order(s) == "One 0-4, Three 4-11, Two 11-17"
+}
+
+test "a song that is dropped takes its bars along" {
+    let s = set_of_three()?
+    s.drop_song(1)?
+    assert set_order(s) == "One 0-4, Three 4-11" && begins(s, "Keys 150.wav") == (4, 150) && s.sections.is_empty()
+}
+
+test "the way to the next song clicks in the tempo the song ends in" {
+    let s = set_of_three()?
+    s.set_song_end(1, .Hold, 2, true)?
+    assert set_order(s) == "One 0-4, Two 4-12, Three 12-19" && s.songs[1].gap == 2 && s.songs[1].music_to() == 10
+    assert s.tempo_at(s.bar_tick(11)) == 90.0 && s.signature_at(11) == Signature {} && begins(s, "Keys 150.wav") == (12, 150)
+    assert [x.to for x in s.sections] == [6, 10]
+    let t = s.tracks.len() - 1
+    assert s.tracks[t].name == SET_CLICK && s.tracks[t].uid == s.set_click && s.tracks[t].pan == -1.0
+    assert s.midi_clips.len() == 1 && s.midi_clips[0].start == s.bar_tick(10) && s.midi_clips[0].len == 2 * BAR_TICKS
+    assert [n for n in s.midi_clips[0].notes if n.pitch == 76].len() == 8 && [n for n in s.midi_clips[0].notes if n.pitch == RIM].len() == 2
+    // It goes along, and is written anew rather than twice.
+    s.move_song(1, 0)?
+    assert set_order(s) == "Two 0-8, One 8-12, Three 12-19" && s.songs[0].end == .Hold && s.midi_clips[0].start == s.bar_tick(6)
+    s.set_song_end(0, .Hold, 1, true)?
+    assert set_order(s) == "Two 0-7, One 7-11, Three 11-18" && s.midi_clips.len() == 1 && s.midi_clips[0].len == BAR_TICKS
+    s.set_song_end(0, .Stop, 4, true)?
+    assert set_order(s) == "Two 0-6, One 6-10, Three 10-17" && s.midi_clips.is_empty() && s.songs[0].end == .Stop
+    s.set_song_end(0, .Go, 3, false)?
+    assert s.songs[0].gap == 3 && s.midi_clips.is_empty()
+    s.set_song_end(2, .Hold, 0, true)?
+    assert s.songs[2].gap == 1 && s.midi_clips[0].start == s.bar_tick(s.songs[2].music_to()) && s.signature_at(s.songs[2].to - 1).beats == 3
+}
+
+test "songs get longer and shorter at both ends" {
+    let s = set_of_three()?
+    s.resize_song(0, false, true)?
+    assert set_order(s) == "One 0-5, Two 5-11, Three 11-18" && begins(s, "Drums 90.wav") == (5, 90)
+    s.resize_song(1, true, true)?
+    assert set_order(s) == "One 0-5, Two 5-12, Three 12-19" && begins(s, "Drums 90.wav") == (6, 90) && s.tempo_at(s.bar_tick(5)) == 90.0
+    s.resize_song(1, true, false)?
+    s.resize_song(0, false, false)?
+    assert set_order(s) == "One 0-4, Two 4-10, Three 10-17" && begins(s, "Drums 90.wav") == (4, 90)
+}
+
+test "one song becomes two at a bar" {
+    let s = set_of_three()?
+    let _ = s.set_section(7, 10, "Way Maker")
+    s.split_song(7)?
+    assert set_order(s) == "One 0-4, Two 4-7, Way Maker 7-10, Three 10-17"
+    s.split_song(5)?
+    assert s.songs[2].name == "Two 2"
+    let refused = false
+    s.split_song(0) catch { BadEdit { .. } => { refused = true } }
+    assert refused
+}
+
+test "markers become sections that reach to the next" {
+    let s = song_for_set(120.0, 16, ["Drums"])
+    for (bar, name) in [(0u64, "Intro"), (4u64, "Verse 1"), (8u64, "Chorus"), (12u64, "End")] { let _ = s.set_marker(bar * BAR_TICKS + 3, name) }
+    s.section_by_markers(16)
+    assert ["${x.name} ${x.from}-${x.to}" for x in s.sections] == ["Intro 0-4", "Verse 1 4-8", "Chorus 8-12"] && s.markers.is_empty()
+}
+
+test "long clips named after sections say where those are" {
+    let s = song_for_set(120.0, 12, ["Drums"])
+    let t = s.add_named_track(.Midi, "Arrangement") ?? 0
+    for (bar, bars, name) in [(0u64, 4u64, "Intro"), (4u64, 4u64, "Verse 1"), (8u64, 4u64, "Chorus")] { s.midi_clips.push(MidiClip { track: t, start: bar * BAR_TICKS, len: bars * BAR_TICKS, name: name.clone() }) }
+    let cues = s.clone()
+    s.section_by_clips(12)
+    assert ["${x.name} ${x.from}-${x.to}" for x in s.sections] == ["Intro 0-4", "Verse 1 4-8", "Chorus 8-12"]
+    // A voice that calls them is short.
+    for c in mut cues.midi_clips { c.len = BAR_TICKS }
+    cues.section_by_clips(12)
+    assert cues.sections.is_empty()
+}
+
+test "a set is saved and comes back" {
+    let s = set_of_three()?
+    s.set_song_end(0, .Hold, 1, true)?
+    let p = project_of(s)
+    let again = session_of(p)
+    assert p.version == SET_VERSION && p.valid() && again.songs == s.songs && again.set_click == s.set_click
+    p.songs[1].from = 0
+    assert !p.valid()
+}

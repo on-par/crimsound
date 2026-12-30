@@ -1,0 +1,38 @@
+/// The lane under the notes that shows any controller.
+namespace daw
+
+priv extern service RollBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+priv fn in_lane(kind: PointerKind, x: f32, height: f32) -> Msg { .Roll(.Velocity { p: Pointer { kind, x, y: lane_y(height) } }) }
+
+test "any controller can be drawn, moved and deleted, and the list begins with those of the clip" {
+    provide { std.sys.Host, Audio, RollBench } {
+        assert RollBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        let track: u64 = 2
+        assert s.session.tracks[track].is_midi()
+        s.session.midi_clips = [MidiClip { track, start: 0, len: 4 * PPQ, notes: [Note { start: 0, len: 480, pitch: 60, velocity: 90, channel: 2 }], controls: [Control { at: 0, status: CONTROL_CHANGE, channel: 2, a: 64, b: 127 }] }]
+        forget_history(mut s)
+        s.arrange.selected = .Some(.Midi { ix: 0 })
+        assert s.roll_controller_rows()[0].text == "CC 64, Sustain" && s.roll_controller_rows().len() == MOST_CONTROLLERS.to_u64()
+        assert lane_for(64) == .Sustain && lane_for(1) == .Wheel
+        update(mut s, .Roll(.Lane { lane: lane_for(74) }))
+        let x = s.roll_x(PPQ)
+        update(mut s, in_lane(.Down, x, 1.0))
+        update(mut s, in_lane(.Up, x, 1.0))
+        let drawn = [e for e in s.session.midi_clips[0].controls if e.a == 74]
+        // On the channel of the notes, and the pedal stays.
+        assert drawn.len() == 1 && drawn[0].at == PPQ && drawn[0].b == 127 && drawn[0].channel == 2 && s.session.midi_clips[0].controls.len() == 2
+        assert engine_controls(s.session, track).0.len() >= 2 && [r.text.clone() for r in s.roll_controller_rows()][0..2] == ["CC 64, Sustain", "CC 74, Cutoff"]
+        update(mut s, in_lane(.Down, x, 1.0))
+        update(mut s, in_lane(.Move, x, 0.0))
+        update(mut s, in_lane(.Up, x, 0.0))
+        assert [e.b for e in s.session.midi_clips[0].controls if e.a == 74] == [0]
+        update(mut s, .Roll(.Velocity { p: Pointer { kind: .Down, x, y: lane_y(0.0), clicks: 2 } }))
+        assert s.session.midi_clips[0].controls.len() == 1
+        assert RollLane.Controller { number: 74 }.holds(Control { at: 0, status: CONTROL_CHANGE, a: 74, b: 5 })
+        assert !RollLane.Controller { number: 74 }.holds(Control { at: 0, status: CONTROL_CHANGE, a: 64, b: 5 }) && !RollLane.Controller { number: 74 }.holds(Control { at: 0, status: PITCH_BEND, a: 74, b: 5 })
+    }
+}

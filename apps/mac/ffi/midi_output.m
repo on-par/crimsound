@@ -12,6 +12,8 @@
 #include <unistd.h>
 
 #define RING 8192 // a power of two
+#define PORTS 128 // names that automation or the app itself has sent to
+#define NO_LANES 0x100 // beside the place of one of them: its switch for tracks is off
 #define ENDS 0    // as a status: the track, or every one, lets go of all it holds
 #define STUCK_MS 500 // without a block rendered, after which nothing will end the notes but us
 #define LOOK_MS 100
@@ -23,8 +25,13 @@ typedef struct {
     uint8_t status, a, b;
 } Message;
 
-static Message messages[RING];
-static _Atomic uint32_t head, tail;
+// What the engine sends, and what the main thread does, each with one writer. A track from DAW_MAX_TRACKS on is a port, by
+// its number.
+typedef struct {
+    Message messages[RING];
+    _Atomic uint32_t head, tail;
+} Queue;
+static Queue engine_queue, app_queue;
 static _Atomic bool lost, asleep, quits;
 static semaphore_t sem;
 static pthread_t thread;
@@ -35,7 +42,9 @@ static bool runs;
 static _Atomic MIDIEndpointRef places[DAW_MIDI_DEVICES];
 static _Atomic uint32_t routes[DAW_MAX_TRACKS];
 static _Atomic uint64_t clocked; // the places that get the clock
-static NSString *names[DAW_MIDI_DEVICES];
+static _Atomic uint32_t ports[PORTS]; // a port's place from 1, or 0 while it is not there
+static NSString *names[DAW_MIDI_DEVICES], *port_names[PORTS]; // the second are kept for good, as numbers are given out
+static uint32_t port_count;
 static struct { NSString *to; uint32_t channel; } wishes[DAW_MAX_TRACKS];
 static NSArray<NSString *> *clock_names, *unplayed; // that get the clock, and whose switch for tracks is off
 static MIDIPortRef port;
@@ -61,20 +70,29 @@ static void wake(void) {
     if (atomic_exchange(&asleep, false)) semaphore_signal(sem);
 }
 
-static void push(Message m) {
-    uint32_t at = atomic_load_explicit(&head, memory_order_relaxed);
-    if (at - atomic_load_explicit(&tail, memory_order_acquire) == RING) {
-        atomic_store(&lost, true);
-    } else {
-        messages[at % RING] = m;
-        atomic_store_explicit(&head, at + 1, memory_order_release);
+static bool put(Queue *q, Message m) {
+    uint32_t at = atomic_load_explicit(&q->head, memory_order_relaxed);
+    bool fits = at - atomic_load_explicit(&q->tail, memory_order_acquire) < RING;
+    if (fits) {
+        q->messages[at % RING] = m;
+        atomic_store_explicit(&q->head, at + 1, memory_order_release);
     }
+    return fits;
+}
+
+static void push(Message m) {
+    if (!put(&engine_queue, m)) atomic_store(&lost, true);
     wake();
 }
 
 void midi_out_send(uint32_t track, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b) {
     bool heard = track == DAW_LIVE ? atomic_load_explicit(&clocked, memory_order_relaxed) != 0 : atomic_load_explicit(&routes[track], memory_order_relaxed) != 0;
     if (heard) push((Message){host_time, track, status, a, b});
+}
+
+void midi_out_control(uint32_t number, uint64_t host_time, uint8_t status, uint8_t a, uint8_t value) {
+    uint32_t at = number && number <= PORTS ? atomic_load_explicit(&ports[number - 1], memory_order_relaxed) : 0;
+    if (at && !(at & NO_LANES)) push((Message){host_time, DAW_MAX_TRACKS + number, status, a, value});
 }
 
 void midi_out_rest(uint32_t track) { push((Message){0, track, ENDS, 0, 0}); }
@@ -156,6 +174,11 @@ static void handle(const Message *m) {
         if (m->status == STOP) ticker.ticks = false;
         return;
     }
+    if (m->track > DAW_MAX_TRACKS) {
+        uint32_t at = atomic_load(&ports[m->track - DAW_MAX_TRACKS - 1]) & ~NO_LANES;
+        if (at) deliver(at - 1, m->at, m->status, m->a, m->b);
+        return;
+    }
     uint8_t kind = m->status & 0xf0;
     uint64_t *keys = &lanes[m->track].keys[m->a >> 6 & 1], bit = 1ull << (m->a & 63);
     if (kind == 0x90 && m->b) *keys |= bit;
@@ -174,13 +197,20 @@ static bool holds(void) {
     return false;
 }
 
+static void take_all(Queue *q) {
+    uint32_t at = atomic_load_explicit(&q->tail, memory_order_relaxed);
+    for (; at != atomic_load_explicit(&q->head, memory_order_acquire); at++) {
+        handle(&q->messages[at % RING]);
+        atomic_store_explicit(&q->tail, at + 1, memory_order_release);
+    }
+}
+
+static bool has_any(Queue *q) { return atomic_load(&q->head) != atomic_load(&q->tail); }
+
 static void turn(void) {
     follow();
-    uint32_t at = atomic_load_explicit(&tail, memory_order_relaxed);
-    for (; at != atomic_load_explicit(&head, memory_order_acquire); at++) {
-        handle(&messages[at % RING]);
-        atomic_store_explicit(&tail, at + 1, memory_order_release);
-    }
+    take_all(&engine_queue);
+    take_all(&app_queue);
     if (atomic_exchange(&lost, false)) {
         end_all();
         daw_log("warn", "midi.out", DAW_ERR_LIMIT, "messages for hardware were lost: all of its notes were ended");
@@ -194,7 +224,7 @@ static void turn(void) {
     }
 }
 
-static bool waiting(void) { return atomic_load(&head) != atomic_load(&tail) || atomic_load(&lost) || atomic_load(&quits); }
+static bool waiting(void) { return has_any(&engine_queue) || has_any(&app_queue) || atomic_load(&lost) || atomic_load(&quits); }
 
 static void *work(void *ctx) {
     (void)ctx;
@@ -232,6 +262,11 @@ static void apply_route(uint32_t track) {
     atomic_store(&routes[track], at < DAW_MIDI_DEVICES ? (at + 1) << 8 | (wishes[track].channel - 1) : 0);
 }
 
+static void apply_port(uint32_t i) {
+    uint32_t at = place_named(port_names[i]);
+    atomic_store(&ports[i], at < DAW_MIDI_DEVICES ? (at + 1) | ([unplayed containsObject:port_names[i]] ? NO_LANES : 0) : 0);
+}
+
 static void apply_all(void) {
     uint64_t to = 0;
     for (NSString *name in clock_names) {
@@ -240,6 +275,8 @@ static void apply_all(void) {
     }
     atomic_store(&clocked, to);
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) apply_route(t);
+    for (uint32_t i = 0; i < port_count; i++) apply_port(i);
+    autos_tell(); // to one that has just come, or been switched on
     wake();
 }
 
@@ -315,6 +352,29 @@ void daw_midi_set_out(uint32_t track, const uint8_t *to, size_t len, uint32_t ch
         midi_input_refilter(track);
         wake();
     }
+}
+
+uint32_t daw_midi_port(const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        NSString *name = len ? [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] : nil;
+        if (!name) return 0;
+        for (uint32_t i = 0; i < port_count; i++)
+            if ([port_names[i] isEqualToString:name]) return i + 1;
+        if (port_count == PORTS) {
+            daw_log("warn", "midi.port", DAW_ERR_LIMIT, "more ports than can be sent to");
+            return 0;
+        }
+        port_names[port_count] = name;
+        apply_port(port_count);
+        return ++port_count;
+    }
+}
+
+uint32_t daw_midi_tell(uint32_t number, uint32_t status, uint32_t a, uint32_t b) {
+    if (!number || number > port_count || !atomic_load(&ports[number - 1])) return 0;
+    bool fits = put(&app_queue, (Message){AudioGetCurrentHostTime(), DAW_MAX_TRACKS + number, (uint8_t)status, a & 127, b & 127});
+    wake();
+    return fits;
 }
 
 bool midi_out_wants(uint32_t track, NSString *to) { return [wishes[track].to isEqualToString:to]; }

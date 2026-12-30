@@ -444,8 +444,7 @@ void midi_begin_chunk(uint32_t from) {
     chunk_from = from;
 }
 
-// When what is `offset` frames into the chunk is heard, less how late the hardware itself is.
-static uint64_t heard_at(uint32_t offset, uint32_t lateness) {
+uint64_t midi_heard_at(uint32_t offset, uint32_t lateness) {
     uint32_t total = plan_now()->total;
     uint64_t frames = (uint64_t)chunk_from + offset + (total > lateness ? total - lateness : 0);
     return block_time_out + AudioConvertNanosToHostTime(ns_of_frames(frames));
@@ -455,7 +454,7 @@ uint32_t midi_lateness(uint32_t track) { return atomic_load(&tracks[track].instr
 
 void midi_clock(const Clock *c, uint32_t n) {
     if (ticker.on && (!c->rolling || c->pos != ticker.next)) {
-        midi_out_send(DAW_LIVE, heard_at(0, 0), 0xfc, 0, 0);
+        midi_out_send(DAW_LIVE, midi_heard_at(0, 0), 0xfc, 0, 0);
         ticker.on = false;
     }
     if (!c->rolling) return;
@@ -464,8 +463,8 @@ void midi_clock(const Clock *c, uint32_t n) {
         // Hardware can begin on a sixteenth only. It waits for the first tick, which comes there.
         uint64_t sixteenth = (uint64_t)ceil(beat * 4 - 1e-6);
         uint32_t place = sixteenth < 0x3fff ? (uint32_t)sixteenth : 0x3fff;
-        if (place) midi_out_send(DAW_LIVE, heard_at(0, 0), 0xf2, place & 127, (uint8_t)(place >> 7));
-        midi_out_send(DAW_LIVE, heard_at(0, 0), place ? 0xfb : 0xfa, 0, 0);
+        if (place) midi_out_send(DAW_LIVE, midi_heard_at(0, 0), 0xf2, place & 127, (uint8_t)(place >> 7));
+        midi_out_send(DAW_LIVE, midi_heard_at(0, 0), place ? 0xfb : 0xfa, 0, 0);
         ticker.on = true;
         ticker.tick = sixteenth * 6;
     }
@@ -474,7 +473,7 @@ void midi_clock(const Clock *c, uint32_t n) {
     for (;; ticker.tick++) {
         double at = ((double)ticker.tick - beat * 24) * tick;
         if (at > n - 0.5) return;
-        midi_out_send(DAW_LIVE, heard_at(at > 0 ? (uint32_t)lrint(at) : 0, 0), 0xf8, 0, 0);
+        midi_out_send(DAW_LIVE, midi_heard_at(at > 0 ? (uint32_t)lrint(at) : 0, 0), 0xf8, 0, 0);
     }
 }
 
@@ -1160,7 +1159,7 @@ void midi_collect(uint32_t track, const PluginTime *now, bool muted, bool shut, 
     }
     // Here and not in midi_render, since several tracks may be there at once.
     uint32_t late = plan_now()->slots[track][DAW_INSTRUMENT_SLOT];
-    for (uint32_t i = 0; !offline && i < out->count; i++) midi_out_send(track, heard_at(out->events[i].offset, late), out->events[i].status, out->events[i].a, out->events[i].b);
+    for (uint32_t i = 0; !offline && i < out->count; i++) midi_out_send(track, midi_heard_at(out->events[i].offset, late), out->events[i].status, out->events[i].a, out->events[i].b);
 }
 
 bool midi_sends(uint32_t track, float **l, float **r, uint32_t *aux) {

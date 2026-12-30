@@ -122,12 +122,14 @@ typedef struct {
 } DawRegion;
 
 // What an automation lane drives. The numbers are those of `Target` in packages/dsp/params.blood.
-enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN, DAW_AUTO_LIMITER, DAW_AUTO_NOTES };
+enum { DAW_AUTO_VOLUME, DAW_AUTO_PAN, DAW_AUTO_SEND, DAW_AUTO_FX, DAW_AUTO_SYNTH, DAW_AUTO_PLUGIN, DAW_AUTO_LIMITER, DAW_AUTO_NOTES, DAW_AUTO_NOTHING };
 
-// `param` is a return, a word of the rack's or synth's settings, or a plugin's own parameter id.
+// `param` is a return, a word of the rack's or synth's settings, or a plugin's own parameter id. With a `port`, a number that
+// the program has for it, the lane goes out as MIDI too: `control` is the controller's number, and from bit 8 on its channel.
 typedef struct {
     uint32_t kind, slot, param;
     uint32_t first, count; // its points
+    uint32_t port, control;
 } DawLane;
 
 // `value` is 0 to 1 across the target's range, `curve` bends the way to the next point.

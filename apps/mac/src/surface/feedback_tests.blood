@@ -1,0 +1,214 @@
+/// What the hardware is told of the controls it works, without CoreMIDI.
+namespace daw
+
+@repr(C) @derive(Copy)
+priv struct Telling { at: u64 = 0, place: u32 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
+
+priv extern service TellBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+    fn pretend(devices: u32) = "daw_midi_out_test"
+    fn told(mut out: [Telling]) -> u64 = "daw_midi_out_sent"
+    fn send(source: u32, host_time: u64, bytes: [u8]) -> u32 = "daw_surface_bytes"
+}
+
+/// As place, status and the two values.
+priv fn told_out() -> Vec<(u32, u32, u32, u32)> needs { TellBench } {
+    let room = Vec.filled<Telling>(4096, Telling {})
+    let n = TellBench.told(mut room.items.slice_mut(0, 4096))
+    [(room[i].place, room[i].status.to_u32(), room[i].a.to_u32(), room[i].b.to_u32()) for i in 0..n]
+}
+
+/// Looks again after `ms`.
+priv fn look_again(mut s: State, ms: u64) -> Vec<(u32, u32, u32, u32)> needs { Audio, TellBench } {
+    s.engine.now_ms += ms
+    tell_surface(mut s)
+    told_out()
+}
+
+priv fn device_moves(mut s: State, bytes: Vec<u8>) needs { Audio, TellBench, std.sys.Fs, std.sys.Stdio } {
+    let _ = TellBench.send(3, 0, bytes.view_of())
+    // What it moves is an update, which looks at the clock. The test's own goes on from where it was.
+    let now = s.engine.now_ms
+    serve_surface(mut s)
+    s.engine.now_ms = now
+}
+
+/// Device 1 is there with both directions, works these, and is told of them.
+priv fn with_feedback(move maps: Vec<MidiMap>) -> State needs { Audio, TellBench, std.sys.Fs, std.sys.Stdio } {
+    let _ = TellBench.prepare(engine_sizes())
+    TellBench.pretend(3)
+    let _ = told_out()
+    let s = State.new()
+    forget_history(mut s)
+    s.midi_outputs = ["Device 0", "Device 1", "Device 2"]
+    s.surface.names = Vec.filled<str>(MIDI_PLACES, "")
+    s.surface.names[3] = "Device 1"
+    let old = Vec.filled<SurfaceEvent>(1024, SurfaceEvent {})
+    let _ = Audio.surface_take(mut old.items.slice_mut(0, 1024))
+    // Ahead of the clock, but not by more than the test takes.
+    let e = EngineStatus {}
+    Audio.poll(mut e)
+    s.engine.now_ms = e.now_ms + 1
+    s.settings.midi_maps = maps
+    s.surface.stale = true
+    s.settings.takeover = .Jump
+    set_port(mut s, "Device 1", true, .Remote, true)
+    // What is mapped is kept back from its next move on.
+    serve_surface(mut s)
+    s
+}
+
+priv fn fader(number: u32, bus: u64) -> MidiMap { MidiMap { device: "Device 1", number, does: "control", bus, target: VOLUME } }
+
+test "nothing is told until Remote is on, and then all of it, once" {
+    provide { std.sys.Host, Audio, TellBench } {
+        let s = with_feedback(move [fader(7, 0), MidiMap { device: "Device 1", kind: SURFACE_KEY, number: 60, channel: 2, does: "mute", bus: 1 }, MidiMap { device: "Device 1", number: 9, does: "command", act: "rewind" }, fader(8, 60)])
+        set_port(mut s, "Device 1", true, .Remote, false)
+        assert !port_of([], "Device 1").feedback && look_again(mut s, 100).is_empty()
+        set_port(mut s, "Device 1", true, .Remote, true)
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.5)
+        // A track that is not there stands at the bottom, and what only happens nowhere.
+        assert look_again(mut s, 100) == [(1, 0xb0, 7, 64), (1, 0x92, 60, 0), (1, 0xb0, 8, 0)]
+        assert look_again(mut s, 100).is_empty()
+        update(mut s, .Mixer(.Mute { bus: 1 }))
+        assert look_again(mut s, 500) == [(1, 0x92, 60, 127)]
+        s.surface.told.clear()
+        assert look_again(mut s, 100).len() == 3
+        // Another port than its own, or one that is gone, hears nothing.
+        s.midi_outputs = ["Device 0"]
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.2)
+        assert look_again(mut s, 100).is_empty()
+    }
+}
+
+test "a place is told as the mapping has it: its range, 14 bits, the bend, and a knob without end as a place" {
+    provide { std.sys.Host, Audio, TellBench } {
+        let s = with_feedback(move [MidiMap { min: 1.0, max: 0.5, ..fader(1, 0) }, MidiMap { mode: .Fine, ..fader(2, 0) }, MidiMap { kind: SURFACE_BEND, number: 0, channel: 4, ..fader(3, 0) }, MidiMap { mode: .TwosComplement, ..fader(4, 0) }])
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.75)
+        let fine = std.f32.round(0.75 * 16383.0).to_u32()
+        assert look_again(mut s, 100) == [(1, 0xb0, 1, 64), (1, 0xb0, 2, fine >> 7), (1, 0xb0, 34, fine & 127), (1, 0xe4, fine & 127, fine >> 7), (1, 0xb0, 4, 95)]
+    }
+}
+
+test "a knob is not told what it says itself, nor anything while it is turned, but where the control came to stand" {
+    provide { std.sys.Host, Audio, TellBench } {
+        let s = with_feedback(move [fader(7, 0)])
+        let _ = look_again(mut s, 100)
+        let _ = look_again(mut s, 1000)
+        device_moves(mut s, [0xb0, 7, 30])
+        assert (s.session.tracks[0].height(Target { kind: VOLUME }) - 30.0 / 127.0).abs() < 0.001
+        assert look_again(mut s, 5).is_empty()
+        // Something else moves it meanwhile.
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 1.0)
+        assert look_again(mut s, 100).is_empty() && s.surface.owes && s.animates()
+        assert look_again(mut s, 400) == [(1, 0xb0, 7, 127)] && !s.surface.owes
+        device_moves(mut s, [0xb0, 7, 31])
+        assert look_again(mut s, 1000).is_empty()
+    }
+}
+
+test "what comes back from a loop moves nothing, neither a fader nor a switch, but a press soon after does" {
+    provide { std.sys.Host, Audio, TellBench } {
+        let s = with_feedback(move [fader(7, 0), MidiMap { device: "Device 1", kind: SURFACE_KEY, number: 60, does: "mute", bus: 0 }])
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.3)
+        assert look_again(mut s, 100).len() == 2
+        let was = s.session.tracks[0].db
+        device_moves(mut s, [0xb0, 7, 38, 0x90, 60, 0])
+        assert s.session.tracks[0].db == was && !s.session.tracks[0].mute
+        // Automation goes on while the loop still brings what was before.
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.4)
+        assert look_again(mut s, 50) == [(1, 0xb0, 7, 51)]
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.5)
+        assert look_again(mut s, 50) == [(1, 0xb0, 7, 64)]
+        let half = s.session.tracks[0].db
+        device_moves(mut s, [0xb0, 7, 51, 0xb0, 7, 64])
+        assert s.session.tracks[0].db == half
+        s.engine.now_ms += 500
+        device_moves(mut s, [0x90, 60, 127])
+        assert s.session.tracks[0].mute && look_again(mut s, 5).is_empty()
+        // The light went out with the key.
+        device_moves(mut s, [0x80, 60, 0])
+        assert look_again(mut s, 30) == [(1, 0x90, 60, 127)]
+        device_moves(mut s, [0x90, 60, 127])
+        assert s.session.tracks[0].mute
+        s.engine.now_ms += 100
+        device_moves(mut s, [0x90, 60, 127])
+        assert !s.session.tracks[0].mute
+    }
+}
+
+test "a few go at once and the rest after them, the first of several speaks for a control, and nothing is said to the bus" {
+    provide { std.sys.Host, Audio, TellBench } {
+        let maps = [fader(i, 0) for i in 1..31u32]
+        maps.push(fader(1, 1))
+        maps.push(MidiMap { device: BUS_PORT, ..fader(50, 0) })
+        maps.push(MidiMap { device: "CrimSound In", ..fader(51, 0) })
+        let s = with_feedback(move maps)
+        s.midi_outputs = ["Device 1", BUS_PORT, "CrimSound Out"]
+        set_port(mut s, BUS_PORT, true, .Remote, true)
+        set_port(mut s, "CrimSound Out", true, .Remote, true)
+        s.session.tracks[1].set_height(Target { kind: VOLUME }, 0.0)
+        let all: Vec<u32> = []
+        for _ in 0..3 { let some = look_again(mut s, 5); assert some.len() <= 12; for m in some { all.push(m.2) } }
+        // The port that this test has not is for later.
+        assert all == [i for i in 1..31u32]
+        assert s.surface.told[31].said.is_none()
+    }
+}
+
+priv fn sent_lane(to: str) -> Vec<AutoLane> { [AutoLane { target: Target { kind: VOLUME }, name: "Volume", send: .Some(LaneSend { to: to.clone(), channel: 2, number: 20 }) }] }
+
+test "a lane without points sends what the hand does, but not back to where that came from" {
+    provide { std.sys.Host, Audio, TellBench } {
+        let s = with_feedback(move [fader(7, 0)])
+        set_port(mut s, "Device 1", true, .Remote, false)
+        s.session.tracks[0].autos = sent_lane("Device 1")
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.0)
+        tell_lanes(mut s)
+        assert told_out() == [(1, 0xb1, 20, 0)]
+        s.engine.now_ms += 100
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.5)
+        tell_lanes(mut s)
+        assert told_out() == [(1, 0xb1, 20, 64)]
+        device_moves(mut s, [0xb0, 7, 100])
+        s.engine.now_ms += 100
+        tell_lanes(mut s)
+        assert told_out().is_empty()
+        // To another port it goes.
+        update(mut s, .Auto(.SendLane { at: Touch { bus: 0, target: Target { kind: VOLUME } }, to: "Device 2", channel: 1, number: 21 }))
+        assert told_out() == [(2, 0xb0, 21, 100)] && s.history.undo_names[s.history.undo_names.len() - 1] == "Send Lane as MIDI"
+        device_moves(mut s, [0xb0, 7, 90])
+        s.engine.now_ms += 100
+        tell_lanes(mut s)
+        assert told_out() == [(2, 0xb0, 21, 90)]
+        // The engine has a lane with points.
+        s.session.tracks[0].autos[0].points = [AutoPoint { at: 0, value: 0.1 }]
+        s.session.tracks[0].autos[0].held = false
+        tell_lanes(mut s)
+        assert told_out().is_empty()
+        s.session.tracks[0].autos[0].held = true
+        tell_lanes(mut s)
+        assert told_out().len() == 1
+        set_port(mut s, "Device 2", true, .Track, false)
+        s.session.tracks[0].set_height(Target { kind: VOLUME }, 0.9)
+        tell_lanes(mut s)
+        assert told_out().is_empty()
+    }
+}
+
+test "a lane on the bus does not move its own control by a mapping" {
+    provide { std.sys.Host, Audio, TellBench } {
+        let s = with_feedback(move [MidiMap { device: BUS_PORT, channel: 1, ..fader(20, 0) }])
+        s.surface.names[3] = BUS_PORT
+        s.surface.stale = true
+        serve_surface(mut s)
+        s.session.tracks[0].autos = sent_lane(BUS_PORT)
+        s.session.tracks[1].autos = sent_lane("Device 0")
+        let was = s.session.tracks[0].db
+        device_moves(mut s, [0xb1, 20, 20])
+        assert s.session.tracks[0].db == was
+        s.settings.midi_maps[0].bus = 1
+        device_moves(mut s, [0xb1, 20, 30])
+        assert (s.session.tracks[1].height(Target { kind: VOLUME }) - 30.0 / 127.0).abs() < 0.001
+    }
+}

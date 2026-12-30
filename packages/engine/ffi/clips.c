@@ -169,6 +169,8 @@ static uint32_t want_stretch(const Regions *list, uint64_t pos, uint64_t frames,
 uint32_t clips_want(Want *out, uint32_t room) {
     uint64_t pos, from, to;
     engine_ahead(&pos, &from, &to);
+    uint64_t at, land;
+    bool leaps = engine_leap(&at, &land);
     bool turns = to > from && pos < to; // the playhead comes to the loop's end
     uint64_t left = turns && to - pos < AHEAD ? to - pos : AHEAD, again = turns && to - from < AHEAD ? to - from : AHEAD;
     uint32_t n = 0;
@@ -176,6 +178,7 @@ uint32_t clips_want(Want *out, uint32_t room) {
         const Regions *list = atomic_load(&players[t].live);
         n += want_stretch(list, pos, left, 0, out + n, room - n, 0);
         if (to > from) n += want_stretch(list, from, again, turns ? to - pos : AHEAD, out + n, room - n, 0);
+        if (leaps) n += want_stretch(list, land, AHEAD, at > pos ? at - pos : AHEAD, out + n, room - n, 0);
     }
     // Then the beginnings of the song and of every region, where playback is most likely to be sent.
     uint32_t most = room - n < MOST_HEADS ? room - n : MOST_HEADS, heads = 0;

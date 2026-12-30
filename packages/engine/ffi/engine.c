@@ -47,6 +47,28 @@ static bool read_loop(Loop *out) {
     return true;
 }
 
+// A leap, which is written as the loop is. `leap_done` is the `leap_edits` of the last one that the audio thread took, or
+// that was taken back.
+typedef struct {
+    uint64_t at, to;
+    bool stops;
+    uint32_t edits;
+} Leap;
+static _Atomic uint32_t leap_edits, leap_done;
+static _Atomic uint64_t leap_at, leap_to;
+static _Atomic bool leap_stops;
+
+// False if there is none, or it was changed meanwhile.
+static bool read_leap(Leap *out) {
+    uint32_t edits = atomic_load_explicit(&leap_edits, memory_order_acquire);
+    if (edits % 2 || edits == atomic_load_explicit(&leap_done, memory_order_relaxed)) return false;
+    Leap seen = {atomic_load_explicit(&leap_at, memory_order_relaxed), atomic_load_explicit(&leap_to, memory_order_relaxed), atomic_load_explicit(&leap_stops, memory_order_relaxed), edits};
+    atomic_thread_fence(memory_order_acquire);
+    if (edits != atomic_load_explicit(&leap_edits, memory_order_relaxed)) return false;
+    *out = seen;
+    return true;
+}
+
 // Counting in. The UI thread numbers its takes and says how long to count; `count_left` is for it to see.
 static _Atomic uint32_t take_number;
 static _Atomic uint64_t count_frames, count_left;
@@ -282,12 +304,15 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     if (taking) tell_take_clock(atomic_load(&take_rolled), host_time + frames_to_host((uint64_t)still + latency));
     midi_begin_block((taking ? atomic_load(&roll_frame) + atomic_load(&take_rolled) : pos) - still, frames, host_time); // the place this block's first frame would have
     monitor_begin_block(frames, host_time);
-    const bool plays = rolling;
+    bool plays = rolling;
+    Leap leap;
+    bool leaps = rolling && !rec && read_leap(&leap);
     for (uint32_t done = 0; done < frames;) {
         uint32_t n = frames - done < CHUNK ? frames - done : CHUNK;
         if (lead.left) n = least(lead.left, n);
         rolling = plays && lead.left == 0;
         if (rolling && looping && pos < to && to - pos < n) n = (uint32_t)(to - pos);
+        if (rolling && leaps && pos < leap.at && leap.at - pos < n) n = (uint32_t)(leap.at - pos);
         midi_begin_chunk(done);
         clock_set(&live, pos, rolling);
         n = engine_chunk(&live, n);
@@ -297,7 +322,15 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         clock_advance(&live, n);
         done += n;
         if (rolling) pos += n;
-        if (rolling && looping && pos == to) pos = from;
+        if (rolling && leaps && pos == leap.at) {
+            pos = leap.to;
+            leaps = false;
+            atomic_store_explicit(&leap_done, leap.edits, memory_order_release);
+            if (leap.stops) {
+                plays = false;
+                atomic_store(&playing, false);
+            }
+        } else if (rolling && looping && pos == to) pos = from;
         lead.left -= least(lead.left, n);
     }
     atomic_store(&count_left, lead.left);
@@ -371,6 +404,14 @@ void engine_ahead(uint64_t *pos, uint64_t *from, uint64_t *to) {
     bool rec = atomic_load(&recording);
     *from = rec ? atomic_load(&cycle_start) : loop.on ? loop.from : 0;
     *to = rec ? atomic_load(&cycle_end) : loop.on ? loop.to : 0;
+}
+
+bool engine_leap(uint64_t *at, uint64_t *to) {
+    Leap leap;
+    if (!read_leap(&leap)) return false;
+    *at = leap.at;
+    *to = leap.to;
+    return true;
 }
 
 bool engine_take_open(void) { return atomic_load(&recording); }
@@ -619,3 +660,18 @@ void daw_audio_set_loop(uint32_t on, uint64_t start, uint64_t end) {
     atomic_store_explicit(&loop_on, on != 0, memory_order_relaxed);
     atomic_store_explicit(&loop_edits, edits + 2, memory_order_release);
 }
+
+void daw_audio_set_leap(uint32_t what, uint64_t at, uint64_t to) {
+    if (what != DAW_LEAP_NONE && engine_rolling()) clips_prepare(to);
+    uint32_t edits = atomic_load(&leap_edits);
+    atomic_store_explicit(&leap_edits, edits + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&leap_at, at, memory_order_relaxed);
+    atomic_store_explicit(&leap_to, to, memory_order_relaxed);
+    atomic_store_explicit(&leap_stops, what == DAW_LEAP_STOP, memory_order_relaxed);
+    // None is one that is over already.
+    if (what == DAW_LEAP_NONE) atomic_store_explicit(&leap_done, edits + 2, memory_order_relaxed);
+    atomic_store_explicit(&leap_edits, edits + 2, memory_order_release);
+}
+
+uint32_t daw_audio_leap_waits(void) { return atomic_load(&leap_edits) != atomic_load(&leap_done); }

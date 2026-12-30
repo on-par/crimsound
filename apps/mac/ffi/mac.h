@@ -33,6 +33,7 @@ void app_wake_ui(void); // window.m. Any thread
 // surface.c, for midi_input.m, on CoreMIDI's thread. Whole messages of one device as they came: plays what is for no
 // control, and gives how many that were.
 uint32_t daw_surface_bytes(uint32_t source, uint64_t host_time, const uint8_t *bytes, size_t len);
+void surface_leave(uint64_t places); // the controls of these, a bit for each, work nothing and are played
 
 // output.c
 // output_watch reopens the device if it has changed, and if it is gone or has stopped calling us plays to the software

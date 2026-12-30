@@ -1,0 +1,60 @@
+/// The MIDI ports, by name, and what each may be used for. CoreMIDI has those of hardware, the network and other programs;
+/// `ffi/midi_ports.m` adds CrimSound's own.
+namespace daw
+
+/// Everything that goes into it comes out of it. A track that plays it does not hear it.
+pub const BUS_PORT: str = "CrimSound Bus"
+
+/// What a port is used for: notes and controllers of tracks, the clock, or working CrimSound's controls.
+@derive(Copy, Eq)
+pub enum PortJob { Track, Sync, Remote }
+
+/// The switches of an input or an output. Until something reads them, `sync` of an input and `remote` of an output are not
+/// shown.
+@derive(std.Json, Eq)
+pub struct MidiPort { name: str, track: bool = true, sync: bool = false, remote: bool = true }
+
+/// The switches of a port, which are as at first if there is nothing of it in the settings.
+pub fn port_of(ports: Vec<MidiPort>, name: str) -> MidiPort {
+    for p in ports { if p.name == name { return p.clone() } }
+    MidiPort { name: name.clone() }
+}
+
+/// Only ports that are not as at first are kept.
+priv fn with_port(ports: Vec<MidiPort>, port: MidiPort) -> Vec<MidiPort> {
+    let kept = [p.clone() for p in ports if p.name != port.name]
+    if port != (MidiPort { name: port.name.clone() }) { kept.push(port.clone()) }
+    kept
+}
+
+pub fn set_port(mut s: State, name: str, out: bool, job: PortJob, on: bool) needs { Audio } {
+    let port = port_of(if out { s.settings.midi_outs } else { s.settings.midi_ins }, name)
+    match job { .Track => port.track = on, .Sync => port.sync = on, .Remote => port.remote = on }
+    if out { s.settings.midi_outs = with_port(s.settings.midi_outs, port) } else { s.settings.midi_ins = with_port(s.settings.midi_ins, port) }
+    sync_ports(s)
+}
+
+priv fn lines(names: Vec<str>) -> str { std.text.join(names, "\n") }
+
+/// Tells the C code about the switches.
+pub fn sync_ports(s: State) needs { Audio } {
+    let (ins, outs) = (s.settings.midi_ins.clone(), s.settings.midi_outs.clone())
+    Audio.midi_set_inputs(std.bytes.of_str(lines([p.name.clone() for p in ins if !p.track])), std.bytes.of_str(lines([p.name.clone() for p in ins if !p.remote])))
+    Audio.midi_set_outputs(std.bytes.of_str(lines([p.name.clone() for p in outs if !p.track])), std.bytes.of_str(lines([p.name.clone() for p in outs if p.sync])))
+}
+
+/// What a track can listen to.
+pub fn State.track_inputs(s: State, track: u64) -> Vec<str> {
+    let bus = s.session.tracks[track].out.to == BUS_PORT
+    [name.clone() for name in s.midi_inputs if port_of(s.settings.midi_ins, name).track && !(bus && name == BUS_PORT)]
+}
+
+/// What tracks can play.
+pub fn State.track_outputs(s: State) -> Vec<str> { [name.clone() for name in s.midi_outputs if port_of(s.settings.midi_outs, name).track] }
+
+/// The ports that are connected, and behind them those that the settings know.
+pub fn State.listed_ports(s: State, out: bool) -> Vec<str> {
+    let all = if out { s.midi_outputs.clone() } else { s.midi_inputs.clone() }
+    for p in if out { s.settings.midi_outs } else { s.settings.midi_ins } { if !all.contains(p.name) { all.push(p.name.clone()) } }
+    all
+}

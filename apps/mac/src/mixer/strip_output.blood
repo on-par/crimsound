@@ -1,0 +1,64 @@
+/// Where a strip goes: to its group or the master, or to outputs of the device, one or a pair, that nothing else touches.
+namespace daw
+
+/// How many channels the device has that is played to, or 0 without one.
+pub fn State.output_channels(s: State) -> u32 {
+    for d in s.output.devices { if d.name == s.output.used { return d.channels } }
+    0
+}
+
+/// Whether a strip goes to outputs that the device lacks, so that it is silent.
+pub fn State.lacks_output(s: State, bus: u64) -> bool { s.strip(bus).output.last() > s.output_channels() }
+
+/// In the words of the button: "Master", the group's name, or "Outputs 3/4". A `short` one has no room for more than "3/4".
+pub fn State.strip_output_text(s: State, bus: u64, short: bool = false) -> str {
+    let o = s.strip(bus).output
+    if o.first != 0 { return if short { if o.stereo { "Out ${o.first}/${o.last()}" } else { "Out ${o.first}" } } else { o.said() } }
+    if bus < AUX_BUS { if s.session.through(bus) is .Some(g) { return s.session.groups[g].name.clone() } }
+    "Master"
+}
+
+/// The group and the master, then the device's pairs and its single channels.
+pub fn State.strip_output_rows(s: State, bus: u64) -> Vec<MenuRow> {
+    let own = s.strip(bus).output
+    let group: Option<u64> = if bus < AUX_BUS { s.session.tracks[bus].group } else { .None }
+    let through: Option<u64> = if bus < AUX_BUS { s.session.through(bus) } else { .None }
+    let rows: Vec<MenuRow> = []
+    if group is .Some(g) { rows.push(MenuRow { text: s.session.groups[g].name.clone(), picked: through.is_some(), msg: .Mixer(.StripOutput { bus, to: StripOutput {}, direct: false }) }) }
+    rows.push(MenuRow { text: "Master", picked: through.is_none() && own.first == 0, msg: .Mixer(.StripOutput { bus, to: StripOutput {}, direct: true }) })
+    let n = s.output_channels()
+    let all = [StripOutput { first: p * 2 + 1 } for p in 0..n / 2]
+    for c in 0..n { all.push(StripOutput { first: c + 1, stereo: false }) }
+    for to in all { rows.push(MenuRow { text: to.said(), picked: own == to, msg: .Mixer(.StripOutput { bus, to, direct: false }), rule: to.first == 1 }) }
+    // Where it goes is there even if the device lacks it.
+    if own.first != 0 && !all.contains(own) { rows.push(MenuRow { text: "${own.said()} (off)", picked: true, msg: .Mixer(.StripOutput { bus, to: own, direct: false }), rule: true }) }
+    rows.push(MenuRow { text: "Set up the device...", picked: false, msg: .Settings(.ShowTab { tab: .Audio }), rule: true })
+    rows
+}
+
+/// Sends a strip there, and with a track all that are selected beside it. `direct` counts for those in a group: they go to
+/// the master, not to that.
+pub fn set_strip_output(mut s: State, bus: u64, to: StripOutput, direct: bool) needs { Audio } {
+    if bus == MASTER_BUS || !to.valid() { return }
+    let these: Vec<u64> = if bus < AUX_BUS { s.with_chosen(bus) } else { [bus] }
+    for b in these {
+        change_strip(mut s, b) { mut t => { t.output = to; if to.first == 0 { t.direct = direct && t.group.is_some() } } }
+        sync_strip_output(s.strip(b), b)
+        if b < AUX_BUS { sync_route(s, b) }
+    }
+    // One that listens to its group cannot go through it.
+    tidy_keys(mut s.session)
+    sync_keys(s)
+    if s.lacks_output(bus) { s.message = "The output device has no ${to.said()}: ${s.strip(bus).name} is silent" }
+}
+
+/// The button that shows where a strip goes and opens the list. It turns amber when the device lacks that.
+pub fn strip_output_dropdown(s: State, mut v: ui.View<Msg>, bus: u64, short: bool, w: f32, h: f32) {
+    dropdown(s, mut v, "output", "${s.strip(bus).name} output", s.strip_output_text(bus, short), s.lacks_output(bus), w, h, .StripOutput { bus })
+}
+
+/// What the export says of strips that are not in the mix, or nothing.
+pub fn State.left_out_text(s: State) -> str {
+    let all = s.session.going_out()
+    if all.is_empty() { "" } else if all.len() == 1 { "Without ${s.strip(all[0]).name}, which goes to ${s.strip(all[0]).output.said()}" } else { "Without ${all.len()} strips that go to outputs of their own" }
+}

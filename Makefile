@@ -11,7 +11,7 @@ BASE ?= origin/main
 build_eval = mkdir -p build && blood build compose_eval.main -o build/compose-eval
 recorded_evals = $(build_eval) && build/compose-eval recorded evals/compose
 
-.PHONY: setup check test modules test-ios-files test-heard verify verify-portable compare bench eval-compose build checker mcp test-gate test-vocals test-plugins remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
+.PHONY: setup check check-c test modules test-ios-files test-heard verify verify-portable compare bench eval-compose build checker mcp test-gate test-vocals test-plugins remote-client run bundle app mac-release ios ios-device ios-archive ios-testflight release clean
 
 setup:
 	./scripts/setup.sh
@@ -19,10 +19,15 @@ setup:
 check:
 	@$(need_blood) && blood check
 
+# The C and Objective-C that blood check does not look at, in seconds. Without it, blood test compiles a file with a mistake in
+# it anew for every test that needs it, which takes half an hour. What test-plugins builds has settings of its own.
+check-c:
+	@git ls-files --cached --others --exclude-standard 'apps/mac/ffi/*.[cm]' 'packages/engine/ffi/*.[cm]' apps/ios/host/no_host.c apps/ios/host/absent.c | grep -v /plugin_test_ | xargs -P 8 -n 4 xcrun clang -fsyntax-only -fobjc-arc
+
 # Some tests render whole songs. On a busy Mac they take several times as long as they should, which is no failure.
 export BLOOD_TEST_TIMEOUT_MS ?= 120000
 
-test:
+test: check-c
 	@$(need_blood) && blood test
 
 modules:
@@ -50,7 +55,7 @@ test-plugins:
 	@./apps/mac/scripts/test-plugins.sh
 
 # What must pass before a change is done. One after another: they share the store in .blood.
-verify:
+verify: check-c
 	@$(need_blood) && blood check && blood test && $(recorded_evals) && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && ./packages/listen/test.sh && ./apps/mac/scripts/test-gate.sh && ./apps/mac/scripts/test-vocals.sh && ./apps/mac/scripts/test-plugins.sh && ./apps/mac/scripts/build-checker.sh build/crimsound-plugin-check && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client && blood build crimsound_mcp.main -o build/crimsound-mcp
 
 # The part of verify that needs no Mac: what GitHub runs, on Linux, for every pull request.

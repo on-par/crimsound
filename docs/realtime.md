@@ -10,6 +10,8 @@ The audio of the one strip whose EQ is on the screen, before and after it, goes 
 
 A strip's effects run in the order of `Plan.chain`, which a change replaces with the whole plan, so no block sees half of one. `run_rack` in `buses.c` gives CrimSound's own effects that follow each other to `daw_dsp_strip` in one call, and calls `plugins_run` for each plugin between them. The order goes into the plan's delays too: `Plan.leads` has how late the sound is when it comes to the compressor and the gate, or what they listen to would be early.
 
+A strip with outputs of its own adds what it has behind its fader to a buffer per channel of the device, in `send_out`, after a wait of its own that makes up for the master (`Plan.outs`). `engine_render_wide` puts these and the master into the device's interleaved channels. What renders offline has no such outputs. `apps/mac/ffi/output.c` opens a device with all its channels, so a new route never opens it again.
+
 A sound that is tried out in the browser is `packages/engine/ffi/preview.c`. Another thread reads the whole file and stretches it to the tempo, and the main thread hands it over through one atomic pointer. The audio thread only adds it to the master, from the next bar on while the transport rolls, and in no bounce. One that was replaced is freed two blocks later.
 
 The playhead jumps at the end of the loop, and once where a leap says, which is how a set goes from a section or a song to another without a gap. Both are a few atomics that the UI thread writes between two counts, odd while it does, and the audio thread takes a new one with the next block. Where either leads is read from disk ahead of time, in `clips_want`.

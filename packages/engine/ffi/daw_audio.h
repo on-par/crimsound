@@ -18,6 +18,7 @@
 #define DAW_INSERTS 16 // effect plugin slots per bus
 #define DAW_INSTRUMENT_SLOT DAW_INSERTS // one more slot, for the plugin instrument of a MIDI track
 #define DAW_NO_GROUP UINT32_MAX
+#define DAW_OUTS 256 // the most channels of an output device
 #define DAW_LIVE UINT32_MAX // as a track number: the one live input goes to, or none
 #define DAW_PEAK_FRAMES 512 // frames summarised by one waveform bin
 
@@ -237,6 +238,10 @@ void daw_audio_set_send(uint32_t bus, uint32_t aux, float gain, uint32_t pre);
 // The group a track is in, or DAW_NO_GROUP, and whether it is heard through that group's bus or goes straight to the
 // master. Either way it is heard when the group is soloed. While it plays, a change of route crossfades.
 void daw_audio_set_route(uint32_t track, uint32_t group, uint32_t through);
+// Sends a track, a return or a group to outputs of the device instead of the master: to `channel`, counted from 1, in mono, or
+// with `stereo` to it and the next. 0 is the master again. A track that goes there is not to be heard through its group. What the
+// device lacks is silent, and so is all of it in the master's bounce.
+void daw_audio_set_output(uint32_t bus, uint32_t channel, uint32_t stereo);
 void daw_audio_set_fx(uint32_t bus, const void *params);
 // The order in which a bus's sound goes through its devices: the rack's effects, by their numbers in packages/dsp/chain.blood,
 // and DAW_RACK_DEVICES and its slot for a plugin. What is not named comes last. Until it is set, the rack comes before the plugins.

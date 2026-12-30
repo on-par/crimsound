@@ -183,16 +183,25 @@ static void add_lead_clicks(float *l, float *r, uint32_t n) {
     lead.clicks -= m;
 }
 
-static void render_chunk(float *out, uint32_t n) {
+// Where the device gets its audio.
+typedef struct {
+    float *at; // interleaved, or NULL for nobody
+    uint32_t channels, left, right;
+} Wide;
+
+static void render_chunk(const Wide *to, uint32_t from, uint32_t n) {
     float l[CHUNK], r[CHUNK];
     buses_render(&live, atomic_load_explicit(&metronome, memory_order_relaxed), NULL, l, r, n);
     if (lead.clicks) add_lead_clicks(l, r, n);
     Clock then = clock_behind(&live, plan_now()->total); // the frame the mix is at
     master_compare(&then, l, r, n);
-    if (!out) return;
-    for (uint32_t i = 0; i < n; i++) {
-        out[2 * i] = fmaxf(-1, fminf(1, l[i]));
-        out[2 * i + 1] = fmaxf(-1, fminf(1, r[i]));
+    if (!to->at) return;
+    for (uint32_t c = 0; c < to->channels; c++) {
+        float *out = to->at + (size_t)from * to->channels + c;
+        const float *mix = c == to->left ? l : c == to->right ? r : NULL, *own = buses_out(c);
+        if (mix && own) for (uint32_t i = 0; i < n; i++) out[i * to->channels] = fmaxf(-1, fminf(1, mix[i] + own[i]));
+        else if (mix || own) for (uint32_t i = 0; i < n; i++) out[i * to->channels] = fmaxf(-1, fminf(1, (mix ? mix : own)[i]));
+        else for (uint32_t i = 0; i < n; i++) out[i * to->channels] = 0;
     }
 }
 
@@ -258,11 +267,14 @@ static void take_cue(uint64_t *pos, bool *rolling, bool rec, uint64_t host) {
     atomic_store_explicit(&cue.seen, edits, memory_order_release);
 }
 
-void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
+void engine_render(float *stereo, uint32_t frames, uint64_t host_time) { engine_render_wide(stereo, 2, 0, 1, frames, host_time); }
+
+void engine_render_wide(float *out, uint32_t channels, uint32_t left, uint32_t right, uint32_t frames, uint64_t host_time) {
+    const Wide device = {out, channels, left, right};
     atomic_store(&rendering, true); // announced first, so engine_detach can tell when it is alone
     if (atomic_load(&detached)) {
         atomic_store(&rendering, false);
-        if (stereo) memset(stereo, 0, frames * 2 * sizeof *stereo);
+        if (out) memset(out, 0, (size_t)frames * channels * sizeof *out);
         return;
     }
     diag_begin_render();
@@ -318,7 +330,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         n = engine_chunk(&live, n);
         midi_clock(&live, n);
         autos_send(&live, n);
-        render_chunk(stereo ? stereo + 2 * done : NULL, n);
+        render_chunk(&device, done, n);
         clock_advance(&live, n);
         done += n;
         if (rolling) pos += n;

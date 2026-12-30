@@ -183,6 +183,23 @@ float crimsound_test_quietest(uint32_t blocks) {
     return least;
 }
 
+// Renders blocks for a device with 6 channels, the master on the first two. Gives the peak of each in the last block, and the most
+// that the first and the fifth differ in any of them.
+float crimsound_test_wide(uint32_t blocks, float *peaks, size_t count) {
+    float out[6 * 512], most = 0;
+    pthread_mutex_lock(&turn);
+    while (blocks--) {
+        engine_render_wide(out, 6, 0, 1, 512, AudioGetCurrentHostTime());
+        for (int i = 0; i < 512; i++) most = fmaxf(most, fabsf(out[6 * i] - out[6 * i + 4]));
+    }
+    pthread_mutex_unlock(&turn);
+    for (size_t c = 0; c < count; c++) {
+        peaks[c] = 0;
+        for (int i = 0; c < 6 && i < 512; i++) peaks[c] = fmaxf(peaks[c], fabsf(out[6 * i + (int)c]));
+    }
+    return most;
+}
+
 // A plugin that is late, as real ones are, and changes the level. `frames` 0 and `gain` 1 take it away.
 static _Atomic uint32_t late[DAW_BUSES][SLOTS];
 static _Atomic float louder[DAW_BUSES][SLOTS]; // 0 means 1

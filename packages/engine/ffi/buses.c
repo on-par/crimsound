@@ -7,6 +7,7 @@
 //                                                                         +-> its group, or wait -> master
 //   tracks of a group -> rack -> inserts -> wait -> gate, sends, fader and pan like a track's -> wait -> master
 //   sends -> rack -> inserts -> fader, pan -> wait -> master
+//   a track, group or return with outputs of its own -> fader, pan -> wait -> those, and not the master
 //   master -> rack -> inserts -> fader -> limiter -> loudness -> output
 //
 // What a compressor or a gate listens to instead leaves a track or a group behind its inserts, before the wait there, and
@@ -24,6 +25,7 @@ typedef struct {
     _Atomic float gain, pan;
     _Atomic uint32_t mute, solo;
     _Atomic uint32_t route; // of a track: 0, or its group's number + 1, with THROUGH if it is heard through it
+    _Atomic uint32_t out; // the outputs of its own: 0, or the first, from 1, with STEREO if it takes the next too
     _Atomic float send_gain[DAW_MAX_AUX];
     _Atomic uint32_t send_pre[DAW_MAX_AUX];
     _Atomic uint32_t params[MAX_PARAM_WORDS]; // settings glide one by one, so a torn update is harmless
@@ -34,7 +36,8 @@ typedef struct {
     void *state;
     float cur_open, cur_l, cur_r, cur_direct, cur_group[DAW_MAX_GROUPS];
     float cur_pre[DAW_MAX_AUX], cur_post[DAW_MAX_AUX];
-    float cur_key_l, cur_key_r, cur_send;
+    float cur_key_l, cur_key_r, cur_send, cur_out;
+    uint32_t out_now; // where `cur_out` leads
 } Bus;
 
 typedef struct {
@@ -43,6 +46,7 @@ typedef struct {
 } Meter;
 
 #define THROUGH 0x100u
+#define STEREO 0x10000u
 
 static Bus buses[DAW_BUSES];
 static Meter meters[DAW_BUSES];
@@ -52,6 +56,13 @@ static void *nobodys; // rack state for `buses_greet`
 static _Atomic bool hush;
 // What is listened to in this chunk, before a bus's fader and after it.
 static float key_l[DAW_BUSES][2][CHUNK], key_r[DAW_BUSES][2][CHUNK]; // written by the one job of that bus
+
+// What goes to outputs of the device beside the master, for one chunk. Audio thread only. `used` are the first of `channels`.
+static struct {
+    float at[DAW_OUTS][CHUNK];
+    bool on[DAW_OUTS];
+    uint32_t used, channels[DAW_OUTS];
+} outs;
 
 // What goes into and out of the EQ of the one bus that is looked at, for the picture of it. The audio thread writes and
 // the UI thread reads; what is overwritten while it reads only blurs one picture. Buses count from 1 here, 0 is none.
@@ -319,6 +330,8 @@ uint32_t buses_through(uint32_t track) {
     return route & THROUGH ? route & ~THROUGH : 0;
 }
 
+bool buses_goes_out(uint32_t bus) { return atomic_load(&buses[bus].out) != 0; }
+
 static bool any_solo(uint32_t from, uint32_t count) {
     for (uint32_t i = from; i < from + count; i++)
         if (GET(buses[i].solo)) return true;
@@ -393,6 +406,41 @@ typedef struct {
 // plugins, beside other strips on several threads. Then its sends, fader and way out are added to what they share, on the one
 // thread and always in the same order, since the order in which floats are added shows in the last bit.
 
+const float *buses_out(uint32_t channel) { return channel < DAW_OUTS && outs.on[channel] ? outs.at[channel] : NULL; }
+
+static float *out_at(uint32_t channel, uint32_t n) {
+    if (!outs.on[channel]) {
+        outs.on[channel] = true;
+        outs.channels[outs.used++] = channel;
+        memset(outs.at[channel], 0, n * sizeof(float));
+    }
+    return outs.at[channel];
+}
+
+// Adds what a bus has behind its fader to outputs of its own. Going elsewhere, it first fades out where it was.
+static void send_out(const Mix *m, uint32_t bus, const float *l, const float *r, bool audible) {
+    Bus *b = &buses[bus];
+    const uint32_t want = GET(b->out), n = m->n;
+    const bool idle = !want && b->cur_out == 0;
+    if (m->c->offline || (idle && !atomic_load_explicit(&out_lines[bus].frames, memory_order_relaxed))) return;
+    float late_l[CHUNK], late_r[CHUNK];
+    memcpy(late_l, l, n * sizeof *l);
+    memcpy(late_r, r, n * sizeof *r);
+    line_run(&out_lines[bus], m->plan->outs[bus], late_l, late_r, n);
+    if (b->cur_out == 0) b->out_now = want;
+    if (idle) return;
+    const uint32_t first = (b->out_now & ~STEREO) - 1;
+    const bool stereo = b->out_now & STEREO;
+    const float target = b->out_now == want && audible, from = b->cur_out, step = ramp_step(&b->cur_out, target, n, RAMP);
+    if (from == 0 && target == 0) return;
+    float *to_l = out_at(first, n), *to_r = stereo ? out_at(first + 1, n) : NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        const float g = from + step * (float)(i + 1);
+        to_l[i] += (stereo ? late_l[i] : (late_l[i] + late_r[i]) * 0.5f) * g;
+        if (to_r) to_r[i] += late_r[i] * g;
+    }
+}
+
 static void work_track(void *ctx, uint32_t job) {
     Mix *m = ctx;
     const uint32_t t = m->jobs[job];
@@ -436,7 +484,8 @@ static void mix_track(Mix *m, uint32_t t) {
     const uint32_t route = m->heard.route[t];
     for (uint32_t g = 0; g < DAW_MAX_GROUPS; g++)
         add_ramped(m->group_l[g], m->group_r[g], l, r, &b->cur_group[g], route == (THROUGH | (g + 1)), n);
-    add_ramped(m->l, m->r, l, r, &b->cur_direct, !(route & THROUGH) && m->heard.direct[t], n);
+    add_ramped(m->l, m->r, l, r, &b->cur_direct, !(route & THROUGH) && !GET(b->out) && m->heard.direct[t], n);
+    send_out(m, t, l, r, m->heard.direct[t]);
     buses_add_levels(t, l, r, n);
     tap(m->taps, t, l, r, n);
 }
@@ -464,7 +513,8 @@ static void mix_group(Mix *m, uint32_t bus) {
     Bus *b = &buses[bus];
     const PluginTime now = time_behind(m->c, m->plan->faders[bus], autos_of(bus));
     run_strip(b, &now, l, r, m->aux_l, m->aux_r, n);
-    add_ramped(m->l, m->r, l, r, &b->cur_direct, m->heard.group_direct[g], n);
+    add_ramped(m->l, m->r, l, r, &b->cur_direct, !GET(b->out) && m->heard.group_direct[g], n);
+    send_out(m, bus, l, r, m->heard.group_direct[g]);
     buses_add_levels(bus, l, r, n);
     tap(m->taps, bus, l, r, n);
 }
@@ -510,6 +560,7 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
     memset(m.aux_r, 0, sizeof m.aux_r);
     memset(m.group_l, 0, sizeof m.group_l);
     memset(m.group_r, 0, sizeof m.group_r);
+    while (outs.used) outs.on[outs.channels[--outs.used]] = false;
     memset(mix_l, 0, n * sizeof *mix_l);
     memset(mix_r, 0, n * sizeof *mix_r);
     if (atomic_exchange_explicit(&hush, false, memory_order_relaxed))
@@ -561,7 +612,8 @@ void buses_render(const Clock *c, bool click, const Taps *taps, float *mix_l, fl
         PluginTime now = time_behind(c, plan->leave[bus], autos);
         run_strip(b, &now, aux_l[a], aux_r[a], NULL, NULL, n);
         line_run(&pad_lines[bus], plan->pads[bus], aux_l[a], aux_r[a], n);
-        add_ramped(mix_l, mix_r, aux_l[a], aux_r[a], &b->cur_direct, 1, n);
+        add_ramped(mix_l, mix_r, aux_l[a], aux_r[a], &b->cur_direct, !GET(b->out), n);
+        send_out(&m, bus, aux_l[a], aux_r[a], true);
         buses_add_levels(bus, aux_l[a], aux_r[a], n);
         tap(taps, bus, aux_l[a], aux_r[a], n);
     }
@@ -630,7 +682,7 @@ void buses_reset(void) {
         memset(b->state, 0, strip_bytes);
         b->cur_open = b->cur_l = b->cur_r = b->cur_direct = 0;
         memset(b->cur_group, 0, sizeof b->cur_group);
-        b->cur_key_l = b->cur_key_r = b->cur_send = 0;
+        b->cur_key_l = b->cur_key_r = b->cur_send = b->cur_out = 0;
         memset(b->cur_pre, 0, sizeof b->cur_pre);
         memset(b->cur_post, 0, sizeof b->cur_post);
         memset(meters[i].mean_sq, 0, sizeof meters[i].mean_sq);
@@ -672,6 +724,13 @@ void daw_audio_set_route(uint32_t track, uint32_t group, uint32_t through) {
     uint32_t route = group == DAW_NO_GROUP ? 0 : (group + 1) | (through ? THROUGH : 0);
     // A group is rendered after its tracks.
     if (atomic_exchange(&buses[track].route, route) != route) plan_update();
+}
+
+void daw_audio_set_output(uint32_t bus, uint32_t channel, uint32_t stereo) {
+    if (!valid("output.set", bus, DAW_BUS_MASTER) || (channel && !valid("output.set", channel - 1 + (stereo ? 1 : 0), DAW_OUTS))) return;
+    uint32_t out = channel ? channel | (stereo ? STEREO : 0) : 0;
+    // It waits for the master there.
+    if (atomic_exchange(&buses[bus].out, out) != out) plan_update();
 }
 
 void daw_audio_set_fx(uint32_t bus, const void *params) {

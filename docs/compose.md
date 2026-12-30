@@ -306,7 +306,7 @@ The words of a song and their melody are the clips of one MIDI track that have l
 
 - **In the outline of a whole song.** Press **Vocals** at the top of its page, or ask for a song with singing. Each section then says **Sung** or not: click to change it. The outline has the words of the sung sections, to read and to change in words ("a sadder second verse") before anything is written. `read_step` holds the melody of a section to the words that were agreed on.
 - **By request.** Turn on **Vocals** in the bar, or just ask: "write lyrics about leaving home", "sing about the sea" (`asks_vocals`). The answer has one part for each section (`VOCAL_RULES`), and `vocal_plan` holds each to the whole of its section, on the vocal's one track. Sections that are not spoken of keep what they have.
-- **By hand.** **Lyrics…** opens all that is sung in the [lyrics editor](vocal-generation.md#sing-from-the-lyrics-editor).
+- **By hand.** **Lyrics…** opens all that is sung in the [lyrics editor](vocal-generation.md#sing-from-the-lyrics-editor), or a selected melody without words if it is on another track than the vocal. The editor says which track it is about.
 
 Without sections the voice begins at the loop, or else with the song. It never begins at the playhead, which is at the end after one has listened (`vocal_bar`).
 

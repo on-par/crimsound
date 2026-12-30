@@ -6,9 +6,10 @@
 /// screen would: so undo and automation see the same moves.
 namespace daw
 
-/// What on the screen can be worked by hardware.
+/// What on the screen can be worked by hardware. `Device` is the switch of an effect or a plugin, by its number in the chain, and
+/// `Select` puts a strip into the inspector, a track with all that goes with that.
 @derive(Copy, Eq)
-pub enum Mapped { Control { bus: u64, target: Target }, Mute { bus: u64 }, Solo { bus: u64 }, Arm { bus: u64 }, Tempo, Command { act: Act } }
+pub enum Mapped { Control { bus: u64, target: Target }, Mute { bus: u64 }, Solo { bus: u64 }, Arm { bus: u64 }, Device { bus: u64, device: u32 }, Select { bus: u64 }, Tempo, Command { act: Act } }
 
 @derive(Copy, Eq)
 pub struct Learning { what: Mapped, selected: bool }
@@ -24,6 +25,11 @@ pub struct Surface {
     pickups: Vec<Pickup> = []
     /// What was learned last and is still listened to, to tell how it counts.
     guess: Option<Guess> = .None
+    /// The map mode, in which a click on a control chooses it, and which one that is.
+    mapping: bool = false
+    chosen: Option<Mapped> = .None
+    /// Whether what is learned in it works whichever strip is selected.
+    follows: bool = false
     /// What the hardware knows of where controls stand, by a mapping's place in the settings, which of them is next to be told,
     /// and whether something still waits. See feedback.blood.
     told: Vec<Told> = []
@@ -38,15 +44,16 @@ priv const TEMPO_FROM: f32 = 60.0
 priv const TEMPO_TO: f32 = 187.0
 
 /// Whether it stands somewhere on its way, as a knob does. The others are on or off, or happen.
-pub fn Mapped.moves(what: Mapped) -> bool { what is .Control { .. } | .Tempo }
+pub fn Mapped.moves(what: Mapped) -> bool { if what is .Control { target, .. } { !switches(target) } else { what is .Tempo } }
+/// Whether it goes from one to the next of a few things.
+pub fn Mapped.chooses(what: Mapped) -> bool { if what is .Control { target, .. } { choices_of(target) > 2 } else { false } }
 /// Whether it belongs to a strip, and so can follow the selection.
-pub fn Mapped.on_strip(what: Mapped) -> bool { !(what is .Command { .. } | .Tempo) }
+pub fn Mapped.on_strip(what: Mapped) -> bool {
+    match what { .Command { .. } | .Tempo | .Select { .. } => false, .Control { target, .. } => target.kind != LIMITER, _ => true }
+}
 
 priv fn tempo_place(bpm: f32) -> f32 { (bpm - BPM_MIN) / (BPM_MAX - BPM_MIN) }
 priv fn tempo_at_place(x: f32) -> f32 { std.f32.round(BPM_MIN + x * (BPM_MAX - BPM_MIN)) }
-
-/// Whether it is the level or the tuning of a drum, which no automation has.
-priv fn Target.drums(t: Target) -> bool { t.kind == SYNTH && t.param >= DRUMS_IX && t.param < SYNTH_WORDS }
 
 /// What a mapping works, nothing if the settings hold something that no longer is. `focus` is the bus in the inspector.
 pub fn MidiMap.works(m: MidiMap, focus: u64) -> Option<Mapped> {
@@ -56,6 +63,9 @@ pub fn MidiMap.works(m: MidiMap, focus: u64) -> Option<Mapped> {
         "mute" => .Some(.Mute { bus })
         "solo" => .Some(.Solo { bus })
         "arm" => .Some(.Arm { bus })
+        // A plugin by its slot, as the project file numbers it.
+        "device" => .Some(.Device { bus, device: if m.target == PLUGIN { slot_device(slot_in_file(m.slot.to_u64())) } else { m.param } })
+        "select" => .Some(.Select { bus: m.bus })
         "tempo" => .Some(.Tempo)
         "command" => { for c in COMMANDS { if c.id == m.act { return .Some(.Command { act: c.act }) } }; .None }
         _ => .None
@@ -69,6 +79,8 @@ priv fn map_of(l: Learning, device: str, e: SurfaceEvent) -> MidiMap {
         .Mute { bus } => MidiMap { does: "mute", bus, ..m }
         .Solo { bus } => MidiMap { does: "solo", bus, ..m }
         .Arm { bus } => MidiMap { does: "arm", bus, ..m }
+        .Device { bus, device } => if device_slot(device) is .Some(slot) { MidiMap { does: "device", bus, target: PLUGIN, slot: file_slot(slot).to_u32(), ..m } } else { MidiMap { does: "device", bus, target: FX, param: device, ..m } }
+        .Select { bus } => MidiMap { does: "select", bus, selected: false, ..m }
         .Tempo => MidiMap { does: "tempo", selected: false, min: tempo_place(TEMPO_FROM), max: tempo_place(TEMPO_TO), ..m }
         .Command { act } => MidiMap { does: "command", act: COMMANDS[place_of(act)].id.clone(), selected: false, ..m }
     }
@@ -117,18 +129,20 @@ pub fn maps_changed(mut s: State) {
 /// The setting is there, on that strip. A track that was a MIDI track may be an audio track in another project.
 pub fn State.reaches(s: State, bus: u64, t: Target) -> bool {
     if !s.buses().contains(bus) { return false }
+    if by_hand(t) { return s.has_by_hand(bus, t) }
     if t.kind == LIMITER { return bus == MASTER_BUS && (t.param == DRIVE_IX || t.param == CEILING_IX) }
     if t.kind == PLUGIN { return s.strip(bus).insert_in(t.slot.to_u64()).is_some() }
     if t.kind == PAN && bus == MASTER_BUS { return false }
     // Turning a knob of an effect that the strip does not have would add the effect.
     if t.device() is .Some(d) { if !s.strip(bus).devices().contains(d) { return false } }
-    if t.drums() { return bus < s.session.tracks.len() && s.session.tracks[bus].is_midi() && s.session.tracks[bus].synth.kit != 0 }
     s.targets_of(bus).contains(t)
 }
 
 /// The same for all that can be worked.
-priv fn State.reaches_it(s: State, what: Mapped) -> bool {
+pub fn State.reaches_it(s: State, what: Mapped) -> bool {
     match what {
+        .Device { bus, device } => s.buses().contains(bus) && s.strip(bus).devices().contains(device)
+        .Select { bus } => s.buses().contains(bus)
         .Control { bus, target } => s.reaches(bus, target)
         .Mute { bus } | .Solo { bus } => s.buses().contains(bus) && bus != MASTER_BUS
         .Arm { bus } => bus < s.session.tracks.len()
@@ -137,7 +151,7 @@ priv fn State.reaches_it(s: State, what: Mapped) -> bool {
 }
 
 /// Whether a command switches something on and off again, and does not only happen.
-pub fn Act.stays(act: Act) -> bool { act is .Play | .Record | .Cycle | .Punch | .PreRoll | .PostRoll | .Click | .CountIn | .Compare | .Typing }
+pub fn Act.stays(act: Act) -> bool { act is .Play | .Record | .Cycle | .Punch | .PreRoll | .PostRoll | .Click | .CountIn | .FollowClock | .Compare | .Typing | .Inspector | .Browser | .Mixer | .Rack | .Roll }
 
 /// Whether a button's subject is on, or nothing if it only happens, as going to the start does.
 pub fn State.is_lit(s: State, what: Mapped) -> Option<bool> {
@@ -147,8 +161,24 @@ pub fn State.is_lit(s: State, what: Mapped) -> Option<bool> {
         .Solo { bus } => .Some(s.strip(bus).solo)
         .Arm { bus } => .Some(s.session.tracks[bus].arm)
         .Command { act } => if !act.stays() { .None } else if act == .Play { .Some(s.engine.playing != 0) } else if act == .Record { .Some(s.engine.recording != 0) } else { .Some(s.ticked(act)) }
-        .Control { .. } | .Tempo => .None
+        .Device { bus, device } => .Some(s.runs_device(bus, device))
+        .Select { bus } => .Some(s.focus == bus)
+        .Control { bus, target } => if switches(target) { .Some(s.height_by_hand(bus, target) >= HALF) } else { .None }
+        .Tempo => .None
     }
+}
+
+priv fn State.plugin_name(s: State, bus: u64, slot: u64) -> Option<str> {
+    if !s.buses().contains(bus) { return .None }
+    let t = s.strip(bus)
+    if t.insert_in(slot) is .Some(ix) { .Some(t.inserts[ix].name.clone()) } else { .None }
+}
+
+/// Whether an effect or a plugin of a strip is switched on.
+priv fn State.runs_device(s: State, bus: u64, device: u32) -> bool {
+    let t = s.strip(bus)
+    let .Some(slot) = device_slot(device) else { return t.fx.runs(device) }
+    if t.insert_in(slot) is .Some(ix) { !t.inserts[ix].bypass } else { false }
 }
 
 /// Where a control stands, from 0 to 1, a switch at one of the ends. Nothing if it is not there, or cannot stand anywhere.
@@ -165,10 +195,7 @@ pub fn State.mapped_height(s: State, what: Mapped) -> Option<f32> needs { Audio 
 /// What it is called to stand there, as in `-6.0` for a volume.
 pub fn mapped_text(what: Mapped, height: f32) -> str {
     match what {
-        .Control { target, .. } => if target.drums() {
-            let x = synth_range(target.param).at(height)
-            if (target.param - DRUMS_IX) % 2 == 1 { "${std.text.fmt_f32_fixed(x, 1)} st" } else { "${std.text.fmt_f32_fixed(x, 1)} dB" }
-        } else if target.kind == PLUGIN { "${std.text.fmt_f32_fixed(height * 100.0, 0)} %" } else { target_text(target, height) }
+        .Control { target, .. } => if by_hand(target) { text_by_hand(target, height) } else if target.kind == PLUGIN { "${std.text.fmt_f32_fixed(height * 100.0, 0)} %" } else { target_text(target, height) }
         .Tempo => "${std.text.fmt_f32_fixed(tempo_at_place(height), 0)} BPM"
         _ => if height >= HALF { "On" } else { "Off" }
     }
@@ -181,7 +208,10 @@ priv fn place_text(bus: u64) -> str {
 
 pub fn State.mapped_name(s: State, what: Mapped, selected: bool) -> str {
     let (bus, name) = match what {
-        .Control { bus, target } => (bus, if target.kind == PLUGIN { "Plugin ${target.slot + 1}, parameter ${target.param}" } else if target.drums() { "${drum_kind_name((target.param - DRUMS_IX) / 2)} ${if (target.param - DRUMS_IX) % 2 == 1 { "tuning" } else { "level" }}" } else { target_name(s, target) })
+        .Control { bus, target } => (bus, if target.kind == PLUGIN { "Plugin ${target.slot + 1}, parameter ${target.param}" } else if by_hand(target) { name_by_hand(target) } else { target_name(s, target) })
+        // The name of a plugin says more than its slot, but only while it is there.
+        .Device { bus, device } => (bus, "${if device_slot(device) is .Some(slot) { s.plugin_name(bus, slot) ?? "Plugin ${slot + 1}" } else { effect_name(device) }} On")
+        .Select { bus } => (bus, "Select")
         .Mute { bus } => (bus, "Mute")
         .Solo { bus } => (bus, "Solo")
         .Arm { bus } => (bus, "Record")
@@ -191,11 +221,12 @@ pub fn State.mapped_name(s: State, what: Mapped, selected: bool) -> str {
     "${if selected { "Selected track" } else { place_text(bus) }}: $name"
 }
 
-/// A control of the hardware, as in `CC 7 on channel 1`.
-pub fn source_text(m: MidiMap) -> str {
-    let what = if m.kind == SURFACE_BEND { "Pitch bend" } else if m.kind == SURFACE_KEY { "Key ${key_name(m.number)}${m.number.to_i32() / 12 - 1}" } else if m.mode == .Fine { "CC ${m.number} and ${m.number + LOWER_BITS}" } else { "CC ${m.number}" }
-    "$what on channel ${m.channel + 1}"
-}
+/// A control of the hardware, as in `CC 7 on channel 1`, and without the channel where there is little room.
+pub fn source_text(m: MidiMap) -> str { "${source_short(m)} on channel ${m.channel + 1}" }
+pub fn source_short(m: MidiMap) -> str { if m.kind == SURFACE_BEND { "Pitch bend" } else if m.kind == SURFACE_KEY { "Key ${key_name(m.number)}${m.number.to_i32() / 12 - 1}" } else if m.mode == .Fine { "CC ${m.number} and ${m.number + LOWER_BITS}" } else { "CC ${m.number}" } }
+
+/// The mappings of a control, by their places in the settings.
+pub fn State.maps_of(s: State, what: Mapped) -> Vec<u64> { [i for i in 0..s.settings.midi_maps.len() if s.settings.midi_maps[i].works(s.focus) == .Some(what)] }
 
 /// The rows of the list that a right click on a control opens.
 pub fn State.learn_rows(s: State, what: Mapped) -> Vec<MenuRow> {
@@ -349,6 +380,7 @@ pub fn set_mode(mut s: State, source: MidiMap, mode: MapMode) {
 
 /// Where a control of a strip stands, a plugin's too.
 priv fn State.stands(s: State, bus: u64, target: Target) -> f32 needs { Audio } {
+    if by_hand(target) { return s.height_by_hand(bus, target) }
     if target.kind == PLUGIN && s.strip(bus).lane_of(target).is_none() { return Audio.plugin_param_get(bus.to_u32(), target.slot, target.param) }
     s.shown(bus, target)
 }
@@ -391,21 +423,19 @@ priv fn work(mut s: State, ix: u64, what: Mapped, e: SurfaceEvent, more: bool) n
 /// Moves a control as a hand on the screen would.
 priv fn put_control(mut s: State, what: Mapped, height: f32) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     match what {
-        .Control { bus, target } => if target.drums() {
-            let synth = s.session.tracks[bus].synth
-            synth.set(target.param, synth_range(target.param).at(height))
-            update(mut s, .Synth(.Synth { track: bus, synth: synth.clamped() }))
-        } else { update(mut s, .Mixer(.Set { bus, target, height })) }
+        .Control { bus, target } => if by_hand(target) { if s.message_by_hand(bus, target, height) is .Some(m) { update(mut s, m) } } else { update(mut s, .Mixer(.Set { bus, target, height })) }
         .Tempo => if tempo_at_place(height) != s.tempo_here() { update(mut s, .Transport(.Bpm { value: tempo_at_place(height) })) }
         _ => ()
     }
 }
 
-/// A button or a key went down or came up. On what moves, a key goes to one end of the range and back.
+/// A button or a key went down or came up. On what moves, a key goes to one end of the range and back, and on what has a few
+/// things to choose from, to the next of them.
 priv fn button_moved(mut s: State, m: MidiMap, what: Mapped, down: bool) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if !m.hold && !down { return }
     if what.moves() {
         let .Some(now) = s.mapped_height(what) else { return }
+        if what is .Control { bus, target } && what.chooses() && !m.hold { put_control(mut s, what, s.next_by_hand(bus, target, m.min, m.max)); return }
         if what is .Control { bus, target } { s.surface.moved.push((Touch { bus, target }, m.device.clone())) }
         put_control(mut s, what, m.height(if (if m.hold { down } else { m.place(now) < HALF }) { 1.0 } else { 0.0 }))
         return
@@ -420,7 +450,10 @@ priv fn button_moved(mut s: State, m: MidiMap, what: Mapped, down: bool) needs {
         .Mute { bus } => update(mut s, .Mixer(.Mute { bus }))
         .Solo { bus } => update(mut s, .Mixer(.Solo { bus }))
         .Arm { bus } => if s.engine.recording == 0 { update(mut s, .Record(.Arm { track: bus })) }
-        .Control { .. } | .Tempo => ()
+        .Device { bus, device } => update(mut s, .Chain(.SwitchDevice { bus, device }))
+        .Select { bus } => update(mut s, if bus < AUX_BUS { .Tracks(.SelectTrack { track: bus }) } else if is_group(bus) { .Tracks(.SelectGroup { group: bus - GROUP_BUS }) } else { .Mixer(.Inspect { bus }) })
+        .Control { bus, target } => put_control(mut s, what, if s.height_by_hand(bus, target) >= HALF { 0.0 } else { 1.0 })
+        .Tempo => ()
     }
 }
 

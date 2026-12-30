@@ -18,6 +18,14 @@ pub enum SurfaceMsg {
     TakeOver { how: Takeover }
     /// Whether MMC works the transport.
     ToggleMachine
+    /// The map mode: a click on a control chooses it instead of working it, and what is moved then on the hardware works it.
+    ToggleMapMode
+    /// Chooses a control in that mode, which then waits. Once more while it waits lets go of it.
+    Choose { what: Mapped }
+    /// Takes away all mappings of the one that is chosen.
+    ForgetChosen
+    /// Whether what is learned in that mode works the strip that is selected instead of its own.
+    FollowNew
 }
 
 /// True for messages that change nothing undo covers, or see to it themselves.
@@ -29,16 +37,47 @@ priv fn State.deaf_text(s: State) -> str {
     if off.is_empty() { "" } else { " Not on ${std.text.join(off, ", ")}, where Remote is off in Settings > MIDI." }
 }
 
+priv fn wait_for(mut s: State, what: Mapped, selected: bool) needs { Audio } {
+    s.surface.learning = .Some(Learning { what, selected })
+    Audio.surface_learn(LEARN_ANY)
+    s.message = "${if what.moves() { "Move a knob or a fader" } else { "Press a button or a key" }} on the hardware to work ${s.mapped_name(what, selected)}.${s.deaf_text()} Escape leaves ${if s.surface.mapping { "the MIDI mapping" } else { "it" }}"
+}
+
 pub fn update_surface(mut s: State, move m: SurfaceMsg) needs { Audio } {
     match m {
         .Learn { what, selected } => {
             // The same once more is a change of mind.
             if s.surface.learning == .Some(Learning { what, selected }) { stop_learning(mut s); return }
-            s.surface.learning = .Some(Learning { what, selected })
-            Audio.surface_learn(LEARN_ANY)
-            s.message = "${if what.moves() { "Move a knob or a fader" } else { "Press a button or a key" }} on the hardware to work ${s.mapped_name(what, selected)}.${s.deaf_text()} Escape leaves it"
+            wait_for(mut s, what, selected)
+            if s.surface.mapping { s.surface.chosen = .Some(what) }
         }
         .StopLearning => { stop_learning(mut s); s.message = "Nothing was learned" }
+        .ToggleMapMode => {
+            s.surface.mapping = !s.surface.mapping
+            s.surface.chosen = .None
+            stop_learning(mut s)
+            s.message = if s.surface.mapping { "Click a control, then move something on the hardware to work it.${s.deaf_text()} Escape leaves the MIDI mapping" } else { "MIDI mapping is off" }
+            // The list of mappings takes the inspector's place.
+            lay_out(mut s)
+        }
+        .Choose { what } => {
+            if !s.surface.mapping { return }
+            if s.surface.learning is .Some(l) { if l.what == what { stop_learning(mut s); s.surface.chosen = .None; s.message = "Nothing was learned"; return } }
+            s.surface.chosen = .Some(what)
+            wait_for(mut s, what, s.surface.follows && what.on_strip())
+        }
+        .ForgetChosen => if s.surface.chosen is .Some(what) {
+            let gone = s.maps_of(what)
+            if gone.is_empty() { s.message = "Nothing works ${s.mapped_name(what, false)} yet"; return }
+            s.message = "${std.text.join([source_text(s.settings.midi_maps[i]) for i in gone], ", ")} ${if gone.len() == 1 { "plays" } else { "play" }} again"
+            s.settings.midi_maps = [s.settings.midi_maps[i].clone() for i in 0..s.settings.midi_maps.len() if !gone.contains(i)]
+            maps_changed(mut s)
+        } else { s.message = "Click the control first whose mappings should go" }
+        .FollowNew => {
+            s.surface.follows = !s.surface.follows
+            // What waits already does so in the way that is now asked for.
+            if s.surface.learning is .Some(l) { if l.what.on_strip() { s.surface.learning = .Some(Learning { what: l.what, selected: s.surface.follows }) } }
+        }
         .Forget { ix } => if ix < s.settings.midi_maps.len() {
             s.message = "${source_text(s.settings.midi_maps[ix])} plays again"
             s.settings.midi_maps = [s.settings.midi_maps[i].clone() for i in 0..s.settings.midi_maps.len() if i != ix]

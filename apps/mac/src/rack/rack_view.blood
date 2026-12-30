@@ -167,8 +167,9 @@ pub fn knob(s: State, bus: u64, target: Target, name: str, short: str, w: f32, r
 priv fn knob_high(s: State, bus: u64, target: Target, name: str, short: str, w: f32, h: f32, r: Range, home: f32, from: f32, mut v: ui.View<Msg>) {
     let at = s.shown(bus, target)
     let bar = Bar { ratio: at, home: r.ratio(home), from: r.ratio(from), w, h }
-    value_bar(mut v, name, name, short, target_text(target, at), bar) { h => Msg.Mixer(.Set { bus, target, height: h }) }
-    learns(mut v, bus, target)
+    maps_to(s, mut v, bus, target, w, h) { mut v =>
+        value_bar(mut v, name, name, short, target_text(target, at), bar) { h => Msg.Mixer(.Set { bus, target, height: h }) }
+    }
 }
 
 /// A setting of the effects rack.
@@ -290,11 +291,7 @@ priv fn draw_bands(s: State, fx: FxParams, bus: u64, w: f32, wide: f32, mut v: u
         let hz = node_hz(node)
         fx_knob(s, bus, hz, w, new.get(hz), fx_range(hz).min, mut v)
         if node_cuts(node) {
-            for slope in 0..3u32 {
-                let label = match slope { 1 => "12 dB", 2 => "24 dB", _ => "Off" }
-                small_chip(mut v, label, label, band_slope(fx, node) == slope, GREEN, (2.0 * w - GAP) / 3.0, h, .Rack(.Fx { bus, fx: with_slope(fx, node, slope) }))
-                v.describe(if band_slope(fx, node) == slope { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if slope == 0 { "${node_name(node)} off" } else { "${node_name(node)} $label per octave" })
-            }
+            maps_to(s, mut v, bus, slope_of(node), 2.0 * w + GAP, h) { mut v => draw_slopes(fx, bus, node, w, h, mut v) }
         } else {
             fx_knob(s, bus, node_db(node), w, 0.0, 0.0, mut v)
             fx_knob(s, bus, node_q(node), w, new.get(node_q(node)), EQ_Q.min, mut v)
@@ -365,20 +362,26 @@ priv fn draw_time(s: State, fx: FxParams, shown_ms: f32, bus: u64, right: bool, 
         let color = if own { CRIMSON } else { FAINT }
         let bar_w = w - 22.0
         let target = Target.fx(if own { param } else { TIME_IX })
+        let note = delay_note(right && own)
         if sync != 0 {
             let at = (sync - 1).to_f32() / (NOTES - 1).to_f32()
-            value_bar(mut v, "note", name, short, note_name(sync), Bar { ratio: at, home: 0.8, w: bar_w, h, color }) { x =>
-                let n = 1 + std.f32.round(x * (NOTES - 1).to_f32()).to_u32()
-                Msg.Rack(.Rack { bus, param: target.param, fx: fx.with_note(right && own, n) })
+            maps_to(s, mut v, bus, note, bar_w, h) { mut v =>
+                value_bar(mut v, "note", name, short, note_name(sync), Bar { ratio: at, home: 0.8, w: bar_w, h, color }) { x =>
+                    let n = 1 + std.f32.round(x * (NOTES - 1).to_f32()).to_u32()
+                    Msg.Rack(.Rack { bus, param: target.param, fx: fx.with_note(right && own, n) })
+                }
             }
         } else {
             let at = s.shown(bus, target)
-            value_bar(mut v, "ms", name, short, target_text(target, at), Bar { ratio: at, home: TIME_MS.ratio(DelayParams {}.time_ms), w: bar_w, h, color }) { x => Msg.Mixer(.Set { bus, target, height: x }) }
-            learns(mut v, bus, target)
+            maps_to(s, mut v, bus, target, bar_w, h) { mut v =>
+                value_bar(mut v, "ms", name, short, target_text(target, at), Bar { ratio: at, home: TIME_MS.ratio(DelayParams {}.time_ms), w: bar_w, h, color }) { x => Msg.Mixer(.Set { bus, target, height: x }) }
+            }
         }
         let next = if sync != 0 { 0 } else { nearest_note(shown_ms, s.tempo_here()) }
-        small_chip(mut v, "sync", "\u{266a}", sync != 0, AMBER, 20.0, h, .Rack(.Fx { bus, fx: fx.with_note(right && own, next) }))
-        v.describe(0u8, if sync != 0 { "$name follows the tempo" } else { "$name in milliseconds" })
+        maps_to(s, mut v, bus, note, 20.0, h) { mut v =>
+            small_chip(mut v, "sync", "\u{266a}", sync != 0, AMBER, 20.0, h, .Rack(.Fx { bus, fx: fx.with_note(right && own, next) }))
+            v.describe(0u8, if sync != 0 { "$name follows the tempo" } else { "$name in milliseconds" })
+        }
     }
 }
 
@@ -398,21 +401,21 @@ pub fn draw_delay(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut
         column(mut v, "tone", w) { mut v =>
             draw_time(s, fx, right, bus, true, w, m.row, mut v)
             fx_knob(s, bus, FILTER_IX, w, d.filter_hz, FILTER_HZ.min, mut v)
-            // Taking the sides apart leaves the right one where it was.
-            let apart = EchoParams { split: !fx.echo.split, right_ms: if fx.echo.split { fx.echo.right_ms } else { p.time_ms }, sync_l: fx.echo.sync_l, sync_r: if fx.echo.split { fx.echo.sync_r } else { fx.echo.sync_l } }
-            small_chip(mut v, "link", "Link L+R", !fx.echo.split, AMBER, w, m.row, .Rack(.Fx { bus, fx: FxParams { echo: apart, ..fx } }))
+            maps_to(s, mut v, bus, DELAY_LINK, w, m.row) { mut v => small_chip(mut v, "link", "Link L+R", !fx.echo.split, AMBER, w, m.row, .Rack(.Fx { bus, fx: linked(fx, fx.echo.split) })) }
         }
     }
 }
 
 /// Every kind of reverb, two to a row.
-priv fn draw_kinds(fx: FxParams, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
-    for (row, pair) in [("small", [ROOM, CHAMBER]), ("large", [HALL, CATHEDRAL]), ("metal", [PLATE, SPRING])] {
-        v.row(row, ui.Box { h: .Fixed { pt: h }, gap: 2.0, align: .Center }) { mut v =>
-            for kind in pair {
-                let name = reverb_name(kind)
-                small_chip(mut v, name, name, fx.room.kind == kind, LIT, (w - 2.0) / 2.0, 18.0, .Rack(.ReverbKind { bus, kind }))
-                v.describe(if fx.room.kind == kind { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$name reverb")
+priv fn draw_kinds(fx: FxParams, bus: u64, w: f32, m: Metrics, mut v: ui.View<Msg>) {
+    v.col("all", ui.Box { gap: 4.0, ..fixed(w, m.bars()) }) { mut v =>
+        for (row, pair) in [("small", [ROOM, CHAMBER]), ("large", [HALL, CATHEDRAL]), ("metal", [PLATE, SPRING])] {
+            v.row(row, ui.Box { h: .Fixed { pt: m.row }, gap: 2.0, align: .Center }) { mut v =>
+                for kind in pair {
+                    let name = reverb_name(kind)
+                    small_chip(mut v, name, name, fx.room.kind == kind, LIT, (w - 2.0) / 2.0, 18.0, .Rack(.ReverbKind { bus, kind }))
+                    v.describe(if fx.room.kind == kind { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "$name reverb")
+                }
             }
         }
     }
@@ -423,7 +426,11 @@ pub fn draw_reverb(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mu
     let d = fx.with_reverb(fx.room.kind)
     let m = s.metrics()
     panel(mut v, s, bus, REVERB_DEVICE, w, |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_decay(shown.room, mut c, wide, m.picture) } }) { mut v =>
-        column(mut v, "kinds", KINDS_COLUMN * w) { mut v => draw_kinds(fx, bus, KINDS_COLUMN * w, m.row, mut v) }
+        column(mut v, "kinds", KINDS_COLUMN * w) { mut v =>
+            maps_to(s, mut v, bus, REVERB_KIND, KINDS_COLUMN * w, m.bars()) { mut v =>
+                draw_kinds(fx, bus, KINDS_COLUMN * w, m, mut v)
+            }
+        }
         column(mut v, "room", w) { mut v =>
             fx_knob(s, bus, DECAY_IX, w, d.room.decay_s, DECAY_S.min, mut v)
             fx_knob(s, bus, SIZE_IX, w, d.reverb.size, 0.0, mut v)
@@ -432,6 +439,17 @@ pub fn draw_reverb(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mu
         column(mut v, "tail", w) { mut v =>
             fx_knob(s, bus, 23, w, d.reverb.damping, 0.0, mut v)
             fx_knob(s, bus, 24, w, 1.0, 0.0, mut v)
+        }
+    }
+}
+
+/// A chip for each slope of a band that cuts, in the place of two bars `w` wide.
+priv fn draw_slopes(fx: FxParams, bus: u64, node: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    v.row("slopes", ui.Box { h: .Fixed { pt: h }, w: .Fixed { pt: 2.0 * w + GAP }, gap: GAP }) { mut v =>
+        for slope in 0..3u32 {
+            let label = match slope { 1 => "12 dB", 2 => "24 dB", _ => "Off" }
+            small_chip(mut v, label, label, band_slope(fx, node) == slope, GREEN, (2.0 * w - GAP) / 3.0, h, .Rack(.Fx { bus, fx: with_slope(fx, node, slope) }))
+            v.describe(if band_slope(fx, node) == slope { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if slope == 0 { "${node_name(node)} off" } else { "${node_name(node)} $label per octave" })
         }
     }
 }

@@ -170,8 +170,7 @@ priv fn draw_strip(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
         }
         // The master has no pan, but a device to play to.
         if bus == MASTER_BUS { v.row("place", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: PAN_H }, align: .Center }) { mut v => output_strip(s, mut v, inner, 18.0) } } else { draw_pan(s, bus, inner, mut v) }
-        v.row("buttons", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: 18.0 }, gap: 2.0 }) { mut v => strip_buttons(t, bus, inner, mut v) }
-        strip_learns(bus, inner, mut v)
+        v.row("buttons", ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: 18.0 }, gap: 2.0 }) { mut v => strip_buttons(s, t, bus, inner, mut v) }
         draw_levels(s, bus, levels_h, mut v)
         draw_db(s, bus, inner, mut v)
         draw_scribble(s, t, bus, shown, inner, mut v)
@@ -182,11 +181,7 @@ priv fn draw_strip(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
 /// The strip's name on its colour.
 priv fn draw_scribble(s: State, t: Track, bus: u64, shown: bool, w: f32, mut v: ui.View<Msg>) {
     let color = rgb(if bus == MASTER_BUS { LIT } else { s.color_of(bus) })
-    v.stack("name", fixed(w, 18.0)) { mut v =>
-        fill(mut v, 0.0, 0.0, w, 18.0, if shown { color } else { ui.Color.over_srgb(rgb(PANEL), color, 0.72) }, 3.0)
-        let st = v.style(ui.Style { pad: ui.Insets.xy(3.0, 2.0), ..ink(10.5, ui.FACE_SEMIBOLD, LINE, .Center) })
-        v.text_box("text", t.name, .Fill, .Fill, st)
-    }
+    maps_only(s, mut v, .Select { bus }, w, 18.0) { mut v => draw_name_plate(t.name, color, shown, w, mut v) }
 }
 
 /// What the volume stands at, in crimson once the strip has gone over 0 dB.
@@ -199,20 +194,27 @@ priv fn volume_db(s: State, bus: u64) -> f32 { DB_FLOOR + s.shown(bus, Target { 
 /// How wide each of them is.
 priv fn switch_w(bus: u64, w: f32) -> f32 { if bus < AUX_BUS || is_group(bus) { (w - 4.0) / 3.0 } else { (w - 2.0) / 2.0 } }
 
-/// Right clicks on the row they are in.
-pub fn strip_learns(bus: u64, w: f32, mut v: ui.View<Msg>) { learns_switches(mut v, bus, switch_w(bus, w), 2.0) }
-
-pub fn strip_buttons(t: Track, bus: u64, w: f32, mut v: ui.View<Msg>) {
-    if bus == MASTER_BUS { return }
-    let each = switch_w(bus, w)
-    small_chip(mut v, "mute", "M", t.mute, BLUE, each, 18.0, .Mixer(.Mute { bus }))
-    tip(mut v, TIP_MUTE)
-    small_chip(mut v, "solo", "S", t.solo, AMBER, each, 18.0, .Mixer(.Solo { bus }))
-    tip(mut v, TIP_SOLO)
-    if bus < AUX_BUS {
-        small_chip(mut v, "arm", "R", t.arm, CRIMSON, each, 18.0, .Record(.Arm { track: bus }))
+/// Mute, solo and, on a track, record: each `w` by `h` points large.
+pub fn draw_switches(s: State, t: Track, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
+    maps(s, mut v, .Mute { bus }, w, h) { mut v =>
+        small_chip(mut v, "mute", "M", t.mute, BLUE, w, h, .Mixer(.Mute { bus }))
+        tip(mut v, TIP_MUTE)
+    }
+    maps(s, mut v, .Solo { bus }, w, h) { mut v =>
+        small_chip(mut v, "solo", "S", t.solo, AMBER, w, h, .Mixer(.Solo { bus }))
+        tip(mut v, TIP_SOLO)
+    }
+    if bus >= AUX_BUS { return }
+    maps(s, mut v, .Arm { bus }, w, h) { mut v =>
+        small_chip(mut v, "arm", "R", t.arm, CRIMSON, w, h, .Record(.Arm { track: bus }))
         tip(mut v, TIP_ARM)
     }
+}
+
+pub fn strip_buttons(s: State, t: Track, bus: u64, w: f32, mut v: ui.View<Msg>) {
+    if bus == MASTER_BUS { return }
+    let each = switch_w(bus, w)
+    draw_switches(s, t, bus, each, 18.0, mut v)
     if is_group(bus) {
         small_chip(mut v, "fold", if t.folded { "▸" } else { "▾" }, false, LIT, each, 18.0, .Tracks(.FoldGroup { group: bus - GROUP_BUS }))
         tip(mut v, if t.folded { "Unfold the group" } else { "Fold the group" })
@@ -232,10 +234,11 @@ pub fn draw_sends(s: State, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) {
             let at = s.shown(bus, target)
             let bar = Bar { ratio: at, w: w - tap_w - 2.0, h, color: aux_color(a) }
             let left = if w >= 150.0 { s.session.auxes[a].name.clone() } else { aux_short(s.session.auxes[a].name, a) }
-            value_bar(mut v, "level", "${t.name} send to ${s.session.auxes[a].name}", left, target_text(target, at), bar) { r =>
-                Msg.Mixer(.Set { bus, target, height: r })
+            maps_to(s, mut v, bus, target, bar.w, bar.h) { mut v =>
+                value_bar(mut v, "level", "${t.name} send to ${s.session.auxes[a].name}", left, target_text(target, at), bar) { r =>
+                    Msg.Mixer(.Set { bus, target, height: r })
+                }
             }
-            learns(mut v, bus, target)
             tap_chip(mut v, t.sends[a].pre, tap_w, h, .Mixer(.SendPre { bus, aux: a }))
         }
     }
@@ -257,7 +260,7 @@ pub fn draw_pan(s: State, bus: u64, w: f32, mut v: ui.View<Msg>) {
 pub fn pan_knob(s: State, mut v: ui.View<Msg>, key: str, bus: u64) {
     let target = Target { kind: PAN }
     let at = s.shown(bus, target)
-    dial(mut v, key, "${s.strip(bus).name} pan", at, pan_text(at * 2.0 - 1.0), bus, target)
+    maps_to(s, mut v, bus, target, PAN_H, PAN_H) { mut v => dial(mut v, key, "${s.strip(bus).name} pan", at, pan_text(at * 2.0 - 1.0), bus, target) }
 }
 
 /// A knob whose arc grows from the top. Dragging up or right turns it, a double click puts it in the
@@ -279,19 +282,20 @@ priv fn dial(mut v: ui.View<Msg>, key: str, label: str, at: f32, value: str, bus
         }
         clear_button(mut v, "hit", label, middle.clone())
         v.describe(0u8, value)
+        v.on_input { move ev => if ev.kind is .Down { button, clicks } && button == .Left && clicks == 2 { .Send(middle.clone()) } else { .Pass } }
         v.on_drag { ev => if ev.kind is .Cancel | .End { .Some(.Mixer(.Release)) } else { .Some(.Mixer(.Turn { bus, target, begins: ev.kind is .Start, by: (ev.dx - ev.dy) / 120.0 })) } }
         v.on_key(.Left, ui.Mods {}, .Mixer(.Set { bus, target, height: std.f32.max(at - 0.02, 0.0) }))
         v.on_key(.Right, ui.Mods {}, .Mixer(.Set { bus, target, height: std.f32.min(at + 0.02, 1.0) }))
     }
-    v.on_input { move ev => if right_click(ev, .Learn { what: .Control { bus, target } }) is .Some(m) { .Send(m) } else if ev.kind is .Down { button, clicks } { if button == .Left && clicks == 2 { .Send(middle) } else { .Pass } } else { .Pass } }
 }
 
 /// Fader, meter scale, meter and gain reduction, `h` high.
 pub fn draw_levels(s: State, bus: u64, h: f32, mut v: ui.View<Msg>) {
     let t = s.strip(bus)
     v.row("levels", ui.Box { w: .Fixed { pt: LEVELS_W }, h: .Fixed { pt: h }, gap: 3.0 }) { mut v =>
-        draw_fader(mut v, "${t.name} volume", volume_db(s, bus), h) { db => Msg.Mixer(.Set { bus, target: Target { kind: VOLUME }, height: db_ratio(db) }) }
-        learns(mut v, bus, Target { kind: VOLUME })
+        maps_to(s, mut v, bus, Target { kind: VOLUME }, CAP_W, h) { mut v =>
+            draw_fader(mut v, "${t.name} volume", volume_db(s, bus), h) { db => Msg.Mixer(.Set { bus, target: Target { kind: VOLUME }, height: db_ratio(db) }) }
+        }
         draw_meter_scale(mut v, h)
         draw_meter(mut v, t, s.meters[bus], bus, h)
         v.stack("reduction", fixed(REDUCTION_W, h)) { mut v =>
@@ -367,4 +371,13 @@ priv fn meter_bar(mut v: ui.View<Msg>, x: f32, h: f32, peak: f32, rms: f32, hold
         fill(mut v, x, (1.0 - solid) * h, METER_BAR_W, (solid - z.from) * h, rgb(z.color).with_alpha(alpha))
     }
     if hold > 0.0 { fill(mut v, x, (1.0 - hold) * (h - 1.5), METER_BAR_W, 1.5, rgb(0xffffff).with_alpha(alpha)) }
+}
+
+/// The name on the strip's colour, which is brighter on the one that is shown.
+priv fn draw_name_plate(name: str, color: ui.Color, shown: bool, w: f32, mut v: ui.View<Msg>) {
+    v.stack("name", fixed(w, 18.0)) { mut v =>
+        fill(mut v, 0.0, 0.0, w, 18.0, if shown { color } else { ui.Color.over_srgb(rgb(PANEL), color, 0.72) }, 3.0)
+        let st = v.style(ui.Style { pad: ui.Insets.xy(3.0, 2.0), ..ink(10.5, ui.FACE_SEMIBOLD, LINE, .Center) })
+        v.text_box("text", name, .Fill, .Fill, st)
+    }
 }

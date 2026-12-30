@@ -1,0 +1,200 @@
+/// The map mode: choosing a control, moving something on the hardware, and the next one.
+namespace daw
+
+test "the map mode stays on from one control to the next, and playing goes on in it" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        s.show_inspector = false
+        lay_out(mut s)
+        let lanes = s.arrange.lane_w
+        // Outside of it nothing can be chosen.
+        update(mut s, .Surface(.Choose { what: volume(0) }))
+        assert s.surface.learning.is_none() && !s.ticked(.MidiMap)
+        update(mut s, s.message_for(.MidiMap))
+        assert s.surface.mapping && s.ticked(.MidiMap) && s.shows_left() && s.arrange.lane_w < lanes
+        // Hardware that nothing waits for plays as before.
+        assert nano_sends(mut s, [0xb0, 7, 90]) == 1
+        update(mut s, .Surface(.Choose { what: volume(0) }))
+        assert nano_sends(mut s, [0xb0, 7, 0]) == 0 && s.surface.mapping && s.surface.learning.is_none() && s.surface.chosen == .Some(volume(0))
+        // It works at once.
+        let _ = nano_sends(mut s, [0xb0, 7, 60, 0xb0, 7, 127])
+        assert s.session.tracks[0].db == DB_TOP
+        update(mut s, .Surface(.Choose { what: .Mute { bus: 1 } }))
+        assert nano_sends(mut s, [0x90, 36, 100]) == 0 && s.settings.midi_maps.len() == 2 && !s.session.tracks[1].mute
+        assert s.maps_of(.Mute { bus: 1 }) == [1] && source_short(s.settings.midi_maps[1]) == "Key C2"
+        // While it waits, another click lets go of it. Afterwards it learns anew.
+        update(mut s, .Surface(.Choose { what: volume(1) }))
+        update(mut s, .Surface(.Choose { what: volume(1) }))
+        assert s.surface.learning.is_none() && s.surface.chosen.is_none() && s.surface.mapping
+        update(mut s, .Surface(.Choose { what: volume(1) }))
+        update(mut s, .Transport(.TogglePlay))
+        assert s.surface.learning.is_some()
+        update(mut s, s.message_for(.MidiMap))
+        assert !s.surface.mapping && s.surface.learning.is_none() && s.surface.chosen.is_none() && s.arrange.lane_w == lanes && s.settings.midi_maps.len() == 2
+        assert Msg.Surface(.ToggleMapMode).aside() && s.history.undo.len() <= 1
+    }
+}
+
+test "Delete takes away what works the control that is chosen, and never a clip" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        learn_volume(mut s)
+        s.settings.midi_maps.push(MidiMap { number: 9, ..s.settings.midi_maps[0].clone() })
+        s.settings.midi_maps.push(MidiMap { number: 10, bus: 1, ..s.settings.midi_maps[0].clone() })
+        assert !s.applies(.Delete)
+        update(mut s, .Surface(.ToggleMapMode))
+        assert s.applies(.Delete)
+        update(mut s, s.message_for(.Delete))
+        assert s.settings.midi_maps.len() == 3
+        update(mut s, .Surface(.Choose { what: volume(0) }))
+        update(mut s, s.message_for(.Delete))
+        assert s.settings.midi_maps.len() == 1 && s.settings.midi_maps[0].bus == 1 && s.surface.mapping && s.message.contains("CC 7 on channel 1, CC 9 on channel 1 play again")
+        update(mut s, s.message_for(.Delete))
+        assert s.settings.midi_maps.len() == 1 && s.message.contains("Nothing works Track 1: Volume")
+        // What is learned from a mapping's own row is chosen too.
+        update(mut s, .Surface(.Learn { what: volume(1), selected: false }))
+        assert s.surface.chosen == .Some(volume(1))
+    }
+}
+
+test "what is learned in the map mode can follow the selected track" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        update(mut s, .Surface(.ToggleMapMode))
+        update(mut s, .Surface(.Choose { what: .Solo { bus: 0 } }))
+        update(mut s, .Surface(.FollowNew))
+        let _ = nano_sends(mut s, [0x90, 40, 100, 0x80, 40, 0])
+        assert s.settings.midi_maps[0].selected
+        select_track(mut s, 1)
+        assert s.maps_of(.Solo { bus: 1 }) == [0] && s.maps_of(.Solo { bus: 0 }).is_empty()
+        // Selecting a track and a command of the app can follow nothing.
+        update(mut s, .Surface(.Choose { what: .Select { bus: 0 } }))
+        let _ = nano_sends(mut s, [0x90, 41, 100, 0x80, 41, 0])
+        assert !s.settings.midi_maps[1].selected && s.mapped_name(.Select { bus: 0 }, false) == "Track 1: Select"
+        assert nano_sends(mut s, [0x90, 41, 100]) == 0 && s.selected_track == 0 && s.focus == 0
+        assert s.is_lit(.Select { bus: 0 }) == .Some(true) && s.is_lit(.Select { bus: 1 }) == .Some(false)
+        update(mut s, .Surface(.Choose { what: .Select { bus: MASTER_BUS } }))
+        let _ = nano_sends(mut s, [0x90, 42, 100, 0x80, 42, 0, 0x90, 42, 100])
+        assert s.focus == MASTER_BUS
+    }
+}
+
+test "a button switches an effect or a plugin that is there, and adds none" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        s.session.tracks[1].add_effect(COMP_DEVICE, .None)
+        let comp = Mapped.Device { bus: 1, device: COMP_DEVICE }
+        assert !comp.moves() && s.is_lit(comp) == .Some(true) && s.mapped_name(comp, false) == "Track 2: Comp On"
+        update(mut s, .Surface(.Learn { what: comp, selected: true }))
+        let _ = nano_sends(mut s, [0xb0, 20, 127, 0xb0, 20, 0])
+        select_track(mut s, 1)
+        let _ = nano_sends(mut s, [0xb0, 20, 127, 0xb0, 20, 0])
+        assert !s.session.tracks[1].fx.comp.on && s.session.tracks[1].devices().contains(COMP_DEVICE) && s.undo_label() == "Undo Switch Off Comp"
+        select_track(mut s, 0)
+        let _ = nano_sends(mut s, [0xb0, 20, 127, 0xb0, 20, 0])
+        assert s.session.tracks[0].devices().is_empty()
+        // A plugin goes into the settings by its slot, as in a project.
+        let plugin = Mapped.Device { bus: 1, device: slot_device(2) }
+        assert s.is_lit(plugin).is_none() && s.mapped_name(plugin, false) == "Track 2: Plugin 3 On"
+        update(mut s, .Surface(.Learn { what: plugin, selected: false }))
+        let _ = nano_sends(mut s, [0xb0, 21, 127])
+        assert s.settings.midi_maps[1].works(0) == .Some(plugin) && s.settings.midi_maps[1].slot == file_slot(2).to_u32()
+    }
+}
+
+test "a knob goes over the kinds of a reverb and a key steps through them" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        s.session.tracks[0].add_effect(REVERB_DEVICE, .None)
+        let kind = Mapped.Control { bus: 0, target: REVERB_KIND }
+        assert kind.moves() && kind.chooses() && s.reaches_it(kind)
+        update(mut s, .Surface(.TakeOver { how: .Jump }))
+        update(mut s, .Surface(.Learn { what: kind, selected: true }))
+        let _ = nano_sends(mut s, [0xb0, 30, 0])
+        let _ = nano_sends(mut s, [0xb0, 30, 64, 0xb0, 30, 127])
+        assert s.session.tracks[0].fx.room.kind == SPRING
+        let _ = nano_sends(mut s, [0xb0, 30, 50])
+        assert s.session.tracks[0].fx.room.kind == PLATE
+        update(mut s, .Mixer(.Release))
+        assert s.undo_label() == "Undo Reverb Type"
+        // A strip without a reverb gets none.
+        select_track(mut s, 1)
+        let _ = nano_sends(mut s, [0xb0, 30, 127])
+        assert s.session.tracks[1].devices().is_empty()
+        select_track(mut s, 0)
+        update(mut s, .Surface(.Learn { what: kind, selected: false }))
+        let _ = nano_sends(mut s, [0x90, 50, 100, 0x80, 50, 0])
+        let _ = nano_sends(mut s, [0x90, 50, 100, 0x80, 50, 0])
+        assert s.session.tracks[0].fx.room.kind == CHAMBER
+    }
+}
+
+test "switches go on and off with a button, and with CrimSound's limiter too" {
+    provide { std.sys.Host, Audio, SurfaceBench } {
+        assert SurfaceBench.prepare(engine_sizes()) == 0
+        let s = with_nano()
+        let arp = Mapped.Control { bus: 2, target: Target.notes(6) }
+        assert !arp.moves() && !arp.chooses() && s.is_lit(arp) == .Some(false)
+        update(mut s, .Surface(.Learn { what: arp, selected: false }))
+        let _ = nano_sends(mut s, [0x90, 60, 100, 0x80, 60, 0])
+        let _ = nano_sends(mut s, [0x90, 60, 100, 0x80, 60, 0])
+        assert s.session.tracks[2].note_fx.arp.on
+        update(mut s, .Surface(.Hold { ix: 0, hold: true }))
+        let _ = nano_sends(mut s, [0x90, 60, 100])
+        assert s.session.tracks[2].note_fx.arp.on
+        let _ = nano_sends(mut s, [0x80, 60, 0])
+        assert !s.session.tracks[2].note_fx.arp.on
+        let limiter = Mapped.Control { bus: MASTER_BUS, target: LIMITER_ON }
+        assert !limiter.on_strip() && volume(0).on_strip()
+        let was = s.session.limiter.on
+        update(mut s, .Surface(.Learn { what: limiter, selected: false }))
+        let _ = nano_sends(mut s, [0x90, 61, 100, 0x80, 61, 0])
+        let _ = nano_sends(mut s, [0x90, 61, 100, 0x80, 61, 0])
+        assert s.session.limiter.on != was
+        update(mut s, .Surface(.TakeOver { how: .Jump }))
+        update(mut s, .Surface(.Learn { what: .Control { bus: MASTER_BUS, target: LIMITER_LOOKAHEAD }, selected: false }))
+        let _ = nano_sends(mut s, [0xb0, 70, 0])
+        let _ = nano_sends(mut s, [0xb0, 70, 64, 0xb0, 70, 127])
+        assert s.session.limiter.lookahead_ms == LOOKAHEAD_MS.max
+    }
+}
+
+test "the chosen control's mapping stands above the list, however long that is, with its settings" {
+    let s = State.new()
+    s.midi_inputs = ["nano"]
+    s.surface.mapping = true
+    for i in 0..40u32 { s.settings.midi_maps.push(MidiMap { device: "nano", number: i, does: "control", bus: i.to_u64() % 4 }) }
+    let panel = ui.key("mappings")
+    for (bus, above) in [(0u64, false), (9u64, true)] {
+        if above { s.settings.midi_maps[39].bus = 3; s.settings.midi_maps[38].does = "tempo"; s.surface.chosen = .Some(.Tempo) } else { s.surface.chosen = .Some(volume(bus)) }
+        let scene = ui.Scene.open<Msg>(8192, s.inspector_w(), 600.0)
+        let shell = ui.FakeShell {}
+        let _kind = ui.Scene.step_outline_with(mut scene, s, mut shell, ui.OutlineText {}, draw_mappings)
+        // Ten work the volume, too many to stand above the others.
+        let own = scene.rect_of(panel.child("own"))
+        assert own.is_some() == above
+        if own is .Some(r) { assert r.y + r.h < 300.0 && r.h > 100.0 }
+        for f in ui.lint_layout(scene, ui.LayoutLintConfig {}) { assert !(f.rule is .SiblingOverlap) }
+    }
+}
+
+test "in the map mode a lane's bar has the place of the button that sends it" {
+    let s = State.new()
+    s.session.tracks = [Track { name: "Lead", kind: .Midi, show_auto: true, autos: [AutoLane { target: Target { kind: VOLUME }, name: "Volume" }] }]
+    for on in [false, true] {
+        s.surface.mapping = on
+        let scene = ui.Scene.open<Msg>(8192, 900.0, 100.0)
+        let shell = ui.FakeShell {}
+        let _kind = ui.Scene.step_outline_with(mut scene, s, mut shell, ui.OutlineText {}, { s, v => draw_auto_row(s, 0, 0, mut v) })
+        let head = ui.key("auto").index(0).child("head")
+        let w = HEAD_W - 48.0
+        assert scene.rect_of(head).is_some() && scene.rect_of(head.child("send")).is_some() != on
+        let bar = scene.rect_of(head.child(if on { "map ${volume(0).key()} $w" } else { "value" }))
+        assert if bar is .Some(r) { if on { r.w == w } else { r.w < w } } else { false }
+    }
+}

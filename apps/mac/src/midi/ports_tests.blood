@@ -117,3 +117,30 @@ test "an output that is off for tracks is offered to none, and who plays it is t
         assert [r.text.clone() for r in s.out_rows(track)] == ["Its own instrument", BUS_PORT, "Device 1 (off)"]
     }
 }
+
+test "a port whose controls are off tells the app of no key either, up or down, and learning says so" {
+    provide { std.sys.Host, Audio, PortBench } {
+        let (s, _) = with_ports()
+        s.surface.names = [BUS_PORT, "Device 1", "Device 2"]
+        s.settings.midi_maps = [MidiMap { device: "Device 1", kind: SURFACE_KEY, number: 40, does: "mute", hold: true }]
+        maps_changed(mut s)
+        serve_surface(mut s)
+        assert PortBench.send(1, 0, [0x90u8, 40, 100]) == 0
+        serve_surface(mut s)
+        assert s.session.tracks[0].mute
+        assert PortBench.send(1, 0, [0x80u8, 40, 0]) == 1
+        serve_surface(mut s)
+        assert !s.session.tracks[0].mute
+        update(mut s, .Midi(.Port { name: "Device 1", out: false, job: .Remote, on: false }))
+        let room = Vec.filled<SurfaceEvent>(8, SurfaceEvent {})
+        assert PortBench.send(1, 0, [0x90u8, 40, 100, 0x80, 40, 0]) == 2 && Audio.surface_take(mut room.items.slice_mut(0, 8)) == 0
+        update(mut s, .Surface(.Learn { what: .Solo { bus: 0 }, selected: false }))
+        assert s.message.contains("Not on Device 1")
+        assert PortBench.send(1, 0, [0x90u8, 41, 100, 0xb0, 7, 127]) == 2
+        serve_surface(mut s)
+        assert s.surface.learning.is_some() && s.settings.midi_maps.len() == 1
+        update(mut s, .Surface(.StopLearning))
+        update(mut s, .Midi(.Port { name: "Device 1", out: false, job: .Remote, on: true }))
+        PortBench.pretend(0)
+    }
+}

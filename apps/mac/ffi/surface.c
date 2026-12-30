@@ -32,28 +32,30 @@ static void push(uint32_t source, uint32_t kind, uint32_t channel, uint32_t numb
 
 static bool left_alone(uint32_t source) { return atomic_load_explicit(&left, memory_order_relaxed) >> source & 1; }
 
-// True if the message is for a control. The end of a note never is: one that began before its key was claimed must end.
+// True if the message is for a control. The end of a note never is, as one that began before its key was claimed must end.
+// But if the key is claimed, the app hears of it too: some controls are on for as long as a key is down.
 static bool takes(uint32_t source, uint8_t status, uint8_t a, uint8_t b) {
     if (left_alone(source)) return false;
     uint32_t channel = status & 15u, wants = atomic_load_explicit(&learning, memory_order_relaxed);
     uint32_t kind, word = channel * 5, bit = a & 63;
     float value;
+    bool ends = (status & 0xf0) == 0x80 || ((status & 0xf0) == 0x90 && b == 0);
     switch (status & 0xf0) {
         case 0xb0:
             if (a >= 120) return false;
             kind = DAW_SURFACE_CONTROL, word += a >> 6, value = b / 127.0f;
             break;
+        case 0x80:
         case 0x90:
-            if (b == 0) return false;
-            kind = DAW_SURFACE_KEY, word += 2 + (a >> 6), value = b / 127.0f;
+            kind = DAW_SURFACE_KEY, word += 2 + (a >> 6), value = ends ? 0 : b / 127.0f;
             break;
         case 0xe0: kind = DAW_SURFACE_BEND, word += 4, bit = 0, value = (float)(b << 7 | a) / 16383.0f; break;
         default: return false;
     }
-    bool learns = wants == DAW_LEARN_ANY || (wants == DAW_LEARN_MOVES && kind != DAW_SURFACE_KEY);
+    bool learns = wants == DAW_LEARN_ANY && !ends;
     if (!learns && !(atomic_load_explicit(&claims[source][word], memory_order_relaxed) >> bit & 1)) return false;
     push(source, kind, channel, kind == DAW_SURFACE_BEND ? 0 : a, value);
-    return true;
+    return !ends;
 }
 
 uint32_t daw_surface_bytes(uint32_t source, uint64_t host_time, const uint8_t *bytes, size_t len) {

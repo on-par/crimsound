@@ -117,7 +117,7 @@ A set with a lot of audio takes a while, and the window waits for it.
 
 ### Playing a set of songs
 
-This is an experiment and off at first: switch on **Settings > General > Experiments > Multitrack playback**. **View > Performance** (Cmd+Shift+P) then opens a view for the stage, and **Add...** takes any number of Ableton Live Sets at once. Each becomes a song behind the last, with its tempo and time signature, in one project that you save as any other. Songs share tracks of the same name.
+This is an experiment and off at first: switch on **Settings > General > Experiments > Multitrack playback**. **View > Performance** (Cmd+Shift+P) then opens a view for the stage, and **Add...** takes any number of Ableton Live Sets at once. Each becomes a song behind the last, with its tempo and time signature, in one project that you save as any other. Every song has tracks of its own, and the view shows only those of the song that plays, and tracks without clips, which you may play live. Changes of tempo and time signature within a song come along.
 
 - **Sections** come from a set's locators, each up to the next one. Without locators, long clips named after sections count, such as those of a track that shows the form.
 - **Go anywhere:** click a song or a section, or use the arrow keys. While the set plays, a jump waits for the end of the bar, the section or the song, as chosen beside **Jumps happen**. A second click goes there at once, and Escape takes the jump back.
@@ -125,7 +125,7 @@ This is an experiment and off at first: switch on **Settings > General > Experim
 - **Edit** changes the order of the songs, their names and lengths, and what happens after each: **Go On**, with bars of click or silence between if you like, **Loop Click**, which repeats a click in the song's tempo until you let go, or **Stop**. **Split Here** makes two songs of a Live Set that holds several.
 - The buttons for songs, sections, loops and Let Go can be mapped to MIDI hardware, such as a foot pedal, with **MIDI** in the top bar.
 
-The click between songs is on a track of its own, **Set Click**. Songs of different tempos cannot overlap, automation and effects of a Live Set stay behind, and a set has at most 256 tracks. Playback may falter while a Live Set is being added.
+The click between songs is on a track of its own, **Set Click**. Effects of a Live Set and automation other than its tempo and time signatures stay behind. A set has at most 256 tracks: songs that find no room play on the tracks of others, those of the same name first. Playback stops while Live Sets are being added.
 
 ## Shortcuts
 

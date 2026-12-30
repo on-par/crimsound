@@ -192,9 +192,10 @@ priv fn Session.track_spare(s: Session, t: Track, used: Vec<u64>) -> Option<u64>
 }
 
 /// Puts a song behind those there are, with its tempos, time signatures, sections and markers. It has to have the set's sample
-/// rate. Its tracks play on those of the same name, and get new ones otherwise. Songs that share a track keep their levels:
-/// what their faders differ by goes into the clips, and so do mutes. Groups are not taken over, only what they do to the
-/// levels, nor is automation, nor are effects of a track that is there already.
+/// rate. It has tracks of its own, so that nothing done to them is heard in another song. Only when there is no room for more
+/// do its tracks play on others, first on those of the same name: they keep their levels then, as what the faders differ by goes
+/// into the clips, and so do mutes, but the effects are those of the track that is there. Groups are not taken over, only what
+/// they do to the levels, nor is automation of tracks.
 pub fn Session.add_song(mut s: Session, song: Session, name: str) -> SongAdded fails { BadEdit } {
     if song.rate != s.rate { fail bad("The song has another sample rate than the set.") }
     if s.songs.len() >= MAX_SONGS { fail bad("$MAX_SONGS songs is the limit.") }
@@ -249,8 +250,11 @@ pub fn Session.add_song(mut s: Session, song: Session, name: str) -> SongAdded f
         if from.through(i) is .Some(g) { t.db = db_through(t.db, from.groups[g].db); mute = mute || from.groups[g].mute }
         let plays = from.clips.any(|c| c.track == i) || from.midi_clips.any(|c| c.track == i)
         if !plays { used.push(std.u64.MAX); gains.push(0.0); silent.push(false); continue }
-        let place = next.track_like(t, used)
-        if place.is_none() && next.tracks.len() < MAX_TRACKS {
+        // One place is for the track that clicks between songs.
+        let room = next.tracks.len() + (if next.set_click == 0 { 1 } else { 0 }) < MAX_TRACKS
+        let place: Option<u64> = .None
+        if !room { place = next.track_like(t, used) }
+        if room {
             let taken = [x.name.clone() for x in next.tracks]
             let uid = next.next_uid
             next.next_uid += 1
@@ -258,13 +262,14 @@ pub fn Session.add_song(mut s: Session, song: Session, name: str) -> SongAdded f
             next.tracks.push(Track { name: free_name(taken, t.name), uid, db: if t.db <= DB_FLOOR { 0.0 } else { t.db }, mute: false, solo: false, group: .None, direct: false, hears: 0, out: MidiOut { track: 0, ..t.out.clone() }, comp_key: SideKey {}, gate_key: SideKey {}, autos: [], sends: sends_here(t, returns, next.auxes.len()), ..awake(t) })
             place = .Some(next.tracks.len() - 1)
         }
-        if place.is_none() { place = next.track_spare(t, used); if place.is_some() { shared += 1 } }
+        if place.is_none() { place = next.track_spare(t, used) }
+        if !room { shared += 1 }
         let .Some(p) = place else { fail bad("There is no room for its tracks: a project has at most $MAX_TRACKS.") }
         used.push(p)
         gains.push(if t.db <= DB_FLOOR { 0.0 } else { t.db - next.tracks[p].db })
         silent.push(mute || t.db <= DB_FLOOR)
     }
-    if shared > 0 { left.push("$shared of its tracks play on tracks with other names, as $MAX_TRACKS tracks is the limit") }
+    if shared > 0 { left.push("$shared of its tracks play on those of other songs, as $MAX_TRACKS tracks is the limit") }
     // And what plays on them. A song begins on the frame that its first bar does.
     let base = next.frames_exact(start.to_f64())
     let sources = [next.source_named(x.file) for x in from.sources]

@@ -284,7 +284,7 @@ In [Compose](#compose), "set up a band" or "use the Lead Vocal template" adds wh
 - The arrow in the group's row folds its tracks away, in the timeline and in the mixer. That changes only what you see.
 - Click the group's row or its strip to see it in the inspector and the rack. Double-click its name to rename it, drag its row to move all of it.
 - To add a track, drag it between the group's tracks, or choose the group in the track's inspector under **Group**. To take it out, drag it away or choose **None**.
-- **Output** in a track's inspector says where it goes: through the **Group**, or straight to the **Master**. A track that goes to the master stays in the group's place on screen, but the group's fader, effects and mute do not touch it.
+- **Output** in a track's inspector says where it goes: through the group, straight to the **Master**, or to [outputs of your interface](#outputs-of-their-own). A track that goes to the master stays in the group's place on screen, but the group's fader, effects and mute do not touch it.
 - A track's own sends to the returns work either way, and leave before the group's fader and effects. Muting the group silences the tracks that go through it, their sends too.
 - Solo on a track lets it be heard through its group. Solo on a group plays all its tracks, also those that go straight to the master.
 - **Ungroup** (Shift+Cmd+G) keeps the tracks and sends them to the master again. The group's own settings go with it.
@@ -313,6 +313,14 @@ Takes are placed by the devices' time stamps and reported latencies, so they lin
 The light at the top of a meter comes on above 0 dBFS and stays on until it is clicked or playback starts. Peaks hold for two seconds.
 
 The master plays to the device chosen under **Output** in its mixer strip, in the inspector with the master selected, or in **CrimSound > Settings > Audio**, once for all projects. A device with more than two outputs is listed once for every pair, such as 3/4. "System default" follows the system. If the chosen device is not connected, CrimSound says so and plays through the system's default until it is back. The output cannot be changed during a recording.
+
+### Outputs of their own
+
+A track, a group or a return can go to any output of that device instead of the master: choose it under **Output** in the inspector, in its strip in the mixer, or with a right click. The list has the device's stereo pairs, such as **Outputs 3/4**, and its single channels, such as **Output 3**, which get left and right as one mono signal. With several tracks selected, all of them go there. This is for a mixing desk behind a Dante or USB interface, for a headphone mix, or for a click that the hall must not hear.
+
+- What goes there has its own effects, fader, pan, mute and sends, but not its group's or the master's, and waits for those, so that everything stays in time.
+- It is not in the exported mix, and the export says so. With **Stems** it gets a file of its own.
+- The project keeps the numbers of the outputs, whatever the device. If the one in use has fewer, the strip is silent there and its **Output** amber. The iPhone app plays all of it through the group or the master.
 
 **Settings > Audio > Buffer size** says how many samples the output device takes at a time, from 32 to 2048 as far as it can, and how much later you hear what you play. A small buffer answers sooner, a large one leaves more time for plugins: if it crackles, choose a larger one. **The device's own** leaves it as it is.
 

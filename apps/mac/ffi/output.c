@@ -28,7 +28,7 @@ enum { DIED = 1, OTHER_DEFAULT = 2, RATE = 4, BUFFER = 8, DEVICES = 16, WOKE = 3
 #define FIRST_WAIT_MS 1000
 #define LONGEST_WAIT_MS 30000
 #define MOST_DEVICES 64
-#define MOST_CHANNELS 256
+#define MOST_CHANNELS DAW_OUTS
 #define NAP_MS 30000     // awake for this long after a warning of sleep: it never came
 
 typedef struct {
@@ -46,6 +46,7 @@ static uint32_t chosen_first; // the channel of it that gets the left side, from
 static AudioUnit unit;
 static AudioDeviceID device; // the one `unit` plays to, and how it was set up when opened
 static int32_t first; // its channel for the left side, or -1 if that is left to the system
+static uint32_t there, channels = 2, left_at, right_at = 1; // how many the device has, how many `unit` is given, and which of them are the master's
 static Float64 rate;
 static UInt32 buffer;
 static UInt32 wanted, was_buffer; // frames at a time as chosen, 0 to leave them, and what the device had before
@@ -74,7 +75,7 @@ static OSStatus on_render(void *ctx, AudioUnitRenderActionFlags *flags, const Au
         return noErr;
     }
     if (!io->mBuffers[0].mData) daw_note(NOTE_RENDER, "warn", "output.render", kAudio_ParamError, "the device gave no buffer to fill");
-    engine_render(io->mBuffers[0].mData, frames, host);
+    engine_render_wide(io->mBuffers[0].mData, channels, left_at, right_at, frames, host);
     return noErr;
 }
 
@@ -284,6 +285,20 @@ static void close_device(void) {
     atomic_store(&clock_of, kAudioObjectUnknown);
 }
 
+// All channels of a device are rendered, as tracks may go to any of them. One with fewer than two gets the first of a pair.
+static void take_channels(void) {
+    there = channels_of(device);
+    channels = there > 2 ? there : 2;
+    left_at = first >= 0 ? (uint32_t)first : 0;
+    right_at = left_at + 1;
+    if (first >= 0 || there <= 2) return;
+    UInt32 pair[2] = {1, 2}, size = sizeof pair; // the system's choice, from 1
+    AudioObjectPropertyAddress at = {kAudioDevicePropertyPreferredChannelsForStereo, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyData(device, &at, 0, NULL, &size, pair) != noErr || !pair[0] || !pair[1] || pair[0] == pair[1] || pair[0] > there || pair[1] > there) return;
+    left_at = pair[0] - 1;
+    right_at = pair[1] - 1;
+}
+
 // Everything but starting it.
 static OSStatus set_up(AudioDeviceID to, int32_t left) {
     AudioComponentDescription want = {kAudioUnitType_Output, kAudioUnitSubType_HALOutput, kAudioUnitManufacturer_Apple, 0, 0};
@@ -305,8 +320,9 @@ static OSStatus set_up(AudioDeviceID to, int32_t left) {
     if (AudioObjectGetPropertyData(device, &guard, 0, NULL, &size, &ahead) != noErr) ahead = 0;
     latency_ms = rate > 0 ? (float)((buffer + ahead + latency_of(device)) * 1000 / rate) : 0;
     atomic_store(&clock_of, device);
+    take_channels();
     AudioStreamBasicDescription fmt = {engine_rate(), kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked,
-                                       8, 1, 8, 2, 32, 0};
+                                       4 * channels, 1, 4 * channels, channels, 32, 0};
     AURenderCallbackStruct cb = {on_render, NULL};
     // As much as the device can ask for at once, converted from its rate to ours.
     UInt32 most = rate > 0 ? (UInt32)(buffer * (engine_rate() / rate)) + 64 : 0;
@@ -315,10 +331,9 @@ static OSStatus set_up(AudioDeviceID to, int32_t left) {
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &fmt, sizeof fmt);
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &most, sizeof most);
     if (st == noErr) st = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb);
-    if (st == noErr && first >= 0) {
-        SInt32 map[MOST_CHANNELS]; // which of our two channels each of the device's plays, or -1
-        uint32_t channels = channels_of(device);
-        for (uint32_t c = 0; c < channels; c++) map[c] = c == (uint32_t)first ? 0 : c == (uint32_t)first + 1 ? 1 : -1;
+    if (st == noErr && channels > 2) {
+        SInt32 map[MOST_CHANNELS]; // which of ours each of the device's plays: the same
+        for (uint32_t c = 0; c < channels; c++) map[c] = (SInt32)c;
         st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_ChannelMap, kAudioUnitScope_Output, 0, map, channels * (UInt32)sizeof *map);
     }
     if (st == noErr) st = AudioUnitInitialize(unit);
@@ -376,8 +391,8 @@ static void open_device(const char *why) {
     opened_ms = now_ms();
     seen_ms = 0;
     char line[200], place[40] = "";
-    if (first >= 0) snprintf(place, sizeof place, ", channels %d and %d", first + 1, first + 2);
-    snprintf(line, sizeof line, "%s: %d Hz stereo on the %s output device%s, which runs at %.0f Hz with %u frames", why, engine_rate(), output_is_chosen() ? "chosen" : "default", place, rate, buffer);
+    if (channels > 2) snprintf(place, sizeof place, ", channels %u and %u of %u", left_at + 1, right_at + 1, channels);
+    snprintf(line, sizeof line, "%s: %d Hz on the %s output device%s, which runs at %.0f Hz with %u frames", why, engine_rate(), output_is_chosen() ? "chosen" : "default", place, rate, buffer);
     daw_log("info", "output.start", 0, line);
 }
 
@@ -405,6 +420,7 @@ static const char *what_changed(uint32_t seen) {
     Float64 hz = rate;
     if (seen & DIED && (read_property(device, kAudioDevicePropertyDeviceIsAlive, &alive, sizeof alive) != noErr || !alive)) return "the device went away";
     if (pick_device(&to, &left) == noErr && (to != device || left != first)) return "another device";
+    if (seen & (DEVICES | RATE) && channels_of(device) != there) return "another number of channels";
     if (seen & RATE && read_property(device, kAudioDevicePropertyNominalSampleRate, &hz, sizeof hz) == noErr && hz != rate) return "another sample rate";
     if (seen & BUFFER && read_property(device, kAudioDevicePropertyBufferFrameSize, &frames, sizeof frames) == noErr && frames != buffer) return "another buffer size";
     return NULL;

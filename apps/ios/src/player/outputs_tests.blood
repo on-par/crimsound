@@ -1,0 +1,123 @@
+/// Outputs of a strip's own in the real engine, as a device with six channels gets them. The iPhone app itself sends all to
+/// the master.
+namespace companion
+
+priv extern service Wide {
+    fn render(blocks: u32, mut peaks: [f32]) -> f32 = "crimsound_test_wide"
+    fn set_output(bus: u32, channel: u32, stereo: u32) = "daw_audio_set_output"
+    fn plugin(bus: u32, slot: u32, frames: u32, gain: f32) = "crimsound_test_plugin"
+    fn noise(path: [u8], seed: u32, frames: u32) -> i32 = "crimsound_test_noise"
+    fn bounced() -> i32 = "crimsound_test_bounced"
+    fn read(path: [u8], mut out: [f32]) -> i64 = "crimsound_test_read"
+}
+
+priv const TWIN_FRAMES: u64 = 480000
+
+/// Two tracks with the same noise, which are all there is, and what the engine has for it.
+priv fn twins(dir: str) -> (daw.Session, Vec<i32>) needs { Engine, Wide } {
+    let s = daw.Session.new()
+    s.tracks = []
+    let ids: Vec<i32> = []
+    for i in 0..2u64 {
+        let path = "$dir/same-$i.wav"
+        assert Wide.noise(std.bytes.of_str(path), 5, TWIN_FRAMES.to_u32()) == 0
+        let clip = daw.EngineClip {}
+        assert Engine.source_load(std.bytes.of_str(path), mut clip) == 0
+        ids.push(clip.id)
+        s.tracks.push(daw.new_track(.Audio, i + 1, s.auxes.len()))
+        s.sources.push(daw.Source { file: "same-$i.wav", frames: TWIN_FRAMES })
+        s.clips.push(daw.Clip.of(i, 0, i, 0, TWIN_FRAMES))
+    }
+    s.limiter.on = false
+    daw.number_tracks(mut s)
+    (s, ids)
+}
+
+/// Which of the six channels sound, after a while.
+priv fn sounding() -> Vec<bool> needs { Wide } {
+    let peaks = Vec.filled<f32>(6, 9.0)
+    let _ = Wide.render(12, mut peaks.items.slice_mut(0, 6))
+    [p > 0.001 for p in peaks]
+}
+
+test "a track, a return and a group go to a pair or one channel, and the master is without them" {
+    provide { std.sys.Host, Engine, Lab, Wide } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let (s, ids) = twins(dir.path())
+        s.tracks[1].mute = true
+        sync_engine(s, ids)
+        Engine.seek(0)
+        assert Engine.play() == 0
+        assert sounding() == [true, true, false, false, false, false]
+        Wide.set_output(0, 3, 1)
+        assert sounding() == [false, false, true, true, false, false]
+        Wide.set_output(0, 6, 0)
+        assert sounding() == [false, false, false, false, false, true]
+        // What the device lacks is silent.
+        Wide.set_output(0, 7, 1)
+        assert sounding() == [false, false, false, false, false, false]
+        Wide.set_output(0, 2, 0)
+        assert sounding() == [false, true, false, false, false, false]
+        Wide.set_output(0, 0, 0)
+        assert sounding() == [true, true, false, false, false, false]
+        // Through a group, which goes out in its place.
+        Engine.set_route(0, 0, 1)
+        Wide.set_output(daw.GROUP_BUS.to_u32(), 5, 1)
+        assert sounding() == [false, false, false, false, true, true]
+        Wide.set_output(daw.GROUP_BUS.to_u32(), 0, 0)
+        Engine.set_route(0, daw.NO_GROUP, 0)
+        // Its send goes to a return with an output of its own.
+        Engine.set_send(0, 1, 1.0, 1)
+        Wide.set_output((daw.AUX_BUS + 1).to_u32(), 4, 0)
+        assert sounding() == [true, true, false, true, false, false]
+        Wide.set_output((daw.AUX_BUS + 1).to_u32(), 0, 0)
+        Engine.stop()
+    }
+}
+
+test "what goes past a late master waits for it" {
+    provide { std.sys.Host, Engine, Lab, Wide } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let (s, ids) = twins(dir.path())
+        sync_engine(s, ids)
+        Wide.plugin(daw.MASTER_BUS.to_u32(), 0, 777, 1.0)
+        Wide.plugin(1, 0, 300, 1.0)
+        Wide.set_output(1, 5, 1)
+        Engine.seek(0)
+        assert Engine.play() == 0
+        let peaks = Vec.filled<f32>(6, 0.0)
+        let _ = Wide.render(20, mut peaks.items.slice_mut(0, 6))
+        // The twin on the master and the one beside it are the same, sample by sample.
+        assert Wide.render(20, mut peaks.items.slice_mut(0, 6)) < 0.000001 && peaks[0] > 0.01 && peaks[4] > 0.01
+        Engine.stop()
+        Wide.set_output(1, 0, 0)
+        Wide.plugin(daw.MASTER_BUS.to_u32(), 0, 0, 1.0)
+        Wide.plugin(1, 0, 0, 1.0)
+    }
+}
+
+test "a bounce of the mix is without what goes elsewhere, and a file of its own has it" {
+    provide { std.sys.Host, Engine, Lab, Wide } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let (s, ids) = twins(dir.path())
+        sync_engine(s, ids)
+        for t in 0..2u32 { Wide.set_output(t, 3, 1) }
+        Engine.bounce_clear()
+        assert Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str("${dir.path()}/mix.wav")) == 0
+        assert Engine.bounce_add(0, std.bytes.of_str("${dir.path()}/track.wav")) == 0
+        assert Engine.bounce_start(daw.BounceSpec { from: 0, to: 12000, tail: daw.TAIL_NONE }) == 0
+        assert Wide.bounced() == 0
+        for (file, sounds) in [("mix", false), ("track", true)] {
+            let heard = Vec.filled<f32>(12000, 9.0)
+            assert Wide.read(std.bytes.of_str("${dir.path()}/$file.wav"), mut heard.items.slice_mut(0, 12000)) == 12000
+            assert heard.any(|x| x.abs() > 0.001) == sounds
+        }
+        for t in 0..2u32 { Wide.set_output(t, 0, 0) }
+    }
+}

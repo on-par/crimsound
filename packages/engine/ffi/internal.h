@@ -199,6 +199,9 @@ typedef struct {
 // Mixes `n` <= CHUNK frames of every track, return, group and the master into `l` and `r`. Real-time safe.
 void buses_render(const Clock *c, bool click, const Taps *taps, float *l, float *r, uint32_t n);
 float buses_master_gain(void);
+// What the last chunk has for a channel of the device, from 0, beside the master: NULL if nothing goes there. Audio thread.
+const float *buses_out(uint32_t channel);
+bool buses_goes_out(uint32_t bus); // whether it goes to outputs of its own
 uint32_t buses_latency(uint32_t bus); // what its rack delays, in frames
 uint32_t buses_through(uint32_t track); // the group it is heard through, from 1, or 0
 void buses_add_levels(uint32_t meter, const float *l, const float *r, uint32_t frames);
@@ -241,6 +244,7 @@ typedef struct Plan {
     uint32_t order[STRIPS];           // tracks and groups as they are rendered
     uint32_t stage_count;
     Stage stages[STAGES];
+    uint32_t outs[DAW_BUS_MASTER];    // what a bus with outputs of its own waits for the master to come to its output
     uint32_t direct;                  // what the direct sound of tracks and groups waits for the returns
     // How late the signal is as the returns come in, at the master's fader, and at the output.
     uint32_t groups, returns, master, total;
@@ -258,7 +262,7 @@ typedef struct {
 } Line;
 // `past_lines` and `feed_lines` hold what goes to the master and the returns while it waits for a stage's tracks, and then for its
 // groups; `hold_lines` what goes into a group that a later stage renders.
-extern Line send_lines[DAW_MAX_TRACKS], pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_MASTER], key_lines[DAW_BUSES][DAW_KEYS], past_lines[STAGES][2],
+extern Line send_lines[DAW_MAX_TRACKS], out_lines[DAW_BUS_MASTER], pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_MASTER], key_lines[DAW_BUSES][DAW_KEYS], past_lines[STAGES][2],
     feed_lines[STAGES][2][DAW_MAX_AUX], hold_lines[STAGES][DAW_MAX_GROUPS], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
 bool line_prepare(Line *line);
 // Delays `n` <= CHUNK frames in place, crossfading if the delay has changed. A line that was never
@@ -350,6 +354,8 @@ void tempo_poll(void); // frees maps the renderer has let go of
 void tempo_free(void); // once nothing renders any more
 void engine_add_click(uint64_t pos, float gain, float *l, float *r, uint32_t frames);
 void engine_render(float *stereo, uint32_t frames, uint64_t host_time);
+// The same for a device with `channels` of them, interleaved, of which the master plays to `left` and `right`, from 0.
+void engine_render_wide(float *out, uint32_t channels, uint32_t left, uint32_t right, uint32_t frames, uint64_t host_time);
 // Takes the graph from the device, which plays silence until it gets it back. False if it is stuck.
 bool engine_detach(void);
 void engine_attach(void);

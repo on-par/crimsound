@@ -1,0 +1,84 @@
+namespace daw
+
+priv extern service OutputBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+}
+
+/// Two tracks in a group and one beside it, on a device with four outputs.
+priv fn routed() -> State needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    let s = State.new()
+    s.output = Output { devices: [OutputDevice { name: "Speakers", channels: 2 }, OutputDevice { name: "Dante", channels: 4 }], used: "Dante" }
+    s.session.tracks = [new_track(.Audio, 1, 2), new_track(.Audio, 2, 2), new_track(.Audio, 3, 2)]
+    number_tracks(mut s.session)
+    forget_history(mut s)
+    select_track(mut s, 0)
+    pick_track(mut s, 1, true, false)
+    update(mut s, .Tracks(.Group))
+    select_track(mut s, 2)
+    s
+}
+
+priv fn ways(s: State, bus: u64) -> Vec<str> { [r.text.clone() for r in s.menu_rows(.StripOutput { bus }) if r.picked] }
+
+priv fn lead(mut s: State, bus: u64, text: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    for r in s.menu_rows(.StripOutput { bus }) { if r.text == text { update(mut s, r.msg.clone()); return } }
+    assert false
+}
+
+test "a strip is offered its group, the master, and every pair and channel of the device in use" {
+    provide { std.sys.Host, Audio, OutputBench } {
+        assert OutputBench.prepare(engine_sizes()) == 0
+        let s = routed()
+        let all = ["Group 1", "Master", "Outputs 1/2", "Outputs 3/4", "Output 1", "Output 2", "Output 3", "Output 4", "Set up the device..."]
+        assert [r.text.clone() for r in s.menu_rows(.StripOutput { bus: 0 })] == all
+        assert ways(s, 0) == ["Group 1"]
+        assert s.menu_rows(.StripOutput { bus: 2 })[0].text == "Master" && ways(s, 2) == ["Master"]
+        assert ways(s, AUX_BUS) == ["Master"] && ways(s, GROUP_BUS) == ["Master"]
+        s.output.used = ""
+        assert s.menu_rows(.StripOutput { bus: 2 }).len() == 2
+    }
+}
+
+test "a strip goes to outputs of its own and back, and undo knows it" {
+    provide { std.sys.Host, Audio, OutputBench } {
+        assert OutputBench.prepare(engine_sizes()) == 0
+        let s = routed()
+        lead(mut s, 0, "Outputs 3/4")
+        assert s.session.tracks[0].output == StripOutput { first: 3 } && s.session.through(0).is_none() && ways(s, 0) == ["Outputs 3/4"]
+        assert s.strip_output_text(0) == "Outputs 3/4" && s.strip_output_text(0, true) == "Out 3/4" && s.left_out_text().contains("Outputs 3/4")
+        lead(mut s, 0, "Output 2")
+        assert s.session.tracks[0].output == StripOutput { first: 2, stereo: false }
+        lead(mut s, 0, "Master")
+        assert s.session.tracks[0].direct && !s.session.tracks[0].goes_out() && ways(s, 0) == ["Master"]
+        lead(mut s, 0, "Group 1")
+        assert s.session.through(0) == .Some(0) && s.left_out_text() == ""
+        for bus in [AUX_BUS, GROUP_BUS] { lead(mut s, bus, "Output 4"); assert ways(s, bus) == ["Output 4"] }
+        update(mut s, .Undo)
+        assert !s.session.groups[0].goes_out() && s.session.auxes[0].goes_out()
+        assert s.history.undo_names[s.history.undo_names.len() - 1] == "Output"
+    }
+}
+
+test "all selected tracks go to the same outputs" {
+    provide { std.sys.Host, Audio, OutputBench } {
+        assert OutputBench.prepare(engine_sizes()) == 0
+        let s = routed()
+        select_track(mut s, 0)
+        pick_track(mut s, 2, true, false)
+        lead(mut s, 0, "Outputs 1/2")
+        assert [t.goes_out() for t in s.session.tracks] == [true, false, true]
+        lead(mut s, 0, "Master")
+        assert s.session.tracks[0].direct && !s.session.tracks[2].direct
+    }
+}
+
+test "outputs that the device lacks stay chosen, and the strip says that it is silent" {
+    provide { std.sys.Host, Audio, OutputBench } {
+        assert OutputBench.prepare(engine_sizes()) == 0
+        let s = routed()
+        lead(mut s, 2, "Outputs 3/4")
+        assert !s.lacks_output(2)
+        s.output.used = "Speakers"
+        assert s.lacks_output(2) && !s.lacks_output(0) && ways(s, 2) == ["Outputs 3/4 (off)"]
+    }
+}

@@ -7,7 +7,7 @@
 #define LINE_FRAMES 65536 // a power of two
 _Static_assert(MAX_DELAY == LINE_FRAMES - CHUNK, "a line holds its delay and the chunk being written");
 
-Line send_lines[DAW_MAX_TRACKS], pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_MASTER], key_lines[DAW_BUSES][DAW_KEYS], past_lines[STAGES][2],
+Line send_lines[DAW_MAX_TRACKS], out_lines[DAW_BUS_MASTER], pad_lines[DAW_BUS_MASTER], wait_lines[DAW_BUS_MASTER], key_lines[DAW_BUSES][DAW_KEYS], past_lines[STAGES][2],
     feed_lines[STAGES][2][DAW_MAX_AUX], hold_lines[STAGES][DAW_MAX_GROUPS], direct_line, dry_lines[DAW_BUSES][DAW_INSERTS];
 
 static const Plan no_delay; // before the first plan, when nothing is rendered
@@ -212,6 +212,9 @@ void plan_update(void) {
     for (uint32_t a = DAW_BUS_AUX; a < DAW_BUS_GROUP; a++) next.faders[a] = next.returns;
     next.arrive[DAW_BUS_MASTER] = next.returns;
     next.leave[DAW_BUS_MASTER] = next.faders[DAW_BUS_MASTER] = next.master;
+    // One that went there before keeps its wait, so that it fades out where it was.
+    for (uint32_t b = 0; b < DAW_BUS_MASTER; b++)
+        if (buses_goes_out(b) || atomic_load(&out_lines[b].frames)) next.outs[b] = wait_in(&out_lines[b], next.total - next.faders[b]);
     for (uint32_t b = 0; b < DAW_BUSES; b++) {
         for (int k = 0; k < DAW_KEYS; k++) {
             Key *key = &next.keys[b][k];
@@ -297,6 +300,7 @@ static void line_reset(Line *line, uint32_t delay) {
 void delays_reset(void) {
     const Plan *p = atomic_load(&live);
     for (uint32_t b = 0; b < DAW_BUS_MASTER; b++) line_reset(&pad_lines[b], p->pads[b]);
+    for (uint32_t b = 0; b < DAW_BUS_MASTER; b++) line_reset(&out_lines[b], p->outs[b]);
     for (uint32_t b = 0; b < DAW_BUS_MASTER; b++) line_reset(&wait_lines[b], p->waits[b]);
     for (uint32_t t = 0; t < DAW_MAX_TRACKS; t++) line_reset(&send_lines[t], p->faders[t] < MAX_DELAY ? p->faders[t] : MAX_DELAY);
     for (uint32_t b = 0; b < DAW_BUSES; b++)
@@ -321,6 +325,7 @@ void delays_free(void) {
 #define FREE_ALL(lines) lines_free((Line *)(lines), sizeof(lines) / sizeof(Line))
     FREE_ALL(pad_lines);
     FREE_ALL(send_lines);
+    FREE_ALL(out_lines);
     FREE_ALL(wait_lines);
     FREE_ALL(key_lines);
     FREE_ALL(past_lines);

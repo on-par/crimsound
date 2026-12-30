@@ -20,6 +20,7 @@ void midi_input_start(void) {}
 void midi_input_stop(void) {}
 uint32_t midi_input_sources(void) { return 0; }
 UNLESS_TESTED void midi_out_send(uint32_t track, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b) { (void)track, (void)host_time, (void)status, (void)a, (void)b; }
+UNLESS_TESTED void midi_out_control(uint32_t port, uint64_t host_time, uint8_t status, uint8_t number, uint8_t value) { (void)port, (void)host_time, (void)status, (void)number, (void)value; }
 UNLESS_TESTED void midi_out_rest(uint32_t track) { (void)track; }
 void monitor_begin_block(uint32_t frames, uint64_t host_time) { (void)frames, (void)host_time; }
 void monitor_begin(const Clock *c, uint32_t n) { (void)c, (void)n; }

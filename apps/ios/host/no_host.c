@@ -226,6 +226,7 @@ static void note_sent(uint32_t track, uint64_t host, uint8_t status, uint8_t a, 
     if (sent_count < sizeof sent / sizeof *sent) sent[sent_count++] = (Sent){frame, track, status, a, b, 0};
 }
 void midi_out_send(uint32_t track, uint64_t host_time, uint8_t status, uint8_t a, uint8_t b) { note_sent(track, host_time, status, a, b); }
+void midi_out_control(uint32_t port, uint64_t host_time, uint8_t status, uint8_t number, uint8_t value) { note_sent(DAW_MAX_TRACKS + port, host_time, status, number, value); }
 void midi_out_rest(uint32_t track) { note_sent(track, sent_since, 0, 0, 0); }
 
 // Renders `blocks` as a device would that never wavers.

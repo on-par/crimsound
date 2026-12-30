@@ -24,6 +24,13 @@ pub struct Surface {
     pickups: Vec<Pickup> = []
     /// What was learned last and is still listened to, to tell how it counts.
     guess: Option<Guess> = .None
+    /// What the hardware knows of where controls stand, by a mapping's place in the settings, which of them is next to be told,
+    /// and whether something still waits. See feedback.blood.
+    told: Vec<Told> = []
+    turn: u64 = 0
+    owes: bool = false
+    /// The controls that hardware moved since the lanes were last looked at, and which.
+    moved: Vec<(Touch, str)> = []
 }
 
 /// The tempo that a control goes over unless told otherwise: a whole beat per minute for each step of 7 bits.
@@ -68,11 +75,11 @@ priv fn map_of(l: Learning, device: str, e: SurfaceEvent) -> MidiMap {
 }
 
 /// Whether it is the same control of the same device, and whether both work the same.
-priv fn MidiMap.same_source(m: MidiMap, o: MidiMap) -> bool { m.device == o.device && m.kind == o.kind && m.channel == o.channel && m.number == o.number }
+pub fn MidiMap.same_source(m: MidiMap, o: MidiMap) -> bool { m.device == o.device && m.kind == o.kind && m.channel == o.channel && m.number == o.number }
 priv fn MidiMap.same_work(m: MidiMap, o: MidiMap) -> bool { m.does == o.does && m.act == o.act && m.selected == o.selected && (m.selected || m.bus == o.bus) && m.target == o.target && m.slot == o.slot && m.param == o.param }
 
 /// Whether the event comes from what the mapping is for, whose lower bits are a controller of their own.
-priv fn MidiMap.hears(m: MidiMap, device: str, e: SurfaceEvent) -> bool {
+pub fn MidiMap.hears(m: MidiMap, device: str, e: SurfaceEvent) -> bool {
     m.device == device && m.kind == e.kind && m.channel == e.channel && (m.number == e.number || (m.mode == .Fine && m.kind == SURFACE_CONTROL && e.number == m.number + LOWER_BITS))
 }
 
@@ -102,6 +109,7 @@ pub fn stop_learning(mut s: State) needs { Audio } {
 /// Their places are others now, so where the hardware stood is forgotten.
 pub fn maps_changed(mut s: State) {
     s.surface.pickups.clear()
+    s.surface.told.clear()
     s.surface.guess = .None
     s.surface.stale = true
 }
@@ -206,6 +214,7 @@ pub fn State.learn_rows(s: State, what: Mapped) -> Vec<MenuRow> {
     if what is .Control { bus, target } && s.has_lane_for(bus, target) {
         let there = s.strip(bus).show_auto && s.strip(bus).lane_of(target).is_some()
         rows.push(MenuRow { text: "Show Automation Lane", picked: false, msg: .Auto(.ShowLane { bus, target }), rule: true, off: there })
+        if there { rows.push(MenuRow { text: "Send the Lane as MIDI...", picked: false, msg: .Auto(.OpenSend { at: .Some(Touch { bus, target }) }) }) }
     }
     rows.push(MenuRow { text: "All Mappings...", picked: false, msg: .Settings(.ShowTab { tab: .Midi }), rule: true })
     rows
@@ -254,7 +263,7 @@ pub fn hardware_moved(mut s: State, e: SurfaceEvent, more: bool) needs { Audio, 
     if e.kind == SURFACE_MACHINE { if s.settings.midi_machine { machine(mut s, e.number) }; return }
     if e.source.to_u64() >= s.surface.names.len() { return }
     let device = s.surface.names[e.source.to_u64()].clone()
-    if device == "" { return }
+    if device == "" || comes_back(mut s, device, e) { return }
     // That a key comes up is nothing to learn, but may be what a control waits for.
     if s.surface.learning is .Some(l) { if e.kind != SURFACE_KEY || e.value > 0.0 { learned(mut s, l, device, e); return } }
     let known = guess_on(mut s, device, e)
@@ -371,6 +380,10 @@ priv fn work(mut s: State, ix: u64, what: Mapped, e: SurfaceEvent, more: bool) n
         if how == .PickUp { s.message = "${s.mapped_name(what, m.selected)} is at ${mapped_text(what, now)}: turn ${if x < m.place(now) { "up" } else { "down" }} to there to take it over" }
         return
     }
+    if what is .Control { bus, target } {
+        if s.sent_to_itself(bus, target, m) { return }
+        s.surface.moved.push((Touch { bus, target }, m.device.clone()))
+    }
     put_control(mut s, what, m.height(p.at))
     if ix < s.surface.pickups.len() { s.surface.pickups[ix].held = s.mapped_height(what) }
 }
@@ -393,6 +406,7 @@ priv fn button_moved(mut s: State, m: MidiMap, what: Mapped, down: bool) needs {
     if !m.hold && !down { return }
     if what.moves() {
         let .Some(now) = s.mapped_height(what) else { return }
+        if what is .Control { bus, target } { s.surface.moved.push((Touch { bus, target }, m.device.clone())) }
         put_control(mut s, what, m.height(if (if m.hold { down } else { m.place(now) < HALF }) { 1.0 } else { 0.0 }))
         return
     }

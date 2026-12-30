@@ -1,0 +1,137 @@
+/// Automation lanes that go out as MIDI: a lane's line as a controller of hardware or another program, in time with the song.
+/// The engine sends the lanes that it follows, see `autos_send`. What a hand moves meanwhile, and a lane without points, whose
+/// control stands where it was put, `tell_lanes` sends from here.
+namespace daw
+
+pub struct LaneSends {
+    /// The lane whose choice is open.
+    open: Option<Touch> = .None
+    /// What was sent last of lanes that the engine does not follow, and when.
+    told: Vec<LaneTold> = []
+    owes: bool = false
+}
+
+@derive(Copy)
+pub struct LaneTold { at: Touch, value: u32, ms: u64 }
+
+priv const LANE_APART_MS: u64 = 10
+
+/// The controller that a lane is likely to be for.
+priv fn number_for(t: Target) -> u32 { if t.kind == VOLUME { 7 } else if t.kind == PAN { 10 } else if t.kind == SEND { 91 } else { 74 } }
+
+/// The engine's numbers of the ports a bus's lanes are sent to.
+pub fn State.lane_ports(s: State, bus: u64) -> Vec<u32> needs { Audio } {
+    [if l.send is .Some(o) { Audio.midi_port(std.bytes.of_str(o.to)) } else { 0 } for l in s.strip(bus).autos]
+}
+
+priv fn State.lane_send(s: State, at: Touch) -> Option<LaneSend> {
+    if !s.buses().contains(at.bus) { return .None }
+    let .Some(ix) = s.strip(at.bus).lane_of(at.target) else { return .None }
+    s.strip(at.bus).autos[ix].send.clone()
+}
+
+/// Has a lane sent, elsewhere than before, or no more. One that is new begins with the usual controller for what it moves.
+pub fn send_lane(mut s: State, at: Touch, to: str, channel: u32, number: u32) needs { Audio } {
+    if !s.buses().contains(at.bus) { return }
+    let .Some(ix) = s.strip(at.bus).lane_of(at.target) else { return }
+    let send = LaneSend { to: to.clone(), channel: std.num.clamp(channel, 1, 16), number: std.num.min(number, MOST_CONTROLLERS - 1) }
+    change_strip(mut s, at.bus) { mut t => t.autos[ix].send = if send.valid() { .Some(send.clone()) } else { .None } }
+    s.sends.told = [t for t in s.sends.told if t.at != at]
+    sync_autos(s, at.bus)
+    let name = s.strip(at.bus).autos[ix].name.clone()
+    s.message = if send.valid() { "$name is sent to $to as ${controller_text(send.number)} on channel ${send.channel}" } else { "$name is not sent" }
+}
+
+/// Whether a mapping only hears from the bus what the lane of its own control says there, which would hold the lane up.
+pub fn State.sent_to_itself(s: State, bus: u64, target: Target, m: MidiMap) -> bool {
+    if m.device != BUS_PORT || m.kind != SURFACE_CONTROL { return false }
+    if s.lane_send(Touch { bus, target }) is .Some(o) { o.to == BUS_PORT && o.channel == m.channel + 1 && o.number == m.number } else { false }
+}
+
+/// Sends the lanes that the engine does not follow. What came in from a port does not go back to it, or two lanes and two
+/// mappings on the bus could keep each other going.
+pub fn tell_lanes(mut s: State) needs { Audio } {
+    s.sends.owes = false
+    let moved = std.mem.take(mut s.surface.moved)
+    let now = s.engine.now_ms
+    for bus in s.buses() {
+        for i in 0..s.strip(bus).autos.len() {
+            let l = s.strip(bus).autos[i]
+            let .Some(o) = l.send else { continue }
+            let at = Touch { bus, target: l.target }
+            let k: u64 = 0
+            while k < s.sends.told.len() && s.sends.told[k].at != at { k += 1 }
+            if s.strip(bus).auto_mode == .Off || !(l.held || l.points.is_empty()) || !port_of(s.settings.midi_outs, o.to).track || !s.midi_outputs.contains(o.to) {
+                s.sends.told = [t for t in s.sends.told if t.at != at]
+                continue
+            }
+            let value = seven_bits(s.lane_shown(bus, i))
+            if k < s.sends.told.len() && s.sends.told[k].value == value { continue }
+            let own = moved.any(|x| x.0 == at && (x.1 == o.to || (x.1 == "CrimSound In" && o.to == "CrimSound Out")))
+            if !own {
+                if k < s.sends.told.len() && now < s.sends.told[k].ms + LANE_APART_MS { s.sends.owes = true; continue }
+                if Audio.midi_tell(Audio.midi_port(std.bytes.of_str(o.to)), 0xb0 | (o.channel - 1), o.number, value) == 0 { s.sends.owes = true; continue }
+            }
+            let told = LaneTold { at, value, ms: now }
+            if k < s.sends.told.len() { s.sends.told[k] = told } else { s.sends.told.push(told) }
+        }
+    }
+}
+
+/// The rows of the three lists in the dialog.
+pub fn State.lane_port_rows(s: State, at: Touch) -> Vec<MenuRow> {
+    let o = s.lane_send(at)
+    let own = if o is .Some(x) { x.to.clone() } else { "" }
+    let (channel, number) = if o is .Some(x) { (x.channel, x.number) } else { (1u32, number_for(at.target)) }
+    let rows: Vec<MenuRow> = [MenuRow { text: "Nowhere", picked: own == "", msg: .Auto(.SendLane { at, to: "", channel, number }) }]
+    let offered = s.track_outputs()
+    for i in 0..offered.len() { rows.push(MenuRow { text: offered[i].clone(), picked: own == offered[i], msg: .Auto(.SendLane { at, to: offered[i].clone(), channel, number }), rule: i == 0 }) }
+    if own != "" && !offered.contains(own) { rows.push(MenuRow { text: "$own (off)", picked: true, msg: .Auto(.SendLane { at, to: own, channel, number }), rule: offered.is_empty() }) }
+    if rows.len() == 1 { rows.push(MenuRow { text: "No MIDI output is connected and switched on", picked: false, msg: .Mixer(.Release), rule: true, off: true }) }
+    rows
+}
+
+pub fn State.lane_channel_rows(s: State, at: Touch) -> Vec<MenuRow> {
+    let .Some(o) = s.lane_send(at) else { return [] }
+    [MenuRow { text: "Channel $c", picked: o.channel == c, msg: .Auto(.SendLane { at, to: o.to.clone(), channel: c, number: o.number }) } for c in 1..17u32]
+}
+
+pub fn State.lane_number_rows(s: State, at: Touch) -> Vec<MenuRow> {
+    let .Some(o) = s.lane_send(at) else { return [] }
+    [MenuRow { text: controller_text(n), picked: o.number == n, msg: .Auto(.SendLane { at, to: o.to.clone(), channel: o.channel, number: n }) } for n in 0..MOST_CONTROLLERS]
+}
+
+/// The button in a lane's head that says whether it is sent, and as what.
+pub fn draw_send_chip(l: AutoLane, bus: u64, mut v: ui.View<Msg>) {
+    small_chip(mut v, "send", if l.send is .Some(o) { "CC ${o.number}" } else { "MIDI" }, l.send.is_some(), GREEN, SEND_CHIP_W, 18.0, .Auto(.OpenSend { at: .Some(Touch { bus, target: l.target }) }))
+    tip(mut v, if l.send is .Some(o) { "Sent to ${o.to} on channel ${o.channel}" } else { "Send this lane to hardware or another program as a MIDI controller" })
+}
+
+pub const SEND_CHIP_W: f32 = 40.0
+
+/// The dialog in which it is chosen.
+pub fn draw_lane_send(s: State, mut v: ui.View<Msg>) {
+    let .Some(at) = s.sends.open else { return }
+    if !s.buses().contains(at.bus) { return }
+    let .Some(ix) = s.strip(at.bus).lane_of(at.target) else { return }
+    let name = "${s.strip(at.bus).name}: ${s.strip(at.bus).autos[ix].name}"
+    ui.kit.dialog(mut v, "lane_send", true, "Send as MIDI", .Dark, Msg.Auto(.OpenSend { at: .None }), |mut v| { draw_send_choice(s, at, name, mut v) })
+}
+
+priv fn draw_send_choice(s: State, at: Touch, name: str, mut v: ui.View<Msg>) {
+    v.text_box("name", name, .Fixed { pt: 360.0 }, .Fixed { pt: 18.0 }, v.style(ink(12.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+    let o = s.lane_send(at)
+    v.row("where", ui.Box { h: .Fixed { pt: 24.0 }, gap: 6.0, align: .Center }) { mut v =>
+        let gone = if o is .Some(x) { !s.track_outputs().contains(x.to) } else { false }
+        dropdown(s, mut v, "to", "MIDI output", if o is .Some(x) { "${x.to}${if gone { " (off)" } else { "" }}" } else { "Nowhere" }, gone, if o.is_some() { 150.0 } else { 360.0 }, 24.0, .LanePort { at })
+        if o is .Some(x) {
+            dropdown(s, mut v, "channel", "MIDI channel", "Ch ${x.channel}", false, 58.0, 24.0, .LaneChannel { at })
+            dropdown(s, mut v, "number", "Controller", controller_text(x.number), false, 140.0, 24.0, .LaneNumber { at })
+        }
+    }
+    v.text_box("help", "The line goes from 0 at the bottom to 127 at the top.", .Fixed { pt: 360.0 }, .Fixed { pt: 16.0 }, v.style(ink(11.0, ui.FACE_REGULAR, MUTED, .Left)))
+    v.row("foot", ui.Box { w: .Fixed { pt: 360.0 }, align: .Center }) { mut v =>
+        v.space()
+        chip(mut v, "done", "Done", false, LIT, 64.0, .Auto(.OpenSend { at: .None }))
+    }
+}

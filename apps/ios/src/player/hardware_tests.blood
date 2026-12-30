@@ -149,3 +149,90 @@ test "the clock has 24 ticks to a beat, begins where the song does, and starts a
         assert more[2].frame - more[1].frame == 12000 - 6500
     }
 }
+
+/// What the lanes sent to port 5, without the clock.
+priv fn sent_out() -> Vec<SentMidi> needs { Wire } { [m for m in heard_out() if m.track == 64 + 5] }
+
+/// A volume that jumps up on the third beat of a bar, and glides from there to the end, sent to port 5 on channel 3.
+priv fn with_sent_lane() -> daw.Session {
+    let s = outside()
+    s.tracks[0].out.to = ""
+    s.tracks[1].out.to = ""
+    s.tracks[0].autos = [daw.AutoLane { target: daw.Target { kind: daw.VOLUME }, name: "Volume", send: .Some(daw.LaneSend { to: "Synth", channel: 3, number: 74 }), points: [daw.AutoPoint { at: 0, value: 0.0 }, daw.AutoPoint { at: 1920, value: 0.0 }, daw.AutoPoint { at: 1920, value: 0.5 }, daw.AutoPoint { at: 3840, value: 1.0 }] }]
+    s
+}
+
+priv fn sync_sent(s: daw.Session) needs { Engine } {
+    let (lanes, points) = daw.engine_lanes(s, 0, [5])
+    assert Engine.set_autos(0, lanes.view_of(), points.view_of()) == 0
+}
+
+test "a lane that is sent goes out in time with the song, no faster than a cable can take, and not into a file" {
+    provide { std.sys.Host, Engine, Wire } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let _ = Engine.init(daw.engine_sizes())
+        Wire.set_cores(1)
+        let s = with_sent_lane()
+        sync_engine(s, [])
+        Engine.seek(0)
+        Wire.render(8, 1)
+        // The iPhone has no ports, so that its engine is told of none.
+        assert sent_out().is_empty()
+        sync_sent(s)
+        Wire.render(8, 1)
+        // Standing still it says where it is, once.
+        assert [(m.status, m.a, m.b) for m in sent_out()] == [(0xb2u8, 74u8, 0u8)]
+        assert Engine.play() == 0
+        Wire.render(200, 1)
+        let all = sent_out()
+        assert all.len() == 65 && all[0].b == 0 && all[1].b == 64 && all[all.len() - 1].b == 127
+        // The jump is where it is written, to the frame.
+        assert all[1].frame - all[0].frame == 48000
+        for i in 2..all.len() { assert all[i].b > all[i - 1].b && all[i].frame - all[i - 1].frame >= 240 }
+        // Half of the glide's way at half of its time.
+        for m in all { if m.b == 96 { assert (m.frame - all[0].frame - 72000).abs() < 500 } }
+        // What did not change is not said again, whatever becomes of the list, but all is when it starts anew.
+        sync_sent(s)
+        Wire.render(8, 0)
+        assert sent_out().is_empty()
+        Engine.stop()
+        Wire.render(4, 0)
+        let _ = sent_out()
+        // Another place while it stands.
+        Engine.seek(72000)
+        Wire.render(4, 1)
+        assert [m.b for m in sent_out()] == [95u8]
+        assert Engine.play() == 0
+        Wire.render(1, 1)
+        assert sent_out()[0].b == 95
+        Engine.stop()
+        Wire.render(4, 0)
+        let _ = sent_out()
+        Engine.bounce_clear()
+        assert Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str("${tmp.path()}/out.wav")) == 0
+        assert Engine.bounce_start(daw.BounceSpec { from: 0, to: 96000, tail: daw.TAIL_NONE }) == 0
+        assert Wire.bounced() == 0
+        assert sent_out().is_empty()
+    }
+}
+
+test "a steep line sends as many steps as there is time for, and ends where it ends" {
+    provide { Engine, Wire } {
+        let _ = Engine.init(daw.engine_sizes())
+        Wire.set_cores(1)
+        let s = with_sent_lane()
+        // All the way in 10 ms.
+        s.tracks[0].autos[0].points = [daw.AutoPoint { at: 0, value: 0.0 }, daw.AutoPoint { at: 960, value: 0.0 }, daw.AutoPoint { at: 979, value: 1.0 }]
+        sync_engine(s, [])
+        sync_sent(s)
+        Engine.seek(0)
+        assert Engine.play() == 0
+        Wire.render(60, 1)
+        let all = sent_out()
+        assert all.len() >= 3 && all.len() <= 6 && all[all.len() - 1].b == 127
+        Engine.stop()
+        Wire.render(4, 0)
+        sync_engine(outside(), [])
+    }
+}

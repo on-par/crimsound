@@ -1,0 +1,120 @@
+/// Telling the hardware where the controls stand that it works, for its lights, rings and motor faders: whatever moved them,
+/// the mouse, automation, undo or another project. A mapping's own message goes back to the port of the same name.
+///
+/// The hardware's own moves are not told to it while its knob is turned, but afterwards, if the control came to stand elsewhere.
+/// And if what it was told comes back, from a loop somewhere behind it, that moves nothing.
+namespace daw
+
+/// What a control of the hardware knows. `said` is what it was told or said itself last, as its message counts: in 7 or in 14
+/// bits. `upper` is the first half of a place that comes in two messages.
+@derive(Copy)
+pub struct Told { said: Option<u32> = .None, moved_ms: u64 = 0, sent_ms: u64 = 0, sent: [Echo; 4] = [Echo {}; 4], upper: u32 = 0 }
+
+/// Something it was told that has not come back.
+@derive(Copy)
+pub struct Echo { value: Option<u32> = .None, ms: u64 = 0 }
+
+/// A knob rests once nothing was heard of it for that long.
+priv const QUIET_MS: u64 = 400
+/// Between two messages to one control, and how many go at once: a cable of old takes a thousand a second.
+priv const APART_MS: u64 = 25
+priv const TOLD_AT_ONCE: u64 = 12
+/// How late something that comes back may be. A key that is struck so soon after its light changed is taken for that, so it is
+/// as short as it can be.
+priv const KNOB_BACK_MS: u64 = 200
+priv const KEY_BACK_MS: u64 = 60
+
+/// The output that goes with an input, or nothing: whatever is said to the bus comes back from it.
+priv fn port_back(device: str) -> str { if device == "CrimSound In" { "CrimSound Out" } else if device == BUS_PORT { "" } else { device.clone() } }
+
+/// A place as the hardware's message has it.
+priv fn MidiMap.as_said(m: MidiMap, x: f32) -> u32 { std.f32.round(std.f32.clamp(x, 0.0, 1.0) * (if m.wide() { 16383.0 } else { 127.0 })).to_u32() }
+priv fn MidiMap.wide(m: MidiMap) -> bool { m.kind == SURFACE_BEND || (m.kind == SURFACE_CONTROL && m.mode == .Fine) }
+
+/// Where the hardware should stand: at the bottom for what this project does not have, and nothing for what only happens.
+priv fn State.place_told(s: State, m: MidiMap) -> Option<u32> needs { Audio } {
+    let .Some(what) = m.works(s.focus) else { return .None }
+    if what is .Command { act } && !act.stays() { return .None }
+    .Some(m.as_said(if s.mapped_height(what) is .Some(h) { m.place(h) } else { 0.0 }))
+}
+
+/// Whether one before it works the same control of the hardware, which can only stand in one place.
+priv fn State.told_by_other(s: State, ix: u64) -> bool needs { Audio } {
+    for i in 0..ix { if s.settings.midi_maps[i].same_source(s.settings.midi_maps[ix]) && s.place_told(s.settings.midi_maps[i]).is_some() { return true } }
+    false
+}
+
+/// Notes what the hardware says. True if it is only what it was told, on its way back.
+pub fn comes_back(mut s: State, device: str, e: SurfaceEvent) -> bool {
+    let echo = false
+    let now = s.engine.now_ms
+    for i in 0..std.num.min(s.surface.told.len(), s.settings.midi_maps.len()) {
+        let m = s.settings.midi_maps[i]
+        if !m.hears(device, e) { continue }
+        let t = s.surface.told[i]
+        let value = if e.kind == SURFACE_BEND { m.as_said(e.value) } else { seven_bits(e.value) }
+        let half = m.kind == SURFACE_CONTROL && m.mode == .Fine
+        let upper = half && e.number == m.number
+        if upper { t.upper = value } else if half { value = t.upper << 7 | value }
+        let turns = if m.works(s.focus) is .Some(what) { what.moves() && e.kind != SURFACE_KEY } else { false }
+        let own = false
+        for k in 0..4u64 {
+            let .Some(was) = t.sent[k].value else { continue }
+            if now > t.sent[k].ms + (if turns { KNOB_BACK_MS } else { KEY_BACK_MS }) || (if upper { was >> 7 } else { was }) != value { continue }
+            own = true
+            // Its other half is still to come.
+            if !upper { t.sent[k].value = .None }
+            break
+        }
+        if own { echo = true } else {
+            t.moved_ms = now
+            // A knob without end says steps, and still shows what it was told.
+            if !upper && m.mode.steps(0).is_none() { t.said = .Some(value) }
+        }
+        s.surface.told[i] = t
+    }
+    echo
+}
+
+/// Tells the hardware what is new. What has to wait goes with a later look, and more of these come as long as there is any.
+pub fn tell_surface(mut s: State) needs { Audio } {
+    s.surface.owes = false
+    if s.settings.midi_maps.is_empty() || s.surface.learning.is_some() || s.export.running() { return }
+    if !s.settings.midi_outs.any(|p| p.feedback) { s.surface.told.clear(); return }
+    let n = s.settings.midi_maps.len()
+    while s.surface.told.len() < n { s.surface.told.push(Told {}) }
+    let now = s.engine.now_ms
+    let left = TOLD_AT_ONCE
+    let first = s.surface.turn % n
+    for k in 0..n {
+        let i = (first + k) % n
+        let m = s.settings.midi_maps[i].clone()
+        let to = port_back(m.device)
+        if to == "" || !port_of(s.settings.midi_outs, to).feedback || !s.midi_outputs.contains(to) { s.surface.told[i].said = .None; continue }
+        let .Some(value) = s.place_told(m) else { continue }
+        let t = s.surface.told[i]
+        if t.said == .Some(value) || s.told_by_other(i) { continue }
+        // How it counts is still being found out.
+        if s.surface.guess is .Some(g) && g.device == m.device && g.channel == m.channel && g.number == m.number { continue }
+        let turns = if m.works(s.focus) is .Some(what) { what.moves() && m.kind != SURFACE_KEY } else { false }
+        if left == 0 { s.surface.owes = true; s.surface.turn = i; break }
+        if (turns && t.moved_ms != 0 && now < t.moved_ms + QUIET_MS) || (t.sent_ms != 0 && now < t.sent_ms + APART_MS) { s.surface.owes = true; continue }
+        if !tell(m, Audio.midi_port(std.bytes.of_str(to)), value) { s.surface.owes = true; continue }
+        left -= 1
+        for j in 0..3u64 { t.sent[3 - j] = t.sent[2 - j] }
+        t.sent[0] = Echo { value: .Some(value), ms: now }
+        t.said = .Some(value)
+        t.sent_ms = now
+        s.surface.told[i] = t
+        // A motor has moved it there, and the next move begins from it.
+        if s.settings.takeover == .Scale && turns && i < s.surface.pickups.len() { s.surface.pickups[i].last = .Some(value.to_f32() / (if m.wide() { 16383.0 } else { 127.0 })) }
+    }
+}
+
+/// One message, or two for a place in 14 bits. A light takes a key as its velocity has it.
+priv fn tell(m: MidiMap, port: u32, value: u32) -> bool needs { Audio } {
+    if m.kind == SURFACE_KEY { return Audio.midi_tell(port, 0x90 | m.channel, m.number, value) != 0 }
+    if m.kind == SURFACE_BEND { return Audio.midi_tell(port, 0xe0 | m.channel, value & 127, value >> 7) != 0 }
+    if !m.wide() { return Audio.midi_tell(port, 0xb0 | m.channel, m.number, value) != 0 }
+    Audio.midi_tell(port, 0xb0 | m.channel, m.number, value >> 7) != 0 && Audio.midi_tell(port, 0xb0 | m.channel, m.number + LOWER_BITS, value & 127) != 0
+}

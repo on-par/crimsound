@@ -37,27 +37,60 @@ priv fn begins(s: Session, file: str) -> (u64, u64) {
     (999, 0)
 }
 
-test "songs follow each other on the tracks they share" {
+test "songs follow each other, each on tracks of its own" {
     let s = set_of_three()?
     assert set_order(s) == "One 0-4, Two 4-10, Three 10-17"
-    assert [t.name.clone() for t in s.tracks] == ["Drums", "Click", "Keys"]
+    assert [t.name.clone() for t in s.tracks] == ["Drums", "Click", "Drums 2", "Keys", "Keys 2"]
     assert begins(s, "Drums 120.wav") == (0, 120) && begins(s, "Drums 90.wav") == (4, 90) && begins(s, "Keys 150.wav") == (10, 150)
     assert s.signature_at(9) == Signature {} && s.signature_at(10) == Signature { beats: 3, unit: 4 }
     assert [x.from for x in s.sections] == [4, 6] && songs_valid(s.songs)
     assert s.song_at(3) == .Some(0) && s.song_at(4) == .Some(1) && s.song_at(17) == .None
 }
 
-test "a level and a mute that differ go into the clips" {
+test "a song keeps its own levels and mutes" {
+    let s = Session.new()
+    for (db, mute) in [(-6.0f32, false), (-2.0, true)] {
+        let a = song_for_set(120.0, 2, ["Bass"])
+        a.tracks[0].db = db
+        a.tracks[0].mute = mute
+        s.add_song(a, "One")?
+    }
+    assert [t.db for t in s.tracks] == [-6.0, -2.0] && [c.gain_db for c in s.clips] == [0.0, 0.0] && [c.mute for c in s.clips] == [false, true]
+}
+
+test "a set that is full shares tracks by their names, and a level and a mute that differ go into the clips" {
     let s = Session.new()
     let a = song_for_set(120.0, 2, ["Bass"])
     a.tracks[0].db = -6.0
     s.add_song(a, "One")?
+    while s.tracks.len() < MAX_TRACKS { let _ = s.add_named_track(.Midi, "Pad ${s.tracks.len()}") }
     let b = song_for_set(100.0, 2, ["Bass"])
     b.tracks[0].db = -2.0
     b.tracks[0].mute = true
     s.add_song(b, "Two")?
-    assert s.tracks.len() == 1 && s.tracks[0].db == -6.0 && !s.tracks[0].mute
+    assert s.tracks.len() == MAX_TRACKS && s.tracks[0].db == -6.0 && !s.tracks[0].mute
     assert s.clips[0].gain_db == 0.0 && !s.clips[0].mute && s.clips[1].gain_db == 4.0 && s.clips[1].mute
+}
+
+test "tempos and time signatures that change within a song come along, wherever it is in the set" {
+    let s = Session.new()
+    s.add_song(song_for_set(120.0, 4, ["Drums"]), "One")?
+    let b = song_for_set(90.0, 8, ["Drums"])
+    assert b.set_tempo(2 * BAR_TICKS, 110.0) && b.set_signature(4, Signature { beats: 3, unit: 4 })
+    b.tempos.push(TempoMark { at: 3 * BAR_TICKS, bpm: 70.0, ramp: true })
+    let (long, half) = (b.frames_exact((5 * BAR_TICKS).to_f64()), b.tempo_at(2 * BAR_TICKS + BAR_TICKS / 2))
+    s.add_song(b, "Two")?
+    s.add_song(song_for_set(140.0, 2, ["Drums"]), "Three")?
+    for turn in 0..2u64 {
+        let x = s.songs[if turn == 0 { 1 } else { 0 }].clone()
+        let from = s.bar_tick(x.from)
+        assert x.name == "Two" && s.tempo_at(from) == 90.0 && s.tempo_at(from + 2 * BAR_TICKS) == 110.0 && (s.tempo_at(from + 2 * BAR_TICKS + BAR_TICKS / 2) - half).abs() < 0.01 && s.tempo_at(from + 3 * BAR_TICKS) == 70.0
+        assert s.signature_at(x.from + 3) == Signature {} && s.signature_at(x.from + 4).beats == 3 && s.signature_at(x.to) == Signature {}
+        // It lasts as long as it did alone.
+        assert (s.frames_exact((from + 5 * BAR_TICKS).to_f64()) - s.frames_exact(from.to_f64()) - long).abs() < 2.0
+        assert s.tempo_at(s.bar_tick(x.to)) == (if turn == 0 { 140.0f32 } else { 120.0 })
+        s.move_song(1, 0)?
+    }
 }
 
 test "what is in the project already is the first song" {

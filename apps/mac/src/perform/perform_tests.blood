@@ -88,7 +88,7 @@ test "a jump waits for the end of the bar, the section or the song" {
         let s = on_stage()
         stands(mut s, 3)
         update_perform(mut s, .GoSong { ix: 2 })
-        assert s.perform.next == .Some(Jump { to: 14, at: 6 }) && s.perform.leap_sent == .Some((LEAP_GO, s.bar_start(6), s.bar_start(14)))
+        assert s.perform.next == .Some(Jump { to: 14, at: 6 }) && s.perform.leap_sent == .Some((LEAP_GO, s.bar_start(6), s.bar_start(14), 0))
         update_perform(mut s, .JumpAt { when: .Bar })
         assert s.perform.next == .Some(Jump { to: 14, at: 4 })
         update_perform(mut s, .JumpAt { when: .Song })
@@ -98,11 +98,11 @@ test "a jump waits for the end of the bar, the section or the song" {
         update_perform(mut s, .GoSong { ix: 1 })
         assert s.perform.next == .Some(Jump { to: 8, at: 5 })
         update_perform(mut s, .CancelJump)
-        assert s.perform.next.is_none() && s.perform.leap_sent == .Some((LEAP_NONE, 0, 0))
+        assert s.perform.next.is_none() && s.perform.leap_sent == .Some((LEAP_NONE, 0, 0, 0))
         // Too near to the bar line, it is the next one.
         update_perform(mut s, .JumpAt { when: .Bar })
         s.engine.position = s.bar_start(4) - 10
-        assert s.leap_bar() == 5
+        assert s.leap_bar(14) == 5
         // At once, and so does asking twice.
         update_perform(mut s, .GoSong { ix: 1 })
         assert s.perform.next.is_some()
@@ -131,19 +131,58 @@ test "playback stops after a song that says so, and after the last" {
     provide { std.sys.Host, Audio, SetBench } {
         let s = on_stage()
         stands(mut s, 3)
-        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0))
+        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0, 0))
         edit_set(mut s, "Song Transition", .End { ix: 0, end: .Stop, gap: 0, click: true })
         stands(mut s, 3)
-        assert s.perform.leap_sent == .Some((LEAP_STOP, s.bar_start(8), s.bar_start(8)))
+        assert s.perform.leap_sent == .Some((LEAP_STOP, s.bar_start(8), s.bar_start(8), 0))
         // What repeats at its end does so first.
         arm_loop(mut s, 6, 8)
         stands(mut s, 3)
-        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0))
+        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0, 0))
         stands(mut s, 15)
-        assert s.perform.leap_sent == .Some((LEAP_STOP, s.bar_start(18), s.bar_start(18)))
+        assert s.perform.leap_sent == .Some((LEAP_STOP, s.bar_start(18), s.bar_start(18), 0))
         edit_set(mut s, "Song Transition", .End { ix: 2, end: .Hold, gap: 1, click: true })
         stands(mut s, 15)
-        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0)) && s.loop_ahead() == .Some((18, 19))
+        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0, 0)) && s.loop_ahead() == .Some((18, 19))
+    }
+}
+
+test "a song crossfades into the next in its last bars, by itself and when somebody goes on early" {
+    provide { std.sys.Host, Audio, SetBench } {
+        let s = on_stage()
+        edit_set(mut s, "Song Transition", .End { ix: 0, end: .Fade, gap: 3, click: true })
+        assert [x.from for x in s.session.songs] == [0, 8, 14]
+        let bars = (s.bar_start(3)).to_u32()
+        stands(mut s, 1)
+        assert s.perform.leap_sent == .Some((LEAP_GO, s.bar_start(5), s.bar_start(8), bars))
+        // What repeats has to be let go of first. When that is late, what is left of the song fades.
+        arm_loop(mut s, 4, 7)
+        stands(mut s, 6)
+        assert s.perform.leap_sent == .Some((LEAP_NONE, 0, 0, 0)) && s.repeating() == .Some((4, 7))
+        update_perform(mut s, .Release)
+        drive_set(mut s)
+        assert s.perform.leap_sent == .Some((LEAP_GO, s.bar_start(7), s.bar_start(8), s.bar_start(1).to_u32()))
+        s.perform.loops.clear()
+        // Somebody goes on early, at the end of the section, and to another song than the next.
+        s.perform.when = .Part
+        stands(mut s, 0)
+        update_perform(mut s, .GoSong { ix: 2 })
+        assert s.perform.leap_sent == .Some((LEAP_GO, s.bar_start(2), s.bar_start(14), bars))
+        // In its last section that is where the song fades anyway, but not for a place in the song itself.
+        stands(mut s, 2)
+        s.perform.when = .Song
+        update_perform(mut s, .CancelJump)
+        update_perform(mut s, .GoSong { ix: 2 })
+        assert s.perform.leap_sent == .Some((LEAP_GO, s.bar_start(5), s.bar_start(14), bars))
+        update_perform(mut s, .CancelJump)
+        update_perform(mut s, .GoBar { bar: 2 })
+        assert s.perform.leap_sent == .Some((LEAP_GO, s.bar_start(8), s.bar_start(2), 0))
+        update_perform(mut s, .CancelJump)
+        // The last song has nothing to fade into.
+        edit_set(mut s, "Song Transition", .End { ix: 2, end: .Fade, gap: 1, click: true })
+        stands(mut s, 15)
+        assert s.perform.leap_sent == .Some((LEAP_STOP, s.bar_start(18), s.bar_start(18), 0))
+        assert never_fades("CLICK L") && never_fades("Guide") && never_fades("Set Click") && !never_fades("Drums")
     }
 }
 

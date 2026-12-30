@@ -427,6 +427,13 @@ typedef struct Stream Stream; // stream.c
 void clips_reset(void); // forgets what was heard last, while nothing renders
 void clips_mix(uint32_t track, uint64_t pos, bool rolling, bool offline, float *l, float *r, uint32_t frames);
 // Takes ownership of `samples` on success.
+// Audio thread: from the next chunk on what plays at `at` goes on for `length` frames and fades out, while the place that playback
+// has leapt to fades in. Around each chunk `begin` and `end`; `cut` has the coming one be the last.
+void clips_fade(uint64_t at, uint32_t length);
+void clips_fade_cut(void);
+void clips_fade_begin(uint32_t n);
+void clips_fade_end(uint32_t n);
+bool clips_fading(void);
 int32_t clips_add(uint64_t start, float *samples, uint64_t frames, uint32_t channels, DawClip *out);
 // Adds a file that was just recorded, which `made` has been fed with. Takes `made` either way.
 int32_t clips_adopt(const char *path, uint64_t start, uint64_t frames, uint32_t channels, Stream *made, DawClip *out);

@@ -4,7 +4,7 @@ The system's audio thread calls C, which mixes and calls the Blood functions tha
 
 The mix is worked out by several threads, `packages/engine/ffi/pool.m`. The audio thread hands out the tracks, then the groups and then the returns, takes its share of them, and goes on when all are done. Its helpers are realtime threads in the device's workgroup, and all that is said here holds for them too. `buses.c` splits a strip into `work_*`, which run beside each other and may write only what is that strip's own, and `mix_*`, which the audio thread runs one after the other, always in the same order. Whatever strips share, such as the sums, belongs into the second, or a mix would sound different on another number of cores: `apps/ios/src/player/cores_tests.blood` compares exports to the last bit. Something `static` that a source, an effect or a plugin's slot writes needs a place per strip, or per thread: `pool_here` numbers them. A strip that listens to another waits for it. Small sessions stay on the audio thread. An export has helpers of its own, which are ordinary threads.
 
-`make bench` prints how much of real time a session of 64 full tracks takes, by the number of cores. It opens no window and no device.
+`make bench` prints how much of real time a session of 256 full tracks takes, by the number of cores, and an empty one: tracks that are not there are not worked out. It opens no window and no device.
 
 The audio of the one strip whose EQ is on the screen, before and after it, goes into a ring of atomic floats that the UI thread reads and analyses. Nothing waits for it: a picture that was overwritten while it was read is wrong for a frame.
 

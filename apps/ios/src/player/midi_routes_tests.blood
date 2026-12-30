@@ -6,7 +6,7 @@ namespace companion
 priv struct Given { frame: i64 = 0, track: u32 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0 }
 
 @repr(C) @derive(Copy)
-priv struct Taken { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, source: u8 = 0 }
+priv struct Taken { frame: u64 = 0, status: u8 = 0, a: u8 = 0, b: u8 = 0, spare: u8 = 0, source: u32 = 0 }
 
 priv extern service Routes {
     fn set_cores(cores: u32) = "daw_audio_set_cores"
@@ -84,6 +84,40 @@ test "a track gets what another one plays in the same block and at the same fram
             Engine.stop()
             Routes.render(4, 0)
         }
+    }
+}
+
+test "tracks far down the list hear each other as the first ones do, and new ones are heard at once" {
+    provide { Engine, Routes } {
+        let _ = Engine.init(daw.engine_sizes())
+        Routes.set_cores(1)
+        // Long enough at rest with few tracks that the others are no longer worked out.
+        sync_engine(pair(false), [])
+        Engine.stop()
+        Routes.render(1000, 1)
+        let s = pair(true)
+        let (first, second) = (s.tracks[0].clone(), s.tracks[1].clone())
+        s.tracks = [daw.new_track(.Audio, i + 1, s.auxes.len()) for i in 0..daw.MAX_TRACKS]
+        daw.number_tracks(mut s)
+        let (low, high) = (70u64, daw.MAX_TRACKS - 1)
+        s.tracks[high] = daw.Track { uid: s.tracks[high].uid, ..first }
+        s.tracks[low] = daw.Track { uid: s.tracks[low].uid, ..second }
+        s.tracks[low].out.track = s.tracks[high].uid
+        s.midi_clips[0].track = low
+        sync_engine(s, [])
+        Engine.seek(0)
+        assert Engine.play() == 0
+        Routes.render(190, 1)
+        let all = given(high.to_u32())
+        assert notes_given(all, high.to_u32()).len() >= 7 && all[0].frame == 0 && given(low.to_u32()).is_empty()
+        // It ends when the other is mute.
+        Engine.set_bus(low.to_u32(), 1.0, 0.0, 1, 0)
+        Routes.render(4, 0)
+        for m in given(high.to_u32()) { all.push(m) }
+        assert left_down(all).0.is_empty()
+        Engine.stop()
+        sync_engine(pair(false), [])
+        Routes.render(4, 0)
     }
 }
 

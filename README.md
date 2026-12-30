@@ -111,7 +111,7 @@ This is an experiment and off at first: switch on **Settings > General > Experim
 - **If the arrangement is empty,** the scenes of the Session View are laid out one after the other, each as a section. Otherwise the clips of the Session View stay behind.
 - **What does not:** effects, instruments, plugins and automation other than the tempo's. MIDI tracks get one of CrimSound's sounds, chosen by the track's name and its drum rack. A return track with a reverb or a delay gets that of the rack, and one with another effect is muted, as it would only add the dry sound.
 - **Audio** is copied into the project. It is looked for where the set says, then in the Live project's folder. Clips whose file is not found stay, but are silent: in Live, **File > Collect All and Save** puts all of it into the project's folder.
-- CrimSound has 64 tracks, 16 groups, which cannot be in one another, and 4 returns, and a tempo from 40 to 240 BPM. After the import a message says what was left out or changed.
+- CrimSound has 256 tracks, 16 groups, which cannot be in one another, and 4 returns, and a tempo from 40 to 240 BPM. After the import a message says what was left out or changed.
 
 A set with a lot of audio takes a while, and the window waits for it.
 
@@ -125,7 +125,7 @@ This is an experiment and off at first: switch on **Settings > General > Experim
 - **Edit** changes the order of the songs, their names and lengths, and what happens after each: **Go On**, with bars of click or silence between if you like, **Loop Click**, which repeats a click in the song's tempo until you let go, or **Stop**. **Split Here** makes two songs of a Live Set that holds several.
 - The buttons for songs, sections, loops and Let Go can be mapped to MIDI hardware, such as a foot pedal, with **MIDI** in the top bar.
 
-The click between songs is on a track of its own, **Set Click**. Songs of different tempos cannot overlap, automation and effects of a Live Set stay behind, and a set has at most 64 tracks. Playback may falter while a Live Set is being added.
+The click between songs is on a track of its own, **Set Click**. Songs of different tempos cannot overlap, automation and effects of a Live Set stay behind, and a set has at most 256 tracks. Playback may falter while a Live Set is being added.
 
 ## Shortcuts
 
@@ -309,7 +309,7 @@ Undo covers clips, notes, the mixer, racks, plugins in their slots and what is s
 
 ## Recording, meters and the output
 
-A session has up to 64 tracks. With **Count-in** on (the timer button beside the metronome), recording starts after one bar of clicks: the playhead waits, the take begins exactly where it stands, and **Stop** during the count records nothing. Recording while already playing punches in at once. Notes played up to 0.1 s before the count ends land on the first beat; anything earlier is left out.
+A session has up to 256 tracks. With **Count-in** on (the timer button beside the metronome), recording starts after one bar of clicks: the playhead waits, the take begins exactly where it stands, and **Stop** during the count records nothing. Recording while already playing punches in at once. Notes played up to 0.1 s before the count ends land on the first beat; anything earlier is left out.
 
 Arm as many audio tracks as you like, and one MIDI track with them: each gets a file and a clip of its own, and one undo takes the whole recording back. In the inspector of an audio track:
 

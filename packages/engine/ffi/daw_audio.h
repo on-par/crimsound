@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define DAW_SAMPLE_RATE 48000 // of the engine until daw_audio_set_rate is called
-#define DAW_MAX_TRACKS 64
+#define DAW_MAX_TRACKS 256
 #define DAW_MAX_AUX 4
 #define DAW_MAX_GROUPS 16
 // A bus is a track, an aux return, a group of tracks or the master. Meters use the same numbers.
@@ -166,7 +166,8 @@ typedef struct {
 #define DAW_FROM_TRACK 66
 typedef struct {
     uint64_t frame;
-    uint8_t status, a, b, source;
+    uint8_t status, a, b, spare;
+    uint32_t source;
 } DawTakeEvent;
 
 // Sizes from the Blood sources, which alone know what is in these: the state and settings of a strip
@@ -233,6 +234,9 @@ uint32_t daw_audio_leap_waits(void); // whether the last one has yet to be taken
 // A bar of clicks before a take that starts from a standstill. The playhead waits meanwhile.
 void daw_audio_set_count_in(uint32_t on);
 void daw_audio_set_bus(uint32_t bus, float gain, float pan, uint32_t mute, uint32_t solo);
+// How many tracks there are, none until it is told. More count at once. Those that are gone cost nothing once it has stood
+// still for ten seconds, by when what they left ringing is over.
+void daw_audio_set_tracks(uint32_t count);
 // The sends of a track or a group.
 void daw_audio_set_send(uint32_t bus, uint32_t aux, float gain, uint32_t pre);
 // The group a track is in, or DAW_NO_GROUP, and whether it is heard through that group's bus or goes straight to the

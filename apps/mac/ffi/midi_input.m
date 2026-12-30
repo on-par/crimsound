@@ -52,8 +52,10 @@ static uint32_t place_of(MIDIEndpointRef source) {
 
 // Whether what it hears gets to CrimSound Bus, on this track or on one that hears it.
 static bool plays_bus(uint32_t track) {
-    for (uint64_t left = midi_heard_by(track) | 1ull << track; left; left &= left - 1)
-        if (midi_out_wants((uint32_t)__builtin_ctzll(left), MIDI_BUS_NAME)) return true;
+    TrackSet all = midi_heard_by(track);
+    track_add(&all, track);
+    for (uint32_t t = track_next(&all, 0); t < DAW_MAX_TRACKS; t = track_next(&all, t + 1))
+        if (midi_out_wants(t, MIDI_BUS_NAME)) return true;
     return false;
 }
 

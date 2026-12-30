@@ -1,14 +1,13 @@
-/// The effects rack between the arrange view and the panel below it: the EQ, compressor, delay and
-/// reverb of the strip in focus, its other units, its tuning or its amp, or a MIDI track's instrument.
+/// The rack between the arrange view and the panel below it: the effects of the strip in focus, one after another as its chain
+/// has them, or a MIDI track's instrument. Here is what an effect's panel is made of, and the EQ, compressor, delay and reverb.
+/// The chain itself is in `chain_view`.
 namespace daw
 
 pub const NAME_W: f32 = 84.0
 pub const ROW_H: f32 = 22.0
 pub const GAP: f32 = 6.0
 pub const PAD: f32 = 8.0
-/// The EQ and the reverb take three columns of bars, the other modules two each. The kinds of reverb
-/// have a wider one, for their names.
-priv const COLUMNS: f32 = 10.0 + KINDS_COLUMN
+/// The kinds of reverb have a wider column, for their names.
 priv const KINDS_COLUMN: f32 = 1.4
 /// A MIDI track's instrument has seven, and its first panel a wider one.
 priv const LAST_COLUMN: f32 = 1.6
@@ -28,7 +27,7 @@ pub fn State.metrics(s: State) -> Metrics {
 pub fn State.has_previews(s: State) -> bool { s.metrics().gap == 6.0 }
 pub fn State.preview_height(s: State) -> f32 { s.metrics().picture }
 
-priv const HEAD_ROW: f32 = 18.0
+pub const HEAD_ROW: f32 = 18.0
 /// The colour of what comes out of the EQ.
 priv const SPECTRUM: u32 = 0x38bdf8
 priv fn Metrics.bars(m: Metrics) -> f32 { 3.0 * m.row + 8.0 }
@@ -36,39 +35,18 @@ priv fn Metrics.bars(m: Metrics) -> f32 { 3.0 * m.row + 8.0 }
 pub fn draw_rack(s: State, mut v: ui.View<Msg>) {
     let bus = s.focus
     let t = s.strip(bus)
-    // What is left for bars after the outer padding, four panels' padding and every gap.
-    let bars = s.arrange.lane_w + HEAD_W - 12.0 - NAME_W - 4.0 * GAP - 8.0 * PAD
     let st = v.style(ui.Style { bg: .Some(rgb(LINE)), pad: ui.Insets.xy(6.0, 3.0) })
     v.row("rack", ui.Box { h: .Fixed { pt: s.rack_height() }, gap: GAP, style: st }) { mut v =>
         draw_name(s, t, bus, mut v)
         if t.frozen != "" { draw_frozen(s, bus, mut v); return }
-        if s.show_amp {
-            draw_amp(s, bus, bars, mut v)
-            return
-        }
-        if s.masters() {
-            draw_master_units(s, bus, bars, mut v)
-            return
-        }
-        if s.show_units {
-            draw_units(s, bus, bars, mut v)
-            return
-        }
         if t.is_midi() && !s.show_fx {
+            // What is left for bars after the outer padding, four panels' padding and every gap.
+            let bars = s.arrange.lane_w + HEAD_W - 12.0 - NAME_W - 4.0 * GAP - 8.0 * PAD
             let w = std.f32.floor(std.f32.min((bars - 4.0 * GAP) / (7.0 + LAST_COLUMN), 190.0))
             draw_instrument(s, bus, w, std.f32.floor(w * LAST_COLUMN), mut v)
             return
         }
-        if s.show_tune && s.tunes(bus) {
-            draw_tune(s, bus, bars, mut v)
-            return
-        }
-        let w = std.f32.floor(std.f32.min((bars - 7.0 * GAP) / COLUMNS, 190.0))
-        let shown = s.shown_fx(bus)
-        draw_eq(s, t.fx, shown, bus, w, mut v)
-        draw_comp(s, t.fx, shown.comp, s.meters[bus].levels.reduction_db, bus, w, mut v)
-        draw_delay(s, t.fx, shown, bus, w, mut v)
-        draw_reverb(s, t.fx, shown, bus, w, mut v)
+        draw_chain(s, bus, mut v)
     }
 }
 
@@ -80,19 +58,23 @@ priv fn draw_name(s: State, t: Track, bus: u64, mut v: ui.View<Msg>) {
         v.text_box("strip", t.name, .Fill, .Fixed { pt: 16.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
         v.space()
         let wide = NAME_W - 2.0 * PAD
-        if t.is_midi() { small_chip(mut v, "instrument", "Instrument", !s.show_fx && !s.show_amp && !s.show_units && !s.masters(), LIT, wide, 18.0, .Rack(.ShowFx { on: false })) }
-        let tuning = !t.is_midi() && s.tunes(bus)
-        if tuning { small_chip(mut v, "tune", if t.fx.tune.on { "Tune: On" } else { "Tune" }, s.show_tune && !s.show_amp && !s.show_units && !s.masters(), LIT, wide, 18.0, .Rack(.ShowTune { on: true })) }
-        small_chip(mut v, "amp", if t.fx.amp.on { "Amp: On" } else { "Amp" }, s.show_amp, LIT, wide, 18.0, .Rack(.ShowAmp { on: true }))
-        let plain = !s.show_amp && !s.show_units && !s.masters() && if t.is_midi() { s.show_fx } else { !(tuning && s.show_tune) }
-        small_chip(mut v, "effects", "Effects", plain, LIT, wide, 18.0, if t.is_midi() { .Rack(.ShowFx { on: true }) } else { .Rack(.ShowTune { on: false }) })
-        let more: u64 = 0
-        for ix in 0..MASTER_UNITS { if t.fx.has_unit(UNITS[ix]) { more += 1 } }
-        small_chip(mut v, "units", if more > 0 { "More: $more on" } else { "More" }, s.show_units, LIT, wide, 18.0, .Rack(.ShowUnits { on: true }))
-        tip(mut v, "Gate, de-esser, saturation, and chorus, flanger or phaser")
-        if s.has_master_units(bus) {
-            small_chip(mut v, "bands", if t.fx.multi.on || t.fx.stereo.on { "Bands: On" } else { "Bands" }, s.masters(), LIT, wide, 18.0, .Rack(.ShowMaster { on: true }))
-            tip(mut v, "Multiband compressor and stereo width")
+        let effects = !t.is_midi() || s.show_fx
+        if effects && t.frozen == "" && s.chain_most(bus) > 0.0 {
+            v.row("along", ui.Box { h: .Fixed { pt: 18.0 }, gap: 4.0 }) { mut v =>
+                small_chip(mut v, "back", "<", false, LIT, (wide - 4.0) * 0.5, 18.0, .Chain(.ScrollChain { by: -CHAIN_STEP }))
+                tip(mut v, "Show the effects before")
+                small_chip(mut v, "next", ">", false, LIT, (wide - 4.0) * 0.5, 18.0, .Chain(.ScrollChain { by: CHAIN_STEP }))
+                tip(mut v, "Show the next effects")
+            }
+        }
+        if t.is_midi() {
+            small_chip(mut v, "instrument", "Instrument", !effects, LIT, wide, 18.0, .Rack(.ShowFx { on: false }))
+            let count = t.devices().len()
+            small_chip(mut v, "effects", if count > 0 { "Effects: $count" } else { "Effects" }, effects, LIT, wide, 18.0, .Rack(.ShowFx { on: true }))
+        }
+        if t.frozen == "" {
+            small_chip(mut v, "add", "+ Effect", false, LIT, wide, 20.0, .Chain(.PickDevice { bus, at: .None }))
+            tip(mut v, "Add one of CrimSound's effects or a plugin to the end of the chain")
         }
     }
 }
@@ -121,18 +103,53 @@ pub fn plot(mut c: ui.canvas.Ctx, w: f32, h: f32, color: u32, height: |f32| -> f
     }
 }
 
-/// A panel `columns` bars wide with a title, a switch lit while the module is on, a picture, and its
-/// bars. `extra` goes beside the title.
-pub fn panel(mut v: ui.View<Msg>, key: str, title: str, on: bool, columns: f32, w: f32, m: Metrics, move flip: Msg, extra: |mut ui.View<Msg>| -> (), picture: |mut ui.View<Msg>, f32| -> (), body: |mut ui.View<Msg>| -> ()) {
-    let st = v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 5.0, pad: ui.Insets.xy(PAD, m.pad), opacity: if on { 1.0 } else { 0.72 } })
-    let width = columns * w + (columns - 1.0) * GAP + 2.0 * PAD
-    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: m.gap, style: st }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed { pt: HEAD_ROW }, gap: 4.0, align: .Center }) { mut v =>
-            v.text_box("title", title, .Fill, .Fixed { pt: 16.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
-            extra(mut v)
-            small_chip(mut v, "on", if on { "ON" } else { "OFF" }, on, GREEN, 30.0, HEAD_ROW, flip)
-            tip(mut v, "Switch $title on or off")
-        }
+/// How wide a column of an effect's bars is, and how many it has.
+pub fn effect_column(d: u32) -> f32 { match d { STEREO_DEVICE => 124.0, MULTI_DEVICE => 122.0, _ => 92.0 } }
+pub fn effect_columns(d: u32) -> f32 {
+    match d {
+        TUNE_DEVICE | ESS_DEVICE | DELAY_DEVICE => 2.0, MULTI_DEVICE => 6.0, STEREO_DEVICE => 1.0
+        SAT_DEVICE | MOD_DEVICE => 1.0 + UNIT_KINDS, REVERB_DEVICE => 2.0 + KINDS_COLUMN
+        _ => 3.0
+    }
+}
+/// How wide a panel is that has so many of them.
+pub fn panel_w(columns: f32, w: f32) -> f32 { columns * w + (columns - 1.0) * GAP + 2.0 * PAD }
+
+/// What one of CrimSound's effects takes of the chain. The amp and the tuning have a second panel.
+pub fn effect_w(d: u32) -> f32 {
+    let own = panel_w(effect_columns(d), effect_column(d))
+    match d { AMP_DEVICE => own + GAP + panel_w(3.0, AMP_CHOICE_W), TUNE_DEVICE => own + GAP + panel_w(2.0, TUNE_KEY_W), _ => own }
+}
+
+pub fn draw_effect(s: State, bus: u64, d: u32, mut v: ui.View<Msg>) {
+    let fx = s.strip(bus).fx
+    let shown = s.shown_fx(bus)
+    let w = effect_column(d)
+    let l = s.meters[bus].levels
+    match d {
+        TUNE_DEVICE => draw_tune(s, bus, w, mut v)
+        AMP_DEVICE => draw_amp(s, bus, w, mut v)
+        GATE_DEVICE => draw_gate(s, fx, shown.gate, l.gate_db, bus, w, mut v)
+        EQ_DEVICE => draw_eq(s, fx, shown, bus, w, mut v)
+        ESS_DEVICE => draw_ess(s, fx, shown.ess, l.ess_db, bus, w, mut v)
+        COMP_DEVICE => draw_comp(s, shown.comp, l.reduction_db, bus, w, mut v)
+        MULTI_DEVICE => draw_multi(s, shown.multi, l.bands_db, bus, w, mut v)
+        SAT_DEVICE => draw_sat(s, fx, shown.sat, bus, w, mut v)
+        MOD_DEVICE => draw_mod(s, fx, shown.mod, bus, w, mut v)
+        DELAY_DEVICE => draw_delay(s, fx, shown, bus, w, mut v)
+        REVERB_DEVICE => draw_reverb(s, fx, shown, bus, w, mut v)
+        _ => draw_stereo(s, bus, w, mut v)
+    }
+}
+
+/// The panel of one of CrimSound's effects: its head, a picture, and its bars, each column `w` wide. `extra` goes beside the title.
+pub fn panel(mut v: ui.View<Msg>, s: State, bus: u64, d: u32, w: f32, extra: |mut ui.View<Msg>| -> (), picture: |mut ui.View<Msg>, f32| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let on = s.strip(bus).fx.runs(d)
+    let m = s.metrics()
+    let st = v.style(ui.Style { bg: .Some(rgb(if s.carries(bus, d) { PRESSED } else { PANEL })), radius: 5.0, pad: ui.Insets.xy(PAD, m.pad), opacity: if on { 1.0 } else { 0.72 } })
+    let width = panel_w(effect_columns(d), w)
+    v.col("panel", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: m.gap, style: st }) { mut v =>
+        card_head(mut v, s, bus, d, if effect_w(d) < 200.0 { effect_name(d) } else { "CrimSound ${effect_name(d)}" }, on) { mut v => extra(mut v) }
         picture(mut v, width - 2.0 * PAD)
         v.row("bars", ui.Box { h: .Fixed { pt: m.bars() }, gap: GAP }) { mut v => body(mut v) }
     }
@@ -291,20 +308,18 @@ priv fn draw_bands(s: State, fx: FxParams, bus: u64, w: f32, wide: f32, mut v: u
     }
 }
 
-priv fn draw_eq(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
-    let p = fx.eq
+pub fn draw_eq(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let m = s.metrics()
     let wide = 3.0 * w + 2.0 * GAP
-    panel(mut v, "eq", "CrimSound EQ", p.on, 3.0, w, m, .Rack(.Fx { bus, fx: FxParams { eq: EqParams { on: !p.on, ..p }, ..fx } }), |mut v| { draw_legend(mut v) }, |mut v, wide| { draw_eq_curve(s, shown, bus, wide, m.picture, mut v) }) { mut v =>
+    panel(mut v, s, bus, EQ_DEVICE, w, |mut v| { draw_legend(mut v) }, |mut v, wide| { draw_eq_curve(s, shown, bus, wide, m.picture, mut v) }) { mut v =>
         column(mut v, "bands", wide) { mut v => draw_bands(s, fx, bus, w, wide, mut v) }
     }
 }
 
-priv fn draw_comp(s: State, fx: FxParams, shown: CompParams, reduction: f32, bus: u64, w: f32, mut v: ui.View<Msg>) {
-    let p = fx.comp
+pub fn draw_comp(s: State, shown: CompParams, reduction: f32, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let d = CompParams {}
     let m = s.metrics()
-    panel(mut v, "comp", "CrimSound Comp", p.on, 3.0, w, m, .Rack(.Fx { bus, fx: FxParams { comp: CompParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => plot(mut c, wide, m.picture, AMBER) { x => (shown.level_after(x * 60.0 - 60.0) + 60.0) / 72.0 } } }) { mut v =>
+    panel(mut v, s, bus, COMP_DEVICE, w, |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => plot(mut c, wide, m.picture, AMBER) { x => (shown.level_after(x * 60.0 - 60.0) + 60.0) / 72.0 } } }) { mut v =>
         column(mut v, "level", w) { mut v =>
             fx_knob(s, bus, 11, w, d.threshold_db, 0.0, mut v)
             fx_knob(s, bus, 12, w, d.ratio, 1.0, mut v)
@@ -367,14 +382,14 @@ priv fn draw_time(s: State, fx: FxParams, shown_ms: f32, bus: u64, right: bool, 
     }
 }
 
-priv fn draw_delay(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
+pub fn draw_delay(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     let p = fx.delay
     let d = DelayParams {}
     let m = s.metrics()
     let rack = shown.at_tempo(s.tempo_here())
     let left = if rack.left_ms > 0.0 { rack.left_ms } else { shown.delay.time_ms }
     let right = if !fx.echo.split { left } else if rack.right_ms > 0.0 { rack.right_ms } else { shown.echo.right_ms }
-    panel(mut v, "delay", "CrimSound Delay", p.on, 2.0, w, m, .Rack(.Fx { bus, fx: FxParams { delay: DelayParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_echoes(shown.delay, left, right, mut c, wide, m.picture) } }) { mut v =>
+    panel(mut v, s, bus, DELAY_DEVICE, w, |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_echoes(shown.delay, left, right, mut c, wide, m.picture) } }) { mut v =>
         column(mut v, "line", w) { mut v =>
             draw_time(s, fx, left, bus, false, w, m.row, mut v)
             fx_knob(s, bus, FEEDBACK_IX, w, d.feedback, 0.0, mut v)
@@ -403,12 +418,11 @@ priv fn draw_kinds(fx: FxParams, bus: u64, w: f32, h: f32, mut v: ui.View<Msg>) 
     }
 }
 
-priv fn draw_reverb(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
-    let p = fx.reverb
+pub fn draw_reverb(s: State, fx: FxParams, shown: FxParams, bus: u64, w: f32, mut v: ui.View<Msg>) {
     // A click takes a setting back to what its kind has.
     let d = fx.with_reverb(fx.room.kind)
     let m = s.metrics()
-    panel(mut v, "reverb", "CrimSound Reverb", p.on, 2.0 + KINDS_COLUMN, w, m, .Rack(.Fx { bus, fx: FxParams { reverb: ReverbParams { on: !p.on, ..p }, ..fx } }), |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_decay(shown.room, mut c, wide, m.picture) } }) { mut v =>
+    panel(mut v, s, bus, REVERB_DEVICE, w, |mut v| {}, |mut v, wide| { preview(mut v, wide, m.picture) { mut c => draw_decay(shown.room, mut c, wide, m.picture) } }) { mut v =>
         column(mut v, "kinds", KINDS_COLUMN * w) { mut v => draw_kinds(fx, bus, KINDS_COLUMN * w, m.row, mut v) }
         column(mut v, "room", w) { mut v =>
             fx_knob(s, bus, DECAY_IX, w, d.room.decay_s, DECAY_S.min, mut v)

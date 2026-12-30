@@ -4,11 +4,11 @@
 namespace daw
 
 @derive(Copy, Eq)
-pub enum BrowserTab { Files, Sounds }
+pub enum BrowserTab { Files, Sounds, Effects }
 
-/// Something the browser lists. `File` has its whole path, and `Project` its name in the project's audio folder.
+/// Something the browser lists. `Effect` is one of CrimSound's, `Unit` an installed plugin, and `Plugin` a preset of one. `File` has its whole path, and `Project` its name in the project's audio folder.
 @derive(Eq)
-pub enum SoundItem { File { path: str }, Project { file: str }, Instrument { ix: u64 }, Eq { ix: u64 }, Amp { ix: u64 }, Track { name: str }, Plugin { id: str, name: str } }
+pub enum SoundItem { File { path: str }, Project { file: str }, Instrument { ix: u64 }, Eq { ix: u64 }, Amp { ix: u64 }, Track { name: str }, Plugin { id: str, name: str }, Effect { device: u32 }, Unit { id: str, name: str } }
 
 /// A heading if it has no `item`. `note` is what is known of a file.
 pub struct SoundRow { item: Option<SoundItem>, name: str, note: str = "", favorite: bool = false }
@@ -75,12 +75,16 @@ pub fn SoundItem.id(i: SoundItem) -> str {
     match i {
         .File { path } => "file:$path", .Project { file } => "project:$file", .Instrument { ix } => "instrument:${preset_name(ix)}", .Eq { ix } => "eq:${eq_preset_name(ix)}"
         .Amp { ix } => "amp:${amp_start_name(ix)}", .Track { name } => "track:$name", .Plugin { id, name } => "plugin:$id:$name"
+        .Effect { device } => "effect:${effect_name(device)}", .Unit { id, .. } => "unit:$id"
     }
 }
 
 pub fn SoundItem.name(i: SoundItem) -> str {
-    match i { .File { path } => leaf(path), .Project { file } => file.clone(), .Instrument { ix } => preset_name(ix), .Eq { ix } => eq_preset_name(ix), .Amp { ix } => amp_start_name(ix), .Track { name } => name.clone(), .Plugin { name, .. } => name.clone() }
+    match i { .File { path } => leaf(path), .Project { file } => file.clone(), .Instrument { ix } => preset_name(ix), .Eq { ix } => eq_preset_name(ix), .Amp { ix } => amp_start_name(ix), .Track { name } => name.clone(), .Plugin { name, .. } | .Unit { name, .. } => name.clone(), .Effect { device } => effect_name(device) }
 }
+
+/// Whether it can be put between two effects of a chain.
+pub fn SoundItem.goes_between(i: SoundItem) -> bool { i is .Effect { .. } | .Unit { .. } }
 
 /// Whether a click plays it.
 pub fn SoundItem.heard(i: SoundItem) -> bool { match i { .File { path } => !is_midi_file(path), .Project { .. } => true, _ => false } }
@@ -313,7 +317,7 @@ pub fn list_sounds(mut s: State) {
             rows.push(SoundRow { name: leaf(folder.files[k].at), note: folder.files[k].said(), favorite, item: .Some(item) })
         }
     } else {
-        for (title, items) in s.preset_items() {
+        for (title, items) in s.tab_items() {
             let fit = [i.clone() for i in items if has_words("$title ${i.name()}", ask.words) && (!only || favorites.contains(i.id()))]
             if !fit.is_empty() { rows.push(SoundRow { item: .None, name: title.clone() }) }
             for i in fit { rows.push(SoundRow { name: i.name(), note: s.item_note(i), favorite: favorites.contains(i.id()), item: .Some(i.clone()) }) }
@@ -339,7 +343,26 @@ pub fn State.preset_items(s: State) -> Vec<(str, Vec<SoundItem>)> {
     ]
 }
 
+/// CrimSound's effects, and the installed ones by maker.
+priv fn State.effect_items(s: State) -> Vec<(str, Vec<SoundItem>)> {
+    let out: Vec<(str, Vec<SoundItem>)> = [("CrimSound", [SoundItem.Effect { device } for device in 0..FX_DEVICES])]
+    // The favorites and the last used of the picker are among them.
+    let plain = PluginBook {}
+    for (maker, all) in plain.sections(s.plugins, 0, "") { out.push((maker.clone(), [SoundItem.Unit { id: s.plugins[i].id.clone(), name: s.plugins[i].name.clone() } for i in all])) }
+    out
+}
+
+/// What the open tab lists: the presets of effects are with the effects.
+priv fn State.tab_items(s: State) -> Vec<(str, Vec<SoundItem>)> {
+    let effects = s.browser.tab == .Effects
+    let out = if effects { s.effect_items() } else { [] }
+    for (title, items) in s.preset_items() { if effects == (title == "EQ" || title == "Amp") { out.push((if effects { "$title presets" } else { title.clone() }, items.clone())) } }
+    out
+}
+
 priv fn State.item_note(s: State, i: SoundItem) -> str {
+    if i is .Effect { device } { return effect_said(device) }
+    if i is .Unit { id, .. } { return "${s.badge_of(id)} plugin" }
     let .Plugin { id, name } = i else { return "" }
     for p in s.browser.plugin_presets { if p.0 == id && p.2 == name { return p.1.clone() } }
     ""
@@ -454,9 +477,9 @@ pub fn hush_sound(mut s: State) needs { Audio } {
 
 // Using
 
-/// Where something from the browser goes.
+/// Where something from the browser goes. `at` is a place in the strip's chain, for an effect.
 @derive(Copy, Eq)
-pub enum SoundSpot { Nowhere, Lane { track: u64, at: u64 }, Sampler { track: u64 }, Strip { bus: u64 } }
+pub enum SoundSpot { Nowhere, Lane { track: u64, at: u64 }, Sampler { track: u64 }, Strip { bus: u64, at: Option<u64> } }
 
 /// What is under a point of the window for an item. A track past the last one is a new one.
 pub fn State.spot_for(s: State, item: SoundItem, x: f32, y: f32) -> SoundSpot {
@@ -466,13 +489,14 @@ pub fn State.spot_for(s: State, item: SoundItem, x: f32, y: f32) -> SoundSpot {
     let in_rack = s.over_rack(y)
     let top = y - (TOP_H + EDIT_H + RULER_H + s.main_h() + 2.0)
     let in_lanes = top >= 0.0 && top < s.lanes_h()
+    if s.strip_under(x, y) is .Some(bus) { return if item.heard() || item is .File { .. } { .Nowhere } else { .Strip { bus, at: .None } } }
     if !in_rack && !in_lanes { return .Nowhere }
     let audio = item.heard()
     if audio && s.sampler_under(place) is .Some(track) { return .Sampler { track } }
     let file = audio || item is .File { .. }
-    if in_rack { return if file { .Nowhere } else { .Strip { bus: s.focus } } }
+    if in_rack { return if file { .Nowhere } else { .Strip { bus: s.focus, at: if item.goes_between() && (!s.strip(s.focus).is_midi() || s.show_fx) { .Some(s.gap_under(x)) } else { .None } } } }
     if file { let (track, at) = landing(s, place); return .Lane { track, at } }
-    match s.row_at(top + s.arrange.lanes_top) { .Track { ix, .. } => .Strip { bus: ix }, .Group { ix, .. } => .Strip { bus: GROUP_BUS + ix }, _ => .Strip { bus: s.session.tracks.len() } }
+    match s.row_at(top + s.arrange.lanes_top) { .Track { ix, .. } => .Strip { bus: ix, at: .None }, .Group { ix, .. } => .Strip { bus: GROUP_BUS + ix, at: .None }, _ => .Strip { bus: s.session.tracks.len(), at: .None } }
 }
 
 /// What letting go there does, in a few words, or nothing.
@@ -484,7 +508,7 @@ pub fn State.spot_said(s: State, item: SoundItem, spot: SoundSpot) -> str {
             if item is .File { path } && is_midi_file(path) { return "MIDI at ${s.bar_text(at)}" }
             "${if track < s.session.tracks.len() && !s.session.tracks[track].is_midi() { s.session.tracks[track].name.clone() } else { "New track" }} at ${s.bar_text(at)}"
         }
-        .Strip { bus } => {
+        .Strip { bus, .. } => {
             if item is .Track { .. } { return "New track" }
             if bus < s.session.tracks.len() || is_group(bus) || bus >= AUX_BUS { s.strip(bus).name.clone() } else if item is .Instrument { .. } { "New track" } else { "" }
         }
@@ -497,7 +521,7 @@ pub fn drop_sound(mut s: State, item: SoundItem, x: f32, y: f32) needs { Audio, 
 /// Puts an item where the selection is: audio on the selected track at the playhead, a preset on the strip that is shown.
 pub fn use_item(mut s: State, item: SoundItem) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let file = item is .File { .. } | .Project { .. }
-    put_item(mut s, item, if file { .Lane { track: s.selected_track, at: s.engine.position } } else { .Strip { bus: s.focus } })
+    put_item(mut s, item, if file { .Lane { track: s.selected_track, at: s.engine.position } } else { .Strip { bus: s.focus, at: .None } })
 }
 
 priv fn put_item(mut s: State, item: SoundItem, spot: SoundSpot) needs { Audio, std.sys.Fs, std.sys.Stdio } {
@@ -512,7 +536,7 @@ priv fn put_item(mut s: State, item: SoundItem, spot: SoundSpot) needs { Audio, 
             if item is .File { path } && is_midi_file(path) { if s.sound_at(path).is_some() { take_midi_file(mut s, path, s.ticks_at(at)) }; return }
             put_clip(mut s, item, track, at)
         }
-        .Strip { bus } => put_preset(mut s, item, bus)
+        .Strip { bus, at } => put_preset(mut s, item, bus, at)
     }
 }
 
@@ -538,7 +562,7 @@ priv fn put_clip(mut s: State, item: SoundItem, onto: u64, at: u64) needs { Audi
     s.message = "${item.name()} is on ${s.session.tracks[track].name}${if counted.is_some() { " and follows the tempo" } else { "" }}"
 }
 
-priv fn put_preset(mut s: State, item: SoundItem, onto: u64) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+priv fn put_preset(mut s: State, item: SoundItem, onto: u64, at: Option<u64>) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let bus = onto
     let there = s.buses().contains(bus)
     match item {
@@ -557,11 +581,22 @@ priv fn put_preset(mut s: State, item: SoundItem, onto: u64) needs { Audio, std.
         .Eq { ix } => if there { set_fx(mut s, bus, s.strip(bus).fx.with_eq_preset(ix)); s.message = "${s.strip(bus).name} has the EQ ${eq_preset_name(ix)}" }
         .Amp { ix } => if there { set_fx(mut s, bus, FxParams { amp: AmpParams { on: true, ..amp_start(ix) }, ..s.strip(bus).fx }); s.message = "${s.strip(bus).name} has the amp ${amp_start_name(ix)}" }
         .Plugin { id, name } => if there { put_plugin(mut s, bus, id, name) }
+        .Effect { device } => if there { update_chain(mut s, .AddEffect { bus, device, at }) }
+        .Unit { id, name } => if there {
+            if refuse_frozen(mut s, bus) { return }
+            for i in 0..s.plugins.len() {
+                if s.plugins[i].id != id { continue }
+                s.picker = .Some(Picker { bus, slot: s.free_insert(bus) ?? NO_SLOT, at })
+                update_plugins(mut s, .AddInsert { plugin: i })
+                return
+            }
+            s.message = "$name is not installed any more"
+        }
         .File { .. } | .Project { .. } => {}
     }
 }
 
-/// Gives a strip's plugin a saved preset. A strip without the plugin gets it, in its first free slot.
+/// Gives a strip's plugin a saved preset. A strip without the plugin gets it, at the end of its chain.
 priv fn put_plugin(mut s: State, bus: u64, id: str, name: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if refuse_frozen(mut s, bus) { return }
     for x in s.strip(bus).inserts { if x.id == id && x.status == 0 { let slot = x.slot; load_preset(mut s, bus, slot, name); return } }
@@ -570,7 +605,7 @@ priv fn put_plugin(mut s: State, bus: u64, id: str, name: str) needs { Audio, st
     let .Some(p) = known else { s.message = "The plugin of $name is not installed"; return }
     let midi = bus < AUX_BUS && s.session.tracks[bus].is_midi()
     let slot = INSERTS
-    if p.plays && midi { slot = INSTRUMENT_SLOT } else if p.processes { for k in 0..INSERTS { if slot == INSERTS && s.strip(bus).insert_in(k).is_none() { slot = k } } }
+    if p.plays && midi { slot = INSTRUMENT_SLOT } else if p.processes { slot = s.free_insert(bus) ?? INSERTS }
     if slot == INSERTS && slot != INSTRUMENT_SLOT { s.message = if p.processes { "${s.strip(bus).name} has no free slot" } else { "${p.name} is an instrument: drop it on a MIDI track" }; return }
     let state = match read_preset("${s.preset_dir(id)}/$name.json", id) { .Ok(text) => text.clone(), .Err(why) => { notice(mut s, "$name was not loaded", why); return } }
     if slot == INSTRUMENT_SLOT { drop_others(mut s, bus) }
@@ -579,6 +614,7 @@ priv fn put_plugin(mut s: State, bus: u64, id: str, name: str) needs { Audio, st
     let status = start_insert(bus, s.strip(bus).inserts[ix])
     change_strip(mut s, bus) { mut t => t.inserts[ix].status = status }
     mark_insert(mut s, bus, ix)
+    if slot != INSTRUMENT_SLOT { change_strip(mut s, bus) { mut t => t.place_device(slot_device(slot), .None) }; sync_chain(s.strip(bus), bus); reveal_device(mut s, bus, slot_device(slot)) }
     if slot == INSTRUMENT_SLOT { let _ = sync_instrument(s.session.tracks[bus], bus, s.session.rate) }
     sync_autos(s, bus)
     s.message = "${s.strip(bus).name} has ${p.name} with $name"

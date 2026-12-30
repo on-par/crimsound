@@ -1,0 +1,168 @@
+/// A strip's chain as a person changes it, with plugins that every Mac has.
+namespace daw
+
+priv extern service ChainBench { fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare" }
+
+priv fn off_rows(rows: Vec<MenuRow>) -> Vec<str> { [r.text.clone() for r in rows if r.off] }
+
+priv fn names_of_chain(s: State, bus: u64) -> Vec<str> { [s.device_name_on(bus, d) for d in s.strip(bus).devices()] }
+
+test "a new track has no effects, and each is added where it was asked for, moved, switched and removed, with undo" {
+    provide { std.sys.Host, Audio, ChainBench } {
+        assert ChainBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.tracks = [new_track(.Audio, i + 1, s.session.auxes.len()) for i in 0..2u64]
+        number_tracks(mut s.session)
+        forget_history(mut s)
+        assert s.strip(0).devices().is_empty()
+        update(mut s, .Chain(.AddEffect { bus: 0, device: REVERB_DEVICE, at: .None }))
+        update(mut s, .Chain(.AddEffect { bus: 0, device: COMP_DEVICE, at: .None }))
+        update(mut s, .Chain(.AddEffect { bus: 0, device: SAT_DEVICE, at: .Some(1) }))
+        assert names_of_chain(s, 0) == ["Reverb", "Saturation", "Comp"]
+        assert s.strip(0).fx.reverb.on && s.strip(0).fx.sat.on && s.strip(0).fx.comp.on
+        // Another of the same is refused, and is no step.
+        let steps = s.history.undo.len()
+        update(mut s, .Chain(.AddEffect { bus: 0, device: COMP_DEVICE, at: .Some(0) }))
+        assert s.message.contains("already") && s.history.undo.len() == steps
+        update(mut s, .Chain(.MoveDevice { bus: 0, device: COMP_DEVICE, to_bus: 0, at: 0 }))
+        assert names_of_chain(s, 0) == ["Comp", "Reverb", "Saturation"]
+        // Switched off, it stays where it is.
+        update(mut s, .Chain(.SwitchDevice { bus: 0, device: REVERB_DEVICE }))
+        assert names_of_chain(s, 0) == ["Comp", "Reverb", "Saturation"] && !s.strip(0).fx.reverb.on
+        update(mut s, .Mixer(.Set { bus: 0, target: Target.fx(SAT_IX), height: 0.9 }))
+        update(mut s, .Mixer(.Release))
+        update(mut s, .Chain(.DropDevice { bus: 0, device: SAT_DEVICE }))
+        assert names_of_chain(s, 0) == ["Comp", "Reverb"] && s.strip(0).fx.sat == (SatParams {})
+        update(mut s, .Do { act: .Undo })
+        assert names_of_chain(s, 0) == ["Comp", "Reverb", "Saturation"] && s.strip(0).fx.sat.on
+        for _ in 0..3 { update(mut s, .Do { act: .Undo }) }
+        assert names_of_chain(s, 0) == ["Reverb", "Saturation", "Comp"]
+        for _ in 0..3 { update(mut s, .Do { act: .Undo }) }
+        assert s.strip(0).devices().is_empty() && !s.strip(0).fx.reverb.on
+    }
+}
+
+test "an effect goes to another strip with its settings and lanes, unless that has one" {
+    provide { std.sys.Host, Audio, ChainBench } {
+        assert ChainBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.tracks = [new_track(if i == 2 { .Midi } else { .Audio }, i + 1, s.session.auxes.len()) for i in 0..3u64]
+        number_tracks(mut s.session)
+        forget_history(mut s)
+        for d in [COMP_DEVICE, DELAY_DEVICE, TUNE_DEVICE] { update(mut s, .Chain(.AddEffect { bus: 0, device: d, at: .None })) }
+        update(mut s, .Rack(.Sidechain { bus: 0, gate: false, key: SideKey { source: s.session.tracks[2].uid } }))
+        let threshold = Target.fx(11)
+        update(mut s, .Mixer(.Set { bus: 0, target: threshold, height: 0.25 }))
+        update(mut s, .Mixer(.Release))
+        assert ensure_lane(mut s, 0, threshold).is_some()
+        update(mut s, .Chain(.AddEffect { bus: 1, device: DELAY_DEVICE, at: .None }))
+        let set = s.strip(0).fx.comp
+        update(mut s, .Chain(.MoveDevice { bus: 0, device: COMP_DEVICE, to_bus: 1, at: 0 }))
+        assert names_of_chain(s, 1) == ["Comp", "Delay"] && names_of_chain(s, 0) == ["Delay", "Tune"]
+        assert s.strip(1).fx.comp == set && s.strip(1).comp_key.source == s.session.tracks[2].uid && s.strip(1).lane_of(threshold).is_some()
+        assert s.strip(0).fx.comp == (CompParams {}) && s.strip(0).comp_key.source == 0 && s.strip(0).lane_of(threshold).is_none()
+        update(mut s, .Chain(.MoveDevice { bus: 0, device: DELAY_DEVICE, to_bus: 1, at: 0 }))
+        assert s.message.contains("already") && names_of_chain(s, 0) == ["Delay", "Tune"]
+        update(mut s, .Chain(.MoveDevice { bus: 0, device: TUNE_DEVICE, to_bus: 2, at: 0 }))
+        assert s.strip(2).devices().is_empty() && names_of_chain(s, 0) == ["Delay", "Tune"]
+    }
+}
+
+test "a plugin is added between two effects, moves among them, and comes back there with undo" {
+    provide { std.sys.Host, Audio, ChainBench } {
+        assert ChainBench.prepare(engine_sizes()) == 0
+        Audio.plugin_know_none()
+        let s = State.new()
+        s.session.tracks = [new_track(.Audio, i + 1, s.session.auxes.len()) for i in 0..2u64]
+        number_tracks(mut s.session)
+        s.plugins = [PluginInfo { id: DELAY, name: "AUDelay", maker: "Apple", kind: "AUv2" }]
+        forget_history(mut s)
+        for d in [EQ_DEVICE, COMP_DEVICE] { update(mut s, .Chain(.AddEffect { bus: 0, device: d, at: .None })) }
+        update(mut s, .Chain(.PickDevice { bus: 0, at: .Some(1) }))
+        assert s.picker is .Some(p) && p.at == .Some(1) && p.slot == 0 && s.picked_effects(p).contains(REVERB_DEVICE)
+        update(mut s, .Plugins(.ClosePicker))
+        let d = slot_device(0)
+        // Picked in the dialog it would open its editor.
+        start_in(mut s, 0, 0, DELAY, "AUDelay")
+        change_strip(mut s, 0) { mut t => t.place_device(d, .Some(1)) }
+        forget_history(mut s)
+        assert names_of_chain(s, 0) == ["EQ", "AUDelay", "Comp"]
+        update(mut s, .Chain(.MoveDevice { bus: 0, device: d, to_bus: 0, at: 0 }))
+        assert names_of_chain(s, 0) == ["AUDelay", "EQ", "Comp"] && s.strip(0).inserts[0].slot == 0
+        update(mut s, .Chain(.DropDevice { bus: 0, device: d }))
+        assert names_of_chain(s, 0) == ["EQ", "Comp"] && s.strip(0).inserts.is_empty()
+        update(mut s, .Do { act: .Undo })
+        assert names_of_chain(s, 0) == ["AUDelay", "EQ", "Comp"]
+        // Without a device that plays, none can leave its strip, and then nothing has changed.
+        update(mut s, .Chain(.MoveDevice { bus: 0, device: d, to_bus: 1, at: 0 }))
+        assert s.message.contains("could not be moved") && names_of_chain(s, 0) == ["AUDelay", "EQ", "Comp"] && s.strip(1).devices().is_empty()
+        Audio.plugin_remove(0, 0)
+    }
+}
+
+test "the rack, the lists and the picker are drawn for a long chain, and the rack scrolls to an effect" {
+    let s = State.new()
+    s.session.tracks[0].kind = .Audio
+    s.focus = 0
+    for d in 0..FX_DEVICES { s.session.tracks[0].add_effect(d, .None) }
+    s.session.tracks[0].inserts.push(Insert { slot: 3, id: "gone", name: "Gone", status: ERR_NO_PLUGIN })
+    assert s.strip(0).devices().len() == 13 && s.slot_rows(0) == 14 && s.chain_most(0) > 500.0
+    reveal_device(mut s, 0, STEREO_DEVICE)
+    let far = s.chain_left(0)
+    assert far > 500.0 && s.chain_left(1) == 0.0
+    let w = ui.Scene.open<Msg>(4096, 1400.0, 900.0)
+    let shell = ui.FakeShell {}
+    let _kind = ui.Scene.step_outline_with(mut w, s, mut shell, ui.OutlineText {}, draw_rack)
+    // The last of CrimSound's effects is in sight, and the first is not even drawn.
+    let cards = ui.key("rack").child("chain").child("frame").child("cards")
+    let last = w.rect_of(cards.child("seam$STEREO_DEVICE")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert last.x > 100.0 && last.x < 1400.0 && w.rect_of(cards.child("seam$TUNE_DEVICE")).is_none()
+    reveal_device(mut s, 0, TUNE_DEVICE)
+    assert s.chain_left(0) == 0.0
+    s.picker = .Some(Picker { bus: 0, slot: 0 })
+    let p = ui.Scene.open<Msg>(8192, 1200.0, 700.0)
+    let _picked = ui.Scene.step_outline_with(mut p, s, mut shell, ui.OutlineText {}, draw_picker)
+    assert p.node_count() > 40
+}
+
+test "what a right click offers fits the place in the chain" {
+    let s = State.new()
+    s.session.tracks[0].chain = []
+    for d in [EQ_DEVICE, COMP_DEVICE] { s.session.tracks[0].add_effect(d, .None) }
+    assert off_rows(s.menu_rows(.ChainDevice { bus: 0, device: EQ_DEVICE })) == ["Move Earlier"]
+    assert off_rows(s.menu_rows(.ChainDevice { bus: 0, device: COMP_DEVICE })) == ["Move Later"]
+    // One that went away while its menu was open.
+    assert s.menu_rows(.ChainDevice { bus: 0, device: SAT_DEVICE }).is_empty()
+}
+
+test "the browser lists effects, which are dropped on a track or between two in the rack" {
+    provide { std.sys.Host, Audio, ChainBench } {
+        assert ChainBench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.tracks = [new_track(.Audio, i + 1, s.session.auxes.len()) for i in 0..2u64]
+        number_tracks(mut s.session)
+        s.plugins = [PluginInfo { id: "a", name: "One", maker: "Ada", kind: "AUv2" }]
+        s.browser.tab = .Effects
+        list_sounds(mut s)
+        let titles = [r.name.clone() for r in s.browser.rows if r.item.is_none()]
+        assert titles == ["CrimSound", "Ada", "EQ presets", "Amp presets"]
+        forget_history(mut s)
+        for d in [EQ_DEVICE, COMP_DEVICE] { update(mut s, .Chain(.AddEffect { bus: 0, device: d, at: .None })) }
+        s.focus = 0
+        let y = s.window_h - s.foot() - 1.0 - s.dock_height() - 1.0 - 40.0
+        let begin = s.window_w - s.arrange.lane_w - HEAD_W + 6.0 + NAME_W + GAP
+        let item = SoundItem.Effect { device: DELAY_DEVICE }
+        assert s.spot_for(item, begin + effect_w(EQ_DEVICE) + 5.0, y) == .Strip { bus: 0, at: .Some(1) }
+        update(mut s, .Browser(.Drop { item: item.clone(), x: begin + effect_w(EQ_DEVICE) + 5.0, y }))
+        assert names_of_chain(s, 0) == ["EQ", "Delay", "Comp"]
+        // The master is in no lane, but the mixer has its strip.
+        let low = s.window_h - s.foot() - 1.0 - 60.0
+        let right = s.window_w - 6.0 - MASTERING_W - 20.0
+        assert s.spot_for(item, right, low) == .Strip { bus: MASTER_BUS, at: .None } && s.spot_for(.File { path: "a.wav" }, right, low) == .Nowhere
+        assert s.spot_for(item, begin - NAME_W, low) == .Strip { bus: 0, at: .None }
+        update(mut s, .Browser(.Drop { item, x: right, y: low }))
+        assert names_of_chain(s, MASTER_BUS) == ["Delay"]
+        s.show_mixer = false
+        assert s.strip_under(right, low) == .None
+    }
+}

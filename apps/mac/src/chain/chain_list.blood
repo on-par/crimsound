@@ -1,0 +1,133 @@
+/// A strip's chain as a list, in the mixer and the inspector: a row for each of its effects, in the order the sound goes through them.
+namespace daw
+
+priv const SLOT_GAP: f32 = 2.0
+
+/// Rows that are there even while they are empty, and how many the inspector shows at most before they scroll.
+pub const FEW_SLOTS: u64 = 4
+priv const MOST_SLOTS: u64 = 8
+
+pub fn slots_height(h: f32, count: u64) -> f32 { count.to_f32() * (h + SLOT_GAP) - SLOT_GAP }
+
+/// How many rows of a strip are shown: always one more than it needs.
+pub fn State.slot_rows(s: State, bus: u64) -> u64 { std.num.max(FEW_SLOTS, s.strip(bus).devices().len() + 1) }
+
+/// How many of them there is room for without scrolling. In the mixer the faders of all strips stand side by side, so it is the same for each.
+pub fn State.slots_seen(s: State, bus: u64, mixer: bool) -> u64 { if mixer { FEW_SLOTS } else { std.num.min(s.slot_rows(bus), MOST_SLOTS) } }
+
+/// One row per effect, `h` high: a lamp that switches it, its name, by which it can be dragged to another place and which opens a
+/// plugin's editor or shows the effect in the rack, and a button that removes it. In the `mixer` it can be dragged to other strips.
+pub fn draw_slots(s: State, bus: u64, w: f32, h: f32, mixer: bool, mut v: ui.View<Msg>) {
+    let rows = s.slot_rows(bus)
+    let seen = s.slots_seen(bus, mixer)
+    let frame = ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: slots_height(h, seen) }, gap: SLOT_GAP }
+    if rows > seen { v.scroll("slots", frame) { mut v => draw_slot_rows(s, bus, rows, w, h, mixer, mut v) } } else { v.col("slots", frame) { mut v => draw_slot_rows(s, bus, rows, w, h, mixer, mut v) } }
+}
+
+priv fn draw_slot_rows(s: State, bus: u64, rows: u64, w: f32, h: f32, mixer: bool, mut v: ui.View<Msg>) {
+    let devices = s.strip(bus).devices()
+    for row in 0..rows {
+        let aimed = if s.carry is .Some(c) { row_aimed(s, bus, c) == .Some(row) } else { false }
+        let at = Slot { w, h, mixer, aimed, row }
+        if row < devices.len() { draw_device(s, bus, devices[row], devices.len(), at, mut v) } else { draw_free_row(bus, at, mut v) }
+    }
+}
+
+/// The row that a dragged device would come to be.
+priv fn row_aimed(s: State, bus: u64, c: Carry) -> Option<u64> {
+    let .Some(to) = c.to else { return .None }
+    if to.0 != bus { return .None }
+    let own: Option<u64> = if c.bus == bus { s.place_of_device(bus, c.device) } else { .None }
+    .Some(if own is .Some(from) { if to.1 > from { to.1 - 1 } else { to.1 } } else { to.1 })
+}
+
+/// `aimed` while a dragged device would go here.
+@derive(Copy)
+priv struct Slot { w: f32, h: f32, mixer: bool, aimed: bool, row: u64 }
+
+priv fn Slot.text(at: Slot) -> f32 { if at.mixer { 8.5 } else { 11.0 } }
+
+priv fn draw_free_row(bus: u64, at: Slot, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { hover_bg: .Some(rgb(CONTROL)), radius: 3.0, pad: ui.Insets.zero() })
+    // Its key is not one that a device has.
+    v.stack_ix(100 + at.row, ui.Box { h: .Fixed { pt: at.h }, style: st }) { mut v =>
+        v.on_click(.Chain(.PickDevice { bus, at: .None }))
+        tip(mut v, "Add an effect or a plugin to the end of the chain")
+        dashed(mut v, at.w, at.h, if at.aimed { TEXT } else { EDGE })
+        let size = at.text()
+        let label = v.style(ui.Style { pad: ui.Insets { left: if at.mixer { 5.0 } else { 9.0 }, top: (at.h - size - 4.0) * 0.5 }, ..ink(size, ui.FACE_MEDIUM, FAINT, .Left) })
+        v.text_box("add", if at.mixer { "+ Effect" } else { "+ Add an effect" }, .Fill, .Fill, label)
+    }
+}
+
+/// What a click on a device does: a plugin's editor opens, or the list to choose another if it does not run.
+priv fn press_device(s: State, bus: u64, d: u32) -> Msg {
+    let .Some(slot) = device_slot(d) else { return .Chain(.ShowDevice { bus, device: d }) }
+    let ix = s.strip(bus).insert_in(slot) ?? 0
+    if s.strip(bus).inserts[ix].status == 0 { .Plugins(.EditInsert { bus, slot }) } else { .Plugins(.PickPlugin { bus, slot }) }
+}
+
+priv fn draw_device(s: State, bus: u64, d: u32, count: u64, at: Slot, mut v: ui.View<Msg>) {
+    let t = s.strip(bus)
+    let own: Option<u64> = if device_slot(d) is .Some(slot) { t.insert_in(slot) } else { .None }
+    let runs = if own is .Some(ix) { t.inserts[ix].status == 0 } else { true }
+    let on = if own is .Some(ix) { !t.inserts[ix].bypass } else { t.fx.runs(d) }
+    let name = s.device_name_on(bus, d)
+    let bg = rgb(if s.carries(bus, d) { PRESSED } else { CONTROL })
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, rgb(0xffffff), 0.08)), radius: 3.0, border_w: 1.0, border: .Some(rgb(if at.aimed { TEXT } else { EDGE })), pad: ui.Insets.xy(if at.mixer { 3.0 } else { 6.0 }, 0.0) })
+    v.row_ix(d.to_u64(), ui.Box { h: .Fixed { pt: at.h }, gap: if at.mixer { 2.0 } else { 5.0 }, align: .Center, style: st }) { mut v =>
+        v.on_click(press_device(s, bus, d))
+        v.on_drag { ev => drag_row(s, bus, d, at, ev) }
+        if at.row > 0 { v.on_key(.Up, ui.Mods { opt: true }, .Chain(.MoveDevice { bus, device: d, to_bus: bus, at: at.row - 1 })) }
+        if at.row + 1 < count { v.on_key(.Down, ui.Mods { opt: true }, .Chain(.MoveDevice { bus, device: d, to_bus: bus, at: at.row + 2 })) }
+        let dot: f32 = if at.mixer { 6.0 } else { 8.0 }
+        v.stack("lamp", fixed(dot, 14.0)) { mut v =>
+            fill(mut v, 0.0, 7.0 - dot * 0.5, dot, dot, rgb(if !runs { AMBER } else if on { GREEN } else { 0x4b515c }), dot * 0.5)
+            clear_button(mut v, "bypass", if on { "Switch off" } else { "Switch on" }, .Chain(.SwitchDevice { bus, device: d }))
+            tip(mut v, if on { "Switch off $name" } else { "Switch on $name" })
+        }
+        let size = at.text()
+        let text = if own is .Some(ix) && !runs { "$name (${status_text(t.inserts[ix].status)})" } else { name.clone() }
+        v.text_box("name", text, .Fill, .Fixed { pt: size + 4.0 }, v.style(ink(size, ui.FACE_MEDIUM, if !runs { AMBER } else if on { TEXT } else { MUTED }, .Left)))
+        if own is .Some(ix) {
+            let x = t.inserts[ix]
+            v.text("format", s.badge_of(x.id), v.style(ink(if at.mixer { 7.0 } else { 8.5 }, ui.FACE_MONO, MUTED, .Left)))
+            if !at.mixer && runs { draw_editor_icon(x, bus, mut v); presets_button(s, bus, x.slot, 16.0, mut v) }
+        }
+        let cross: f32 = if at.mixer { 10.0 } else { 16.0 }
+        small_chip(mut v, "remove", "x", false, LIT, cross, cross, .Chain(.DropDevice { bus, device: d }))
+        tip(mut v, "Remove $name")
+    }
+    v.on_input { move ev => if right_click(ev, .ChainDevice { bus, device: d }) is .Some(m) { .Send(m) } else { .Pass } }
+}
+
+/// Follows a drag that began on a row. One that went nowhere is a click, which the drag has taken the place of.
+priv fn drag_row(s: State, bus: u64, d: u32, at: Slot, ev: ui.DragEvent) -> Option<Msg> {
+    let far = (ev.x - ev.start_x).abs() > DRAG_START || (ev.y - ev.start_y).abs() > DRAG_START
+    let to: Option<(u64, u64)> = if far { row_aim(s, bus, d, at, ev) } else { .None }
+    match ev.kind {
+        .Start => .None
+        .Move => if far || s.carry.is_some() { .Some(.Chain(.CarryDevice { carry: .Some(Carry { bus, device: d, to }) })) } else { .None }
+        .Cancel => .Some(.Chain(.CarryDevice { carry: .None }))
+        .End => {
+            if to is .Some(place) { return .Some(.Chain(.MoveDevice { bus, device: d, to_bus: place.0, at: place.1 })) }
+            if far || s.carry.is_some() { return .Some(.Chain(.CarryDevice { carry: .None })) }
+            .Some(press_device(s, bus, d))
+        }
+    }
+}
+
+/// The place under the pointer, if the device can go there.
+priv fn row_aim(s: State, bus: u64, d: u32, at: Slot, ev: ui.DragEvent) -> Option<(u64, u64)> {
+    let y = std.f32.floor((ev.y - ev.rect.y) / (at.h + SLOT_GAP)) + at.row.to_f32()
+    if y < 0.0 { return .None }
+    // The rows are 4 points in from the strip's edge.
+    let dx = ev.x - ev.rect.x
+    let beside: Option<u64> = if at.mixer { s.strip_beside(bus, dx + 4.0) } else if dx >= 0.0 && dx < at.w { .Some(bus) } else { .None }
+    let .Some(to) = beside else { return .None }
+    let row = y.to_u64()
+    if row >= s.slot_rows(to) || !s.takes_from(bus, d, to) { return .None }
+    if to == bus && row == at.row { return .None }
+    // In the place of a later one means behind it.
+    .Some((to, std.num.min(if to == bus && row > at.row { row + 1 } else { row }, s.strip(to).devices().len())))
+}

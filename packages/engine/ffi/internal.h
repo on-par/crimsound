@@ -34,11 +34,14 @@ void *alloc_touched(size_t bytes);
 
 // packages/dsp/dsp.blood, called on the audio thread. Whatever is in packages/dsp takes the rate its audio is at as `rate`, in frames per
 // second. `space` may be NULL with `space_len` 0, else it has at least daw_dsp_space(rate) floats.
+// `devices` are the effects to run, by their numbers in packages/dsp/chain.blood and in this order; the others stay as they are.
 // So may `scope`, which else takes 2 * `l_len` floats: the audio before the EQ, then after it, in mono. And so may the keys, else as many
 // interleaved floats: what the compressor and the gate listen to instead of the audio itself.
-float daw_dsp_strip(void *state, const void *params, float rate, float tempo, float *space, size_t space_len,
+float daw_dsp_strip(void *state, const void *params, const uint32_t *devices, size_t device_count, float rate, float tempo, float *space, size_t space_len,
                     float *l, size_t l_len, float *r, size_t r_len, float *scope, size_t scope_len,
                     const float *comp_key, size_t comp_len, const float *gate_key, size_t gate_len);
+// Those that the engine has to know of. The tuning is the only one that delays.
+enum { TUNE_DEVICE = 0, GATE_DEVICE = 2, EQ_DEVICE = 3, ESS_DEVICE = 4, COMP_DEVICE = 5, MULTI_DEVICE = 6 };
 // What the tuning in a rack hears and the note it moves that to, as MIDI notes, or 0. On the audio thread.
 void daw_dsp_pitch(const void *state, float *pitch, float *note);
 // The most that the gate, the de-esser and the four bands' compressor took away in the last call of daw_dsp_strip, in dB. On the audio thread.
@@ -219,7 +222,9 @@ typedef struct {
 typedef struct Plan {
     struct Plan *next_retired;
     uint64_t retired_at;
-    uint32_t racks[DAW_BUSES];        // what each rack delays
+    uint32_t racks[DAW_BUSES];        // what each rack delays, which is its tuning
+    uint8_t chain[DAW_BUSES][DAW_CHAIN]; // the order of a bus's devices, counted from 1. 0 is before the first plan
+    uint32_t leads[DAW_BUSES][DAW_KEYS]; // what the devices before its compressor and its gate delay
     uint32_t slots[DAW_BUSES][SLOTS]; // what each plugin delays
     uint32_t waits[DAW_BUSES];        // what a track or group waits before its rack for what it listens to
     uint32_t arrive[DAW_BUSES];       // how late the signal is as it comes into a rack
@@ -435,9 +440,9 @@ int32_t output_status(void);
 
 // Plugins
 void plugins_begin_chunk(void); // audio thread, before each chunk
-// Runs a bus's inserts in place on audio that is `lag` frames late. Real-time safe as far as the
-// plugins are.
-void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n);
+// Runs the plugin of one slot in place on audio that is `lag` frames late, if there is one. Real-time safe as far as the
+// plugin is.
+void plugins_run(uint32_t bus, uint32_t slot, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n);
 uint32_t plugins_latency(uint32_t bus, uint32_t slot);
 // Both while nothing renders: puts every plugin back to silence, and says for what it renders next, at the engine's rate.
 void plugins_reset(bool offline);

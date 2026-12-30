@@ -1,0 +1,128 @@
+/// A strip's chain: which effects it has, CrimSound's own and plugins, and in which order its sound goes through them.
+///
+/// `Track.chain` has only what somebody put in order. What a strip has is `Track.devices`: whoever switches an effect on
+/// without knowing of chains, as Compose, the iPhone's mixer and older projects do, has added it with that. A device is a number
+/// as in packages/dsp/chain.blood. An instrument is none.
+namespace daw
+
+/// The plugin slot of a device, or nothing for one of CrimSound's own effects.
+pub fn device_slot(d: u32) -> Option<u64> { if d >= FX_DEVICES { .Some((d - FX_DEVICES).to_u64()) } else { .None } }
+pub fn slot_device(slot: u64) -> u32 { FX_DEVICES + slot.to_u32() }
+
+/// Whether a strip has one of CrimSound's effects even if its chain does not say so: it is on, or has settings or lanes of its own.
+priv fn Track.uses(t: Track, d: u32) -> bool {
+    if t.fx.runs(d) { return true }
+    if !t.fx.same_device(d, FxParams {}) {
+        // A project from before the reverb had a decay got one that nobody set: see `Track.renew_rack`.
+        let untouched = FxParams {}
+        untouched.room.decay_s = old_decay(untouched.reverb.size)
+        if d != REVERB_DEVICE || !t.fx.same_device(d, untouched) { return true }
+    }
+    if (d == COMP_DEVICE && t.comp_key.source != 0) || (d == GATE_DEVICE && t.gate_key.source != 0) { return true }
+    for a in t.autos { if a.target.kind == FX && a.target.device() == .Some(d) { return true } }
+    false
+}
+
+/// Puts one of CrimSound's effects behind the last that usually comes before it, or in front of all.
+priv fn put_usual(mut chain: Vec<u32>, d: u32) {
+    let at: u64 = 0
+    for i in 0..chain.len() { if chain[i] < d { at = i + 1 } }
+    chain = with_device_at(chain, d, at)
+}
+
+priv fn with_device_at(chain: Vec<u32>, d: u32, at: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..=chain.len() {
+        if i == std.num.min(at, chain.len()) { out.push(d) }
+        if i < chain.len() { out.push(chain[i]) }
+    }
+    out
+}
+
+priv fn devices_from(t: Track, chain: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for d in chain {
+        if out.contains(d) { continue }
+        if if device_slot(d) is .Some(slot) { slot < INSERTS && t.insert_in(slot).is_some() } else { true } { out.push(d) }
+    }
+    for d in 0..FX_DEVICES { if !out.contains(d) && t.uses(d) { put_usual(mut out, d) } }
+    for slot in 0..INSERTS { if t.insert_in(slot).is_some() && !out.contains(slot_device(slot)) { out.push(slot_device(slot)) } }
+    out
+}
+
+/// The devices of a strip, in the order its sound goes through them.
+pub fn Track.devices(t: Track) -> Vec<u32> { devices_from(t, t.chain) }
+
+/// The same with every device there can be, for the engine: what is switched off or gone fades out where it was.
+pub fn Track.engine_chain(t: Track) -> Vec<u32> {
+    let out = t.devices()
+    for d in 0..FX_DEVICES { if !out.contains(d) { put_usual(mut out, d) } }
+    for slot in 0..INSERTS { if !out.contains(slot_device(slot)) { out.push(slot_device(slot)) } }
+    out
+}
+
+/// Whether the strip could have one more device like this. It has each of CrimSound's effects once.
+pub fn Track.takes_device(t: Track, d: u32) -> bool { d >= FX_DEVICES || !t.devices().contains(d) }
+
+/// The first slot without a plugin.
+pub fn Track.free_slot(t: Track) -> Option<u64> {
+    for slot in 0..INSERTS { if t.insert_in(slot).is_none() { return .Some(slot) } }
+    .None
+}
+
+/// Puts a device at a place in the chain, or behind all, and takes it from where it was. Counted without the device itself.
+pub fn Track.place_device(mut t: Track, d: u32, at: Option<u64>) {
+    let out = [x for x in t.devices() if x != d]
+    t.chain = with_device_at(out, d, at ?? out.len())
+}
+
+/// Adds one of CrimSound's effects with the settings a new one has, switched on.
+pub fn Track.add_effect(mut t: Track, d: u32, at: Option<u64>) {
+    if d >= FX_DEVICES || !t.takes_device(d) { return }
+    t.place_device(d, at)
+    t.fx = t.fx.switched(d, true)
+}
+
+/// Takes one of CrimSound's effects off, and with it its settings, its automation and what it listens to.
+pub fn Track.drop_effect(mut t: Track, d: u32) {
+    if d >= FX_DEVICES { return }
+    t.chain = [x for x in t.devices() if x != d]
+    t.fx = t.fx.with_device(d, FxParams {})
+    if d == COMP_DEVICE { t.comp_key = SideKey {} }
+    if d == GATE_DEVICE { t.gate_key = SideKey {} }
+    t.autos = [a.clone() for a in t.autos if a.target.kind != FX || a.target.device() != .Some(d)]
+}
+
+// In a file
+
+/// What a device is called in a project file. A plugin's slot is a `file_slot`.
+priv fn device_key(d: u32) -> str {
+    if device_slot(d) is .Some(slot) { return "plugin ${file_slot(slot)}" }
+    match d { TUNE_DEVICE => "tune", AMP_DEVICE => "amp", GATE_DEVICE => "gate", EQ_DEVICE => "eq", ESS_DEVICE => "de-esser", COMP_DEVICE => "comp", MULTI_DEVICE => "multiband", SAT_DEVICE => "saturation", MOD_DEVICE => "modulation", DELAY_DEVICE => "delay", REVERB_DEVICE => "reverb", _ => "width" }
+}
+
+priv fn device_keyed(key: str) -> Option<u32> {
+    for d in 0..FX_DEVICES + INSERTS.to_u32() { if device_key(d) == key { return .Some(d) } }
+    .None
+}
+
+/// Nothing for a chain that goes without saying, so that an app that knows of none still opens the project.
+pub fn Track.chain_file(t: Track) -> Vec<str> {
+    let now = t.devices()
+    if now == devices_from(t, []) { [] } else { [device_key(d) for d in now] }
+}
+
+pub fn chain_of(file: Vec<str>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for key in file { if device_keyed(key) is .Some(d) { out.push(d) } }
+    out
+}
+
+/// Every device is known and there once.
+pub fn chain_valid(file: Vec<str>) -> bool {
+    for i in 0..file.len() {
+        if device_keyed(file[i]).is_none() { return false }
+        for j in 0..i { if file[j] == file[i] { return false } }
+    }
+    true
+}

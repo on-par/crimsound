@@ -114,7 +114,7 @@ static int32_t put(NSString *id, uint32_t slot) {
 static void render(void) {
     Clock c = {.rolling = true};
     static float l[CHUNK], r[CHUNK];
-    plugins_run(0, &c, 0, NULL, l, r, CHUNK);
+    for (uint32_t s = 0; s < DAW_INSERTS; s++) plugins_run(0, s, &c, 0, NULL, l, r, CHUNK);
 }
 
 #define ID(n) [@"vst3:" stringByPaddingToLength:37 withString:@#n startingAtIndex:0]

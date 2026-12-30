@@ -1,0 +1,66 @@
+/// Messages about a strip's chain of effects, CrimSound's own and plugins alike, and what they do. A device is a number as in
+/// packages/dsp/chain.blood.
+namespace daw
+
+pub enum ChainMsg {
+    /// Opens the list of what can be added. `at` is the place in the chain, and nothing is its end.
+    PickDevice { bus: u64, at: Option<u64> }
+    AddEffect { bus: u64, device: u32, at: Option<u64> }
+    /// On or off, which is a bypass for a plugin.
+    SwitchDevice { bus: u64, device: u32 }
+    DropDevice { bus: u64, device: u32 }
+    /// Puts a device of `bus` in front of the one that is at `at` in the chain of `to_bus`, or at its end.
+    MoveDevice { bus: u64, device: u32, to_bus: u64, at: u64 }
+    /// Where a dragged device would go by now, or nothing once it is let go elsewhere.
+    CarryDevice { carry: Option<Carry> }
+    /// Shows a device in the rack.
+    ShowDevice { bus: u64, device: u32 }
+    /// Along the chain in the rack, in points.
+    ScrollChain { by: f32 }
+}
+
+/// True for messages that change nothing undo covers, or see to it themselves.
+pub fn ChainMsg.aside(m: ChainMsg) -> bool { m is .PickDevice { .. } | .CarryDevice { .. } | .ShowDevice { .. } | .ScrollChain { .. } }
+
+/// What undo calls the change. Nothing if the message says too little: then whoever handles it sets the
+/// name, or it only ends what an earlier one began.
+pub fn ChainMsg.step_name(m: ChainMsg, s: State) -> Option<str> {
+    .Some(match m {
+        .AddEffect { device, .. } => "Add ${effect_name(device)}"
+        .SwitchDevice { bus, device } => if device >= FX_DEVICES { "Bypass Plugin" } else if s.strip(bus).fx.runs(device) { "Switch Off ${effect_name(device)}" } else { "Switch On ${effect_name(device)}" }
+        .DropDevice { bus, device } => "Remove ${s.device_name_on(bus, device)}"
+        .MoveDevice { bus, device, .. } => "Move ${s.device_name_on(bus, device)}"
+        _ => return .None
+    })
+}
+
+/// The strip whose effects a message is about to change. Of two, the frozen one.
+priv fn ChainMsg.strip_of(m: ChainMsg, s: State) -> Option<u64> {
+    match m {
+        .PickDevice { bus, .. } | .AddEffect { bus, .. } | .SwitchDevice { bus, .. } | .DropDevice { bus, .. } => .Some(bus)
+        .MoveDevice { bus, to_bus, .. } => .Some(if s.strip(bus).frozen != "" { bus } else { to_bus })
+        _ => .None
+    }
+}
+
+pub fn update_chain(mut s: State, move m: ChainMsg) needs { Audio, std.sys.Stdio } {
+    if m.strip_of(s) is .Some(bus) { if refuse_frozen(mut s, bus) { s.carry = .None; s.picker = .None; return } }
+    match m {
+        .PickDevice { bus, at } => s.picker = .Some(Picker { bus, slot: s.free_insert(bus) ?? NO_SLOT, at })
+        .AddEffect { bus, device, at } => { s.picker = .None; add_effect_to(mut s, bus, device, at) }
+        .SwitchDevice { bus, device } => {
+            if device_slot(device) is .Some(slot) { bypass_insert(mut s, bus, slot); return }
+            let fx = s.strip(bus).fx
+            set_fx(mut s, bus, fx.switched(device, !fx.runs(device)))
+        }
+        .DropDevice { bus, device } => if device_slot(device) is .Some(slot) { remove_insert(mut s, bus, slot) } else { drop_effect_of(mut s, bus, device) }
+        .MoveDevice { bus, device, to_bus, at } => move_device(mut s, bus, device, to_bus, at)
+        .CarryDevice { carry } => s.carry = carry
+        .ShowDevice { bus, device } => {
+            if bus < AUX_BUS || is_group(bus) { choose_strip(mut s, bus) } else { s.focus = bus }
+            if !s.show_rack { s.show_rack = true; lay_out(mut s) }
+            reveal_device(mut s, bus, device)
+        }
+        .ScrollChain { by } => s.chain_at = ChainAt { bus: s.focus, left: std.f32.clamp(s.chain_left(s.focus) + by, 0.0, s.chain_most(s.focus)) }
+    }
+}

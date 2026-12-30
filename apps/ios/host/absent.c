@@ -7,7 +7,7 @@
 #define UNLESS_TESTED __attribute__((weak))
 
 void plugins_begin_chunk(void) {}
-UNLESS_TESTED void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) { (void)bus, (void)c, (void)lag, (void)autos, (void)l, (void)r, (void)n; }
+UNLESS_TESTED void plugins_run(uint32_t bus, uint32_t slot, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) { (void)bus, (void)slot, (void)c, (void)lag, (void)autos, (void)l, (void)r, (void)n; }
 UNLESS_TESTED uint32_t plugins_latency(uint32_t bus, uint32_t slot) { (void)bus, (void)slot; return 0; }
 void plugins_reset(bool offline) { (void)offline; }
 double plugins_tail(void) { return 0; }

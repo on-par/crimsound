@@ -1,0 +1,206 @@
+/// The chain of a strip's effects in the rack: a card for each, in the order the sound goes through them. A card is dragged by its
+/// head, a right click there has what else can be done, and what is in the browser can be dropped between two.
+namespace daw
+
+/// Between two cards, where a button adds one there.
+priv const SEAM: f32 = 18.0
+priv const PLUGIN_W: f32 = 176.0
+/// The card at the end that adds one, and the same while there is no other.
+priv const ADD_W: f32 = 132.0
+priv const EMPTY_W: f32 = 380.0
+/// How far the buttons scroll.
+pub const CHAIN_STEP: f32 = 320.0
+
+priv fn card_w(d: u32) -> f32 { if d >= FX_DEVICES { PLUGIN_W } else { effect_w(d) } }
+
+/// What the rack has room for beside the strip's name.
+priv fn State.chain_room(s: State) -> f32 { s.arrange.lane_w + HEAD_W - 12.0 - NAME_W - GAP }
+
+/// How long the cards of these are, with the seams behind them.
+priv fn cards_long(devices: Vec<u32>) -> f32 {
+    let x: f32 = 0.0
+    for d in devices { x += card_w(d) + SEAM }
+    x
+}
+
+priv fn chain_long(devices: Vec<u32>) -> f32 { cards_long(devices) + if devices.is_empty() { EMPTY_W } else { ADD_W } }
+
+/// How far a chain can be scrolled, and how far it is.
+pub fn State.chain_most(s: State, bus: u64) -> f32 { std.f32.max(chain_long(s.strip(bus).devices()) - s.chain_room(), 0.0) }
+pub fn State.chain_left(s: State, bus: u64) -> f32 { if s.chain_at.bus == bus { std.f32.clamp(s.chain_at.left, 0.0, s.chain_most(bus)) } else { 0.0 } }
+
+/// Where a point, in points from the first card, is among the cards: in front of which.
+priv fn gap_at(devices: Vec<u32>, x: f32) -> u64 {
+    let from: f32 = 0.0
+    for i in 0..devices.len() {
+        let w = card_w(devices[i])
+        if x < from + w * 0.5 { return i }
+        from += w + SEAM
+    }
+    devices.len()
+}
+
+/// The place in the chain of the strip in focus under a point of the window, for what comes from the browser.
+pub fn State.gap_under(s: State, x: f32) -> u64 {
+    let begin = s.window_w - s.arrange.lane_w - HEAD_W + 6.0 + NAME_W + GAP
+    gap_at(s.strip(s.focus).devices(), x - begin + s.chain_left(s.focus))
+}
+
+/// Scrolls the rack to a device, if it shows that strip.
+pub fn reveal_device(mut s: State, bus: u64, d: u32) {
+    if s.focus != bus { return }
+    s.show_fx = true
+    let x: f32 = 0.0
+    for other in s.strip(bus).devices() {
+        if other == d {
+            let left = s.chain_left(bus)
+            if x < left { left = x } else if x + card_w(d) + SEAM > left + s.chain_room() { left = std.f32.min(x, x + card_w(d) + SEAM - s.chain_room()) }
+            s.chain_at = ChainAt { bus, left: std.f32.clamp(left, 0.0, s.chain_most(bus)) }
+            return
+        }
+        x += card_w(other) + SEAM
+    }
+}
+
+/// Where something that is dragged over the rack would go, if it goes anywhere.
+priv fn State.gap_aimed(s: State, bus: u64) -> Option<u64> {
+    if s.carry is .Some(c) { if c.to is .Some(to) { if to.0 == bus { return .Some(to.1) } } }
+    if s.browser.held is .Some(h) { if s.over_rack(h.y) { if s.spot_for(h.item, h.x, h.y) is .Strip { bus: b, at } { if b == bus { return at } } } }
+    .None
+}
+
+pub fn draw_chain(s: State, bus: u64, mut v: ui.View<Msg>) {
+    let devices = s.strip(bus).devices()
+    let (room, high) = (s.chain_room(), s.rack_height() - 6.0)
+    let left = s.chain_left(bus)
+    let long = chain_long(devices)
+    let plain = v.style(ui.Style { pad: ui.Insets.zero() })
+    v.stack("chain", ui.Box { style: v.style(ui.Style { clip_children: true, pad: ui.Insets.zero() }), ..fixed(room, high) }) { mut v =>
+        // The cards are longer than their frame, which they fill from its end: so they begin to the left of it.
+        v.row("frame", ui.Box { w: .Fixed { pt: long - left }, h: .Fill, justify: .End, style: plain }) { mut v =>
+            v.row("cards", ui.Box { w: .Fixed { pt: long }, h: .Fill, style: plain }) { mut v =>
+                let x: f32 = 0.0
+                for i in 0..devices.len() {
+                    let d = devices[i]
+                    let w = card_w(d)
+                    // Only what is in sight, or a long chain would not leave the window enough pieces.
+                    if x + w + SEAM <= left || x >= left + room { space_by(mut v, "past$d", w + SEAM) } else {
+                        v.row_ix(d.to_u64(), ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: GAP, style: plain }) { mut v => if device_slot(d) is .Some(slot) { draw_plugin_card(s, bus, slot, mut v) } else { draw_effect(s, bus, d, mut v) } }
+                        draw_seam(bus, d, i + 1, mut v)
+                    }
+                    x += w + SEAM
+                }
+                draw_add_card(s, bus, devices.is_empty(), high, mut v)
+            }
+        }
+        if s.gap_aimed(bus) is .Some(gap) {
+            let x = std.f32.max(cards_long([devices[i] for i in 0..std.num.min(gap, devices.len())]) - left - SEAM * 0.5 - 1.5, 0.0)
+            v.col("aim", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: x } }), ..fixed(room, high) }) { mut v => v.rect("line", ui.Box { style: v.style(ui.Style { radius: 1.5, ..filled(GREEN) }), ..fixed(3.0, high) }) }
+        }
+        if long > room {
+            v.col("bar", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: left / long * room, top: high - 2.0 } }), ..fixed(room, high) }) { mut v => v.decorative(); v.rect("line", ui.Box { style: v.style(ui.Style { radius: 1.0, ..filled(FAINT) }), ..fixed(room / long * room, 2.0) }) }
+        }
+    }
+    v.on_input { move ev => match ev.kind { .Wheel { dx, dy, .. } => { let by = if dx.abs() > dy.abs() { dx } else { dy }; .Send(.Chain(.ScrollChain { by })) }, _ => .Pass } }
+}
+
+/// The arrow of the sound from one card to the next, which adds one there.
+priv fn draw_seam(bus: u64, d: u32, at: u64, mut v: ui.View<Msg>) {
+    v.col("seam$d", ui.Box { w: .Fixed { pt: SEAM }, h: .Fill, justify: .Center, align: .Center, style: v.style(ui.Style { pad: ui.Insets.zero() }) }) { mut v =>
+        small_chip(mut v, "add", "+", false, LIT, 14.0, 22.0, .Chain(.PickDevice { bus, at: .Some(at) }))
+        tip(mut v, "Add an effect here")
+    }
+}
+
+/// The head of a card: its name, by which it can be dragged along the chain, what `extra` draws, a switch and a button that takes it off.
+pub fn card_head(mut v: ui.View<Msg>, s: State, bus: u64, d: u32, title: str, on: bool, extra: |mut ui.View<Msg>| -> ()) {
+    let at = s.place_of_device(bus, d) ?? 0
+    v.row("head", ui.Box { h: .Fixed { pt: HEAD_ROW }, gap: 4.0, align: .Center }) { mut v =>
+        v.on_drag { ev => drag_card(s, bus, d, ev) }
+        if at > 0 { v.on_key(.Left, ui.Mods { opt: true }, .Chain(.MoveDevice { bus, device: d, to_bus: bus, at: at - 1 })) }
+        v.on_key(.Right, ui.Mods { opt: true }, .Chain(.MoveDevice { bus, device: d, to_bus: bus, at: at + 2 }))
+        v.text_box("title", title, .Fill, .Fixed { pt: 16.0 }, v.style(ink(11.0, ui.FACE_SEMIBOLD, TEXT, .Left)))
+        tip(mut v, "Drag it to another place in the chain. A right click has more")
+        extra(mut v)
+        small_chip(mut v, "on", if on { "ON" } else { "OFF" }, on, GREEN, 30.0, HEAD_ROW, .Chain(.SwitchDevice { bus, device: d }))
+        tip(mut v, "Switch $title on or off")
+        small_chip(mut v, "remove", "x", false, LIT, 16.0, HEAD_ROW, .Chain(.DropDevice { bus, device: d }))
+        tip(mut v, "Remove $title from the chain")
+    }
+    v.on_input { move ev => if right_click(ev, .ChainDevice { bus, device: d }) is .Some(m) { .Send(m) } else { .Pass } }
+}
+
+/// Follows a drag that began on the head of a card.
+priv fn drag_card(s: State, bus: u64, d: u32, ev: ui.DragEvent) -> Option<Msg> {
+    let far = (ev.x - ev.start_x).abs() > DRAG_START || (ev.y - ev.start_y).abs() > DRAG_START
+    match ev.kind {
+        .Start => .None
+        .Move => if far || s.carry.is_some() { .Some(.Chain(.CarryDevice { carry: .Some(Carry { bus, device: d, to: if far { card_aim(s, bus, d, ev) } else { .None } }) })) } else { .None }
+        .Cancel => .Some(.Chain(.CarryDevice { carry: .None }))
+        .End => {
+            if far { if card_aim(s, bus, d, ev) is .Some(to) { return .Some(.Chain(.MoveDevice { bus, device: d, to_bus: to.0, at: to.1 })) } }
+            if s.carry.is_some() { .Some(.Chain(.CarryDevice { carry: .None })) } else { .None }
+        }
+    }
+}
+
+/// The place under the pointer, unless the card is there.
+priv fn card_aim(s: State, bus: u64, d: u32, ev: ui.DragEvent) -> Option<(u64, u64)> {
+    let dy = ev.y - ev.rect.y
+    if dy < -40.0 || dy > s.rack_height() + 20.0 { return .None }
+    let devices = s.strip(bus).devices()
+    let .Some(own) = s.place_of_device(bus, d) else { return .None }
+    let gap = gap_at(devices, cards_long([devices[i] for i in 0..own]) + PAD + ev.x - ev.rect.x)
+    if gap == own || gap == own + 1 { .None } else { .Some((bus, gap)) }
+}
+
+/// A plugin's own controls are in its editor.
+priv fn draw_plugin_card(s: State, bus: u64, slot: u64, mut v: ui.View<Msg>) {
+    let .Some(ix) = s.strip(bus).insert_in(slot) else { return }
+    let x = s.strip(bus).inserts[ix]
+    let d = slot_device(slot)
+    let runs = x.status == 0
+    let m = s.metrics()
+    let st = v.style(ui.Style { bg: .Some(rgb(if s.carries(bus, d) { PRESSED } else { PANEL })), radius: 5.0, pad: ui.Insets.xy(PAD, m.pad), opacity: if x.bypass { 0.72 } else { 1.0 } })
+    v.col("plugin", ui.Box { w: .Fixed { pt: PLUGIN_W }, h: .Fill, gap: m.gap, style: st }) { mut v =>
+        card_head(mut v, s, bus, d, x.name, !x.bypass) { mut v => }
+        let maker = ""
+        for p in s.plugins { if p.id == x.id { maker = p.maker.clone() } }
+        v.text_box("kind", if maker == "" { "${s.badge_of(x.id)} plugin" } else { "$maker, ${s.badge_of(x.id)}" }, .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_REGULAR, MUTED, .Left)))
+        if !runs { v.text_box("status", if x.status == PLUGIN_LOADING { "Loading" } else { "Does not run: ${status_text(x.status)}" }, .Fill, .Fixed { pt: 14.0 }, v.style(ink(10.0, ui.FACE_MEDIUM, AMBER, .Left))) }
+        v.space()
+        let wide = PLUGIN_W - 2.0 * PAD
+        v.row("ways", ui.Box { h: .Fixed { pt: m.row }, gap: 3.0, align: .Center }) { mut v =>
+            if runs {
+                small_chip(mut v, "edit", "Open Editor", x.editing, LIT, wide - 21.0, m.row, .Plugins(.EditInsert { bus, slot }))
+                presets_button(s, bus, slot, 18.0, mut v)
+            } else { small_chip(mut v, "other", "Replace...", false, LIT, wide, m.row, .Plugins(.PickPlugin { bus, slot })) }
+        }
+    }
+}
+
+priv fn draw_add_card(s: State, bus: u64, empty: bool, high: f32, mut v: ui.View<Msg>) {
+    let w = if empty { EMPTY_W } else { ADD_W }
+    let look = v.style(ui.Style { hover_bg: .Some(rgb(PANEL)), radius: 5.0, pad: ui.Insets.zero() })
+    v.stack("add", ui.Box { style: look, ..fixed(w, high) }) { mut v =>
+        let y = std.f32.floor(high * 0.5) - if empty { 18.0 } else { 9.0 }
+        write_at(mut v, "+ Add Effect", 0.0, y, w, 12.0, rgb(TEXT), .Center)
+        if empty { write_at(mut v, "Or drag one here from the browser. ${s.strip(bus).name} has no effects yet.", 8.0, y + 20.0, w - 16.0, 10.0, rgb(MUTED), .Center) }
+        // Nothing is painted on a view after its first canvas.
+        dashed(mut v, w, high, EDGE)
+        clear_button(mut v, "press", "Add Effect", .Chain(.PickDevice { bus, at: .None }))
+        tip(mut v, "Add one of CrimSound's effects or a plugin to the end of the chain")
+    }
+}
+
+/// A frame of dashes, for a place that is free.
+pub fn dashed(mut v: ui.View<Msg>, w: f32, h: f32, color: u32) {
+    v.canvas_static("edge", ui.Size { w, h }) { mut c =>
+        let line = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(color), caps: ui.CAP_DASH, dash_period: 6.0, dash_duty: 0.55 }
+        let (l, r, t, b) = (0.5f32, w - 0.5, 0.5f32, h - 0.5)
+        c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(r, t), line)
+        c.line(ui.canvas.Pt.new(l, b), ui.canvas.Pt.new(r, b), line)
+        c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(l, b), line)
+        c.line(ui.canvas.Pt.new(r, t), ui.canvas.Pt.new(r, b), line)
+    }
+}

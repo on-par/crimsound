@@ -195,14 +195,11 @@ void crimsound_test_plugin(uint32_t bus, uint32_t slot, uint32_t frames, float g
 
 uint32_t plugins_latency(uint32_t bus, uint32_t slot) { return atomic_load(&late[bus][slot]); }
 
-void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) {
+void plugins_run(uint32_t bus, uint32_t slot, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) {
     (void)c, (void)lag, (void)autos;
-    const Plan *plan = plan_now();
-    for (uint32_t s = 0; s < DAW_INSERTS; s++) {
-        line_run(&dry_lines[bus][s], plan->slots[bus][s], l, r, n);
-        float gain = atomic_load(&louder[bus][s]);
-        for (uint32_t i = 0; gain != 0 && i < n; i++) l[i] *= gain, r[i] *= gain;
-    }
+    line_run(&dry_lines[bus][slot], plan_now()->slots[bus][slot], l, r, n);
+    float gain = atomic_load(&louder[bus][slot]);
+    for (uint32_t i = 0; gain != 0 && i < n; i++) l[i] *= gain, r[i] *= gain;
 }
 
 // Waits for a bounce to end. 0 if its files are there.

@@ -1,0 +1,75 @@
+namespace daw
+
+test "a strip has what is on, set or automated, in the usual order until somebody changes it" {
+    let t = new_track(.Audio, 1, 2)
+    assert t.devices().is_empty() && t.chain_file().is_empty()
+    t.fx.reverb.on = true
+    t.fx.eq.low_db = 3.0
+    t.autos.push(AutoLane { target: Target.fx(SAT_IX), name: "Drive" })
+    t.inserts.push(Insert { slot: 2, id: "a", name: "A" })
+    assert t.devices() == [EQ_DEVICE, SAT_DEVICE, REVERB_DEVICE, slot_device(2)]
+    // As every project before there were chains, it says nothing of that.
+    assert t.chain_file().is_empty() && t.engine_chain().len() == (FX_DEVICES + INSERTS.to_u32()).to_u64()
+    t.place_device(slot_device(2), .Some(0))
+    assert t.devices() == [slot_device(2), EQ_DEVICE, SAT_DEVICE, REVERB_DEVICE]
+    assert t.chain_file().len() == 4 && chain_of(t.chain_file()) == t.devices()
+    // What is switched on without a word goes where it usually is.
+    t.fx.comp.on = true
+    assert t.devices() == [slot_device(2), EQ_DEVICE, COMP_DEVICE, SAT_DEVICE, REVERB_DEVICE]
+    t.inserts = []
+    assert t.devices()[0] == EQ_DEVICE
+}
+
+test "a strip of an old project does not get a reverb that nobody added" {
+    let t = new_track(.Audio, 1, 2)
+    t.renew_rack()
+    assert t.fx.room != (RoomParams {}) && t.devices().is_empty()
+    t.fx.reverb.on = true
+    assert t.devices() == [REVERB_DEVICE]
+}
+
+test "an effect is there once, and takes all that is its own with it" {
+    let t = new_track(.Audio, 1, 2)
+    t.add_effect(COMP_DEVICE, .None)
+    t.add_effect(GATE_DEVICE, .None)
+    t.add_effect(COMP_DEVICE, .Some(0))
+    assert t.devices() == [COMP_DEVICE, GATE_DEVICE] && t.fx.comp.on && !t.takes_device(GATE_DEVICE) && t.takes_device(EQ_DEVICE)
+    t.fx.comp.ratio = 9.0
+    t.comp_key = SideKey { source: 7 }
+    t.gate_key = SideKey { source: 7 }
+    t.autos.push(AutoLane { target: Target.fx(11), name: "Threshold" })
+    t.drop_effect(COMP_DEVICE)
+    assert t.devices() == [GATE_DEVICE] && t.fx.comp == (CompParams {}) && t.comp_key.source == 0 && t.gate_key.source == 7 && t.autos.is_empty()
+}
+
+test "every engine chain has each device once" {
+    let t = new_track(.Audio, 1, 2)
+    t.chain = [REVERB_DEVICE, slot_device(3), TUNE_DEVICE, slot_device(3), REVERB_DEVICE]
+    let all = t.engine_chain()
+    for d in 0..FX_DEVICES + INSERTS.to_u32() { assert [x for x in all if x == d].len() == 1 }
+}
+
+test "a chain comes back with its project, which only then is of the version that has chains" {
+    let s = Session.new()
+    s.tracks[0].fx.comp.on = true
+    let plain = project_of(s)
+    assert plain.version < CHAIN_VERSION
+    s.tracks[0].add_effect(EQ_DEVICE, .None)
+    s.master.add_effect(STEREO_DEVICE, .None)
+    s.master.add_effect(EQ_DEVICE, .None)
+    let text = write_project(project_of(s))
+    let back = session_of(read_project(text)?)
+    assert project_of(s).version == CHAIN_VERSION
+    assert back.tracks[0].devices() == [COMP_DEVICE, EQ_DEVICE] && back.master.devices() == [STEREO_DEVICE, EQ_DEVICE]
+    assert !chain_valid(["eq", "eq"]) && !chain_valid(["fuzz"]) && chain_valid(["comp", "eq"])
+}
+
+test "every setting of the rack belongs to one effect" {
+    for d in 0..FX_DEVICES {
+        // Another rack's settings of one effect change that one, and no other.
+        let other = FxParams {}.switched(d, true)
+        for e in 0..FX_DEVICES { assert FxParams {}.with_device(e, other).runs(d) == (d == e) && other.same_device(e, FxParams {}) == (d != e) }
+    }
+    assert Target.fx(11).device() == .Some(COMP_DEVICE) && Target.fx(GATE_IX).device() == .Some(GATE_DEVICE) && Target.fx(CUT_IX).device() == .Some(EQ_DEVICE)
+    assert (Target { kind: VOLUME }).device().is_none() && (Target { kind: PLUGIN, slot: 2 }).device() == .Some(slot_device(2))
+}

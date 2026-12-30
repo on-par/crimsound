@@ -36,14 +36,46 @@ pub fn dsp_strip(mut st: StripDsp, rack: RackParams, rate: f32, mut space: [f32]
 
 /// The same with something else for the compressor and the gate to listen to: both sides of it in turn, or nothing.
 pub fn dsp_strip_keyed(mut st: StripDsp, rack: RackParams, rate: f32, mut space: [f32], mut l: [f32], mut r: [f32], mut scope: [f32], comp_key: [f32], gate_key: [f32]) -> f32 {
+    let all = USUAL_CHAIN
+    dsp_devices(mut st, rack, all, rate, mut space, mut l, mut r, mut scope, comp_key, gate_key)
+}
+
+/// The same with only some of the rack's effects, by their numbers and in this order. `scope` is left as it is without the EQ.
+pub fn dsp_devices(mut st: StripDsp, rack: RackParams, devices: [u32], rate: f32, mut space: [f32], mut l: [f32], mut r: [f32], mut scope: [f32], comp_key: [f32], gate_key: [f32]) -> f32 {
     let p = rack.fx
-    let eq = p.eq
     let by = room_at(rate)
     let spacious = space.len() >= space_len(rate)
-    if spacious { run_tune(mut st.tune, p.tune, rate, mut space[TUNE_AT * by..SPRING_AT * by], mut l, mut r) }
-    // The amp stands for what was recorded, so all that a mixer does to a recording comes after it.
-    run_amp(mut st.amp, p.amp, rate, mut space, mut l, mut r)
-    run_gate(mut st.gate, p.gate, p.side.gate_hz, rate, gate_key, mut l, mut r)
+    let reduction: f32 = 0.0
+    for d in devices {
+        match d {
+            TUNE_DEVICE => if spacious { run_tune(mut st.tune, p.tune, rate, mut space[TUNE_AT * by..SPRING_AT * by], mut l, mut r) }
+            AMP_DEVICE => run_amp(mut st.amp, p.amp, rate, mut space, mut l, mut r)
+            GATE_DEVICE => run_gate(mut st.gate, p.gate, p.side.gate_hz, rate, gate_key, mut l, mut r)
+            EQ_DEVICE => run_eq(mut st, p, rate, mut l, mut r, mut scope)
+            ESS_DEVICE => run_ess(mut st.ess, p.ess, rate, mut l, mut r)
+            COMP_DEVICE => reduction = run_comp(mut st.comp, p.comp, p.side.comp_hz, rate, comp_key, mut l, mut r)
+            MULTI_DEVICE => run_multi(mut st.multi, p.multi, rate, mut l, mut r)
+            SAT_DEVICE => run_sat(mut st.sat, p.sat, rate, mut l, mut r)
+            MOD_DEVICE => if spacious { run_mod(mut st.mod, rack, rate, mut space[MOD_AT * by..SPACE_LEN * by], mut l, mut r) }
+            DELAY_DEVICE => if spacious { run_delay(mut st.delay, rack, rate, mut space, mut l, mut r) }
+            REVERB_DEVICE => if spacious { run_reverb(mut st.reverb, p.reverb, p.room, rate, mut space, mut l, mut r) }
+            STEREO_DEVICE => run_stereo(mut st.stereo, p.stereo, rate, mut l, mut r)
+            _ => {}
+        }
+    }
+    let sum: f32 = 0.0
+    for i in 0..l.len() { sum += l[i] + r[i] }
+    if std.f32.is_finite(sum) { return reduction }
+    st = StripDsp {}
+    for i in 0..l.len() {
+        l[i] = 0.0
+        r[i] = 0.0
+    }
+    std.f32.NAN
+}
+
+priv fn run_eq(mut st: StripDsp, p: FxParams, rate: f32, mut l: [f32], mut r: [f32], mut scope: [f32]) {
+    let eq = p.eq
     let n = l.len()
     let seen = scope.len() >= 2 * n
     if seen { for i in 0..n { scope[i] = (l[i] + r[i]) * 0.5 } }
@@ -61,25 +93,6 @@ pub fn dsp_strip_keyed(mut st: StripDsp, rack: RackParams, rate: f32, mut space:
     run_cut(mut st.top[0], .LowPass, p.top.hz, top > 0, cut_q(0, p.top.slope), rate, mut l, mut r)
     run_cut(mut st.top[1], .LowPass, p.top.hz, top > 1, cut_q(1, p.top.slope), rate, mut l, mut r)
     if seen { for i in 0..n { scope[n + i] = (l[i] + r[i]) * 0.5 } }
-    run_ess(mut st.ess, p.ess, rate, mut l, mut r)
-    let reduction = run_comp(mut st.comp, p.comp, p.side.comp_hz, rate, comp_key, mut l, mut r)
-    run_multi(mut st.multi, p.multi, rate, mut l, mut r)
-    run_sat(mut st.sat, p.sat, rate, mut l, mut r)
-    if spacious {
-        run_mod(mut st.mod, rack, rate, mut space[MOD_AT * by..SPACE_LEN * by], mut l, mut r)
-        run_delay(mut st.delay, rack, rate, mut space, mut l, mut r)
-        run_reverb(mut st.reverb, p.reverb, p.room, rate, mut space, mut l, mut r)
-    }
-    run_stereo(mut st.stereo, p.stereo, rate, mut l, mut r)
-    let sum: f32 = 0.0
-    for i in 0..l.len() { sum += l[i] + r[i] }
-    if std.f32.is_finite(sum) { return reduction }
-    st = StripDsp {}
-    for i in 0..l.len() {
-        l[i] = 0.0
-        r[i] = 0.0
-    }
-    std.f32.NAN
 }
 
 /// Share of the remaining distance covered per sample by a one-pole glide lasting about `ms`.

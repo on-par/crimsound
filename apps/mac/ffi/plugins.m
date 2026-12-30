@@ -138,40 +138,36 @@ void plugins_begin_chunk(void) {
 }
 
 // Audio thread. A bypassed plugin keeps running, so its tails and parameters stay current.
-void plugins_run(uint32_t bus, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) {
-    const Plan *plan = plan_now();
-    for (int s = 0; s < DAW_INSERTS; s++) {
-        Slot *slot = &slots[bus][s];
-        Plugin *p = atomic_load_explicit(&slot->live, memory_order_acquire);
-        if (!p || atomic_load(&p->gate) == GATE_SHUT) {
-            if (p) p->wet = 0;
-            // Goes on all the same, or it would keep what was heard long ago for the next plugin here.
-            line_run(&dry_lines[bus][s], plan->slots[bus][s], l, r, n);
-            lag += plan->slots[bus][s];
-            continue;
-        }
-        PluginTime now = time_behind(c, lag, autos);
-        float out_l[CHUNK], out_r[CHUNK];
-        atomic_store_explicit(&p->inside, pthread_self(), memory_order_relaxed);
-        OSStatus st = p->kind->render(p, &now, (const float *const[2]){l, r}, (float *const[2]){out_l, out_r}, n);
-        atomic_store_explicit(&p->inside, NULL, memory_order_relaxed);
-        // The dry signal waits as long as the plugin takes, so the two never comb, whatever is heard.
-        line_run(&dry_lines[bus][s], plan->slots[bus][s], l, r, n);
-        lag += plan->slots[bus][s];
-        if (st == noErr && !finite(out_l, out_r, n)) st = DAW_ERR_NOT_FINITE;
-        if (st != noErr) { // the dry signal passes, and the plugin fades in again once it recovers
-            atomic_store_explicit(&p->fault, st, memory_order_relaxed);
-            p->wet = 0;
-            continue;
-        }
-        float target = atomic_load_explicit(&slot->bypass, memory_order_relaxed) || p->parting ? 0 : 1;
-        float from = p->wet, step = (target - from) / (float)n;
-        p->wet = target;
-        for (uint32_t i = 0; i < n; i++) {
-            float wet = from + step * (float)(i + 1);
-            l[i] += (out_l[i] - l[i]) * wet;
-            r[i] += (out_r[i] - r[i]) * wet;
-        }
+void plugins_run(uint32_t bus, uint32_t s, const Clock *c, uint32_t lag, const Autos *autos, float *l, float *r, uint32_t n) {
+    const uint32_t late = plan_now()->slots[bus][s];
+    Slot *slot = &slots[bus][s];
+    Plugin *p = atomic_load_explicit(&slot->live, memory_order_acquire);
+    if (!p || atomic_load(&p->gate) == GATE_SHUT) {
+        if (p) p->wet = 0;
+        // Goes on all the same, or it would keep what was heard long ago for the next plugin here.
+        line_run(&dry_lines[bus][s], late, l, r, n);
+        return;
+    }
+    PluginTime now = time_behind(c, lag, autos);
+    float out_l[CHUNK], out_r[CHUNK];
+    atomic_store_explicit(&p->inside, pthread_self(), memory_order_relaxed);
+    OSStatus st = p->kind->render(p, &now, (const float *const[2]){l, r}, (float *const[2]){out_l, out_r}, n);
+    atomic_store_explicit(&p->inside, NULL, memory_order_relaxed);
+    // The dry signal waits as long as the plugin takes, so the two never comb, whatever is heard.
+    line_run(&dry_lines[bus][s], late, l, r, n);
+    if (st == noErr && !finite(out_l, out_r, n)) st = DAW_ERR_NOT_FINITE;
+    if (st != noErr) { // the dry signal passes, and the plugin fades in again once it recovers
+        atomic_store_explicit(&p->fault, st, memory_order_relaxed);
+        p->wet = 0;
+        return;
+    }
+    float target = atomic_load_explicit(&slot->bypass, memory_order_relaxed) || p->parting ? 0 : 1;
+    float from = p->wet, step = (target - from) / (float)n;
+    p->wet = target;
+    for (uint32_t i = 0; i < n; i++) {
+        float wet = from + step * (float)(i + 1);
+        l[i] += (out_l[i] - l[i]) * wet;
+        r[i] += (out_r[i] - r[i]) * wet;
     }
 }
 

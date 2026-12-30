@@ -251,7 +251,7 @@ static void askSong(NSAlert *dialog, SongGrid *grid) {
 
 static void editSong(NSDictionary *sheet) {
     NSAlert *dialog = [NSAlert new];
-    dialog.messageText = @"Lyrics & melody";
+    dialog.messageText = [NSString stringWithFormat:@"Lyrics & melody of “%@”", sheet[@"track"]];
     dialog.informativeText = @"Words under a heading such as [Verse 1] are sung in that section, and nothing is sung between. Split syllables with hyphens. Use + for a held vowel.";
     NSView *panel = [[NSView alloc] initWithFrame:NSMakeRect(0,0,840,435)];
     SongGrid *grid = [SongGrid new];

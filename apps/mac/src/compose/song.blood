@@ -10,6 +10,8 @@ pub struct LyricPlace { name: str, start: u64, len: u64 }
 /// `first` and `stop` say which syllables are to be sung, if any.
 @derive(std.Json)
 pub struct LyricSheet {
+    /// The track that it is about, for the editor to say.
+    track: str = ""
     lyrics: str = ""
     notes: Vec<NoteFile> = []
     first: u64 = 0
@@ -92,7 +94,8 @@ priv fn song_reply(s: State, answer: str) -> Plan fails { BadPlan } {
 // Writing by hand
 
 /// Opens the whole vocal, or an empty one with the sections that are usually sung. A melody without words that is selected
-/// gets some if nothing is sung yet, or if `picked` says that it is meant.
+/// gets some if nothing is sung yet, if `picked` says that it is meant, or if it is on another track than the vocal and so
+/// a second voice: its words are never to replace those of the first.
 pub fn open_lyrics(mut s: State, picked: bool) needs { Audio } {
     if s.asks() || s.compose.editing_sheet || s.shut().is_some() { return }
     let sheet = try { vocal_sheet(mut s, picked)? } catch { BadPlan { why } => { s.message = why; return } }
@@ -115,7 +118,12 @@ pub fn vocal_sheet(mut s: State, picked: bool = false) -> LyricSheet fails { Bad
     let own: Vec<u64> = []
     let track = s.vocal_track()
     if track is .Some(t) { own = worded_clips(s.session, t) }
-    if s.bare_melody() is .Some(ix) { if picked || own.is_empty() { own = [ix]; track = .Some(s.session.midi_clips[ix].track) } }
+    if s.bare_melody() is .Some(ix) {
+        let on = s.session.midi_clips[ix].track
+        // The clip stays selected when the vocal's track is clicked after it. Then the vocal is meant.
+        let second = on == s.selected_track && track != .Some(on)
+        if picked || own.is_empty() || second { own = [ix]; track = .Some(on) }
+    }
     if track.is_none() && s.session.tracks.len() >= MAX_TRACKS { fail BadPlan { why: "There is no room for another track" } }
     let bar = if own.is_empty() { vocal_bar(s) } else { s.session.bar_of(s.session.midi_clips[own[0]].start) }
     let places = places_known(s.session)
@@ -123,7 +131,7 @@ pub fn vocal_sheet(mut s: State, picked: bool = false) -> LyricSheet fails { Bad
     if own.is_empty() { for (name, from, _) in places { if sung_by_name(name) && !s.session.loop_on { bar = from; break } } }
     let base = s.session.bar_tick(bar)
     let grid = s.session.signature_at(bar)
-    let sheet = LyricSheet { beat: grid.beat_ticks() * 4 / PPQ, bar: grid.bar_ticks() * 4 / PPQ, from: bar + 1 }
+    let sheet = LyricSheet { track: if track is .Some(t) { s.session.tracks[t].name.clone() } else { voice_name(s) }, beat: grid.beat_ticks() * 4 / PPQ, bar: grid.bar_ticks() * 4 / PPQ, from: bar + 1 }
     for (name, from, to) in places { if from >= bar { sheet.places.push(LyricPlace { name: name.clone(), start: s.session.bar_tick(from) - base, len: s.session.bar_tick(to) - s.session.bar_tick(from) }) } }
     let text: Vec<str> = []
     for ix in own {

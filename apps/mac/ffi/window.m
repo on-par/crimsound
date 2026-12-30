@@ -138,20 +138,20 @@ uint32_t daw_app_take_pinch(DawPinch *out) {
     return out->scale != 1;
 }
 
-// Of the UI package, whose views know the right button, but whose window tells them of the left one only.
+// Of the UI package, whose window takes a click with Control for one with the left button.
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 float blood_ui_ui_scale(uint64_t host);
 
 enum { UI_DOWN = 4, UI_UP = 5, UI_RIGHT = 1 << 16 }; // as its host/ui_host_abi.h and window/core.blood have them
 static uint64_t ui_window;
 
-void daw_app_take_right_clicks(uint64_t window) {
+void daw_app_take_control_clicks(uint64_t window) {
     static bool taken;
     ui_window = window;
     if (taken) return;
     taken = true;
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
-        if (e.type == NSEventTypeLeftMouseDown && !(e.modifierFlags & NSEventModifierFlagControl)) return e;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+        if (!(e.modifierFlags & NSEventModifierFlagControl)) return e;
         NSView *view = app_view(e.window);
         // The window's own buttons lie over the view, and stay with macOS.
         if (!view || ![[e.window.contentView.superview hitTest:e.locationInWindow] isDescendantOf:e.window.contentView]) return e;

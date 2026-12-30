@@ -46,7 +46,7 @@ int32_t daw_app_wake_fd(void);
 // How far fingers were spread since the last call, and where. False if they were not.
 uint32_t daw_app_take_pinch(DawPinch *out);
 // From now on the views of the window hear of right clicks, and of clicks with Control as if they were right ones.
-void daw_app_take_right_clicks(uint64_t window);
+void daw_app_take_control_clicks(uint64_t window);
 // From now on a control says what it is when the pointer rests on it.
 void daw_app_show_tips(void);
 void daw_app_lyric_open(const uint8_t *data, size_t len);

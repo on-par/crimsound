@@ -54,7 +54,7 @@ test-vocals:
 test-plugins:
 	@./apps/mac/scripts/test-plugins.sh
 
-# What must pass before a change is done. One after another: they share the store in .blood.
+# What must pass before a change is done. One after another: they share one store.
 verify: check-c
 	@$(need_blood) && blood check && blood test && $(recorded_evals) && ./scripts/check-modules.sh && ./apps/ios/scripts/test-files.sh && ./packages/listen/test.sh && ./apps/mac/scripts/test-gate.sh && ./apps/mac/scripts/test-vocals.sh && ./apps/mac/scripts/test-plugins.sh && ./apps/mac/scripts/build-checker.sh build/crimsound-plugin-check && blood build daw.main -o build/crimsound && blood build remote_client.main -o build/remote-client && blood build crimsound_mcp.main -o build/crimsound-mcp
 

@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Checks which modules use which. A module is a folder of an app's src/ or of packages/. Blood itself does not refuse
-# a package that uses what its package.blood leaves out, so this does.
+# Checks which modules use which. A module is a folder of an app's src/ or of packages/. Blood itself refuses
+# only a package that uses what its package.blood leaves out, and knows nothing of an app's modules.
 #
 #   scripts/check-modules.sh           fails if a package uses an app, an app another app, or a module uses one it did not before
 #   scripts/check-modules.sh --write   accepts the uses there are now, in scripts/module-deps.txt

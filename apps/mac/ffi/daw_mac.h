@@ -373,10 +373,10 @@ uint64_t daw_midi_out_sent(DawSent *out, size_t cap);
 // per controller, two with a bit per key, and one for the bend.
 #define DAW_CLAIM_WORDS 80
 void daw_surface_claim(uint32_t place, const uint64_t *words, size_t count);
-// While something is learned, whatever is moved goes there, or that and every key.
-enum { DAW_LEARN_NOTHING, DAW_LEARN_MOVES, DAW_LEARN_ANY };
+// While something is learned, whatever is moved or struck goes there.
+enum { DAW_LEARN_NOTHING, DAW_LEARN_ANY };
 void daw_surface_learn(uint32_t what);
-// A control that was moved, from 0 to 1, a key that was struck, or a command of MMC as `number`.
+// A control that was moved, from 0 to 1, a key that was struck, or with a value of 0 let go, or a command of MMC as `number`.
 enum { DAW_SURFACE_CONTROL, DAW_SURFACE_KEY, DAW_SURFACE_BEND, DAW_SURFACE_MACHINE };
 typedef struct {
     uint32_t source, kind, channel, number;

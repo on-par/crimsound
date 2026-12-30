@@ -300,19 +300,24 @@ pub fn start_take(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     end_before(mut s)
     let here = s.engine.position
     let (at, punch) = s.take_plan()
+    // A clock that is followed says where a take begins. It goes straight on, so the take does, too.
+    if s.clock.on { at = here }
     s.record.punch = punch
     if at != here { Audio.seek(at) }
-    if !s.punch_fits_loop() { Audio.set_loop(0, 0, 0) }
+    if !s.punch_fits_loop() || s.clock.on { Audio.set_loop(0, 0, 0) }
+    hold_take(mut s)
     let status = Audio.record_start(if midi.is_some() { 1 } else { 0 })
     sync_loop(s)
     if status != 0 {
         if at != here { Audio.seek(here) }
+        if std.mem.take(mut s.clock.waits) { Audio.stop() }
         s.record.punch = .None
         s.record.live.clear()
         s.message = s.input_problem(status)
         return
     }
     s.message = if audio.len() + (if midi.is_some() { 1 } else { 0 }) > 1 { "Recording ${audio.len() + if midi.is_some() { 1 } else { 0 }} tracks" } else { "Recording" }
+    if s.take_held() is .Some(said) { s.message = said }
 }
 
 /// Collects the waveforms of the take since the last look.
@@ -336,17 +341,20 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Stdio } {
     s.arrange.held.clear()
     let why = s.engine.take_status
     let live = std.mem.take(mut s.record.live)
-    if s.engine.count_in != 0 || s.stopped_early() {
+    let waited = std.mem.take(mut s.clock.waits)
+    rest_from_clock(s)
+    if waited || s.engine.count_in != 0 || s.stopped_early() {
         let begun = s.engine.count_in == 0
         Audio.record_cancel()
         s.record.take_notes.clear()
         s.record.take_controls.clear()
-        s.message = if why != 0 { "${s.take_problem(why)}, nothing was recorded" } else if begun { "Stopped before the punch, nothing was recorded" } else { "Count-in cancelled, nothing was recorded" }
+        s.message = if why != 0 { "${s.take_problem(why)}, nothing was recorded" } else if waited { "The clock did not start, nothing was recorded" } else if begun { "Stopped before the punch, nothing was recorded" } else { "Count-in cancelled, nothing was recorded" }
         return
     }
     let (from, to) = (s.engine.cycle_from, s.engine.cycle_to)
     let span = EngineClip {}
     Audio.record_stop(mut span)
+    span = s.span_heard(span)
     let kept: u64 = 0
     let passes: u64 = 1
     let last: Option<u64> = .None
@@ -355,6 +363,7 @@ pub fn finish_take(mut s: State) needs { Audio, std.sys.Stdio } {
         let status = Audio.record_take(i.to_u32(), mut got)
         if why == 0 && status != 0 { why = status }
         if got.id < 0 { continue }
+        got.start = s.from_engine(got.start)
         let source = add_source(mut s, live[i].file.clone(), got)
         let .Some((ix, n)) = place_take(mut s, live[i].track, source, got, from, to) else { continue }
         last = .Some(ix)

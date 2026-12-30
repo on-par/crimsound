@@ -197,6 +197,15 @@ void daw_audio_diag_reset(void);
 void daw_audio_play(void);
 void daw_audio_stop(void);
 void daw_audio_seek(uint64_t frame);
+// The next take is held at its first frame until engine_cue lets it go. Playing or stopping ends that.
+void daw_audio_hold(void);
+// The frame that the latest block began with and the host's time at which that is heard, or 0 for the time while the playhead
+// stands still. `cued` is where the last cue began to roll, and `pending` says that a newer one has not been seen to.
+typedef struct {
+    uint64_t frame, host, cued;
+    uint32_t block, pending;
+} DawWhere;
+void daw_audio_where(DawWhere *out);
 // Where the tempo changes, in order, the first at frame 0: from `frame` on, `beat` beats into the music, it is `bpm`.
 // It gets to `to` by the next one, evenly in time; in the last, `to` is `bpm`.
 typedef struct {

@@ -34,6 +34,10 @@ void app_wake_ui(void); // window.m. Any thread
 // control, and gives how many that were.
 uint32_t daw_surface_bytes(uint32_t source, uint64_t host_time, const uint8_t *bytes, size_t len);
 void surface_leave(uint64_t places); // the controls of these, a bit for each, work nothing and are played
+// follow.c, for surface.c, on CoreMIDI's thread: the same bytes, of which it wants clock, start, stop and the place in the song.
+void follow_bytes(uint32_t source, uint64_t host_time, const uint8_t *bytes, size_t len);
+// And for midi_input.m: the places whose clock may be followed, a bit for each, and how many seconds later the song is than each.
+void follow_listen(uint64_t places, const float *seconds);
 
 // output.c
 // output_watch reopens the device if it has changed, and if it is gone or has stopped calling us plays to the software

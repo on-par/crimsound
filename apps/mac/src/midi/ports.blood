@@ -10,10 +10,10 @@ pub const BUS_PORT: str = "CrimSound Bus"
 @derive(Copy, Eq)
 pub enum PortJob { Track, Sync, Remote }
 
-/// The switches of an input or an output. Until something reads them, `sync` of an input and `remote` of an output are not
-/// shown.
+/// The switches of an input or an output. Until something reads it, `remote` of an output is not shown.
+/// `late_ms` is how much later than the clock of an input the song is to be.
 @derive(std.Json, Eq)
-pub struct MidiPort { name: str, track: bool = true, sync: bool = false, remote: bool = true }
+pub struct MidiPort { name: str, track: bool = true, sync: bool = false, remote: bool = true, late_ms: f32 = 0.0 }
 
 /// The switches of a port, which are as at first if there is nothing of it in the settings.
 pub fn port_of(ports: Vec<MidiPort>, name: str) -> MidiPort {
@@ -31,6 +31,10 @@ priv fn with_port(ports: Vec<MidiPort>, port: MidiPort) -> Vec<MidiPort> {
 pub fn set_port(mut s: State, name: str, out: bool, job: PortJob, on: bool) needs { Audio } {
     let port = port_of(if out { s.settings.midi_outs } else { s.settings.midi_ins }, name)
     match job { .Track => port.track = on, .Sync => port.sync = on, .Remote => port.remote = on }
+    keep_port(mut s, out, port)
+}
+
+pub fn keep_port(mut s: State, out: bool, port: MidiPort) needs { Audio } {
     if out { s.settings.midi_outs = with_port(s.settings.midi_outs, port) } else { s.settings.midi_ins = with_port(s.settings.midi_ins, port) }
     sync_ports(s)
 }
@@ -41,7 +45,11 @@ priv fn lines(names: Vec<str>) -> str { std.text.join(names, "\n") }
 pub fn sync_ports(s: State) needs { Audio } {
     let (ins, outs) = (s.settings.midi_ins.clone(), s.settings.midi_outs.clone())
     Audio.midi_set_inputs(std.bytes.of_str(lines([p.name.clone() for p in ins if !p.track])), std.bytes.of_str(lines([p.name.clone() for p in ins if !p.remote])))
-    Audio.midi_set_outputs(std.bytes.of_str(lines([p.name.clone() for p in outs if !p.track])), std.bytes.of_str(lines([p.name.clone() for p in outs if p.sync])))
+    Audio.midi_set_outputs(std.bytes.of_str(lines([p.name.clone() for p in outs if !p.track])), std.bytes.of_str(lines([p.name.clone() for p in outs if p.sync && !(s.clock.on && port_of(ins, p.name).sync)])))
+    // Nor is a clock followed that may be our own, on its way back from the port it is sent to. While one is followed, that
+    // port gets none.
+    let clocks = [p.clone() for p in ins if p.sync && (s.clock.on || !port_of(outs, p.name).sync)]
+    Audio.midi_set_clocks(std.bytes.of_str(lines([p.name.clone() for p in clocks])), [p.late_ms for p in clocks].view_of())
 }
 
 /// Whether what a track plays gets to the bus, from it or from one that hears it.

@@ -360,6 +360,29 @@ void daw_midi_set_out(uint32_t track, const uint8_t *to, size_t len, uint32_t ch
 // so that all they send is played. Destinations that no track plays, and those that get the clock with start and stop.
 void daw_midi_set_inputs(const uint8_t *not_played, size_t not_played_len, const uint8_t *not_learned, size_t not_learned_len);
 void daw_midi_set_outputs(const uint8_t *not_played, size_t not_played_len, const uint8_t *clock, size_t clock_len);
+// The sources whose clock may be followed, as names, one to a line, and how many ms later than each of them the song is to be.
+void daw_midi_set_clocks(const uint8_t *names, size_t len, const float *ms, size_t count);
+// Whether the clock (follow.c) works the transport: not at all, or its start, stop and place do. With DAW_FOLLOW_STARTS it is let
+// go of until it starts or goes on the next time.
+enum { DAW_FOLLOW_OFF, DAW_FOLLOW_ON, DAW_FOLLOW_STARTS };
+void daw_midi_follow(uint32_t how);
+// Puts the playhead at a beat while the clock does not play either, or where the clock has said meanwhile. False if it plays.
+uint32_t daw_midi_follow_rest(double beat);
+// Has the song play as if `beat` had been heard at `host`, if the clock plays.
+void daw_midi_follow_join(double beat, uint64_t host);
+// What the clock says that is followed. `beat` counts quarter notes from its last start or jump until what is to be heard at
+// `host`; `from` is where the song was then, or below 0 for where the playhead stood. `losses` counts how often it fell
+// silent while it played, which stops the song, and `starts` its starts and jumps.
+typedef struct {
+    double beat, from, bpm;
+    uint64_t host;
+    uint32_t place; // of the source, or DAW_MIDI_PLACES for none
+    uint32_t ticks, known, rolling; // `known`: there were enough of them for a tempo
+    uint32_t starts, losses;
+} DawFollow;
+void daw_midi_follow_state(uint64_t host, uint64_t now, DawFollow *out); // 0 stands for the present
+// For tests: makes a time the present, in seconds, and gives it as the host's. 0 ends that.
+uint64_t daw_midi_follow_test(double seconds);
 // Audio MIDI Setup, the only place where macOS lets network sessions be set up.
 void daw_midi_open_setup(void);
 int64_t daw_midi_out_name(uint32_t ix, uint8_t *out, size_t cap); // as daw_midi_source_name; daw_midi_setup tells of these too

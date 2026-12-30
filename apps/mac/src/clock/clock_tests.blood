@@ -1,0 +1,329 @@
+/// The whole way from a clock's bytes to what is heard: the metronome of the real engine against the beats of a clock that
+/// is not regular. No CoreMIDI and no device. The time is made up.
+namespace daw
+
+priv extern service ClockBench {
+    fn prepare(sizes: EngineSizes) -> i32 = "daw_audio_prepare"
+    fn pretend(devices: u32) = "daw_midi_in_test"
+    fn send(source: u32, host_time: u64, bytes: [u8]) -> u32 = "daw_surface_bytes"
+    /// Makes a time the present, and gives it as the host counts it.
+    fn at(seconds: f64) -> u64 = "daw_midi_follow_test"
+    /// `half` is the first half of the room for the frames, which are pairs.
+    fn render(mut half: [f32], host_time: u64) = "engine_render"
+}
+
+priv const BLOCK: u64 = 512
+/// From rendering to hearing, in seconds.
+priv const OUTPUT_LATE: f64 = 0.012
+
+/// CrimSound with a clock at "Device 1", at the time `t`. The clock's next tick comes at `due`.
+priv struct Rig { s: State, t: f64 = 5000.0, due: f64 = 5000.0, bpm: f64 = 120.0, jitter: f64 = 0.0, ticking: bool = true, shaky: Shaky = Shaky {}, sent: u64 = 0, beats: Vec<f64> = [], clicks: Vec<f64> = [], quiet: u64 = 0, block: u64 = 0, room: Vec<f32> = [] }
+
+priv fn rig() -> Rig needs { Audio, ClockBench, std.sys.Fs, std.sys.Stdio } {
+    let _ = ClockBench.prepare(engine_sizes())
+    Audio.stop()
+    ClockBench.pretend(3)
+    let s = State.new()
+    forget_history(mut s)
+    s.midi_inputs = [BUS_PORT, "Device 1", "Device 2"]
+    s.surface.names = s.midi_inputs.clone()
+    s.session.metronome = true
+    s.session.loop_on = false
+    sync_engine(s)
+    Audio.set_reference(1, 0.0)
+    Audio.set_reference(0, 0.0)
+    Audio.seek(0)
+    update(mut s, .Midi(.Port { name: "Device 1", out: false, job: .Sync, on: true }))
+    forget_history(mut s)
+    let r = Rig { s, room: Vec.filled<f32>(BLOCK * 2, 0.0) }
+    r.pass(0.1)
+    r
+}
+
+priv fn Rig.say(r: Rig, bytes: Vec<u8>) needs { ClockBench } { let _ = ClockBench.send(1, ClockBench.at(r.t), bytes) }
+
+/// Lets time pass: the clock ticks, the engine renders, and the app looks at both.
+priv fn Rig.pass(mut r: Rig, seconds: f64) needs { Audio, ClockBench, std.sys.Fs, std.sys.Stdio } {
+    let end = r.t + seconds
+    let hz = r.s.session.hz()
+    while r.t < end {
+        while r.ticking && r.due <= r.t {
+            if r.sent % 24 == 0 { r.beats.push(r.due) }
+            let _ = ClockBench.send(1, ClockBench.at(r.due + r.shaky.next() * r.jitter), [CLOCK_TICK])
+            r.due += 60.0 / r.bpm / 24.0
+            r.sent += 1
+        }
+        let heard = r.t + OUTPUT_LATE
+        ClockBench.render(mut r.room.items.slice_mut(0, BLOCK), ClockBench.at(heard))
+        let _ = ClockBench.at(r.t)
+        for i in 0..BLOCK {
+            if r.room[i * 2].abs() > 0.004 {
+                if r.quiet > 2400 { r.clicks.push(heard + i.to_f64() / hz) }
+                r.quiet = 0
+            } else { r.quiet += 1 }
+        }
+        r.block += 1
+        if r.block % 3 == 0 { update(mut r.s, .Tick) }
+        r.t += BLOCK.to_f64() / hz
+    }
+    if !r.ticking { r.due = r.t }
+}
+
+/// Starts the song, and says when its first tick is due.
+priv fn Rig.starts(mut r: Rig, bytes: Vec<u8>) -> f64 needs { ClockBench } { r.say(bytes); r.sent = 0; r.beats.clear(); r.due }
+
+/// The beat of the project that the playhead is on.
+priv fn Rig.beat(r: Rig) -> f64 { r.s.session.ticks_exact(r.s.engine.position) / PPQ.to_f64() }
+
+/// How far, in ms, the clicks that are heard after `from` are at most from the clock's own beats, `late` seconds put back.
+/// Fails if fewer than `least` are heard.
+priv fn Rig.worst(r: Rig, from: f64, late: f64, least: u64) -> f64 {
+    let (most, count) = (0.0f64, 0u64)
+    for c in r.clicks {
+        if c < from || c > r.t - 0.1 { continue }
+        let near = 1000.0f64
+        for b in r.beats { near = std.f64.min(near, (c - late - b).abs()) }
+        most = std.f64.max(most, near * 1000.0)
+        count += 1
+    }
+    assert count >= least
+    most
+}
+
+priv fn Rig.ends(mut r: Rig) needs { Audio, ClockBench, std.sys.Stdio } {
+    leave_clock(mut r.s)
+    Audio.stop()
+    Audio.set_metronome(0)
+    ClockBench.pretend(0)
+    Audio.midi_set_clocks([], [])
+    let _ = ClockBench.at(0.0)
+}
+
+test "the song starts with the clock and stays on its beats, at a tempo that is not the project's" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        for (bpm, jitter) in [(126.0f64, 0.0f64), (97.3, 0.003), (174.0, 0.001)] {
+            let r = rig()
+            r.bpm = bpm
+            r.jitter = jitter
+            let before = project_text(r.s)
+            update(mut r.s, .Clock(.Toggle))
+            assert r.s.clock.on
+            Audio.seek(r.s.to_engine(r.s.bar_start(4)))
+            r.pass(1.5)
+            assert r.s.engine.playing == 0 && (r.beat() - 16.0).abs() < 0.01 && (r.s.clock.bpm / bpm - 1.0).abs() < 0.007
+            let zero = r.starts([CLOCK_START])
+            r.pass(20.0)
+            assert r.s.engine.playing != 0 && r.clicks[0] - zero < 0.03 && r.clicks[0] >= zero - 0.004
+            assert r.worst(zero + 3.0, 0.0, 20) < 3.2 + jitter * 1000.0
+            assert (r.beat() - (r.t - zero) * bpm / 60.0).abs() < 0.12
+            // Neither the project nor its history has noticed.
+            assert project_text(r.s) == before && r.s.history.undo.is_empty() && (r.s.tempo_heard().to_f64() / bpm - 1.0).abs() < 0.003
+            r.say([CLOCK_STOP])
+            r.pass(0.2)
+            assert r.s.engine.playing == 0
+            let here = r.beat()
+            update(mut r.s, .Clock(.Toggle))
+            r.pass(0.1)
+            assert !r.s.clock.on && (r.beat() - here).abs() < 0.01 && r.s.to_engine(12345) == 12345
+            r.ends()
+        }
+    }
+}
+
+test "stop, go on from there, and go on from a place" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        update(mut r.s, .Clock(.Toggle))
+        r.pass(1.0)
+        let _ = r.starts([CLOCK_START])
+        r.pass(3.0)
+        r.say([CLOCK_STOP])
+        r.pass(0.5)
+        let here = r.beat()
+        assert r.s.engine.playing == 0 && here > 5.0 && here < 6.2
+        r.pass(1.0)
+        assert r.beat() == here
+        let again = r.starts([CLOCK_GO_ON])
+        r.pass(2.0)
+        assert (r.beat() - here - (r.t - again) * 2.0).abs() < 0.15
+        // The place comes while it rests, and shows at once.
+        r.say([CLOCK_STOP])
+        r.say([0xf2, 0, 1])
+        r.pass(0.2)
+        assert r.s.engine.playing == 0 && (r.beat() - 32.0).abs() < 0.001
+        let zero = r.starts([CLOCK_GO_ON])
+        r.pass(4.0)
+        assert (r.beat() - 32.0 - (r.t - zero) * 2.0).abs() < 0.12 && r.worst(zero + 0.7, 0.0, 5) < 3.0
+        // And while it plays.
+        let jumped = r.starts([0xf2, 16, 0])
+        r.pass(3.0)
+        assert (r.beat() - 4.0 - (r.t - jumped) * 2.0).abs() < 0.12 && r.worst(jumped + 0.7, 0.0, 4) < 3.0
+        r.ends()
+    }
+}
+
+test "a clock that stops coming stops the song and says so" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        update(mut r.s, .Clock(.Toggle))
+        r.pass(1.0)
+        let _ = r.starts([CLOCK_START])
+        r.pass(2.0)
+        r.ticking = false
+        r.pass(0.4)
+        assert r.s.engine.playing != 0
+        r.pass(0.4)
+        assert r.s.engine.playing == 0 && r.s.message.contains("has stopped coming") && r.s.message.contains("Device 1")
+        r.ends()
+    }
+}
+
+test "the song goes round in its loop and stays on the clock's beats" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        r.bpm = 131.0
+        r.jitter = 0.001
+        r.s.session.loop_from = 1
+        r.s.session.loop_to = 3
+        r.s.session.loop_on = true
+        update(mut r.s, .Clock(.Toggle))
+        r.pass(1.0)
+        let zero = r.starts([CLOCK_START])
+        let most = 0.0f64
+        for _ in 0..200 { r.pass(0.1); most = std.f64.max(most, r.beat()) }
+        assert most > 11.5 && most <= 12.0 && r.worst(zero + 3.0, 0.0, 30) < 4.0
+        // After 4 beats it goes round every 8.
+        let beats = (r.t - zero) * 131.0 / 60.0 - 4.0
+        let off = beats - std.f64.floor(beats / 8.0) * 8.0 + 4.0 - r.beat()
+        assert off.abs() < 0.12 || (off.abs() - 8.0).abs() < 0.12
+        r.ends()
+    }
+}
+
+test "a new tempo is taken up without a jump, and the delay of a port is heard" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        update(mut r.s, .Clock(.Toggle))
+        r.pass(1.0)
+        let _ = r.starts([CLOCK_START])
+        r.pass(4.0)
+        let at = r.due
+        r.bpm = 132.0
+        r.clicks.clear()
+        r.pass(12.0)
+        assert r.worst(at + 4.0, 0.0, 14) < 3.0
+        for i in 1..r.clicks.len() { assert (r.clicks[i] - r.clicks[i - 1]) > 0.4 && (r.clicks[i] - r.clicks[i - 1]) < 0.52 }
+        update(mut r.s, .Clock(.Delay { name: "Device 1", ms: 40.0 }))
+        r.pass(8.0)
+        assert r.worst(r.t - 5.0, 0.04, 8) < 3.0
+        r.ends()
+    }
+}
+
+test "the person stops, plays along and goes elsewhere while the clock goes on" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        update(mut r.s, .Clock(.Toggle))
+        r.pass(1.0)
+        update(mut r.s, .Transport(.TogglePlay))
+        r.pass(0.1)
+        // Nothing to go along with yet.
+        assert r.s.engine.playing == 0 && r.s.message.contains("Waiting for Device 1 to start")
+        let zero = r.starts([CLOCK_START])
+        r.pass(2.0)
+        update(mut r.s, .Transport(.TogglePlay))
+        r.pass(2.0)
+        assert r.s.engine.playing == 0
+        update(mut r.s, .Transport(.TogglePlay))
+        r.pass(1.0)
+        assert r.s.engine.playing != 0 && (r.beat() - (r.t - zero) * 2.0).abs() < 0.12
+        update(mut r.s, .Transport(.Seek { frame: r.s.bar_start(20) }))
+        let went = r.t
+        r.pass(4.0)
+        assert (r.beat() - 80.0 - (r.t - went) * 2.0).abs() < 0.7 && r.worst(went + 1.0, 0.0, 5) < 3.0
+        // Stopped by hand, it starts with the clock's next start.
+        update(mut r.s, .Transport(.TogglePlay))
+        r.pass(0.3)
+        r.say([CLOCK_STOP])
+        r.pass(0.3)
+        assert r.s.engine.playing == 0
+        let _ = r.starts([CLOCK_START])
+        r.pass(1.0)
+        assert r.s.engine.playing != 0 && r.beat() < 2.5
+        r.ends()
+    }
+}
+
+test "a take waits for the clock, begins with it and ends with it" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        r.bpm = 100.0
+        r.s.session.count_in = true
+        let track: u64 = 0
+        for i in 0..r.s.session.tracks.len() { r.s.session.tracks[i].arm = false; if r.s.session.tracks[i].is_midi() { track = i } }
+        r.s.session.tracks[track].arm = true
+        sync_engine(r.s)
+        update(mut r.s, .Clock(.Toggle))
+        r.pass(1.0)
+        update(mut r.s, .Transport(.Record))
+        r.pass(1.0)
+        assert r.s.engine.recording != 0 && r.s.engine.playing == 0 && r.s.engine.count_in == 0 && r.beat() == 0.0 && r.s.clock.waits
+        assert r.s.message.starts_with("Ready to record")
+        // Not now.
+        update(mut r.s, .Clock(.Toggle))
+        assert r.s.clock.on
+        let had = r.s.session.midi_clips.len()
+        let zero = r.starts([CLOCK_START])
+        r.pass(6.0)
+        assert r.s.engine.recording != 0 && r.s.engine.playing != 0 && !r.s.clock.waits && r.worst(zero + 1.0, 0.0, 7) < 3.0
+        // A note on the clock's tenth beat or so.
+        r.pass(0.1)
+        let struck = (r.t + OUTPUT_LATE - zero) * 100.0 / 60.0
+        r.say([0x90, 60, 100])
+        r.pass(0.6)
+        r.say([0x80, 60, 0])
+        r.pass(0.3)
+        r.say([CLOCK_STOP])
+        r.pass(0.2)
+        assert r.s.engine.recording == 0 && r.s.engine.playing == 0 && r.s.session.midi_clips.len() == had + 1
+        let clip = r.s.session.midi_clips[had].clone()
+        let note = (clip.start + clip.notes[0].start).to_f64() / PPQ.to_f64()
+        dbg(note - struck)
+        assert (note - struck).abs() < 0.1 && r.s.history.undo.len() == 1
+        // One that waits in vain is none.
+        update(mut r.s, .Transport(.Record))
+        r.pass(0.3)
+        update(mut r.s, .Transport(.Record))
+        r.pass(0.3)
+        assert r.s.engine.recording == 0 && r.s.message.contains("did not start") && r.s.session.midi_clips.len() == had + 1
+        r.ends()
+    }
+}
+
+test "without an input to follow, `Ext` cannot be pressed" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        update(mut r.s, .Midi(.Port { name: "Device 1", out: false, job: .Sync, on: false }))
+        update(mut r.s, .Clock(.Toggle))
+        assert !r.s.clock.on && !r.s.has_clock() && r.s.message.contains("Switch Sync on")
+        r.ends()
+    }
+}
+
+test "a clock that may be our own is not listened to" {
+    provide { std.sys.Host, Audio, ClockBench } {
+        let r = rig()
+        r.s.midi_outputs = [BUS_PORT, "Device 1"]
+        update(mut r.s, .Midi(.Port { name: "Device 1", out: true, job: .Sync, on: true }))
+        r.pass(1.0)
+        let c = ClockState {}
+        Audio.midi_follow_state(0, 0, mut c)
+        assert c.ticks == 0
+        // While it is followed, the port gets no clock of ours, and is heard.
+        update(mut r.s, .Clock(.Toggle))
+        r.pass(1.0)
+        Audio.midi_follow_state(0, 0, mut c)
+        assert c.ticks != 0 && c.place == 1
+        r.ends()
+    }
+}

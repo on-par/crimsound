@@ -55,7 +55,19 @@ static _Atomic uint64_t count_frames, count_left;
 static struct {
     uint32_t take;
     uint64_t left, click_at, click_wait, clicks;
+    bool cued; // `left` is what a cue waits, take or not
 } lead;
+
+// Somebody else's clock. `cue_edits` is odd while a cue is written; it numbers them.
+static struct {
+    _Atomic uint32_t edits, seen, what;
+    _Atomic double beat;
+    _Atomic uint64_t host, began;
+} cue;
+static _Atomic bool held; // a take waits for it
+// Where the latest block began and when that is heard: written as the clock of a take is.
+static _Atomic uint32_t where_edits;
+static _Atomic uint64_t where_frame, where_host;
 
 // Each has one writer, its thread, and one reader, daw_audio_poll.
 #define NOTES 64 // a power of two
@@ -179,6 +191,51 @@ static void tell_take_clock(uint64_t frame, uint64_t host) {
     atomic_store_explicit(&take_edits, edits + 2, memory_order_release);
 }
 
+static void tell_where(uint64_t frame, uint64_t host) {
+    uint32_t edits = atomic_load_explicit(&where_edits, memory_order_relaxed);
+    atomic_store_explicit(&where_edits, edits + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&where_frame, frame, memory_order_relaxed);
+    atomic_store_explicit(&where_host, host, memory_order_relaxed);
+    atomic_store_explicit(&where_edits, edits + 2, memory_order_release);
+}
+
+// Does what a new cue says, for a block whose first frame is heard at `host`.
+static void take_cue(uint64_t *pos, bool *rolling, bool rec, uint64_t host) {
+    uint32_t edits = atomic_load_explicit(&cue.edits, memory_order_acquire);
+    if (edits == atomic_load_explicit(&cue.seen, memory_order_relaxed) || edits % 2) return;
+    Cue what = (Cue)atomic_load_explicit(&cue.what, memory_order_relaxed);
+    double beat = atomic_load_explicit(&cue.beat, memory_order_relaxed);
+    uint64_t due = atomic_load_explicit(&cue.host, memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    if (edits != atomic_load_explicit(&cue.edits, memory_order_relaxed)) return; // a newer one, for the next block
+    bool take_rolls = rec && atomic_load(&roll_host) != 0;
+    if (take_rolls) { // it cannot jump, so it ends here
+        *rolling = false;
+        atomic_store(&playing, false);
+    } else {
+        if (what == CUE_JOIN && beat >= 0) {
+            double late = host > due ? (double)AudioConvertHostTimeToNanos(host - due) : -(double)AudioConvertHostTimeToNanos(due - host);
+            beat = fmax(beat + late / 6e10 * tempo_at(tempo_frame(beat), NULL), 0);
+        }
+        if (beat >= 0) *pos = tempo_frame(beat);
+        if (what != CUE_REST) {
+            uint64_t ns = what == CUE_ROLL && due > host ? AudioConvertHostTimeToNanos(due - host) : 0;
+            lead.left = ns < 2000000000 ? (uint64_t)llround((double)ns * engine_rate() / 1e9) : 0;
+            lead.clicks = 0;
+            lead.take = atomic_load(&take_number); // which is not counted in
+            lead.cued = *rolling = true;
+            atomic_store(&held, false);
+            atomic_store(&playing, true);
+            atomic_store(&cue.began, *pos);
+        } else if (*rolling) {
+            *rolling = false;
+            atomic_store(&playing, false);
+        }
+    }
+    atomic_store_explicit(&cue.seen, edits, memory_order_release);
+}
+
 void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     atomic_store(&rendering, true); // announced first, so engine_detach can tell when it is alone
     if (atomic_load(&detached)) {
@@ -193,7 +250,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
     uint32_t latency = plan_now()->total;
     int64_t seek = atomic_exchange(&seek_to, -1);
     uint64_t pos = seek >= 0 ? (uint64_t)seek : atomic_load(&position);
-    bool rec = atomic_load(&recording), rolling = atomic_load(&playing);
+    bool rec = atomic_load(&recording), rolling = atomic_load(&playing) && !atomic_load(&held);
     uint32_t take = atomic_load(&take_number);
     if (rec && rolling && take != lead.take) {
         lead.take = take;
@@ -201,7 +258,10 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         lead.click_at = pos;
         lead.click_wait = latency;
     }
-    if (!rec || !rolling) lead.left = lead.clicks = 0;
+    uint64_t heard_from = host_time + frames_to_host(latency);
+    take_cue(&pos, &rolling, rec, heard_from);
+    if (!rolling) lead.cued = false;
+    if (!(rec || lead.cued) || !rolling) lead.left = lead.clicks = 0;
     // How far into the block the playhead stands still.
     uint32_t still = least(lead.left, frames);
     if (rolling && rec && still < frames && atomic_load(&roll_host) == 0) {
@@ -210,6 +270,7 @@ void engine_render(float *stereo, uint32_t frames, uint64_t host_time) {
         // The player follows what they hear, which is late by the graph's delay.
         atomic_store(&roll_host, host_time + frames_to_host((uint64_t)still + latency));
     }
+    tell_where(pos, rolling && still == 0 ? heard_from : 0);
     static Loop loop;
     Loop now;
     if (read_loop(&now)) loop = now; // else it changes with the next block
@@ -360,9 +421,39 @@ void engine_begin_take(bool cycle) {
 }
 
 void engine_end_take(void) {
+    atomic_store(&held, false);
     atomic_store(&playing, false);
     atomic_store(&recording, false);
     stay_awake();
+}
+
+void engine_cue(Cue what, double beat, uint64_t host) {
+    uint32_t edits = atomic_load_explicit(&cue.edits, memory_order_relaxed);
+    atomic_store_explicit(&cue.edits, edits + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&cue.what, what, memory_order_relaxed);
+    atomic_store_explicit(&cue.beat, beat, memory_order_relaxed);
+    atomic_store_explicit(&cue.host, host, memory_order_relaxed);
+    atomic_store_explicit(&cue.edits, edits + 2, memory_order_release);
+}
+
+void engine_halt(void) {
+    if (!atomic_load(&held)) atomic_store(&playing, false);
+}
+
+void daw_audio_hold(void) { atomic_store(&held, true); }
+
+void daw_audio_where(DawWhere *out) {
+    *out = (DawWhere){.block = atomic_load(&block_frames)};
+    for (;;) {
+        uint32_t edits = atomic_load_explicit(&where_edits, memory_order_acquire);
+        out->frame = atomic_load_explicit(&where_frame, memory_order_relaxed);
+        out->host = atomic_load_explicit(&where_host, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        if (edits % 2 == 0 && edits == atomic_load_explicit(&where_edits, memory_order_relaxed)) break;
+    }
+    out->pending = atomic_load_explicit(&cue.seen, memory_order_acquire) != atomic_load_explicit(&cue.edits, memory_order_relaxed);
+    out->cued = atomic_load(&cue.began);
 }
 
 void engine_interrupt(void) {
@@ -473,7 +564,7 @@ void daw_audio_poll(DawStatus *out) {
         .rec_start = atomic_load(&roll_frame),
         .rec_frames = taking ? engine_take_length() : 0,
         .output_status = output_status(),
-        .playing = atomic_load(&playing) && left == 0,
+        .playing = atomic_load(&playing) && left == 0 && !atomic_load(&held),
         .recording = taking,
         .input_open = input_is_open(),
         .midi_sources = midi_input_sources(),
@@ -493,6 +584,7 @@ void daw_audio_poll(DawStatus *out) {
 
 void daw_audio_play(void) {
     uint64_t pos;
+    atomic_store(&held, false);
     pack_warm();
     engine_ahead(&pos, &(uint64_t){0}, &(uint64_t){0});
     clips_prepare(pos);
@@ -501,6 +593,7 @@ void daw_audio_play(void) {
 }
 
 void daw_audio_stop(void) {
+    atomic_store(&held, false);
     atomic_store(&playing, false);
     stay_awake();
 }

@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds build/CrimSound.app from build/crimsound, build/crimsound-mcp and build/crimsound-plugin-check, which it compiles first unless SKIP_BUILD is set.
+# Builds build/CrimSound.app from build/crimsound, build/crimsound-mcp, build/crimsound-plugin-check and build/crimsound-listener, which it compiles first unless SKIP_BUILD is set.
 # BLOOD names another compiler command, LAME another folder with lib/libmp3lame.0.dylib.
 set -euo pipefail
 cd "${0:A:h}/../../.." # the repository: build/ is there
@@ -7,26 +7,29 @@ mac=apps/mac
 program=build/crimsound
 helper=build/crimsound-mcp
 checker=build/crimsound-plugin-check
+listener=build/crimsound-listener
 app=build/CrimSound.app
 new=build/CrimSound.new
 LAME=${LAME:-/opt/homebrew/opt/lame}
 
-# Compiles all three at once. Blood lets one store serve one build at a time, and building two programs by turns in one
+# Compiles all four at once. Blood lets one store serve one build at a time, and building two programs by turns in one
 # makes it start over with each, so the helper has a store of its own in build/.
 compile() {
-    local helper_log=$helper.log checker_log=$checker.log helper_pid checker_pid failed=0
+    local helper_log=$helper.log checker_log=$checker.log listener_log=$listener.log helper_pid checker_pid listener_pid failed=0
     ${=BLOOD:-blood} --db build/helper-store build crimsound_mcp.main -o $helper >$helper_log 2>&1 & helper_pid=$!
     $mac/scripts/build-checker.sh $checker >$checker_log 2>&1 & checker_pid=$!
+    $mac/scripts/build-listener.sh $listener >$listener_log 2>&1 & listener_pid=$!
     ${=BLOOD:-blood} build daw.main -o $program || failed=1
     wait $helper_pid || failed=1
     wait $checker_pid || failed=1
-    cat $helper_log $checker_log
-    rm -f $helper_log $checker_log
+    wait $listener_pid || failed=1
+    cat $helper_log $checker_log $listener_log
+    rm -f $helper_log $checker_log $listener_log
     return $failed
 }
 mkdir -p build
 [[ -n ${SKIP_BUILD:-} ]] || compile
-for file in $program $helper $checker; do [[ -x $file ]] || { echo "bundle: $file is missing" >&2; exit 1 }; done
+for file in $program $helper $checker $listener; do [[ -x $file ]] || { echo "bundle: $file is missing" >&2; exit 1 }; done
 
 # Built beside its place, so that a failure leaves the last good one.
 rm -rf $new
@@ -34,6 +37,7 @@ mkdir -p $new/Contents/{MacOS,Resources,Frameworks}
 cp $program $new/Contents/MacOS/CrimSound
 cp $helper $new/Contents/MacOS/crimsound-mcp
 cp $checker $new/Contents/MacOS/crimsound-plugin-check
+cp $listener $new/Contents/MacOS/crimsound-listener
 cp $mac/scripts/Info.plist $new/Contents/Info.plist
 oldest=$(vtool -show-build $program | awk '$1 == "minos" { print $2; exit }')
 plutil -replace LSMinimumSystemVersion -string $oldest $new/Contents/Info.plist
@@ -92,7 +96,7 @@ else
 fi
 
 # Ad hoc, the libraries first. Without the hardened runtime, which would refuse other makers' plugins.
-for file in $frameworks/*.dylib(N) $new/Contents/MacOS/{crimsound-mcp,crimsound-plugin-check}; do codesign --force --sign - $file; done
+for file in $frameworks/*.dylib(N) $new/Contents/MacOS/{crimsound-mcp,crimsound-plugin-check,crimsound-listener}; do codesign --force --sign - $file; done
 codesign --force --sign - --entitlements $mac/scripts/CrimSound.entitlements $new
 codesign --verify --deep --strict $new
 

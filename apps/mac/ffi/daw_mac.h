@@ -13,6 +13,8 @@ enum {
     DAW_ERR_SPEECH_MODEL = -20051,  // this Mac cannot recognize speech by itself, or not now
     DAW_ERR_SPEECH_BUNDLE = -20052, // only the bundled app may ask to
     DAW_ERR_SPEECH_CUT = -20053,    // it could not go on listening. What was heard until then is kept
+    DAW_ERR_SPEECH_FETCH = -20054,  // the model for speech could not be downloaded
+    DAW_ERR_SPEECH_FETCHED = -20055, // no mistake: the model is there now, and the person has to talk again
     DAW_ERR_GATE_FOLDER = -20060, // the MCP socket's folder is not the user's own, or something else is in its place
     DAW_ERR_GATE_PATH = -20061,   // a socket's path has at most 103 bytes
     DAW_ERR_GATE_TAKEN = -20062,  // another CrimSound has it
@@ -222,9 +224,11 @@ int32_t daw_ask_token(uint8_t *out, size_t cap); // fills it with random letters
 int32_t daw_ask_key_set(const uint8_t *name, size_t name_len, const uint8_t *key, size_t key_len); // an empty key deletes it
 int32_t daw_ask_key_has(const uint8_t *name, size_t name_len);
 
-// Speech to text on this Mac (speech.m). `terms` are words to expect, one to a line.
+// Speech to text on this Mac (speech.m). `terms` are words to expect, one to a line. With `dictation` it is the system's
+// Dictation that listens, which has to be turned on, and not crimsound-listener. It does too where that cannot run.
 enum { DAW_SPEECH_IDLE, DAW_SPEECH_ASKING, DAW_SPEECH_LISTENING, DAW_SPEECH_ENDING, DAW_SPEECH_DONE };
-int32_t daw_speech_start(const uint8_t *terms, size_t len);
+int32_t daw_speech_start(const uint8_t *terms, size_t len, uint32_t dictation);
+int32_t daw_speech_fetching(void); // how much of the model is downloaded, in percent, or -1 if none is
 // It listens until it is told to stop, however long the person pauses.
 void daw_speech_stop(void);   // the last words are still understood, then it is done
 void daw_speech_cancel(void); // and forgets them

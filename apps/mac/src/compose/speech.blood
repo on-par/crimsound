@@ -27,7 +27,7 @@ priv fn talk(mut s: State, by_key: bool) needs { Audio, std.sys.Fs, std.sys.Stdi
     s.compose.listens_ms = 0
     s.compose.time_up = false
     hush(mut s)
-    let status = Audio.speech_start(std.bytes.of_str(terms(s)))
+    let status = Audio.speech_start(std.bytes.of_str(terms(s)), if s.settings.compose_dictation { 1 } else { 0 })
     if status != 0 { say_trouble(mut s, speech_trouble(status)) } else { s.compose.listening = true; s.compose.trouble = false }
 }
 
@@ -72,6 +72,7 @@ priv fn speech_trouble(status: i32) -> str {
         ERR_MIC_DENIED => "CrimSound may not use the microphone. Allow it in System Settings, then talk again."
         ERR_SPEECH_DENIED => "CrimSound may not recognize speech. Allow it in System Settings, then talk again."
         ERR_SPEECH_MODEL => "Talking needs Dictation with English (United States). Turn it on, then talk again."
+        ERR_SPEECH_FETCH => "What is needed to understand speech could not be downloaded. Check the internet connection, then talk again."
         ERR_SPEECH_BUNDLE => "Speech only works in the bundled app: make app. You can type here instead."
         ERR_NO_INPUT => "There is no input to listen to. Choose one in the settings."
         _ => "Speech recognition did not start (status $status)."
@@ -84,6 +85,7 @@ priv const HEARD_MOST: u64 = 65536
 priv fn hear(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let status: i32 = 0
     let state = Audio.speech_state(mut status, mut s.compose.level)
+    s.compose.fetching = Audio.speech_fetching()
     let room = Vec.filled<u8>(HEARD_MOST, 0)
     let n = Audio.speech_text(mut room.items.slice_mut(0, HEARD_MOST))
     if n > 0 && n.to_u64() <= HEARD_MOST { hear_words(mut s, std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "") }
@@ -113,7 +115,13 @@ pub fn State.listened_enough(mut s: State) -> bool {
 pub fn end_listening(mut s: State, status: i32) -> bool {
     s.compose.listening = false
     s.compose.level = 0.0
+    s.compose.fetching = -1
     s.compose.blocked = status
+    if status == ERR_SPEECH_FETCHED {
+        s.compose.goes_on = s.compose.text.trim() != ""
+        s.message = "CrimSound can understand speech now. Hold V and talk"
+        return false
+    }
     let any = s.compose.text.trim() != ""
     // Words of before are not to be lost over a microphone that is gone.
     if any && (s.compose.time_up || status != 0) {

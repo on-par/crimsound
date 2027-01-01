@@ -23,6 +23,7 @@ priv fn talk(mut s: State, by_key: bool) needs { Audio, std.sys.Fs, std.sys.Stdi
     s.compose.before = if s.compose.goes_on { s.compose.text.trim() } else { "" }
     s.compose.text = s.compose.before.clone()
     s.compose.goes_on = false
+    s.compose.blocked = 0
     s.compose.listens_ms = 0
     s.compose.time_up = false
     hush(mut s)
@@ -55,11 +56,22 @@ priv fn keep_quiet(mut s: State, ticked: bool) needs { Audio } {
     if !s.may_speak() { hush(mut s) } else if ticked && Audio.speech_saying() == 0 { s.compose.says = false }
 }
 
+/// What the button to System Settings says, while listening is impossible for a reason that can be changed there.
+pub fn State.settings_offer(s: State) -> Option<str> {
+    if s.compose.listening || s.asks() { return .None }
+    match s.compose.blocked {
+        ERR_SPEECH_MODEL => .Some("Turn On Dictation…")
+        ERR_SPEECH_DENIED => .Some("Allow Speech…")
+        ERR_MIC_DENIED => .Some("Allow Microphone…")
+        _ => .None
+    }
+}
+
 priv fn speech_trouble(status: i32) -> str {
     match status {
-        ERR_MIC_DENIED => "CrimSound may not use the microphone. Allow it in System Settings > Privacy & Security > Microphone."
-        ERR_SPEECH_DENIED => "CrimSound may not recognize speech. Allow it in System Settings > Privacy & Security > Speech Recognition."
-        ERR_SPEECH_MODEL => "This Mac cannot turn speech into text by itself yet. Turn on Dictation in System Settings > Keyboard, which downloads what it needs."
+        ERR_MIC_DENIED => "CrimSound may not use the microphone. Allow it in System Settings, then talk again."
+        ERR_SPEECH_DENIED => "CrimSound may not recognize speech. Allow it in System Settings, then talk again."
+        ERR_SPEECH_MODEL => "Talking needs Dictation with English (United States). Turn it on, then talk again."
         ERR_SPEECH_BUNDLE => "Speech only works in the bundled app: make app. You can type here instead."
         ERR_NO_INPUT => "There is no input to listen to. Choose one in the settings."
         _ => "Speech recognition did not start (status $status)."
@@ -101,6 +113,7 @@ pub fn State.listened_enough(mut s: State) -> bool {
 pub fn end_listening(mut s: State, status: i32) -> bool {
     s.compose.listening = false
     s.compose.level = 0.0
+    s.compose.blocked = status
     let any = s.compose.text.trim() != ""
     // Words of before are not to be lost over a microphone that is gone.
     if any && (s.compose.time_up || status != 0) {

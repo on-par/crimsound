@@ -145,7 +145,10 @@ static void input_moved(NSArray<NSString *> *terms) {
 
 static void start_listening(NSArray<NSString *> *terms) {
     recognizer = recognizer ?: [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:@"en-US"]];
-    if (!recognizer.supportsOnDeviceRecognition || !recognizer.available) return end(DAW_ERR_SPEECH_MODEL);
+    if (!recognizer.supportsOnDeviceRecognition || !recognizer.available) {
+        recognizer = nil; // the next try asks anew, after Dictation was turned on
+        return end(DAW_ERR_SPEECH_MODEL);
+    }
     int32_t err = open_mic(terms);
     if (err) return end(err);
     quick = moves = 0;
@@ -305,6 +308,17 @@ int32_t daw_speech_hold(void) {
         });
         dispatch_resume(watch);
         return 1;
+    }
+}
+
+void daw_speech_settings(int32_t why) {
+    @autoreleasepool {
+        NSString *page = why == DAW_ERR_SPEECH_MODEL ? @"com.apple.Keyboard-Settings.extension?Dictation" :
+                         why == DAW_ERR_SPEECH_DENIED ? @"com.apple.preference.security?Privacy_SpeechRecognition" :
+                         why == DAW_ERR_MIC_DENIED ? @"com.apple.preference.security?Privacy_Microphone" : nil;
+        if (!page) return;
+        NSURL *url = [NSURL URLWithString:[@"x-apple.systempreferences:" stringByAppendingString:page]];
+        if (![NSWorkspace.sharedWorkspace openURL:url]) daw_log("warn", "speech.settings", why, "System Settings did not open");
     }
 }
 

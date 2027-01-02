@@ -38,3 +38,18 @@ brightness uses centroid (1000 Hz), attacks use positive log-mel changes
 better. These mono metrics include rests and level differences. Pitch is
 a rough proxy for chords and noise. Peak is a separate mono diagnostic.
 Check stereo clipping and listen before keeping a change.
+
+## Bass
+
+`bass.py` is a transcriber for a bass line that plays one note at a time. `run.py`
+keeps its own. Each factor is one change, and `all` takes them together:
+
+```sh
+"$H/venv/bin/python" scripts/hillclimb/bass.py NAME --factors all
+"$H/venv/bin/python" scripts/hillclimb/test_bass.py
+```
+
+It writes `$H/v2/renders/bass/midi/NAME.mid`, which a render takes as `part.mid`.
+`presets/bass.blood.in` plays Jazz Bass from the pack Plus through an EQ and a
+compressor. The pack has to be downloaded in the Mac app first, or the render
+fails. Slides are held notes: the harness sends no pitch bend.

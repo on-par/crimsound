@@ -126,6 +126,12 @@ def render(folder, preset, length):
     code = code.replace('OUTPUT_DIR',str(folder)).replace('PRESET_INDEX',str(preset))
     code = code.replace('FRAME_COUNT',str(round(length*48000)))
     code = code.replace('CLIP_LENGTH',str(round(length*960/BEAT)+1))
+    # EG 3 shares the factory electric guitar. Keep EG 1's mix and tail local.
+    overrides = ''
+    if folder.name == 'eg-1':
+        overrides = ('        s.tracks[0].synth.level_db = -5.5\n'
+                     '        s.tracks[0].synth.amp.release_ms = 260.0\n')
+    code = code.replace('SYNTH_OVERRIDES', overrides)
     test = Path('apps/ios/src/player/hillclimb_tests.blood')
     with test.open('x') as f:
         f.write(code)

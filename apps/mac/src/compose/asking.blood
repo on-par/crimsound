@@ -38,6 +38,8 @@ pub struct Accounts {
     /// The one whose description is on the page to be agreed to, and where its program is.
     reading: Option<Provider> = .None
     reading_path: str = ""
+    /// A request failed even though the program might still report a valid sign-in.
+    no_answer: bool = false
     trial: Trial = Trial {}
 }
 
@@ -78,7 +80,8 @@ pub fn State.may_run(s: State, p: Provider) -> bool {
     if !p.is_program() { return false }
     if !p.own { return true }
     if p.text == "" || !s.settings.compose_agreed.contains(p.text) { return false }
-    for q in s.compose.accounts.own { if q.id == p.id { return q.text == p.text } }
+    if !s.settings.compose_paths.contains("${p.id}=${p.program}") { return false }
+    for q in s.compose.accounts.own { if q.id == p.id { return q.text == p.text && q.program == p.program } }
     false
 }
 
@@ -128,8 +131,9 @@ pub fn State.found_provider(s: State) -> Option<str> {
 pub fn State.offered(s: State) -> Option<Provider> {
     if !s.compose.trouble || s.asks() || s.compose.accounts.sign_in == .Checking { return .None }
     let state = s.look_of(s.settings.compose_provider)
-    if state != .No && state != .Missing && state != .Waiting { return .None }
-    s.ready_provider(s.settings.compose_provider, true)
+    if !s.compose.accounts.no_answer && state != .No && state != .Missing && state != .Waiting { return .None }
+    let .Some(other) = s.ready_provider(s.settings.compose_provider, true) else { return .None }
+    if s.look_of(other.id) == .Yes { .Some(other) } else { .None }
 }
 
 // The person's own programs
@@ -150,7 +154,7 @@ pub fn take_programs(mut s: State, files: Vec<(str, str)>) {
     s.compose.accounts.refused = refused
 }
 
-priv fn load_programs(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_programs(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     if s.support == "" { return }
     let dir = "${s.support}/providers"
     let names: Vec<str> = []
@@ -164,6 +168,11 @@ priv fn load_programs(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
         files.push((name.clone(), try { std.sys.Fs.read_text("$dir/$name")? } catch { _ => "" }))
     }
     take_programs(mut s, files)
+    // Keep the resolved path through to posix_spawn. Never search PATH again after checking approval.
+    for i in 0..s.compose.accounts.own.len() {
+        let path = path_of(s.compose.accounts.own[i].program)
+        if path != "" { s.compose.accounts.own[i].program = path }
+    }
 }
 
 /// The person agrees to run a program with this description. False if that is not what its file says, or not what they read.
@@ -171,7 +180,9 @@ pub fn agree(mut s: State, text: str) -> bool {
     let shown = if s.compose.accounts.reading is .Some(p) { p.text.clone() } else { "" }
     if text == "" || text != shown { return false }
     for p in s.compose.accounts.own.clone() {
-        if p.text != text { continue }
+        if p.text != text || p.program != s.compose.accounts.reading_path || !p.program.starts_with("/") { continue }
+        s.settings.compose_paths = [entry.clone() for entry in s.settings.compose_paths if !entry.starts_with("${p.id}=")]
+        s.settings.compose_paths.push("${p.id}=${p.program}")
         // Earlier descriptions of the same program are not agreed to any longer.
         s.settings.compose_agreed = [t.clone() for t in s.settings.compose_agreed if t != text && program_id(t) != p.id]
         s.settings.compose_agreed.push(text.clone())
@@ -186,7 +197,7 @@ priv fn program_id(text: str) -> str { try { read_program(text)?.id.clone() } ca
 pub fn allow_program(mut s: State, text: str) needs { Audio, std.sys.Fs, std.sys.Stdio } {
     let id = program_id(text)
     load_programs(mut s)
-    if agree(mut s, text) { choose_provider(mut s, id); return }
+    if s.compose.accounts.reading_path != "" && path_of(s.compose.accounts.reading_path) == s.compose.accounts.reading_path && agree(mut s, text) { choose_provider(mut s, id); return }
     s.message = "That description has changed. Read it again."
     s.compose.accounts.reading = .None
     review_program(mut s, id)
@@ -266,7 +277,7 @@ pub fn start_ask(mut s: State, p: Provider, request: str) -> bool needs { Audio,
     }
     s.compose.asked = ""
     say_trouble(mut s, why)
-    if now.wire == .Program { check_sign_in(mut s) }
+    if now.wire == .Program { provider_failed(mut s) }
     false
 }
 
@@ -315,13 +326,33 @@ pub fn State.programs_to_check(s: State) -> Vec<str> {
 }
 
 /// Whether enough is known to stop asking. The page shows all of them.
-priv fn State.knows_enough(s: State) -> bool {
+pub fn State.knows_enough(s: State) -> bool {
     if s.shows_tab(.Compose) { return false }
+    if s.compose.accounts.no_answer && s.compose.trouble {
+        for p in s.all_providers() {
+            if p.id != s.settings.compose_provider && p.is_program() && s.look_of(p.id) == .Yes { return true }
+        }
+        return false
+    }
     let some = false
     for p in s.all_providers() { if p.is_program() && s.look_of(p.id) == .Yes { some = true } }
     if some { return !s.has_chosen() || s.look_of(s.settings.compose_provider) != .Checking }
     let state = s.look_of(s.settings.compose_provider)
     s.has_chosen() && state != .Checking && state != .No && state != .Missing && state != .Waiting
+}
+
+/// On first launch, look before the first request. A saved choice needs no search.
+pub fn discover_provider(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    if !s.has_chosen() { check_sign_in(mut s) }
+}
+
+pub fn State.discovering(s: State) -> bool {
+    s.compose.accounts.sign_in == .Checking && !s.has_chosen() && !s.compose.accounts.trial.running
+}
+
+priv fn provider_failed(mut s: State) needs { Audio, std.sys.Fs, std.sys.Stdio } {
+    s.compose.accounts.no_answer = true
+    check_sign_in(mut s)
 }
 
 /// Finds out who can be asked. A program is asked itself, which costs nothing.

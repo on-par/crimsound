@@ -233,7 +233,7 @@ A clip loses `follow` where its notes no longer stand for chords in order: when 
 
 A file with a field that means nothing, or a letter that cannot be seen, is refused, and the page says why.
 
-**Nothing of a user's own program is started, not even to check its sign-in, before they have agreed.** The page shows its whole path, every argument, what is set and unset, and what goes to its input. What they agree to is the text of the file (`Settings.compose_agreed`), so any change to it asks again. The file is read again before every look and every request, `State.may_run` compares, and `run_provider` in `asking.blood` is the only place that starts a program.
+**Nothing of a user's own program is started, not even to check its sign-in, before they have agreed.** The page shows its whole path, every argument, what is set and unset, and what goes to its input. Approval covers the whole file (`Settings.compose_agreed`) and the absolute program path (`Settings.compose_paths`). An older approval without a path needs one more review. A different file or path also needs approval. CrimSound passes that path directly to the launcher. It does not check for a replacement binary at the same path. The file is read again before every look and every request, `State.may_run` compares, and `run_provider` in `asking.blood` is the only place that starts a program.
 
 ## Measuring it
 
@@ -280,7 +280,7 @@ Every case needs an answer in `evals/compose/recorded`, or `make verify` fails. 
 
 ## Which provider is used
 
-Until the user chooses one, or one has been sent a request, the first in the list that is signed in is used. One that cannot say comes last, and a service with a key never by itself. After that it changes only when they say so. If a request fails and the provider turns out to be missing or signed out, the bar says so and offers one that is ready.
+On launch, after reading settings, CrimSound checks the programs in order if there is no saved choice. The bar shows when this is in progress. The first program that reports a sign-in is used. One that cannot say comes last, and a service with a key never by itself. After that it changes only when they say so. If a program cannot start or gives no answer, the bar shows the failure and offers another confirmed provider, even if the first program still reports a sign-in. Choosing the offer leaves the request in the field for the person to send.
 
 **Try** on the page sends a provider "Answer with the word ok." and nothing of the project. Copilot and the services are marked as untried: nobody has had an answer from them yet.
 

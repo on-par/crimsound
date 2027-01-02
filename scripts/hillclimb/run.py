@@ -1,5 +1,6 @@
 """Offline instrument comparison. All time coordinates include the stem's lead-in."""
 import argparse
+from collections import defaultdict, deque
 import json
 from pathlib import Path
 import struct
@@ -105,18 +106,22 @@ def write_midi(path, notes, offset, drums):
     song.save(path)
 
 
-def render(folder, preset, length):
+def pack_events(folder):
     song = mido.MidiFile(folder/'part.mid')
     tick = 0
-    active = {}
+    active = defaultdict(deque)
     with (folder/'events.bin').open('wb') as out:
         for msg in song.tracks[0]:
             tick += msg.time
             if msg.type == 'note_on' and msg.velocity:
-                active[msg.note] = tick,msg.velocity
+                active[msg.note].append((tick, msg.velocity))
             elif msg.type in ('note_off','note_on'):
-                start,v = active.pop(msg.note)
+                start,v = active[msg.note].popleft()
                 out.write(start.to_bytes(3,'little') + struct.pack('<HBB',tick-start,msg.note,v))
+
+
+def render(folder, preset, length):
+    pack_events(folder)
     code = Path(__file__).with_name('bounce.blood.in').read_text()
     code = code.replace('OUTPUT_DIR',str(folder)).replace('PRESET_INDEX',str(preset))
     code = code.replace('FRAME_COUNT',str(round(length*48000)))

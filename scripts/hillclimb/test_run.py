@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import mido
-from run import SR, BEAT, phase, transcribe, write_midi, score
+from run import pack_events, SR, BEAT, phase, transcribe, write_midi, score
 
 
 class Harness(unittest.TestCase):
@@ -21,6 +21,16 @@ class Harness(unittest.TestCase):
         self.assertGreater(score(x,x*.25)['lufs'],8)
         self.assertGreater(score(x,np.roll(x,SR//4))['attack'],0)
         self.assertGreater(score(x,.2*np.sin(2*np.pi*880*t))['pitch_semitones'],10)
+
+    def test_overlapping_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_midi(folder/'part.mid', [(0, BEAT, 40, 1), (BEAT/2, BEAT, 40, 1)], 0, False)
+            pack_events(folder)
+            data = (folder/'events.bin').read_bytes()
+            self.assertEqual(len(data), 14)
+            for i in (0, 7):
+                self.assertEqual(int.from_bytes(data[i+3:i+5], 'little'), 960)
 
     def test_click(self):
         x = np.zeros(5*SR)

@@ -171,6 +171,17 @@ float crimsound_test_render(uint32_t blocks) {
     return peak;
 }
 
+// Renders blocks until `out` is full, and gives what the left channel played: as crimsound_test_read does of a file.
+void crimsound_test_heard(float *out, size_t cap) {
+    float block[1024];
+    pthread_mutex_lock(&turn);
+    for (size_t at = 0; at + 512 <= cap; at += 512) {
+        engine_render(block, 512, AudioGetCurrentHostTime());
+        for (size_t i = 0; i < 512; i++) out[at + i] = block[2 * i];
+    }
+    pthread_mutex_unlock(&turn);
+}
+
 // The same, and gives the quietest sample of all of them.
 float crimsound_test_quietest(uint32_t blocks) {
     float out[1024], least = 1;

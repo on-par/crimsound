@@ -55,6 +55,31 @@ test "dragging a drum's bar is one step of undo, apart from another bar's" {
     assert tuning.gesture(s) == .Some(.Synth { track: 0, param: drum_word(2, true) })
 }
 
+test "turning a drum up and tuning it are a step each, which undo takes back and redo brings again" {
+    provide { std.sys.Host, Audio, Bench } {
+        assert Bench.prepare(engine_sizes()) == 0
+        let s = State.new()
+        s.session.tracks = [new_track(.Midi, 1, 2)]
+        update(mut s, .Synth(.SynthPreset { track: 0, preset: MAPLE_PRESET }))
+        forget_history(mut s)
+        let plain = s.session.tracks[0].synth
+        // Two drags, of many events each.
+        for tuning in [false, true] { for h in [0.3f32, 0.6, 0.9] { update(mut s, .Synth(.Synth { track: 0, synth: with_drum(s.session.tracks[0].synth, 2, tuning, h) })) } }
+        update(mut s, .Mixer(.Release))
+        let both = s.session.tracks[0].synth
+        let level = synth_range(drum_word(2, false)).at(0.9)
+        assert (both.drums.snare.db - level).abs() < 0.06 && both.drums.snare.semitones == 9.5
+        assert s.history.undo.len() == 2 && s.edited()
+        update(mut s, .Undo)
+        assert s.session.tracks[0].synth.drums == DrumMix { snare: DrumTone { db: both.drums.snare.db } }
+        update(mut s, .Undo)
+        assert s.session.tracks[0].synth == plain && !s.edited()
+        update(mut s, .Redo)
+        update(mut s, .Redo)
+        assert s.session.tracks[0].synth == both
+    }
+}
+
 test "factory recordings sound, loop, retrigger and release through the synth" {
     provide { std.sys.Host } {
         let bank = std.sys.Fs.read("packages/engine/ffi/instruments.bin")?

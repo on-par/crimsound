@@ -1,0 +1,112 @@
+/// The settings of a kit's drums in the real engine: played live they sound as in an export.
+namespace companion
+
+priv extern service DrumLab {
+    fn set_cores(cores: u32) = "daw_audio_set_cores"
+    fn bounced() -> i32 = "crimsound_test_bounced"
+    fn heard(mut out: [f32]) = "crimsound_test_heard"
+    fn render(blocks: u32) -> f32 = "crimsound_test_render"
+    fn read(path: [u8], mut out: [f32]) -> i64 = "crimsound_test_read"
+}
+
+/// A bar at 240, in frames, and how much of it is played at a time, in whole blocks.
+priv const BEAT: u64 = 48000
+priv const BEAT_BLOCKS: u64 = 93 * 512
+
+/// Two bars with a kick, a snare, both hats and a tom. There is no limiter, or the snare would move the kick too.
+priv fn beat_of(kit: u32) -> daw.Session {
+    let s = daw.Session.new()
+    s.tracks = [daw.new_track(.Midi, 1, s.auxes.len())]
+    s.tracks[0].synth.kit = kit
+    s.limiter.on = false
+    s.bpm = 240.0
+    let notes: Vec<daw.Note> = [daw.Note { start: i * 480, len: 120, pitch: if i % 8 == 7 { daw.OPEN_HAT } else { daw.CLOSED_HAT }, velocity: 70 } for i in 0..16u64]
+    for (beat, pitch) in [(0u64, daw.KICK), (1, daw.SNARE), (2, daw.KICK), (3, daw.SNARE), (4, daw.KICK), (5, daw.SNARE), (6, daw.LOW_TOM), (7, daw.SNARE)] {
+        notes.push(daw.Note { start: beat * 960, len: 240, pitch, velocity: 110 })
+    }
+    s.midi_clips = [daw.MidiClip { track: 0, start: 0, len: 7680, notes }]
+    s.midi_clips[0].tidy()
+    daw.number_tracks(mut s)
+    s
+}
+
+/// The master's left channel in an export of both bars.
+priv fn beat_exported(path: str, s: daw.Session) -> Vec<f32> needs { Engine, DrumLab } {
+    sync_engine(s, [])
+    Engine.bounce_clear()
+    assert Engine.bounce_add(daw.MASTER_BUS.to_u32(), std.bytes.of_str(path)) == 0
+    assert Engine.bounce_start(daw.BounceSpec { from: 0, to: 2 * BEAT, tail: daw.TAIL_NONE }) == 0
+    assert DrumLab.bounced() == 0
+    let out = Vec.filled<f32>(2 * BEAT, 0.0)
+    assert DrumLab.read(std.bytes.of_str(path), mut out) == (2 * BEAT).to_i64()
+    out
+}
+
+/// The same while it plays, a bar at a time. The drums are as in `then` from the second on, as if somebody had dragged their bars.
+priv fn beat_live(s: daw.Session, then: daw.DrumMix) -> Vec<f32> needs { Engine, DrumLab } {
+    sync_engine(s, [])
+    Engine.seek(0)
+    assert Engine.play() == 0
+    let first = Vec.filled<f32>(BEAT_BLOCKS, 0.0)
+    DrumLab.heard(mut first)
+    Engine.set_synth(0, daw.SynthParams { drums: then, ..s.tracks[0].synth })
+    let second = Vec.filled<f32>(BEAT_BLOCKS, 0.0)
+    DrumLab.heard(mut second)
+    Engine.stop()
+    let _ = DrumLab.render(4)
+    first.append_move(move second)
+    first
+}
+
+/// How far two of them are apart at most, from one frame to another.
+priv fn strayed(a: Vec<f32>, b: Vec<f32>, from: u64, to: u64) -> f32 {
+    let most: f32 = 0.0
+    for i in from..to { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+    most
+}
+
+/// What is lost in a file of 24 bits.
+priv const FILE_STEP: f32 = 0.0000002
+
+/// The same beat with its snare turned up and tuned.
+priv fn tuned_beat(kit: u32) -> daw.Session {
+    let s = beat_of(kit)
+    s.tracks[0].synth.drums.snare = daw.DrumTone { db: 5.0, semitones: -4.0 }
+    s
+}
+
+// Without the pack Plus, as in a test, the Live Kit plays as the Maple Kit does.
+test "a drum turned up and tuned sounds the same live as in an export, in every kit" {
+    provide { std.sys.Host, Engine, DrumLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let _ = Engine.init(daw.engine_sizes())
+        DrumLab.set_cores(1)
+        for kit in 1..daw.LIVE {
+            let s = tuned_beat(kit)
+            assert strayed(beat_exported("${tmp.path()}/out.wav", s), beat_live(s, s.tracks[0].synth.drums), 0, 2 * BEAT_BLOCKS) < FILE_STEP
+        }
+    }
+}
+
+test "a drum's settings are heard from its next stroke on, leave the others alone, and come back with the project" {
+    provide { std.sys.Host, Engine, DrumLab } {
+        let tmp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/out.wav"
+        let _ = Engine.init(daw.engine_sizes())
+        DrumLab.set_cores(1)
+        let s = tuned_beat(daw.MAPLE)
+        let before = beat_exported(path, beat_of(daw.MAPLE))
+        let file = beat_exported(path, s)
+        let again = daw.session_of(daw.read_project(daw.write_project(daw.project_of(s)))?)
+        assert beat_exported(path, again) == file
+        // The first beat has no snare in it. The second does.
+        assert strayed(before, file, 0, 12000) == 0.0 && strayed(before, file, 12000, 24000) > 0.05
+        // Changed after a bar of playing, the first bar stays what it was, and the snare of the second is the tuned one.
+        let changed = beat_live(beat_of(daw.MAPLE), s.tracks[0].synth.drums)
+        assert strayed(before, changed, 0, BEAT_BLOCKS) < FILE_STEP
+        let (from, to) = (BEAT + 12000, BEAT + 18000)
+        assert strayed(file, changed, from, to) * 4.0 < strayed(before, changed, from, to)
+    }
+}

@@ -14,7 +14,7 @@ from scipy import signal, fft
 ROOT = Path('/Volumes/UnrealT7/crimsound-hillclimb')
 REF = ROOT.parent / 'crimsound-refs/never-lost-62bpm/MultiTracks'
 NAMES = 'Bass|Piano|Drums (Live)|AG|EG 1|Keys 1|Synth Bass|Electric Piano|Organ|Keys 2|EG 2|EG 3|Perc|Loop|Brass|Synth FX|Choir|BGVS|Alto|Tenor|Vox Chop|Vox FX'.split('|')
-PRESETS = [19,20,15,16,18,4,1,21,9,26,30,18,12,13,7,10,37,37,11,11,5,24]
+PRESETS = [19,20,15,16,18,4,1,21,9,26,30,18,12,13,7,10,37,37,11,11,38,24]
 TARGETS = {n.lower().replace(' ', '-').replace('(', '').replace(')', ''): (n,p)
            for n,p in zip(NAMES, PRESETS, strict=True)}
 SR = 22050

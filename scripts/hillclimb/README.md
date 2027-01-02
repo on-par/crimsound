@@ -30,6 +30,13 @@ Drum onsets use flux and three frequency bands. Expect missed chords,
 octave errors, merged repeats and approximate drum assignments. Vocal
 presets approximate timbre and cannot sing words.
 
+Settings in `presets/` may add a second track for a second player, as
+`ag.blood.in` does for a guitar played twice. It plays what `part.mid` has on
+MIDI channel 2, or the notes of the first if there is nothing on it. The
+transcriber writes one player, so a part for two is made elsewhere and used
+with `--reuse-midi`. That guitar is in the pack Plus: without it, another
+guitar stands in and the render sounds different.
+
 The score is the equal-weight mean of six errors divided by fixed scales.
 Log-mel averages three FFT sizes (10 dB scale), MFCC excludes coefficient
 zero (20), momentary K-weighted loudness uses 400 ms windows (10 LU),

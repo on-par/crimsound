@@ -120,9 +120,17 @@ def pack_events(folder):
                 out.write(start.to_bytes(3,'little') + struct.pack('<HBB',tick-start,msg.note,v))
 
 
+# Keep the shared Electric Guitar preset unchanged for EG 1.
+EG3 = """
+        s.tracks[0].synth.level_db = -12.0
+        s.tracks[0].synth.amp.attack_ms = 100.0
+        s.tracks[0].synth.amp.release_ms = 850.0"""
+
+
 def render(folder, preset, length):
     pack_events(folder)
     code = Path(__file__).with_name('bounce.blood.in').read_text()
+    code = code.replace('SYNTH_SETTINGS', EG3 if folder.name == 'eg-3' else '')
     code = code.replace('OUTPUT_DIR',str(folder)).replace('PRESET_INDEX',str(preset))
     code = code.replace('FRAME_COUNT',str(round(length*48000)))
     code = code.replace('CLIP_LENGTH',str(round(length*960/BEAT)+1))

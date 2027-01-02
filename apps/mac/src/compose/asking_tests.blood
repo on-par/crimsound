@@ -1,6 +1,6 @@
 namespace daw
 
-priv const MINE: str = r#"{"id":"mine","name":"Mine","program":"mine","sign_in":"mine login","args":["ask","--now"],"model_args":["-m","{model}"],"env":["A=1"],"unset":["B"],"check":["who","am-i"],"tool_args":["tools"],"tool_env":["T={token}"]}"#
+priv const MINE: str = r#"{"id":"mine","name":"Mine","program":"/opt/bin/mine","sign_in":"mine login","args":["ask","--now"],"model_args":["-m","{model}"],"env":["A=1"],"unset":["B"],"check":["who","am-i"],"tool_args":["tools"],"tool_env":["T={token}"]}"#
 
 /// Compose is on, and nothing has been looked at.
 priv fn asking_state() -> State { State.new() }
@@ -24,6 +24,7 @@ priv fn asking_failed(mut s: State) {
 /// Reads the description on the page and agrees to it.
 priv fn asking_agreed(mut s: State, text: str) -> bool {
     for p in s.compose.accounts.own.clone() { if p.text == text { s.compose.accounts.reading = .Some(p.clone()) } }
+    s.compose.accounts.reading_path = "/opt/bin/mine"
     agree(mut s, text)
 }
 
@@ -41,6 +42,21 @@ test "the first provider that is ready is used, until the person has chosen" {
     let none = asking_state()
     asking_looked(mut none, .No, .Missing, .No, .Missing)
     assert none.settings.compose_provider == "claude-code" && none.compose.accounts.sign_in == .No
+}
+
+test "a request waits for discovery and a rejected request offers only a confirmed alternative" {
+    let s = asking_state()
+    s.compose.accounts.sign_in = .Checking
+    assert s.discovering() && s.takes_request() == .Some(.Working)
+    asking_looked(mut s, .No, .Yes, .No, .Unknown)
+    assert !s.discovering() && s.composer().id == "codex"
+    s.settings.compose_chosen = true
+    asking_failed(mut s)
+    s.compose.accounts.no_answer = true
+    assert !s.knows_enough() && s.offered().is_none()
+    asking_looked(mut s, .No, .Yes, .Yes, .Unknown)
+    assert s.knows_enough() && (s.offered() ?? provider_named("offline")).id == "opencode"
+    assert s.composer().id == "codex" && s.compose.reply == "It did not answer."
 }
 
 test "a choice is never changed by a look" {
@@ -107,6 +123,7 @@ test "a program of one's own that is not agreed to is never in what would be run
     assert !agree(mut s, MINE) && s.settings.compose_agreed.is_empty()
     s.compose.accounts.reading = .Some(mine.clone())
     assert !agree(mut s, "$MINE ") && !agree(mut s, "") && s.settings.compose_agreed.is_empty()
+    s.compose.accounts.reading_path = "/opt/bin/mine"
     assert agree(mut s, MINE) && s.settings.compose_agreed == [MINE]
     assert s.may_run(mine) && s.programs_to_check().contains("mine") && s.cannot_ask(mine, "") == ""
 }
@@ -146,7 +163,13 @@ test "a program of one's own is never quietly replaced by another" {
     s.settings.compose_agreed = [MINE]
     assert s.composer().name == "Mine" && !s.may_run(s.composer())
     take_programs(mut s, [("mine.json", MINE)])
-    assert s.may_run(s.composer())
+    assert !s.may_run(s.composer())
+    assert asking_agreed(mut s, MINE) && s.may_run(s.composer())
+    let old = s.composer()
+    s.compose.accounts.own[0].program = "/another/mine"
+    assert !s.may_run(old) && !s.may_run(s.composer())
+    s.compose.accounts.reading = .Some(old)
+    assert !agree(mut s, MINE)
 }
 
 test "files that are no description, or one there is already, are refused by name" {

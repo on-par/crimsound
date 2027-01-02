@@ -38,3 +38,21 @@ brightness uses centroid (1000 Hz), attacks use positive log-mel changes
 better. These mono metrics include rests and level differences. Pitch is
 a rough proxy for chords and noise. Peak is a separate mono diagnostic.
 Check stereo clipping and listen before keeping a change.
+
+## Played drums
+
+`live_drums.py` writes a better part for a recorded kit than `--render` does:
+drums struck together, toms, cymbals that ring and swell, and starts within
+a few milliseconds. It snaps nothing to the grid. Put its MIDI where the
+harness looks, in a folder whose render you no longer need, and bounce that.
+
+```sh
+"$H/venv/bin/python" scripts/hillclimb/test_live_drums.py
+"$H/venv/bin/python" scripts/hillclimb/live_drums.py drums.m4a "$H/renders/drums-live/part.mid"
+./hillclimb drums-live --render --reuse-midi --score
+```
+
+The preset for `drums-live` gives the Maple Kit a room that decays as the
+recording does in its open gaps. A longer one scores better, because it fills
+pauses, and rings too long. What the band leaves in the drum microphones is
+not played.

@@ -120,10 +120,14 @@ def pack_events(folder):
                 out.write(start.to_bytes(3,'little') + struct.pack('<HBB',tick-start,msg.note,v))
 
 
-def render(folder, preset, length):
+def render(folder, preset, length, instrument):
     pack_events(folder)
     code = Path(__file__).with_name('bounce.blood.in').read_text()
-    code = code.replace('OUTPUT_DIR',str(folder)).replace('PRESET_INDEX',str(preset))
+    synth = f'daw.preset({preset})'
+    if instrument == 'keys-1':
+        # Keep the factory Warm Pad level and octave balance for other parts.
+        synth = f'daw.SynthParams {{ level_db: -17.0, sub: 0.0, mix: 0.1, ..{synth} }}'
+    code = code.replace('OUTPUT_DIR',str(folder)).replace('SYNTH_PARAMS',synth)
     code = code.replace('FRAME_COUNT',str(round(length*48000)))
     code = code.replace('CLIP_LENGTH',str(round(length*960/BEAT)+1))
     test = Path('apps/ios/src/player/hillclimb_tests.blood')
@@ -191,7 +195,7 @@ def main():
             drums = name in ('Drums (Live)','Loop','Perc')
             notes = list(transcribe(x, drums, 'Bass' in name))
             write_midi(folder/'part.mid',notes,phase(read(REF/'Click Track.m4a',30)),drums)
-        render(folder,preset,len(x)/SR)
+        render(folder,preset,len(x)/SR,args.instrument)
     if args.score:
         y = read(folder/'render.wav')
         if abs(len(x)-len(y)) > SR//10:

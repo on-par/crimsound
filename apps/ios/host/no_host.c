@@ -171,6 +171,19 @@ float crimsound_test_render(uint32_t blocks) {
     return peak;
 }
 
+// The left channel of live playback, for comparison with crimsound_test_read.
+void crimsound_test_live(float *left, size_t frames) {
+    float out[1024];
+    pthread_mutex_lock(&turn);
+    while (frames) {
+        uint32_t n = frames < 512 ? (uint32_t)frames : 512;
+        engine_render(out, n, AudioGetCurrentHostTime());
+        for (uint32_t i = 0; i < n; i++) *left++ = out[2 * i];
+        frames -= n;
+    }
+    pthread_mutex_unlock(&turn);
+}
+
 // The same, and gives the quietest sample of all of them.
 float crimsound_test_quietest(uint32_t blocks) {
     float out[1024], least = 1;

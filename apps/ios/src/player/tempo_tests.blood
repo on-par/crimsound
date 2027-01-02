@@ -1,0 +1,99 @@
+/// One bar each at 120, 180 and 90 BPM. At 48 kHz the beats last 24000, 16000 and 32000 frames.
+namespace companion
+
+priv extern service Playback {
+    fn live(mut left: [f32]) = "crimsound_test_live"
+}
+
+priv const THREE_BARS: u64 = 288_000
+
+priv fn tempo_song(b: Bench) -> daw.Session {
+    let s = plain(b)
+    s.bpm = 120.0
+    s.loop_on = true
+    s.loop_from = 1
+    s.loop_to = 3
+    // Two copies at fixed frames, one silenced by automation in bar two.
+    s.clips = [daw.Clip.of(0, at, 0, 0, LENGTH) for at in [135_000u64, 174_000]]
+    s.tracks[0].autos = [daw.AutoLane { target: daw.Target { kind: daw.VOLUME }, name: "Volume", points: [
+        daw.AutoPoint { at: daw.BAR_TICKS, value: 0.0 },
+        daw.AutoPoint { at: 2 * daw.BAR_TICKS, value: 0.0 },
+        daw.AutoPoint { at: 2 * daw.BAR_TICKS, value: 0.7 }
+    ] }]
+    s.tracks[1] = daw.new_track(.Midi, 2, s.auxes.len())
+    let notes = [daw.Note { start: beat * daw.PPQ, len: daw.PPQ / 4, pitch: 60, velocity: 90 } for beat in [1u64, 5, 9]]
+    s.midi_clips = [daw.MidiClip { track: 1, start: 0, len: 3 * daw.BAR_TICKS, notes }]
+    assert s.set_tempo(daw.BAR_TICKS, 180.0)
+    assert s.set_tempo(2 * daw.BAR_TICKS, 90.0)
+    s
+}
+
+priv fn live_left(frames: u64) -> Vec<f32> needs { Engine, Playback } {
+    let wave = Vec.filled<f32>(frames, 0.0)
+    Engine.seek(0)
+    assert Engine.play() == 0
+    Playback.live(mut wave)
+    Engine.stop()
+    wave
+}
+
+priv fn sounds_at(wave: Vec<f32>, at: u64) -> bool {
+    for i in at..at + 2000 { if wave[i].abs() > 0.001 { return true } }
+    false
+}
+
+test "three tempos play alike through the phone player and the Mac WAV bounce" {
+    provide { std.sys.Host, Engine, Lab, Playback } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        let file = daw.read_project(daw.write_project(daw.project_of(tempo_song(b))))?
+        assert file.version >= 8
+        let player = Player {}
+        player.open(file, b.dir.clone())
+        let s = player.session.clone()
+        sync_engine(s, b.ids)
+        let path = std.bytes.of_str("${b.dir}/tempo.wav")
+        Engine.bounce_clear()
+        assert Engine.bounce_add(daw.MASTER_BUS.to_u32(), path) == 0
+        assert Engine.bounce_start(daw.BounceSpec { to: THREE_BARS, tail: daw.TAIL_NONE }) == 0
+        assert Lab.bounced() == 0
+        let wav = Vec.filled<f32>(THREE_BARS, 0.0)
+        assert Lab.read(path, mut wav) == THREE_BARS.to_i64()
+        let live = live_left(THREE_BARS + 20_000)
+        assert apart(wav, live) <= HAIR
+        // Beat two of each bar, then beat two of the second bar again after wrapping.
+        for at in [24_000u64, 112_000, 192_000, THREE_BARS + 16_000] {
+            assert !sounds_at(live, at - 2000) && sounds_at(live, at)
+        }
+        assert !sounds_at(live, 135_000)
+        assert !sounds_at(live, 172_000) && sounds_at(live, 174_000)
+        // Without the lane, the earlier copy must be audible at its original frame too.
+        s.tracks[0].auto_mode = .Off
+        s.midi_clips = []
+        sync_engine(s, b.ids)
+        let dry = live_left(140_000)
+        assert !sounds_at(dry, 133_000)
+        assert sounds_at(dry, 135_000)
+    }
+}
+
+test "the live click follows all three tempos and wraps to the second bar" {
+    provide { std.sys.Host, Engine, Lab, Playback } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        starts()
+        let b = bench(dir.path())
+        let s = tempo_song(b)
+        s.clips = []
+        s.midi_clips = []
+        sync_engine(s, b.ids)
+        Engine.set_metronome(1)
+        let found = clicks_in(live_left(THREE_BARS + 20_000))
+        Engine.set_metronome(0)
+        let beats: Vec<u64> = [0, 24000, 48000, 72000, 96000, 112000, 128000, 144000, 160000, 192000, 224000, 256000, 288000, 304000]
+        assert found.len() == beats.len()
+        for i in 0..beats.len() { assert found[i].0 == beats[i] && found[i].1 == (i % 4 == 0) }
+    }
+}

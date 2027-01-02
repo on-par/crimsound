@@ -124,6 +124,8 @@ def render(folder, preset, length):
     pack_events(folder)
     code = Path(__file__).with_name('bounce.blood.in').read_text()
     code = code.replace('OUTPUT_DIR',str(folder)).replace('PRESET_INDEX',str(preset))
+    overrides = Path(__file__).with_name('vox-fx.blood.in').read_text() if folder.name == 'vox-fx' else ''
+    code = code.replace('SYNTH_OVERRIDES\n', overrides)
     code = code.replace('FRAME_COUNT',str(round(length*48000)))
     code = code.replace('CLIP_LENGTH',str(round(length*960/BEAT)+1))
     test = Path('apps/ios/src/player/hillclimb_tests.blood')

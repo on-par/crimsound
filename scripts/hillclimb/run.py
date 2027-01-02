@@ -123,6 +123,10 @@ def pack_events(folder):
 def render(folder, preset, length):
     pack_events(folder)
     code = Path(__file__).with_name('bounce.blood.in').read_text()
+    if folder.name == 'bgvs':
+        # Choir Pad falls back to Warm Pad without Plus. Tune that sound independently.
+        voice = Path(__file__).with_name('bgvs.blood.in').read_text().rstrip()
+        code = code.replace('        s.tracks[0].synth = daw.preset(PRESET_INDEX)', voice)
     code = code.replace('OUTPUT_DIR',str(folder)).replace('PRESET_INDEX',str(preset))
     code = code.replace('FRAME_COUNT',str(round(length*48000)))
     code = code.replace('CLIP_LENGTH',str(round(length*960/BEAT)+1))

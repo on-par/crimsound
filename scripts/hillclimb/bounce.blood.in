@@ -9,22 +9,33 @@ test "hillclimb bounce" {
         s.tracks[0].synth = daw.preset(PRESET_INDEX)
         TRACK_SETTINGS
         s.clips = []
+        // A second player, if the settings add a track: what the MIDI file has on channel 2, or else the same notes.
         let notes: Vec<daw.Note> = []
+        let second: Vec<daw.Note> = []
         let data = std.sys.Fs.read("OUTPUT_DIR/events.bin")?
         let i: u64 = 0
         while i < data.len() {
             let start = data[i].to_u64() + 256 * data[i+1].to_u64() + 65536 * data[i+2].to_u64()
             let len = data[i+3].to_u64() + 256 * data[i+4].to_u64()
-            notes.push(daw.Note { start, len, pitch: data[i+5].to_u32(), velocity: data[i+6].to_u32() })
+            let note = daw.Note { start, len, pitch: data[i+5].to_u32(), velocity: data[i+6].to_u32() & 127 }
+            if data[i+6] > 127 { second.push(note) } else { notes.push(note) }
             i += 7
         }
         let clip = daw.MidiClip { track: 0, start: 0, len: CLIP_LENGTH, notes }
         clip.tidy()
         s.midi_clips = [clip]
+        if s.tracks.len() > 1 {
+            if second.is_empty() { second = s.midi_clips[0].notes.clone() }
+            let other = daw.MidiClip { track: 1, start: 0, len: CLIP_LENGTH, notes: second }
+            other.tidy()
+            s.midi_clips.push(other)
+        }
         daw.number_tracks(mut s)
         sync_engine(s, [])
         Engine.bounce_clear()
-        assert Engine.bounce_add(0, std.bytes.of_str("OUTPUT_DIR/bounce.wav")) == 0
+        // One track before the master, and two with the faders that put them on their sides.
+        let bus = if s.tracks.len() > 1 { daw.MASTER_BUS.to_u32() } else { 0 }
+        assert Engine.bounce_add(bus, std.bytes.of_str("OUTPUT_DIR/bounce.wav")) == 0
         assert Engine.bounce_start(daw.BounceSpec { from: 0, to: FRAME_COUNT, tail: daw.TAIL_NONE }) == 0
         assert Lab.bounced() == 0
     }

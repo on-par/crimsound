@@ -114,9 +114,9 @@ def pack_events(folder):
         for msg in song.tracks[0]:
             tick += msg.time
             if msg.type == 'note_on' and msg.velocity:
-                active[msg.note].append((tick, msg.velocity))
+                active[msg.channel,msg.note].append((tick, msg.velocity | 128*(msg.channel == 1)))
             elif msg.type in ('note_off','note_on'):
-                start,v = active[msg.note].popleft()
+                start,v = active[msg.channel,msg.note].popleft()
                 out.write(start.to_bytes(3,'little') + struct.pack('<HBB',tick-start,msg.note,v))
 
 

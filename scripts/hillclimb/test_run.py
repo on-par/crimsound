@@ -32,6 +32,20 @@ class Harness(unittest.TestCase):
             for i in (0, 7):
                 self.assertEqual(int.from_bytes(data[i+3:i+5], 'little'), 960)
 
+    def test_second_player(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            song = mido.MidiFile(type=0, ticks_per_beat=960)
+            song.tracks.append(mido.MidiTrack([
+                mido.Message('note_on', note=52, velocity=90),
+                mido.Message('note_on', note=52, velocity=70, channel=1, time=10),
+                mido.Message('note_off', note=52, time=90),
+                mido.Message('note_off', note=52, channel=1, time=100)]))
+            song.save(folder/'part.mid')
+            pack_events(folder)
+            data = (folder/'events.bin').read_bytes()
+            self.assertEqual([(data[i], data[i+3], data[i+6]) for i in (0, 7)], [(0, 100, 90), (10, 190, 70 | 128)])
+
     def test_click(self):
         x = np.zeros(5*SR)
         x[((np.arange(5)+.2)*BEAT*SR).astype(int)] = 1
